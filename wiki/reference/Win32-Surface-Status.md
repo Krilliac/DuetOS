@@ -74,6 +74,8 @@ When a slice ADDS a new DLL or new method:
 
 **100** markers (30 `STUB`, 70 `GAP`) under `userland/libs/`, `kernel/subsystems/win32/`.
 
+**100** markers (29 `STUB`, 71 `GAP`) under `userland/libs/`, `kernel/subsystems/win32/`.
+
 | Area | STUB | GAP |
 |---|---:|---:|
 | `kernel/subsystems/win32/registry.cpp` | 0 | 1 |
@@ -85,15 +87,17 @@ When a slice ADDS a new DLL or new method:
 | `kernel/subsystems/win32/window_syscall.cpp` | 0 | 1 |
 | `userland/libs/advapi32` | 0 | 1 |
 | `userland/libs/advapi32_32` | 5 | 1 |
-| `userland/libs/common` | 0 | 6 |
+| `userland/libs/common` | 0 | 8 |
+| `userland/libs/d2d1` | 0 | 6 |
 | `userland/libs/d3d12` | 0 | 1 |
 | `userland/libs/d3d9` | 1 | 1 |
 | `userland/libs/dinput8` | 12 | 2 |
 | `userland/libs/dnsapi` | 0 | 1 |
 | `userland/libs/dsound` | 1 | 0 |
+| `userland/libs/dwmapi` | 0 | 1 |
 | `userland/libs/dxgi` | 0 | 1 |
 | `userland/libs/gdi32` | 0 | 1 |
-| `userland/libs/gdiplus` | 1 | 1 |
+| `userland/libs/gdiplus` | 0 | 3 |
 | `userland/libs/kernel32` | 0 | 9 |
 | `userland/libs/kernel32_32` | 0 | 1 |
 | `userland/libs/msi` | 1 | 10 |
@@ -101,6 +105,7 @@ When a slice ADDS a new DLL or new method:
 | `userland/libs/ntdll` | 3 | 1 |
 | `userland/libs/ole32` | 0 | 3 |
 | `userland/libs/shlwapi` | 0 | 1 |
+| `userland/libs/uxtheme` | 1 | 1 |
 | `userland/libs/winhttp` | 0 | 2 |
 | `userland/libs/wininet` | 3 | 4 |
 | `userland/libs/ws2_32` | 0 | 2 |
@@ -2771,17 +2776,22 @@ of getting an answer nobody gave.
 
 ### dwmapi.dll
 
-DWM (Desktop Window Manager) facade. Every export is STUB:
-`DwmIsCompositionEnabled` reports FALSE, `DwmFlush` is a no-op, and
-`DwmGetWindowAttribute` returns `S_OK` without writing the buffer, so the
-caller reads whatever was there.
+DWM (Desktop Window Manager) facade. `DwmIsCompositionEnabled` returns
+FALSE. `DwmGetWindowAttribute` — PARTIAL: `NCRENDERING_ENABLED` and
+`CLOAKED` are 0, `EXTENDED_FRAME_BOUNDS` is the window rectangle (own
+windows only), a short buffer or any other attribute is `E_INVALIDARG`.
+The setters, `DwmFlush` and the thumbnail updates are STUB: accepted and
+ignored.
 
 ### uxtheme.dll
 
-Theming facade. `OpenThemeData` returns a canned handle that
-every other call accepts. `IsThemeActive` and `IsAppThemed` return
-FALSE. `DrawThemeBackground` / `DrawThemeText` — STUB no-op.
-`BeginBufferedPaint` returns NULL so callers paint directly.
+Themes are off: `IsThemeActive` and `IsAppThemed` return FALSE,
+`OpenThemeData` returns NULL for every class, and every call that takes a
+theme handle (`DrawThemeBackground`, `DrawThemeText`, `GetTheme*`) returns
+`E_HANDLE`, so programs draw their controls the classic way.
+`DrawThemeParentBackground` — STUB no-op.
+`BufferedPaint*` — STUB: `BeginBufferedPaint` returns NULL, so callers
+paint into their own DC.
 
 ---
 
@@ -2963,12 +2973,17 @@ landing — see [`Compositor`](../subsystems/Compositor.md)
 | `StringFromCLSID` | REAL | `kOffPinHresultSOk` |
 <!-- AUTO:thunks-by-dll END -->
 
-### version.dll
+### version.dll  (~250 LOC, ~16 exports; also i386)
 
-`GetFileVersionInfoSizeW`, `GetFileVersionInfoW`, `VerQueryValueW`
-— STUB: the file is never opened; every path gets the same built-in
-version, without StringFileInfo on 64-bit.
-`VerLanguageNameW`, `VerFindFileW`, `VerInstallFileW` — STUB.
+`GetFileVersionInfo[Size][Ex]A/W`, `VerQueryValueA/W` — REAL: read the
+RT_VERSION resource of the named PE file (first language) and look
+values up in it. A missing file gives error 2, a file without the
+resource error 1813.
+`// GAP:` DuetOS's own system DLLs are not files, so asking for the
+version of `kernel32.dll` gives error 2.
+`VerLanguageName`, `VerFindFile`, `VerInstallFile` — STUB (the last two
+report success and do nothing).
+Host tests: `gwd_version`, `gwd_version_32`; fuzzer: `fuzz_win_version`.
 
 ### setupapi.dll
 
@@ -3695,7 +3710,22 @@ other slot is an inert stub; the old v0 aliases
 at 26/27/28/29/32/38/57 (which ran a different method with a
 different signature) are gone. STUB: DrawTextLayout,
 DrawGlyphRun, DrawBitmap, FillMesh, every gradient brush, every
-bitmap method, layers. Host test: `test_w3eg4_d2d1_slots`.
+bitmap method, layers. The kernel renderer (`SYS_D2D_CALL`) draws
+targets of up to 3840x2160. Text of any length and any number of lines
+is drawn from the outlines of the system font, whatever family and
+weight the format names (GAP), monospace families on a fixed grid;
+characters outside Windows-1252 show as `?` (GAP). Rounded rectangles and
+ellipses keep their exact curve when the window cuts them, filled and as
+outlines; `SetTransform` scales, mirrors and turns them by 90 degrees.
+GAP: turned by another angle a filled shape is drawn upright, and a
+translucent outline is darker where its lines meet; strokes do not scale
+with the transform; a corner radius above 14400 pixels loses its curve in
+a shape that does not fit 16.16 coordinates. Without a kernel
+target (larger, or over the quota) the DLL draws in software with a 5x7
+font, 256 characters a call and square corners. GAP: a window presents
+at most 16 MiB, so `EndDraw` returns `E_FAIL` for a larger frame, such
+as 3840x2160 or 3440x1440, and nothing of it is shown. Host tests:
+`gwd_d2d1`, `test_w3eg4_d2d1_slots`.
 
 **ID2D1SolidColorBrush** — REAL: AddRef / Release, SetColor /
 GetColor, SetOpacity / GetOpacity, SetTransform / GetTransform.
@@ -3716,8 +3746,10 @@ slots. Host test: `test_w3eg4_dwrite_slots`.
 **IDWriteTextLayout** — REAL: SetMaxWidth / SetMaxHeight (28, 29),
 GetMaxWidth / GetMaxHeight (42, 43), GetLineMetrics (59), GetMetrics
 (60), GetOverhangMetrics (61), DetermineMinWidth (63), HitTestPoint
-(64), HitTestTextPosition (65). A fixed-cell monospace approximation
-is the fallback when the kernel text measurement is unavailable.
+(64), HitTestTextPosition (65). GetMetrics and HitTestPoint come from
+the kernel layout that `ID2D1RenderTarget::DrawText` uses, with the
+advances of the font it draws; a fixed-cell monospace approximation is
+the fallback when the kernel text measurement is unavailable.
 STUB: GetClusterMetrics, HitTestTextRange, every range-property
 setter.
 
@@ -3800,7 +3832,10 @@ neither.
   `XUSER_INDEX_ANY` (`0xFF`) round-robin polling,
   `ERROR_BAD_ARGUMENTS` rejection on invalid indices/NULL output,
   disconnect queue flush, `ERROR_EMPTY` (4306) when idle, and
-  `ERROR_DEVICE_NOT_CONNECTED` (1167) when disconnected.
+  `ERROR_DEVICE_NOT_CONNECTED` (1167) when disconnected. The control
+  pressed last repeats while it is held (`KEYDOWN | REPEAT`, first
+  after 400 ms, then every 100 ms). Microsoft does not document these
+  times; both are assumptions.
 - `XInputEnable` — REAL. Atomic process-local mute latch
   (default enabled). While disabled (`enable == FALSE`),
   `XInputGetState` returns `ERROR_SUCCESS` with zeroed
@@ -4942,7 +4977,7 @@ binaries (`vkcube.exe`, `7zFM.exe`, `WinRAR.exe`, `python.exe` 3.12,
 - **`imm32.dll`** (`0x10370000`, 31 exports) — no IME is installed; the one input context keeps the open status, conversion status, composition form and candidate forms an app sets (getters return them; the form getters fail until set), and `ImmSetCompositionString` fails (no IME to carry it out). Host test: `test_w3eg4_imm32`.
 - **`msimg32.dll`** (`0x10380000`, 5 exports) — **STUB** (`AlphaBlend`, `TransparentBlt`, `GradientFill`).
 - **`powrprof.dll`** (`0x10390000`, 13 exports) — **STUB** power scheme / suspend-resume notification / capabilities API.
-- **`gdiplus.dll`** (`0x103B0000`, 51 exports) — GDI+ startup/shutdown, graphics, pen/brush/path helpers; bitmaps own a straight-ARGB pixel store (`GdipCreateBitmapFromScan0` imports 24/32bpp scan0 data — copied, not aliased (GAP); `GdipBitmapGetPixel` / `SetPixel` bounds-checked; `GdipCloneImage` copies pixels). STUB: `GdipCreateBitmapFromHBITMAP` wraps the handle with fixed 16x16 dimensions and no readable pixels. Host test: `test_w3eg4_gdiplus`.
+- **`gdiplus.dll`** (`0x103B0000`, 51 exports) — REAL: startup/shutdown, pens, solid brushes, stored paths (lines, arcs, closed figures), `GdipGraphicsClear`, line / rectangle / ellipse / path / polygon drawing and filling, and `GdipDrawImage*`, on a memory DC and on a window. Translucent colours and pictures are blended over what the target holds. Bitmaps own a straight-ARGB pixel store and come from `Scan0` memory (24/32 bpp, copied, not aliased: GAP), an `HBITMAP`, a file or an `IStream`: BMP (1/4/8/16/24/32 bpp, bit fields) and PNG (all colour types, Adam7), decoded by `userland/libs/common/duet_image_decode.h`. GAP: no JPEG or GIF, no RLE BMP (`UnknownImageFormat`); no anti-aliasing; a negative picture size is refused; on a window of more than 16 MiB (3440x1440) a translucent shape or picture above 65536 pixels returns `GenericError`. Host tests: `gwd_gdiplus`, `gwd_gdiplus_load`, `w3eg4_gdiplus`; fuzz target `fuzz_win_image`; ring-3 `gdiplus_smoke` reads the pixels back.
 - **`wldap32.dll`** (`0x103C0000`, 16 canonical ordinal exports `@22..@301`) — **STUB** LDAP client entry points.
 - **`faultrep.dll`** (`0x103D0000`, 3 exports) — **STUB** (`ReportFault`, `AddERExcludedApplicationA/W`).
 - **`mpr.dll`** (`0x10320000`, 17 exports) — **STUB** `WNet*` network resource enumeration / connection helpers.
@@ -4969,6 +5004,8 @@ short list:
    `process_smoke` print real source-line crash dumps.
 2. **`ws2_32!WSARecv` overlapped path** — landed (socket IOCP,
    `kernel/subsystems/win32/sock_iocp.cpp`); no longer a candidate.
+3. **`d2d1!DrawTextLayout`** — draw an `IDWriteTextLayout`
+   through the text path of `DrawText`.
 
 Each row is a small slice that flips one STUB / GAP to REAL
 and adds a smoke / dx_demo coverage probe.

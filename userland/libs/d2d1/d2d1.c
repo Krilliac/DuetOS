@@ -3,9 +3,10 @@
  *
  * Backs ID2D1HwndRenderTarget with kernel `SYS_D2D_CALL` (237) over the
  * Wave 20/21 freestanding D2D rasterizer, command-list validator/executor,
- * and format blit engine for targets <= 256x256, with graceful software
- * fallback into DxBackBuffer when a target exceeds the kernel BSS cap or
- * when the kernel target pool is full.
+ * and format blit engine for targets up to the largest screen mode, text in
+ * the outlines of the system font included, with
+ * graceful software fallback into DxBackBuffer when a target is larger or
+ * when the process or the system has no room for one more kernel target.
  *
  * Exports:
  *   D2D1CreateFactory
@@ -15,6 +16,7 @@
 
 #include "../dx_shared.h"
 #include "../dx_raster.h"
+#include "../common/duet_d2d_text.h"
 
 /* ---------------------------------------------------------------- *
  * SYS_D2D_CALL (237) ABI mirror (kernel/subsystems/graphics/d2d_syscall.h)
@@ -26,13 +28,16 @@
 #define D2D_OP_DESTROY_TARGET 2ULL
 #define D2D_OP_EXECUTE_BATCH 3ULL
 #define D2D_OP_READ_PIXELS 4ULL
+#define D2D_OP_MEASURE_TEXT 5ULL
 
-#define D2D_MAX_KERNEL_W 256u
-#define D2D_MAX_KERNEL_H 256u
+#define D2D_MAX_KERNEL_W 3840u
+#define D2D_MAX_KERNEL_H 2160u
 #define D2D_MAX_BATCH_CMDS 62u
 #define D2D_MAX_TEXT_POOL 1024u
 #define D2D_MAX_TEXT_CHARS 256u
+#define D2D_MAX_TEXT_LINES 32u
 #define D2D_MAX_CLIP_DEPTH 16u
+#define D2D_READ_CHANGED_ONLY 1u
 
 #define D2D_WIRE_CLEAR 0u
 #define D2D_WIRE_PUSH_CLIP 1u
@@ -41,6 +46,7 @@
 #define D2D_WIRE_FILL_ROUNDED_RECT 4u
 #define D2D_WIRE_DRAW_LINE 5u
 #define D2D_WIRE_DRAW_TEXT 6u
+#define D2D_WIRE_DRAW_ROUNDED_RECT 7u /* grad_x0: stroke width */
 
 #define D2D_WIRE_FLAG_MONOSPACE (1u << 0u)
 #define D2D_WIRE_FLAG_ALIGN_SHIFT 1u
@@ -113,12 +119,45 @@ typedef struct D2dReadPixelsReqC
     UINT32 reserved;
 } D2dReadPixelsReqC;
 
+typedef struct D2dLineMetricsC
+{
+    UINT32 start_index;
+    UINT32 length;
+    UINT32 trailing_ws_length;
+    UINT32 newline_length;
+    INT width;
+    INT width_with_ws;
+    INT height;
+    INT baseline;
+} D2dLineMetricsC;
+
+typedef struct D2dMeasureTextReqC
+{
+    UINT64 lines_user_ptr;
+    UINT32 max_lines;
+    UINT32 text_length;
+    INT em_size;
+    INT max_width;
+    INT max_height;
+    UINT32 alignment;
+    UINT32 flags;
+    UINT32 reserved_in;
+    char text[D2D_MAX_TEXT_CHARS];
+    INT out_box[5];
+    UINT32 out_line_count;
+    UINT32 out_lines_written;
+    INT out_rest[5];
+} D2dMeasureTextReqC;
+
+_Static_assert(sizeof(D2dLineMetricsC) == 32, "D2dLineMetricsC ABI size");
+_Static_assert(sizeof(D2dMeasureTextReqC) == 344, "D2dMeasureTextReqC ABI size");
 _Static_assert(sizeof(D2dCreateTargetReqC) == 32, "D2dCreateTargetReqC ABI size");
 _Static_assert(sizeof(D2dDestroyTargetReqC) == 16, "D2dDestroyTargetReqC ABI size");
 _Static_assert(sizeof(D2dWireCmdC) == 64, "D2dWireCmdC ABI size");
 _Static_assert(sizeof(D2dExecuteBatchReqC) == 64, "D2dExecuteBatchReqC ABI size");
 _Static_assert(sizeof(D2dReadPixelsReqC) == 48, "D2dReadPixelsReqC ABI size");
 
+#ifndef DUETOS_D2D1_HOST_TEST /* the host test brings its own d2d_sys_call */
 static inline long long d2d_sys_call(unsigned long long op, void* req, unsigned long long req_bytes)
 {
     long long rv;
@@ -129,6 +168,7 @@ static inline long long d2d_sys_call(unsigned long long op, void* req, unsigned 
                      : "memory");
     return rv;
 }
+#endif
 
 static inline INT d2d_f_to_fx(float v)
 {
@@ -139,6 +179,63 @@ static inline INT d2d_f_to_fx(float v)
     if (v <= -32767.0f)
         return -2147418112;
     return (INT)(v * 65536.0f);
+}
+
+/* A size that is greater than 0 stays so: the kernel fails a whole frame over
+ * one empty shape. */
+static inline INT d2d_size_to_fx(float v)
+{
+    const INT fx = d2d_f_to_fx(v);
+    return (v > 0.0f && fx < 1) ? 1 : fx;
+}
+
+static inline float d2d_absf(float v)
+{
+    return v < 0.0f ? -v : v;
+}
+
+/* Edges beyond the target move to just outside it, so that rectangles meant to
+ * be endless keep their far edge in 16.16. */
+static inline float d2d_near(float v, UINT extent)
+{
+    const float hi = (float)extent + 16.0f;
+    if (v != v || v < -16.0f)
+        return -16.0f;
+    return v > hi ? hi : v;
+}
+
+/* The same for one direction of a rounded rectangle that does not fit 16.16.
+ * What the target shows of it stays as it is: an edge moves only while its
+ * corners are out of view, and at least twice the radius is left between the
+ * edges, so the other corners keep their curve. `pad` is half the stroke of an
+ * outline. A shape that misses the target becomes empty. */
+// GAP: in a shape that large, a corner radius above 14400 pixels is drawn as 14400 -- revisit when a program shows a
+// piece of so large an ellipse.
+static inline void d2d_near_round(float* lo, float* hi, float* r, UINT extent, float pad)
+{
+    const float end = (float)extent;
+    const float half = (*hi - *lo) * 0.5f;
+    *r = (*r < half) ? *r : half;
+    if (*lo >= -32767.0f && *hi <= 32767.0f && *hi - *lo <= 32767.0f)
+        return;
+    if (*hi + pad < -1.0f || *lo - pad > end + 1.0f)
+    {
+        *hi = *lo;
+        return;
+    }
+    pad = (pad < 7000.0f) ? pad : 7000.0f;
+    *r = (*r < 14400.0f - pad) ? *r : 14400.0f - pad;
+    const float out = *r + pad + 16.0f;
+    if (*lo < -out)
+    {
+        const float left = *hi - 2.0f * *r;
+        *lo = (left < -out) ? left : -out;
+    }
+    if (*hi > end + out)
+    {
+        const float right = *lo + 2.0f * *r;
+        *hi = (right > end + out) ? right : end + out;
+    }
 }
 
 static inline DWORD d2d_color_f_to_argb(float r, float g, float b, float a)
@@ -490,6 +587,8 @@ typedef struct D2dRtImpl
     int sw_dirty;
     UINT32 clip_depth;
     int batch_failed;
+    /* Clip stack: intersected rectangles when drawing in software, the
+     * rectangles as pushed when the kernel draws (clip_depth counts those). */
     D2dSwClipRect sw_clips[D2D_MAX_CLIP_DEPTH];
     UINT32 sw_clip_depth;
 } D2dRtImpl;
@@ -593,6 +692,7 @@ static int rt_sync_kernel_to_bb(D2dRtImpl* self)
     rreq.dst_format = D2D_PIXFMT_BGRA8;
     rreq.dst_stride_bytes = self->bb->pitch_bytes;
     rreq.dst_size_bytes = self->bb->buffer_bytes;
+    rreq.flags = D2D_READ_CHANGED_ONLY;
     if (d2d_sys_call(D2D_OP_READ_PIXELS, &rreq, sizeof(rreq)) != 0)
     {
         self->batch_failed = 1;
@@ -602,7 +702,27 @@ static int rt_sync_kernel_to_bb(D2dRtImpl* self)
     return 1;
 }
 
-static D2dWireCmdC* rt_alloc_wire_cmd(D2dRtImpl* self)
+static D2dWireCmdC* rt_append_cmd(D2dRtImpl* self, UINT32 kind)
+{
+    D2dWireCmdC* cmd = &self->batch->cmds[self->batch->cmd_count++];
+    dx_memzero(cmd, sizeof(*cmd));
+    cmd->kind = kind;
+    return cmd;
+}
+
+static void rt_set_clip_cmd(D2dWireCmdC* cmd, const D2dSwClipRect* c)
+{
+    cmd->p0 = c->left;
+    cmd->p1 = c->top;
+    cmd->p2 = c->right;
+    cmd->p3 = c->bottom;
+}
+
+/* Next command of the frame, with room for `text_bytes` in the text pool. A
+ * full batch is sent first. The kernel wants the clip stack balanced in every
+ * batch, so open clips are closed there and opened again in the next one; one
+ * free place per open clip is kept for that. NULL: the frame has failed. */
+static D2dWireCmdC* rt_alloc_wire_cmd(D2dRtImpl* self, UINT32 kind, UINT32 text_bytes)
 {
     if (!rt_use_kernel_draw(self))
         return NULL;
@@ -611,23 +731,18 @@ static D2dWireCmdC* rt_alloc_wire_cmd(D2dRtImpl* self)
         self->batch_failed = 1;
         return NULL;
     }
-    if (self->batch->cmd_count >= D2D_MAX_BATCH_CMDS)
+    if (self->batch->cmd_count + self->clip_depth + 2u > D2D_MAX_BATCH_CMDS ||
+        text_bytes > D2D_MAX_TEXT_POOL - self->batch->text_used)
     {
-        if (self->clip_depth == 0u)
-        {
-            if (!rt_flush_kernel_batch(self))
-                return NULL;
-        }
-        else
-        {
-            self->batch_failed = 1;
+        for (UINT32 i = 0u; i < self->clip_depth; ++i)
+            (void)rt_append_cmd(self, D2D_WIRE_POP_CLIP);
+        if (!rt_flush_kernel_batch(self))
             return NULL;
-        }
+        for (UINT32 i = 0u; i < self->clip_depth; ++i)
+            rt_set_clip_cmd(rt_append_cmd(self, D2D_WIRE_PUSH_CLIP), &self->sw_clips[i]);
     }
-    D2dWireCmdC* cmd = &self->batch->cmds[self->batch->cmd_count++];
-    dx_memzero(cmd, sizeof(*cmd));
     self->kernel_dirty = 1;
-    return cmd;
+    return rt_append_cmd(self, kind);
 }
 
 static inline void rt_xform_pt(const D2dRtImpl* self, float x, float y, float* ox, float* oy)
@@ -637,8 +752,8 @@ static inline void rt_xform_pt(const D2dRtImpl* self, float x, float y, float* o
 }
 
 /* ---------------------------------------------------------------- *
- * Software fallback primitives (used when target > 256x256 or      *
- * outside kernel target pool)                                      *
+ * Software fallback primitives (used when there is no kernel       *
+ * target, see rt_try_create_kernel_target)                         *
  * ---------------------------------------------------------------- */
 
 static inline D2dSwClipRect sw_active_clip(const D2dRtImpl* self)
@@ -982,21 +1097,116 @@ static HRESULT rt_CreateSolidColorBrush(D2dRtImpl* self, const void* color, cons
     return DX_S_OK;
 }
 
+// GAP: strokes of every shape keep their width when SetTransform scales -- revisit when a program zooms its drawing.
 static void rt_emit_kernel_line(D2dRtImpl* self, float x0, float y0, float x1, float y1, DWORD color, float sw)
 {
     float tx0, ty0, tx1, ty1;
     rt_xform_pt(self, x0, y0, &tx0, &ty0);
     rt_xform_pt(self, x1, y1, &tx1, &ty1);
-    D2dWireCmdC* cmd = rt_alloc_wire_cmd(self);
+    D2dWireCmdC* cmd = rt_alloc_wire_cmd(self, D2D_WIRE_DRAW_LINE, 0u);
     if (!cmd)
         return;
-    cmd->kind = D2D_WIRE_DRAW_LINE;
     cmd->color0 = color;
     cmd->p0 = d2d_f_to_fx(tx0);
     cmd->p1 = d2d_f_to_fx(ty0);
     cmd->p2 = d2d_f_to_fx(tx1);
     cmd->p3 = d2d_f_to_fx(ty1);
-    cmd->p4 = d2d_f_to_fx(sw > 0.0f ? sw : 1.0f);
+    cmd->p4 = d2d_size_to_fx(sw > 0.0f ? sw : 1.0f);
+}
+
+/* A rounded rectangle {left, top, right, bottom, rx, ry} in pixels of the
+ * target. SetTransform may scale, mirror or turn it by 90 degrees. */
+// GAP: turned by any other angle, a filled shape is drawn upright between its turned corners -- revisit when a program
+// fills a turned shape.
+static void rt_xform_round(const D2dRtImpl* self, const float* rr, float* out)
+{
+    const float* m = self->xform;
+    const float rx = rr[4] > 0.0f ? rr[4] : 0.0f;
+    const float ry = rr[5] > 0.0f ? rr[5] : 0.0f;
+    float x0, y0, x1, y1;
+    rt_xform_pt(self, rr[0], rr[1], &x0, &y0);
+    rt_xform_pt(self, rr[2], rr[3], &x1, &y1);
+    out[0] = x0 < x1 ? x0 : x1;
+    out[1] = y0 < y1 ? y0 : y1;
+    out[2] = x0 < x1 ? x1 : x0;
+    out[3] = y0 < y1 ? y1 : y0;
+    out[4] = rx * d2d_absf(m[0]) + ry * d2d_absf(m[2]);
+    out[5] = rx * d2d_absf(m[1]) + ry * d2d_absf(m[3]);
+}
+
+/* A rounded rectangle for the kernel: filled, or its outline if `stroke` > 0. */
+static void rt_emit_kernel_round(D2dRtImpl* self, const float* rr, DWORD color, float stroke)
+{
+    float s[6];
+    rt_xform_round(self, rr, s);
+    d2d_near_round(&s[0], &s[2], &s[4], self->bb->width, stroke * 0.5f);
+    d2d_near_round(&s[1], &s[3], &s[5], self->bb->height, stroke * 0.5f);
+    const float w = s[2] - s[0];
+    const float h = s[3] - s[1];
+    if (!(w > 0.0f) || !(h > 0.0f))
+        return;
+    D2dWireCmdC* cmd =
+        rt_alloc_wire_cmd(self, stroke > 0.0f ? D2D_WIRE_DRAW_ROUNDED_RECT : D2D_WIRE_FILL_ROUNDED_RECT, 0u);
+    if (!cmd)
+        return;
+    cmd->color0 = color;
+    cmd->p0 = d2d_f_to_fx(s[0]);
+    cmd->p1 = d2d_f_to_fx(s[1]);
+    cmd->p2 = d2d_size_to_fx(w);
+    cmd->p3 = d2d_size_to_fx(h);
+    cmd->p4 = d2d_f_to_fx(s[4]);
+    cmd->p5 = d2d_f_to_fx(s[5]);
+    cmd->grad_x0 = d2d_size_to_fx(stroke);
+}
+
+/* The outline of a rounded rectangle under any transform. The kernel draws an
+ * upright one in one pass. A turned one is sent as lines, with so many to a
+ * corner that none is more than a quarter pixel inside the curve. */
+// GAP: where two lines of a turned outline meet, a translucent brush is blended twice -- revisit when a program turns a
+// translucent outline.
+static void rt_draw_kernel_round(D2dRtImpl* self, const float* rr, DWORD color, float stroke)
+{
+    /* cos and sin of 90 / 2^k degrees. */
+    static const float kCos[9] = {0.0f,        0.70710678f, 0.92387953f, 0.98078528f, 0.99518473f,
+                                  0.99879546f, 0.99969882f, 0.99992470f, 0.99998118f};
+    static const float kSin[9] = {1.0f,        0.70710678f, 0.38268343f, 0.19509032f, 0.09801714f,
+                                  0.04906767f, 0.02454123f, 0.01227154f, 0.00613588f};
+    static const float kStart[4] = {1.0f, 0.0f, -1.0f, 0.0f}; /* cos of 0, 90, 180, 270 degrees */
+    const float* m = self->xform;
+    if ((m[1] == 0.0f && m[2] == 0.0f) || (m[0] == 0.0f && m[3] == 0.0f))
+    {
+        rt_emit_kernel_round(self, rr, color, stroke);
+        return;
+    }
+
+    float s[6];
+    rt_xform_round(self, rr, s);
+    const float r = s[4] > s[5] ? s[4] : s[5]; /* at least the largest radius on the target */
+    int k = 0;
+    while (k < 8 && (float)(1 << (2 * k)) < 1.24f * r)
+        ++k;
+    const float x_end = rr[2], y_end = rr[3] - rr[5];
+    float x0 = x_end, y0 = y_end;
+    for (int quarter = 0; quarter < 4; ++quarter)
+    {
+        const float cx = (quarter == 0 || quarter == 3) ? rr[2] - rr[4] : rr[0] + rr[4];
+        const float cy = (quarter < 2) ? rr[3] - rr[5] : rr[1] + rr[5];
+        float c = kStart[quarter];
+        float n = kStart[quarter == 0 ? 3 : quarter - 1]; /* sin(a) = cos(a - 90) */
+        for (int i = 0; i <= (1 << k); ++i)
+        {
+            const float x1 = cx + rr[4] * c, y1 = cy + rr[5] * n;
+            if (x1 != x0 || y1 != y0)
+                rt_emit_kernel_line(self, x0, y0, x1, y1, color, stroke);
+            x0 = x1;
+            y0 = y1;
+            const float turned = c * kCos[k] - n * kSin[k];
+            n = n * kCos[k] + c * kSin[k];
+            c = turned;
+        }
+    }
+    if (x0 != x_end || y0 != y_end)
+        rt_emit_kernel_line(self, x0, y0, x_end, y_end, color, stroke);
 }
 
 static void rt_FillRectangle(D2dRtImpl* self, const void* rect, D2dBrushImpl* brush)
@@ -1007,6 +1217,10 @@ static void rt_FillRectangle(D2dRtImpl* self, const void* rect, D2dBrushImpl* br
     float x0, y0, x1, y1;
     rt_xform_pt(self, r[0], r[1], &x0, &y0);
     rt_xform_pt(self, r[2], r[3], &x1, &y1);
+    x0 = d2d_near(x0, self->bb->width);
+    x1 = d2d_near(x1, self->bb->width);
+    y0 = d2d_near(y0, self->bb->height);
+    y1 = d2d_near(y1, self->bb->height);
     float w = x1 - x0;
     float h = y1 - y0;
     if (w <= 0.0f || h <= 0.0f)
@@ -1015,15 +1229,14 @@ static void rt_FillRectangle(D2dRtImpl* self, const void* rect, D2dBrushImpl* br
     DWORD packed = brush_pack_bgra(brush);
     if (rt_use_kernel_draw(self))
     {
-        D2dWireCmdC* cmd = rt_alloc_wire_cmd(self);
+        D2dWireCmdC* cmd = rt_alloc_wire_cmd(self, D2D_WIRE_FILL_RECT, 0u);
         if (cmd)
         {
-            cmd->kind = D2D_WIRE_FILL_RECT;
             cmd->color0 = packed;
             cmd->p0 = d2d_f_to_fx(x0);
             cmd->p1 = d2d_f_to_fx(y0);
-            cmd->p2 = d2d_f_to_fx(w);
-            cmd->p3 = d2d_f_to_fx(h);
+            cmd->p2 = d2d_size_to_fx(w);
+            cmd->p3 = d2d_size_to_fx(h);
         }
         return;
     }
@@ -1089,31 +1302,10 @@ static void rt_FillRoundedRectangle(D2dRtImpl* self, const void* rounded_rect, D
     if (!self || !self->bb || !rounded_rect || !brush)
         return;
     const float* rr = (const float*)rounded_rect;
-    float x0, y0, x1, y1;
-    rt_xform_pt(self, rr[0], rr[1], &x0, &y0);
-    rt_xform_pt(self, rr[2], rr[3], &x1, &y1);
-    float w = x1 - x0;
-    float h = y1 - y0;
-    float rx = rr[4] >= 0.0f ? rr[4] : 0.0f;
-    float ry = rr[5] >= 0.0f ? rr[5] : 0.0f;
-    if (w <= 0.0f || h <= 0.0f)
-        return;
-
     DWORD packed = brush_pack_bgra(brush);
     if (rt_use_kernel_draw(self))
     {
-        D2dWireCmdC* cmd = rt_alloc_wire_cmd(self);
-        if (cmd)
-        {
-            cmd->kind = D2D_WIRE_FILL_ROUNDED_RECT;
-            cmd->color0 = packed;
-            cmd->p0 = d2d_f_to_fx(x0);
-            cmd->p1 = d2d_f_to_fx(y0);
-            cmd->p2 = d2d_f_to_fx(w);
-            cmd->p3 = d2d_f_to_fx(h);
-            cmd->p4 = d2d_f_to_fx(rx);
-            cmd->p5 = d2d_f_to_fx(ry);
-        }
+        rt_emit_kernel_round(self, rr, packed, 0.0f);
         return;
     }
 
@@ -1152,15 +1344,8 @@ static void rt_DrawRoundedRectangle(D2dRtImpl* self, const void* rounded_rect, D
     float sw = (stroke_width > 0.0f) ? stroke_width : 1.0f;
     if (rt_use_kernel_draw(self))
     {
-        /* 4 straight edges + 4 beveled corner chords. */
-        rt_emit_kernel_line(self, l + rx, t, ri - rx, t, packed, sw);
-        rt_emit_kernel_line(self, ri - rx, t, ri, t + ry, packed, sw);
-        rt_emit_kernel_line(self, ri, t + ry, ri, b - ry, packed, sw);
-        rt_emit_kernel_line(self, ri, b - ry, ri - rx, b, packed, sw);
-        rt_emit_kernel_line(self, ri - rx, b, l + rx, b, packed, sw);
-        rt_emit_kernel_line(self, l + rx, b, l, b - ry, packed, sw);
-        rt_emit_kernel_line(self, l, b - ry, l, t + ry, packed, sw);
-        rt_emit_kernel_line(self, l, t + ry, l + rx, t, packed, sw);
+        const float round[6] = {l, t, ri, b, rx, ry};
+        rt_draw_kernel_round(self, round, packed, sw);
         return;
     }
 
@@ -1214,16 +1399,8 @@ static void rt_DrawEllipse(D2dRtImpl* self, const void* ellipse, D2dBrushImpl* b
 
     if (rt_use_kernel_draw(self))
     {
-        /* 12-segment polygon approximation of ellipse outline via kernel DrawLine. */
-        static const float kCos12[13] = {1.0f,       0.866025f, 0.5f, 0.0f, -0.5f,     -0.866025f, -1.0f,
-                                         -0.866025f, -0.5f,     0.0f, 0.5f, 0.866025f, 1.0f};
-        static const float kSin12[13] = {0.0f,  0.5f,       0.866025f, 1.0f,       0.866025f, 0.5f, 0.0f,
-                                         -0.5f, -0.866025f, -1.0f,     -0.866025f, -0.5f,     0.0f};
-        for (int i = 0; i < 12; ++i)
-        {
-            rt_emit_kernel_line(self, cx + rx * kCos12[i], cy + ry * kSin12[i], cx + rx * kCos12[i + 1],
-                                cy + ry * kSin12[i + 1], packed, sw);
-        }
+        const float round[6] = {cx - rx, cy - ry, cx + rx, cy + ry, rx, ry};
+        rt_draw_kernel_round(self, round, packed, sw);
         return;
     }
 
@@ -1282,7 +1459,8 @@ static void rt_PushAxisAlignedClip(D2dRtImpl* self, const void* clip_rect, UINT 
     float x0, y0, x1, y1;
     rt_xform_pt(self, r[0], r[1], &x0, &y0);
     rt_xform_pt(self, r[2], r[3], &x1, &y1);
-    int il = (int)x0, it = (int)y0, ir = (int)x1, ib = (int)y1;
+    int il = (int)d2d_near(x0, self->bb->width), it = (int)d2d_near(y0, self->bb->height);
+    int ir = (int)d2d_near(x1, self->bb->width), ib = (int)d2d_near(y1, self->bb->height);
 
     if (rt_use_kernel_draw(self))
     {
@@ -1291,15 +1469,16 @@ static void rt_PushAxisAlignedClip(D2dRtImpl* self, const void* clip_rect, UINT 
             self->batch_failed = 1;
             return;
         }
-        D2dWireCmdC* cmd = rt_alloc_wire_cmd(self);
+        /* The kernel refuses an empty rectangle; one outside the target hides as much. */
+        const D2dSwClipRect outside = {-2, -2, -1, -1};
+        D2dSwClipRect pushed = {il, it, ir, ib};
+        if (ir <= il || ib <= it)
+            pushed = outside;
+        D2dWireCmdC* cmd = rt_alloc_wire_cmd(self, D2D_WIRE_PUSH_CLIP, 0u);
         if (cmd)
         {
-            cmd->kind = D2D_WIRE_PUSH_CLIP;
-            cmd->p0 = il;
-            cmd->p1 = it;
-            cmd->p2 = ir;
-            cmd->p3 = ib;
-            self->clip_depth++;
+            rt_set_clip_cmd(cmd, &pushed);
+            self->sw_clips[self->clip_depth++] = pushed;
         }
         return;
     }
@@ -1331,16 +1510,135 @@ static void rt_PopAxisAlignedClip(D2dRtImpl* self)
             self->batch_failed = 1;
             return;
         }
-        D2dWireCmdC* cmd = rt_alloc_wire_cmd(self);
+        D2dWireCmdC* cmd = rt_alloc_wire_cmd(self, D2D_WIRE_POP_CLIP, 0u);
         if (cmd)
         {
-            cmd->kind = D2D_WIRE_POP_CLIP;
             self->clip_depth--;
         }
         return;
     }
     if (self->sw_clip_depth > 0u)
         self->sw_clip_depth--;
+}
+
+typedef struct D2dTextRun
+{
+    float em_size;
+    UINT32 align; /* kernel numbering */
+    int is_mono;
+    DWORD color;
+} D2dTextRun;
+
+/* 1 when the kernel certainly lays the text out in fewer than D2D_MAX_TEXT_LINES
+ * lines; it drops the lines past that. Two wrapped lines in a row are wider
+ * than the layout together, and no character is wider than 2 em (a tab). */
+static int d2d_text_is_short(const WORD* string, UINT32 length, float em_size, float max_w)
+{
+    float lines = 2.0f;
+    for (UINT32 i = 0u; i < length; ++i)
+        lines += string[i] == '\n' ? 1.0f : 0.0f;
+    if (max_w > 0.0f)
+        lines += 4.0f * em_size * (float)length / max_w;
+    return length < D2D_MAX_TEXT_LINES - 1u || lines < (float)D2D_MAX_TEXT_LINES;
+}
+
+/* One DrawText command; `n` is at most D2D_MAX_TEXT_CHARS. */
+static void rt_emit_kernel_text(D2dRtImpl* self, const WORD* string, UINT32 n, const D2dTextRun* run, float x, float y,
+                                float w, float h)
+{
+    D2dWireCmdC* cmd = rt_alloc_wire_cmd(self, D2D_WIRE_DRAW_TEXT, n);
+    if (!cmd)
+        return;
+    const UINT32 offset = self->batch->text_used;
+    for (UINT32 i = 0u; i < n; ++i)
+        self->batch->text_pool[offset + i] = duet_d2d_text_byte(string[i]);
+    self->batch->text_used += n;
+    cmd->color0 = run->color;
+    cmd->flags = (run->is_mono ? D2D_WIRE_FLAG_MONOSPACE : 0u) | ((run->align & 0x3u) << D2D_WIRE_FLAG_ALIGN_SHIFT);
+    cmd->p0 = d2d_f_to_fx(x);
+    cmd->p1 = d2d_f_to_fx(y);
+    cmd->p2 = d2d_f_to_fx(w);
+    cmd->p3 = d2d_f_to_fx(h);
+    cmd->p4 = d2d_size_to_fx(run->em_size);
+    cmd->text_offset = offset;
+    cmd->text_length = n;
+}
+
+/* A command holds D2D_MAX_TEXT_CHARS characters and D2D_MAX_TEXT_LINES lines. Longer text is cut where the
+ * kernel itself breaks lines, so it wraps as one text would: each command but
+ * the last ends with a whole line. A line longer than a command goes on at the
+ * pen position. */
+// GAP: such a line is not centred or right-aligned as a whole -- revisit when a program draws one.
+static void rt_draw_kernel_text(D2dRtImpl* self, const WORD* string, UINT32 length, const D2dTextRun* run, float x0,
+                                float y0, float max_w, float max_h)
+{
+    float x = x0, y = y0, w = max_w;
+    while (length > 0u && !self->batch_failed && (max_h <= 0.0f || y < y0 + max_h))
+    {
+        const float h = (max_h > 0.0f) ? y0 + max_h - y : 0.0f;
+        UINT32 n = length > D2D_MAX_TEXT_CHARS ? D2D_MAX_TEXT_CHARS : length;
+        const int mid_line = x != x0;
+        if (length <= D2D_MAX_TEXT_CHARS && !mid_line && d2d_text_is_short(string, length, run->em_size, max_w))
+        {
+            rt_emit_kernel_text(self, string, n, run, x, y, w, h);
+            return;
+        }
+
+        D2dLineMetricsC lines[D2D_MAX_TEXT_LINES];
+        D2dMeasureTextReqC req;
+        dx_memzero(&req, sizeof(req));
+        req.lines_user_ptr = (UINT64)(unsigned long long)lines;
+        req.max_lines = D2D_MAX_TEXT_LINES;
+        req.text_length = n;
+        req.em_size = d2d_size_to_fx(run->em_size);
+        req.max_width = d2d_f_to_fx(w);
+        req.max_height = d2d_f_to_fx(h);
+        req.alignment = run->align;
+        req.flags = run->is_mono ? D2D_WIRE_FLAG_MONOSPACE : 0u;
+        for (UINT32 i = 0u; i < n; ++i)
+            req.text[i] = duet_d2d_text_byte(string[i]);
+        if (d2d_sys_call(D2D_OP_MEASURE_TEXT, &req, sizeof(req)) != 0 || req.out_lines_written == 0u ||
+            req.out_lines_written > D2D_MAX_TEXT_LINES)
+        {
+            self->batch_failed = 1;
+            return;
+        }
+
+        if (length <= D2D_MAX_TEXT_CHARS && !mid_line && req.out_line_count < D2D_MAX_TEXT_LINES)
+        {
+            rt_emit_kernel_text(self, string, n, run, x, y, w, h);
+            return;
+        }
+
+        /* The last line may go on in the next command, so it is left for that. */
+        const UINT32 whole = mid_line ? 1u : req.out_lines_written - 1u;
+        const float draw_x = x, draw_y = y, draw_w = w;
+        if (req.out_lines_written >= 2u && lines[whole].start_index > 0u && lines[whole].start_index <= n)
+        {
+            n = lines[whole].start_index;
+            for (UINT32 i = 0u; i < whole; ++i)
+                y += (float)lines[i].height / 65536.0f;
+            x = x0;
+            w = max_w;
+        }
+        else
+        {
+            const float used = (float)lines[0].width_with_ws / 65536.0f;
+            x += used;
+            w -= used;
+            if (max_w <= 0.0f)
+                w = max_w;
+            else if (w <= 0.0f)
+            {
+                y += (float)lines[0].height / 65536.0f;
+                x = x0;
+                w = max_w;
+            }
+        }
+        rt_emit_kernel_text(self, string, n, run, draw_x, draw_y, draw_w, h);
+        string += n;
+        length -= n;
+    }
 }
 
 static void rt_DrawText(D2dRtImpl* self, const WORD* string, UINT string_length, void* text_format,
@@ -1402,56 +1700,8 @@ static void rt_DrawText(D2dRtImpl* self, const WORD* string, UINT string_length,
 
     if (rt_use_kernel_draw(self))
     {
-        if (self->batch_failed || !self->batch)
-        {
-            self->batch_failed = 1;
-            return;
-        }
-        UINT32 copy_len = string_length;
-        if (copy_len > D2D_MAX_TEXT_CHARS)
-            copy_len = D2D_MAX_TEXT_CHARS;
-
-        if (copy_len > (D2D_MAX_TEXT_POOL - self->batch->text_used))
-        {
-            if (self->clip_depth == 0u)
-            {
-                if (!rt_flush_kernel_batch(self))
-                    return;
-            }
-            else
-            {
-                self->batch_failed = 1;
-                return;
-            }
-        }
-        if (copy_len > (D2D_MAX_TEXT_POOL - self->batch->text_used))
-        {
-            self->batch_failed = 1;
-            return;
-        }
-
-        D2dWireCmdC* cmd = rt_alloc_wire_cmd(self);
-        if (!cmd)
-            return;
-
-        UINT32 offset = self->batch->text_used;
-        for (UINT32 i = 0u; i < copy_len; ++i)
-        {
-            WORD wc = string[i];
-            self->batch->text_pool[offset + i] = (wc < 128) ? (char)wc : '?';
-        }
-        self->batch->text_used += copy_len;
-
-        cmd->kind = D2D_WIRE_DRAW_TEXT;
-        cmd->color0 = packed;
-        cmd->flags = (is_mono ? D2D_WIRE_FLAG_MONOSPACE : 0u) | ((kernel_align & 0x3u) << D2D_WIRE_FLAG_ALIGN_SHIFT);
-        cmd->p0 = d2d_f_to_fx(x0);
-        cmd->p1 = d2d_f_to_fx(y0);
-        cmd->p2 = d2d_f_to_fx(max_w);
-        cmd->p3 = d2d_f_to_fx(max_h);
-        cmd->p4 = d2d_f_to_fx(em_size);
-        cmd->text_offset = offset;
-        cmd->text_length = copy_len;
+        const D2dTextRun run = {em_size, kernel_align, is_mono, packed};
+        rt_draw_kernel_text(self, string, string_length, &run, x0, y0, max_w, max_h);
         return;
     }
 
@@ -1471,10 +1721,9 @@ static void rt_Clear(D2dRtImpl* self, const void* color)
 
     if (rt_use_kernel_draw(self))
     {
-        D2dWireCmdC* cmd = rt_alloc_wire_cmd(self);
+        D2dWireCmdC* cmd = rt_alloc_wire_cmd(self, D2D_WIRE_CLEAR, 0u);
         if (cmd)
         {
-            cmd->kind = D2D_WIRE_CLEAR;
             cmd->color0 = packed;
         }
         return;
@@ -1537,8 +1786,10 @@ static HRESULT rt_EndDraw(D2dRtImpl* self, void* tag1, void* tag2)
         self->batch->cmd_count = 0u;
         self->batch->text_used = 0u;
     }
-    if (hr == DX_S_OK && self->bb)
-        dx_bb_present(self->bb);
+    // GAP: the kernel presents at most 16 MiB (kWinMaxPresentBytes), so a target of 3840 x 2160 is drawn but not
+    // shown, and says so here -- revisit when a window can own a larger surface.
+    if (hr == DX_S_OK && self->bb && !dx_bb_present(self->bb))
+        hr = DX_E_FAIL;
     return hr;
 }
 

@@ -19,18 +19,23 @@
  *   rdx = u64 req_bytes    (exact sizeof(request struct))
  *
  * Security & resource invariants:
- *   - Bounded static BSS target pool (`kMaxD2dSyscallTargets = 16`) with
- *     generation-tagged handles and strict per-PID ownership isolation.
- *   - Bounded static BSS pixel slab (`kD2dSyscallPixelSlabPixels = 4 * 256 * 256`)
- *     and readback staging buffer: zero kernel heap allocation, zero float/double,
- *     and every kernel stack frame kept well under 2 KiB.
- *   - Per-owner quota: one PID holds at most half the target slots
- *     (`kMaxD2dTargetsPerOwner`) and half the pixel slab
- *     (`kMaxD2dPixelsPerOwner`), so a single process cannot starve every
- *     other D2D client of the shared pool.
+ *   - Bounded table of `kMaxD2dSyscallTargets` targets with generation-tagged
+ *     handles and strict per-PID ownership isolation. A target's pages come
+ *     from the frame allocator when it is created and go back when it is
+ *     destroyed; nothing is reserved while no program uses Direct2D.
+ *   - Every pixel is counted before it is allocated: one PID holds at most
+ *     `kMaxD2dTargetsPerOwner` targets and `kMaxD2dPixelsPerOwner` pixels, and
+ *     all targets together at most `kD2dSyscallPoolPixels`. The pages also
+ *     count against the process's frame budget. Past a limit, or when the
+ *     machine is short of memory, CreateTarget answers
+ *     `kD2dSyscallErrNoSpace` and d2d1.dll draws by itself.
+ *   - Drawing and reading hold a lock of that one target only, so no program
+ *     waits for the drawing of another, and drawing stops when the thread is
+ *     killed.
  *   - System reserve: user-mode callers together stop short of the last
  *     `kD2dSystemReserveTargets` slots and `kD2dSystemReservePixels` pixels,
  *     which only kernel-mode callers may use.
+ *   - No float/double, and every kernel stack frame well under 2 KiB.
  *   - All user pointers are accessed exclusively via `mm::CopyFromUser` /
  *     `mm::CopyToUser` with explicit overflow-checked bounds validation.
  *   - `D2dReapByOwner(u64 pid)` reclaims all targets owned by an exiting
@@ -43,20 +48,27 @@ namespace duetos::subsystems::graphics::d2d
 inline constexpr u64 kSysD2dCallNumber = 237ULL;
 
 inline constexpr u32 kMaxD2dSyscallTargets = 16u;
-inline constexpr u32 kMaxD2dSyscallWidth = 256u;
-inline constexpr u32 kMaxD2dSyscallHeight = 256u;
+// The largest screen the display drivers set. A window shows at most 16 MiB of
+// it (kWinMaxPresentBytes); d2d1.dll fails EndDraw past that.
+// GAP: a larger target (a bitmap
+// target, a window across several screens) is refused and d2d1.dll draws it in
+// software -- revisit when a driver sets a larger mode.
+inline constexpr u32 kMaxD2dSyscallWidth = 3840u;
+inline constexpr u32 kMaxD2dSyscallHeight = 2160u;
 inline constexpr u32 kMaxD2dSyscallPixels = kMaxD2dSyscallWidth * kMaxD2dSyscallHeight;
-inline constexpr u32 kD2dSyscallPixelSlabPixels = 4u * kMaxD2dSyscallPixels;
+// All targets together: two of the largest size (63 MiB), or eight windows of
+// 1920 x 1080.
+inline constexpr u32 kD2dSyscallPoolPixels = 2u * kMaxD2dSyscallPixels;
 // Per-owner share of the global pool. Half of each leaves the other half for
 // every other process; CreateTarget returns kD2dSyscallErrNoSpace past either.
 inline constexpr u32 kMaxD2dTargetsPerOwner = kMaxD2dSyscallTargets / 2u;
-inline constexpr u32 kMaxD2dPixelsPerOwner = kD2dSyscallPixelSlabPixels / 2u;
+inline constexpr u32 kMaxD2dPixelsPerOwner = kD2dSyscallPoolPixels / 2u;
 // System reserve: syscall (user-mode) callers together may never take the last
 // kD2dSystemReserveTargets slots or kD2dSystemReservePixels pixels of the pool;
 // only kernel-mode callers (user_mode == false) may draw on it. Without it two
 // cooperating PIDs (or a parent and its spawned children) fill the whole pool.
 inline constexpr u32 kD2dSystemReserveTargets = 2u;
-inline constexpr u32 kD2dSystemReservePixels = kMaxD2dSyscallPixels;
+inline constexpr u32 kD2dSystemReservePixels = 256u * 256u;
 inline constexpr u32 kD2dMaxBatchCmds = kD2dMaxCmds - 2u; // reserves BeginDraw + EndDraw
 
 // Syscall return status codes (returned in rax as u64).
@@ -87,6 +99,7 @@ enum class D2dWireCmdKind : u32
     FillRoundedRect = 4u,
     DrawLine = 5u,
     DrawText = 6u,
+    DrawRoundedRect = 7u, // FillRoundedRect's outline; solid colour only, grad_x0 is the stroke width
 };
 
 // D2dWireCmd::flags bit definitions.
@@ -94,6 +107,12 @@ inline constexpr u32 kD2dWireFlagMonospace = 1u << 0u;
 inline constexpr u32 kD2dWireFlagAlignShift = 1u;
 inline constexpr u32 kD2dWireFlagAlignMask = 0x3u << kD2dWireFlagAlignShift;
 inline constexpr u32 kD2dWireFlagLinearGradient = 1u << 3u;
+
+// D2dReadPixelsReq::flags bit definitions.
+// Write only the rectangle that changed since the last read with this flag.
+// The rest of the destination is left alone, so the caller must pass the
+// buffer of that last read. The first such read copies everything.
+inline constexpr u32 kD2dReadFlagChangedOnly = 1u << 0u;
 
 // D2dMeasureTextReq::flags / D2dHitTestTextReq::flags bit definitions.
 inline constexpr u32 kD2dTextFlagMonospace = 1u << 0u;
@@ -139,7 +158,7 @@ struct D2dWireCmd
     i32 p3;          // +28: Fx16_16 (or i32 bottom for PushClip)
     i32 p4;          // +32: Fx16_16 (rx / stroke_width / em_size)
     i32 p5;          // +36: Fx16_16 (ry)
-    i32 grad_x0;     // +40: Fx16_16 linear gradient start x
+    i32 grad_x0;     // +40: Fx16_16 linear gradient start x (or stroke width of DrawRoundedRect)
     i32 grad_y0;     // +44: Fx16_16 linear gradient start y
     i32 grad_x1;     // +48: Fx16_16 linear gradient end x
     i32 grad_y1;     // +52: Fx16_16 linear gradient end y
@@ -171,10 +190,10 @@ struct D2dReadPixelsReq
     u32 dst_format;        // +16: in, vk_depth::PixelFormat (0..7)
     u32 dst_stride_bytes;  // +20: in, row stride in bytes (0 = tightly packed)
     u32 dst_size_bytes;    // +24: in, destination buffer capacity in bytes
-    u32 flags;             // +28: in, reserved (must be 0)
-    u32 out_width;         // +32: out
-    u32 out_height;        // +36: out
-    u32 out_bytes_written; // +40: out
+    u32 flags;             // +28: in, kD2dReadFlag*
+    u32 out_width;         // +32: out, width of the target
+    u32 out_height;        // +36: out, height of the target
+    u32 out_bytes_written; // +40: out, 0 when nothing changed
     u32 reserved;          // +44: out (0)
 };
 static_assert(sizeof(D2dReadPixelsReq) == 48u, "D2dReadPixelsReq ABI size");
@@ -274,6 +293,29 @@ void D2dSyscallSelfTest();
 void D2dHostResetAll() noexcept;
 void D2dHostSetCurrentPid(u64 pid) noexcept;
 void D2dHostSetFaultInject(bool fail_copy_from_user, bool fail_copy_to_user) noexcept;
+/// Pixel blocks held at the moment, and whether the next allocations fail.
+u32 D2dHostLivePixelBlocks() noexcept;
+void D2dHostFailPixelAlloc(bool fail) noexcept;
+/// What the machine and the calling process have, in 4 KiB pages.
+struct D2dHostMemory
+{
+    u64 total_pages = 1u << 20u;
+    u64 free_pages = 1u << 20u;
+    u64 budget_pages = 1u << 16u; // of the calling process
+    u64 charged_pages = 0u;       // held for its targets
+};
+D2dHostMemory& D2dHostMachineMemory() noexcept;
+/// Pixels drawn or read so far, the most of them during one hold of a lock that
+/// every program shares, and pixel blocks given back while one was held.
+struct D2dHostWork
+{
+    u64 pixels;
+    u64 max_pixels_per_hold;
+    u32 frees_under_lock;
+};
+D2dHostWork D2dHostWorkDone() noexcept;
+/// Called while a batch is drawn; true asks it to stop, as a killed thread does.
+void D2dHostSetStopHook(bool (*hook)()) noexcept;
 /// Dispatch as a kernel-mode caller (user_mode == false) for `pid`, the only
 /// path allowed to use the system reserve. `req_ptr` is a plain pointer.
 u64 D2dHostDispatchKernelMode(u64 pid, u64 op, u64 req_ptr, u64 req_bytes) noexcept;

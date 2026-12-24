@@ -223,25 +223,74 @@ DirectX gap-fill landed in v0 also covers DirectInput
 keyboard/mouse via `SYS_WIN_GET_KEYSTATE` / `SYS_WIN_CURSOR`,
 D2D1 `FillEllipse` / `DrawEllipse` / `DrawRectangle` / `DrawLine`
 (now joined by `FillTriangles` and `Set/GetTransform`), and DWrite
-`GetMetrics` (monospace approximation against the kernel font).
+`GetMetrics` (from the kernel's text layout).
 
 The ring-3 D2D bridge (`SYS_D2D_CALL = 237`,
-`kernel/subsystems/graphics/d2d_syscall.{h,cpp}`) keeps every render
-target in one static kernel pool: 16 target slots and a pixel slab of
-four 256x256 targets. Each process may hold at most half of each
-(`kMaxD2dTargetsPerOwner = 8`, `kMaxD2dPixelsPerOwner` = two 256x256
-targets); `CreateTarget` past either returns `kD2dSyscallErrNoSpace`,
-and `D2dReapByOwner` refunds the share at process exit. System reserve:
-user-mode callers together stop short of the last 2 slots and are placed
-strictly inside the first three-quarters of the pixel slab
-(`[0, kD2dSyscallPixelSlabPixels - kD2dSystemReservePixels)`), leaving a
-dedicated contiguous 256x256 reserve region (`kD2dSystemReserveTargets`,
-`kD2dSystemReservePixels`) that user allocations can never fragment; only
-kernel-mode callers may allocate from the reserve (preferring the reserve
-tail first). Known limit: the 14-slot user share is still
-global, so several processes together can fill it. Today the only
-kernel-mode (`user_mode=false`) caller is `D2dSyscallSelfTest`; no
-production kernel client draws on the reserve yet.
+`kernel/subsystems/graphics/d2d_syscall.{h,cpp}`) draws into render
+targets of up to 3840x2160. A target's pages come from the frame
+allocator when it is created and go back when it is destroyed. They are
+charged first, to the slot table and to the process's frame budget
+(`AddressSpaceChargeKernelPages`), so they compete with the memory the
+program maps; `AddressSpaceFrameBudgetFree`, which `mremap` asks before it
+moves anything, counts both (host test `gwd_page_budget`). Limits: 16 slots and
+`kD2dSyscallPoolPixels` (two targets of the largest size) for everybody,
+half of each per process (`kMaxD2dTargetsPerOwner = 8`,
+`kMaxD2dPixelsPerOwner`). `CreateTarget` past a limit, or when less than
+an eighth of the memory would stay free, returns
+`kD2dSyscallErrNoSpace`, and `d2d1.dll` draws that window in software. `D2dReapByOwner` gives everything back at
+process exit. User-mode callers together stop short of the last 2 slots
+and 256x256 pixels (`kD2dSystemReserveTargets`,
+`kD2dSystemReservePixels`), which only kernel-mode callers may use; today
+that is `D2dSyscallSelfTest`. Known limit: the 14-slot user share is still
+global, so several processes together can fill it. Another one: the pages
+of a target are contiguous, so on a machine that has run for long a large
+one may find no run of free frames; that window is then drawn in software.
+
+`DrawRoundedRect` (wire command 7) draws the outline of a rounded rectangle
+or an ellipse in one pass over its edge, so a translucent brush is blended
+once per pixel. `FillRoundedRect` is its filled twin; both run through one
+rasteriser (`RasterRoundedBox`). A shape partly outside
+the target is sent as it is; only one that does not fit 16.16 is shortened,
+at edges whose corners are out of view.
+
+A shape costs what it draws, not the box around it. For every row the
+rasteriser works out which columns can lie within half the stroke and half
+a pixel of the edge and computes the distance only there; the hole of an
+outline is skipped and the inside of a fill is written without a distance.
+A wide line does the same with the piece of the segment that passes near
+the row. `D2dRenderTarget::pixels_visited` counts the pixels looked at
+(the outline of a 1920x1080 ellipse: its edge, where it was 453288 pixels of
+its box; a line across the window: its length, where it was all 2073600).
+Host test `gwd_d2d_cost` holds every shape to three times the pixels it
+blends plus sixteen per row, and compares circles, ellipses, lines and
+clipped shapes with their true distance pixel by pixel.
+
+Text comes from the outlines of the system font
+(`d2d_glyph.{h,cpp}`): exact area coverage at any size and fraction of a
+pixel, the baseline on a whole pixel. Measuring (`dwrite.dll`) and drawing
+use the same advances. The glyph code shares nothing with the desktop's
+text rasteriser and takes no lock. The 5x7 table remains for a boot
+without fonts.
+
+`ReadPixels` with `kD2dReadFlagChangedOnly` writes only the rectangle that
+was drawn on since the last such read, so a frame that changes a caret
+does not copy the window. Pixels are converted in bands of at most
+128 KiB. Drawing and reading hold a lock of that one target; the locks all
+programs share cover a table lookup or one band, so a program with a long
+batch delays nobody else, and one without a target waits for nothing when
+it exits. A target destroyed while a thread draws on it is freed when that
+thread is done. Drawing stops when the thread is killed: `Visit` asks once
+per 64K pixels looked at (`kPixelsPerStopCheck`), inside a fill, shape,
+line, path or letter, and the executor asks before every command and
+letter. A letter or line whose layout position has reached the largest
+16.16 coordinate is not drawn: the layout can no longer tell such letters
+apart, and with an origin at the smallest coordinate they would all land on
+the target again (256 letters of a huge em size, each covering all of it).
+`d2d1.dll` splits a frame into as many batches as it needs (62 commands,
+1024 characters each), reopening the clips in every batch, and cuts text
+of more than 256 characters or 32 lines where the kernel breaks its lines. Host
+tests: `gwd_d2d1` (DLL against the kernel handler),
+`d2d_dwrite_syscall_wave22`, `gwd_d2d_cost`.
 
 ## Canonical ABI alignment
 

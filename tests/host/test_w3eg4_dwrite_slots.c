@@ -9,6 +9,7 @@
 #include "w2a_c_check.h"
 
 #include <stdlib.h>
+#include <string.h>
 
 #define dx_heap_alloc dxreal_heap_alloc
 #define dx_heap_free dxreal_heap_free
@@ -68,6 +69,15 @@ int main(void)
     if (layout)
     {
         check_object(layout, 14.0f, 1);
+        layout_Release((DwLayoutImpl*)layout);
+    }
+    /* Text is measured with the letters d2d1.dll draws: Windows-1252, '?' for the rest. */
+    static const WORD accents[] = {0xE9, 0x20AC, 0x2014, 0x3B1, 'x', 0};
+    layout = NULL;
+    W2A_EXPECT(dwf_CreateTextLayout(NULL, accents, 5, fmt, 200.0f, 50.0f, &layout) == DX_S_OK);
+    if (layout)
+    {
+        W2A_EXPECT(memcmp(((DwLayoutImpl*)layout)->utf8_text, "\xE9\x80\x97?x", 6) == 0);
         layout_Release((DwLayoutImpl*)layout);
     }
     if (fmt)

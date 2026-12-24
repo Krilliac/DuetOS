@@ -1695,6 +1695,12 @@ macro(duetos_embed_32bit_stub_dll name base_va symbol)
             "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_handle_bands.h"
             "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_nt_object_name.h"
             "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_seh32.h")
+    elseif("${name}" STREQUAL "version")
+        list(APPEND _extra_32_deps
+            "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_version_file.h"
+            "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_version_info.h"
+            "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_file_read.h"
+            "${CMAKE_SOURCE_DIR}/userland/libs/kernel32/kernel32_wpath.h")
     elseif("${name}" STREQUAL "vcruntime140")
         list(APPEND _extra_32_deps
             "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_seh32.h"
@@ -1974,6 +1980,19 @@ macro(duetos_stub_dll name base_va exports)
         list(APPEND _extra_stub_deps
             "${CMAKE_SOURCE_DIR}/userland/libs/gdi32/gdi32_fill.h"
             "${CMAKE_SOURCE_DIR}/userland/libs/gdi32/gdi32_path_geom.h")
+    elseif("${name}" STREQUAL "version")
+        list(APPEND _extra_stub_deps
+            "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_version_file.h"
+            "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_version_info.h"
+            "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_file_read.h"
+            "${CMAKE_SOURCE_DIR}/userland/libs/kernel32/kernel32_wpath.h")
+    elseif("${name}" STREQUAL "gdiplus")
+        list(APPEND _extra_stub_deps
+            "${CMAKE_SOURCE_DIR}/userland/libs/gdiplus/gdiplus_draw.h"
+            "${CMAKE_SOURCE_DIR}/userland/libs/gdi32/gdi_ext_abi.h"
+            "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_file_read.h"
+            "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_image_decode.h"
+            "${CMAKE_SOURCE_DIR}/userland/libs/kernel32/kernel32_wpath.h")
     elseif("${name}" STREQUAL "crypt32")
         # CryptoAPI hash objects shared with advapi32.dll.
         list(APPEND _extra_stub_deps

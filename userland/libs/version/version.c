@@ -1,159 +1,75 @@
-/* version.dll — file version info. No PE resource parser; all fail. */
+/* version.dll - the version resource of a PE file (../common/duet_version_info.h). */
 typedef int BOOL;
 typedef unsigned int DWORD;
 typedef void* HANDLE;
 typedef unsigned short wchar_t16;
 
-/* Synthetic VS_VERSIONINFO block — DuetOS doesn't ship a real PE
- * resource walker, but every modern Win32 PE blocks at startup
- * unless GetFileVersionInfoSize returns non-zero. We hand back a
- * minimum well-formed block that satisfies the parse:
- *
- *   struct VS_VERSIONINFO {
- *     WORD wLength;            // total length of this struct
- *     WORD wValueLength;        // = sizeof(VS_FIXEDFILEINFO) = 52
- *     WORD wType;               // 0 = binary, 1 = text
- *     WCHAR szKey[16];          // L"VS_VERSION_INFO"
- *     WORD Padding1[1];         // align to 4
- *     VS_FIXEDFILEINFO Value;   // 52 bytes
- *     // optional StringFileInfo + VarFileInfo children
- *   };
- *
- * Total = 2 + 2 + 2 + 32 + 2 + 52 = 92 bytes.
- *
- * VS_FIXEDFILEINFO carries dwSignature = 0xFEEF04BD,
- * dwStrucVersion = 0x00010000, dwFileVersionMS / LS, etc. v0
- * reports "DuetOS 1.0.0" for every queried file — caller-side
- * version-gating proceeds happily under "this binary is at least
- * version 1." */
-#define DUET_VERINFO_SIZE 92u
-
-static DWORD duet_make_verinfo(unsigned char* dst, DWORD cap)
+#ifndef DUETOS_VERSION_HOST_TEST
+static long long ver_syscall(long long nr, long long a1, long long a2, long long a3, long long a4)
 {
-    if (dst == (unsigned char*)0 || cap < DUET_VERINFO_SIZE)
-        return 0;
-    /* Zero everything first. */
-    for (DWORD i = 0; i < DUET_VERINFO_SIZE; ++i)
-        dst[i] = 0;
-    /* wLength = 92, wValueLength = 52, wType = 0 (binary). */
-    dst[0] = 92;
-    dst[2] = 52;
-    /* szKey[] = "VS_VERSION_INFO" (16 wchars including NUL). */
-    static const char kKey[] = "VS_VERSION_INFO";
-    for (int i = 0; kKey[i] != 0 && i < 15; ++i)
-    {
-        dst[6 + i * 2] = (unsigned char)kKey[i];
-        dst[6 + i * 2 + 1] = 0;
-    }
-    /* Padding1[1] at offset 38 is already zero. */
-    /* VS_FIXEDFILEINFO at offset 40:
-     *   dwSignature     = 0xFEEF04BD (little-endian)
-     *   dwStrucVersion  = 0x00010000 (struct version 1.0)
-     *   dwFileVersionMS = 0x00010000 (file version 1.0)
-     *   dwFileVersionLS = 0x00000000
-     *   dwProductVersionMS = 0x00010000
-     *   dwProductVersionLS = 0x00000000
-     *   ... rest zero */
-    const unsigned char fixed_sig[] = {0xBD, 0x04, 0xEF, 0xFE};
-    for (int i = 0; i < 4; ++i)
-        dst[40 + i] = fixed_sig[i];
-    dst[44 + 2] = 1; /* dwStrucVersion = 0x00010000 */
-    dst[48 + 2] = 1; /* dwFileVersionMS = 0x00010000 */
-    dst[56 + 2] = 1; /* dwProductVersionMS = 0x00010000 */
-    return DUET_VERINFO_SIZE;
+    long long rv;
+    register long long r10 __asm__("r10") = a4;
+    __asm__ volatile("int $0x80" : "=a"(rv) : "a"(nr), "D"(a1), "S"(a2), "d"(a3), "r"(r10) : "memory");
+    return rv;
 }
+#endif
+
+#define DUET_FILE_SYSCALL(nr, a1, a2, a3, a4)                                                                          \
+    ver_syscall((nr), (long long)(a1), (long long)(a2), (long long)(a3), (long long)(a4))
+#include "../common/duet_version_file.h"
+
+/* The flags of the Ex forms choose between a file's own resource and its
+ * language file (.mui); there are none here, so they change nothing. */
 
 __declspec(dllexport) DWORD GetFileVersionInfoSizeA(const char* file, DWORD* hnd)
 {
-    (void)file;
-    if (hnd)
-        *hnd = 0;
-    return DUET_VERINFO_SIZE;
+    return duet_ver_size(duet_file_open_a(file), hnd);
 }
 __declspec(dllexport) DWORD GetFileVersionInfoSizeW(const wchar_t16* file, DWORD* hnd)
 {
-    (void)file;
-    if (hnd)
-        *hnd = 0;
-    return DUET_VERINFO_SIZE;
+    return duet_ver_size(duet_file_open_w(file), hnd);
+}
+__declspec(dllexport) DWORD GetFileVersionInfoSizeExA(DWORD flags, const char* file, DWORD* hnd)
+{
+    (void)flags;
+    return GetFileVersionInfoSizeA(file, hnd);
+}
+__declspec(dllexport) DWORD GetFileVersionInfoSizeExW(DWORD flags, const wchar_t16* file, DWORD* hnd)
+{
+    (void)flags;
+    return GetFileVersionInfoSizeW(file, hnd);
 }
 __declspec(dllexport) BOOL GetFileVersionInfoA(const char* file, DWORD hnd, DWORD len, void* data)
 {
-    (void)file;
     (void)hnd;
-    return duet_make_verinfo((unsigned char*)data, len) != 0 ? 1 : 0;
+    return duet_ver_fill(duet_file_open_a(file), data, len);
 }
 __declspec(dllexport) BOOL GetFileVersionInfoW(const wchar_t16* file, DWORD hnd, DWORD len, void* data)
 {
-    (void)file;
     (void)hnd;
-    return duet_make_verinfo((unsigned char*)data, len) != 0 ? 1 : 0;
-}
-/* Both VerQueryValue forms recognise the root selector "\\" (which
- * Win32 uses to fetch the VS_FIXEDFILEINFO sub-struct) and return a
- * pointer into the supplied block + the struct's length. Other
- * sub-selectors ("\\StringFileInfo\\<lcp>\\<key>", "\\VarFileInfo\\
- * Translation") aren't populated by duet_make_verinfo, so we fall
- * through to FALSE — the caller treats the field as "absent" and
- * uses its compile-time defaults. */
-__declspec(dllexport) BOOL VerQueryValueA(const void* block, const char* sub, void** ptr, unsigned int* len)
-{
-    if (!block || !sub || !ptr || !len)
-        return 0;
-    *ptr = (void*)0;
-    *len = 0;
-    /* sub == "\\" => return FIXEDFILEINFO (52 bytes at offset 40). */
-    if (sub[0] == '\\' && sub[1] == 0)
-    {
-        const unsigned char* b = (const unsigned char*)block;
-        /* Sanity: signature dwSignature == 0xFEEF04BD at offset 40. */
-        if (b[40] != 0xBD || b[41] != 0x04 || b[42] != 0xEF || b[43] != 0xFE)
-            return 0;
-        *ptr = (void*)(b + 40);
-        *len = 52;
-        return 1;
-    }
-    return 0;
-}
-__declspec(dllexport) BOOL VerQueryValueW(const void* block, const wchar_t16* sub, void** ptr, unsigned int* len)
-{
-    if (!block || !sub || !ptr || !len)
-        return 0;
-    *ptr = (void*)0;
-    *len = 0;
-    if (sub[0] == '\\' && sub[1] == 0)
-    {
-        const unsigned char* b = (const unsigned char*)block;
-        if (b[40] != 0xBD || b[41] != 0x04 || b[42] != 0xEF || b[43] != 0xFE)
-            return 0;
-        *ptr = (void*)(b + 40);
-        *len = 52;
-        return 1;
-    }
-    return 0;
-}
-
-/* GetFileVersionInfoExW(flags, file, hnd, len, data) — newer Win32
- * 8.1+ entry point. Same canned VS_VERSIONINFO block as the legacy
- * variants — modern callers use the Ex form for flags like
- * FILE_VER_GET_NEUTRAL but accept the same payload. */
-__declspec(dllexport) BOOL GetFileVersionInfoExW(DWORD flags, const wchar_t16* file, DWORD hnd, DWORD len, void* data)
-{
-    (void)flags;
-    (void)file;
-    (void)hnd;
-    return duet_make_verinfo((unsigned char*)data, len) != 0 ? 1 : 0;
+    return duet_ver_fill(duet_file_open_w(file), data, len);
 }
 __declspec(dllexport) BOOL GetFileVersionInfoExA(DWORD flags, const char* file, DWORD hnd, DWORD len, void* data)
 {
     (void)flags;
-    (void)file;
-    (void)hnd;
-    return duet_make_verinfo((unsigned char*)data, len) != 0 ? 1 : 0;
+    return GetFileVersionInfoA(file, hnd, len, data);
+}
+__declspec(dllexport) BOOL GetFileVersionInfoExW(DWORD flags, const wchar_t16* file, DWORD hnd, DWORD len, void* data)
+{
+    (void)flags;
+    return GetFileVersionInfoW(file, hnd, len, data);
+}
+__declspec(dllexport) BOOL VerQueryValueA(const void* block, const char* sub, void** ptr, unsigned int* len)
+{
+    return duet_ver_query_checked(block, sub, 0, ptr, len);
+}
+__declspec(dllexport) BOOL VerQueryValueW(const void* block, const wchar_t16* sub, void** ptr, unsigned int* len)
+{
+    return duet_ver_query_checked(block, sub, 1, ptr, len);
 }
 
 /* VerLanguageNameA/W: human-readable name for a language ID.
- * v0 reports "Language Neutral" for every locale; matches what
+ * STUB: "Language Neutral" for every locale; matches what
  * Windows returns for LANG_NEUTRAL (0). */
 __declspec(dllexport) DWORD VerLanguageNameA(DWORD lang, char* buf, DWORD buf_size)
 {
@@ -183,28 +99,8 @@ __declspec(dllexport) DWORD VerLanguageNameW(DWORD lang, wchar_t16* buf, DWORD b
     return i;
 }
 
-/* GetFileVersionInfoSizeExA / W — Vista+. Same canned size. */
-__declspec(dllexport) DWORD GetFileVersionInfoSizeExA(DWORD flags, const char* file, DWORD* hnd)
-{
-    (void)flags;
-    (void)file;
-    if (hnd)
-        *hnd = 0;
-    return DUET_VERINFO_SIZE;
-}
-
-__declspec(dllexport) DWORD GetFileVersionInfoSizeExW(DWORD flags, const wchar_t16* file, DWORD* hnd)
-{
-    (void)flags;
-    (void)file;
-    if (hnd)
-        *hnd = 0;
-    return DUET_VERINFO_SIZE;
-}
-
-/* VerFindFileA / W — Win-Setup helper. Always reports
- * "use the destination dir" so the caller drops the file in
- * place rather than searching system paths. */
+/* VerFindFileA / W - installer helper.
+ * STUB: never looks for the file; names the caller's directory, or none. */
 __declspec(dllexport) DWORD VerFindFileA(DWORD flags, const char* file_name, const char* win_dir, const char* app_dir,
                                          char* cur_dir, DWORD* cur_dir_len, char* dest_dir, DWORD* dest_dir_len)
 {
@@ -251,8 +147,8 @@ __declspec(dllexport) DWORD VerFindFileW(DWORD flags, const wchar_t16* file_name
     return 0;
 }
 
-/* VerInstallFileA / W — installer helper. Reports "ok, no
- * extra work needed" so the install path completes quietly. */
+/* VerInstallFileA / W - installer helper.
+ * STUB: installs nothing and still reports "ok, no extra work needed". */
 __declspec(dllexport) DWORD VerInstallFileA(DWORD flags, const char* src_file_name, const char* dest_file_name,
                                             const char* src_dir, const char* dest_dir, const char* cur_dir,
                                             char* tmp_file, DWORD* tmp_file_len)

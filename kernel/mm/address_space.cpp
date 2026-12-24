@@ -1139,6 +1139,7 @@ core::Result<AddressSpace*> AddressSpaceCreate(u64 frame_budget)
     as->pml4_virt = pml4;
     as->refcount = 1;
     as->frame_budget = frame_budget;
+    as->kernel_pages = 0;
     as->region_count = 0;
     as->region_capacity = init_cap;
     as->regions = regions;
@@ -1161,6 +1162,29 @@ core::Result<AddressSpace*> AddressSpaceCreate(u64 frame_budget)
     }
 
     return as;
+}
+
+bool AddressSpaceChargeKernelPages(AddressSpace* as, u64 pages)
+{
+    if (as == nullptr)
+    {
+        return false;
+    }
+    sync::SpinLockGuard guard(as->regions_lock);
+    const u64 used = as->region_count + as->kernel_pages;
+    if (used > as->frame_budget || pages > as->frame_budget - used)
+    {
+        return false;
+    }
+    as->kernel_pages += pages;
+    return true;
+}
+
+void AddressSpaceUnchargeKernelPages(AddressSpace* as, u64 pages)
+{
+    sync::SpinLockGuard guard(as->regions_lock);
+    KASSERT(pages <= as->kernel_pages, "mm/as", "kernel page charge given back twice");
+    as->kernel_pages -= pages;
 }
 
 bool AddressSpaceReserveUserRange(AddressSpace* as, u64 lo, u64 hi, AddressSpaceReservationToken* out_token)
@@ -1330,7 +1354,7 @@ bool MapOwnedUserPageMutationLocked(AddressSpace* as, u64 virt, PhysAddr frame, 
     {
         sync::SpinLockGuard guard(as->regions_lock);
         region_count = as->region_count;
-        budget_exhausted = region_count >= as->frame_budget;
+        budget_exhausted = region_count + as->kernel_pages >= as->frame_budget;
         if (!budget_exhausted)
         {
             u64* existing = WalkToPteIn(as->pml4_virt, virt, nullptr);
@@ -2102,7 +2126,8 @@ u64 AddressSpaceFrameBudgetFree(const AddressSpace* as)
     if (as == nullptr)
         return 0;
     sync::SpinLockGuard guard(as->regions_lock);
-    return as->region_count < as->frame_budget ? as->frame_budget - as->region_count : 0;
+    const u64 used = as->region_count + as->kernel_pages;
+    return used < as->frame_budget ? as->frame_budget - used : 0;
 }
 
 UserPageFutexInfo AddressSpaceLookupUserFutexPage(const AddressSpace* as, u64 user_va)
@@ -4888,6 +4913,55 @@ AddressSpaceStats AddressSpaceStatsRead()
     };
 }
 
+namespace
+{
+
+// Pages the kernel holds for a process and the pages it has mapped share one
+// budget: whichever comes second is refused, and fits again once room is given back.
+void KernelPageChargeSelfTest()
+{
+    constexpr u64 kBudget = 4;
+    constexpr u64 kVa = 0x000000005A000000ULL;
+    constexpr u64 kFlags = kPagePresent | kPageWritable | kPageUser | kPageNoExecute;
+    auto as_r = AddressSpaceCreate(kBudget);
+    const PhysAddr first = AllocateFrame().value_or(kNullFrame);
+    const PhysAddr second = AllocateFrame().value_or(kNullFrame);
+    if (!as_r || first == kNullFrame || second == kNullFrame)
+    {
+        PanicAs("self-test: kernel page charge setup failed", kVa);
+    }
+    AddressSpace* as = as_r.value();
+    if (AddressSpaceChargeKernelPages(nullptr, 1) || AddressSpaceChargeKernelPages(as, kBudget + 1) ||
+        AddressSpaceChargeKernelPages(as, ~0ULL) || !AddressSpaceChargeKernelPages(as, kBudget - 1) ||
+        AddressSpaceChargeKernelPages(as, 2) || AddressSpaceChargeKernelPages(as, ~0ULL) ||
+        AddressSpaceFrameBudgetFree(as) != 1)
+    {
+        PanicAs("self-test: kernel pages were charged past the frame budget", as->kernel_pages);
+    }
+    if (!AddressSpaceMapUserPage(as, kVa, first, kFlags))
+    {
+        PanicAs("self-test: the last page of the budget was refused", kVa);
+    }
+    if (AddressSpaceMapUserPage(as, kVa + kPageSize, second, kFlags) || AddressSpaceChargeKernelPages(as, 1))
+    {
+        PanicAs("self-test: a page fitted beside charged kernel pages past the budget", kVa + kPageSize);
+    }
+    AddressSpaceUnchargeKernelPages(as, 1);
+    if (!AddressSpaceMapUserPage(as, kVa + kPageSize, second, kFlags) || AddressSpaceChargeKernelPages(as, 1))
+    {
+        PanicAs("self-test: a page given back was not free for a mapping", kVa + kPageSize);
+    }
+    if (!AddressSpaceUnmapUserPage(as, kVa) || !AddressSpaceChargeKernelPages(as, 1))
+    {
+        PanicAs("self-test: an unmapped page was not free for a charge", kVa);
+    }
+    AddressSpaceUnchargeKernelPages(as, kBudget - 1);
+    AddressSpaceRelease(as);
+    arch::SerialWrite("[mm/as] kernel page charge self-test OK\n");
+}
+
+} // namespace
+
 void AddressSpaceSelfTest()
 {
     KLOG_TRACE_SCOPE("mm/as", "AddressSpaceSelfTest");
@@ -5630,6 +5704,7 @@ void AddressSpaceSelfTest()
 
     AddressSpaceRelease(a);
     AddressSpaceRelease(b);
+    KernelPageChargeSelfTest();
 
     arch::SerialWrite("[mm/as] isolation self-test OK\n");
 }

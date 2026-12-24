@@ -1179,8 +1179,9 @@ and fibers have all landed — see [PE Loader](../subsystems/PE-Loader.md),
     the path intact.
 - **D3D9:** large back catalogue; simpler than 11/12.
 - **D3D11 completeness** and **D3D12** beyond the current thunk layer.
-- **DirectWrite / Direct2D (residual):** outline TrueType glyph rasterization
-  and GPU-accelerated D2D layers (`SYS_D2D_CALL = 237` software rasterizer +
+- **DirectWrite / Direct2D (residual):** GPU-accelerated D2D layers, and text
+  outside Windows-1252 or in a face other than the regular chrome font
+  (`SYS_D2D_CALL = 237` software rasterizer, outline glyphs +
   shaping/line-break/hit-test core landed).
 - **Vulkan ICD completeness (HW/real-GPU gap):** real GPU command-ring
   submission (per-RT depth, multi-format 0..7, compute barriers/atomics, and

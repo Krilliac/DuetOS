@@ -4301,7 +4301,7 @@
       },
       "returns": "Legacy documentation does not state the return contract.",
       "status": "implemented",
-      "summary": "SYS_GDI_BITBLT_DC — Win32 BitBlt (9-arg). `rdi` points at a user-stack-resident struct of 9 u64 slots in this order: +0x00  HDC   hdcDst +0x08  int   x      (low 32 meaningful; upper ignored) +0x10  int   y +0x18  int   cx +0x20  int   cy +0x28  HDC   hdcSrc +0x30  int   x1 +0x38  int   y1 +0x40  DWORD rop    (treated as SRCCOPY for any value in v0) Effect: the pixels from `hdcSrc`'s selected HBIT",
+      "summary": "SYS_GDI_BITBLT_DC — Win32 BitBlt (9-arg). `rdi` points at a user-stack-resident struct of 9 u64 slots in this order: +0x00  HDC   hdcDst +0x08  int   x      (low 32 meaningful; upper ignored) +0x10  int   y +0x18  int   cx +0x20  int   cy +0x28  HDC   hdcSrc +0x30  int   x1 +0x38  int   y1 +0x40  DWORD rop    (treated as SRCCOPY for any value in v0) Effect: copies the pixels `(x1, y1, cx, cy)` of `hdcSrc` to `(x, y)` of `hdcDst`; each is a memory DC or a window of the caller.",
       "trace": {
         "category": "graphics",
         "sensitive": false
@@ -4708,7 +4708,7 @@
       },
       "returns": "Legacy documentation does not state the return contract.",
       "status": "implemented",
-      "summary": "SYS_GDI_ELLIPSE_FILLED — Win32 Ellipse. Same arg shape as SYS_GDI_RECTANGLE_FILLED. v0: memDC path fills via bounding-box ellipse scan (integer math, no sqrt); window path records the outline only (filled-ellipse display-list prim is a future slice).",
+      "summary": "SYS_GDI_ELLIPSE_FILLED — Win32 Ellipse. Same arg shape as SYS_GDI_RECTANGLE_FILLED: the DC's brush fills, its pen draws the outline, on a memory DC and on a window alike.",
       "trace": {
         "category": "graphics",
         "sensitive": false

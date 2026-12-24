@@ -140,7 +140,7 @@ typedef struct
     int y;
     unsigned int w;
     unsigned int h;
-    unsigned int rop3;
+    unsigned int rop3; /* a Win32 code such as SRCCOPY 0x00CC0020: the operation is bits 16-23 */
     unsigned int colorref;
     unsigned int pat_w;
     unsigned int pat_h;

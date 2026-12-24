@@ -534,6 +534,15 @@ static inline void dx_bb_clear_rgba(DxBackBuffer* bb, float r, float g, float b,
         p[i] = packed;
 }
 
+/* How much of a back buffer goes to a window with a client area of this height.
+ * The kernel reads tightly packed rows, so the width stays that of the buffer;
+ * the compositor cuts what lies beyond the client area. */
+static inline void dx_present_size(const DxBackBuffer* bb, int client_h, int* w, int* h)
+{
+    *w = (int)bb->width;
+    *h = (client_h > 0 && client_h < (int)bb->height) ? client_h : (int)bb->height;
+}
+
 /* Push back buffer to its owning HWND. Returns 1 on success.
  * No-op (returns 1) when hwnd is NULL — offscreen Present is a
  * legitimate use-case (compute-only D3D12 jobs, etc.). */
@@ -548,14 +557,11 @@ static inline int dx_bb_present(const DxBackBuffer* bb)
      * rectangle. Dropping whole rows at the bottom is safe and saves the copy. */
     DxRect r;
     dx_memzero(&r, sizeof(r));
-    int h = (int)bb->height;
-    if (dx_win_get_rect(bb->hwnd, &r))
-    {
-        int ch = r.bottom - r.top;
-        if (ch > 0 && ch < h)
-            h = ch;
-    }
-    return dx_gdi_bitblt(bb->hwnd, 0, 0, (int)bb->width, h, bb->pixels);
+    int w = 0, h = 0;
+    if (!dx_win_get_rect(bb->hwnd, &r))
+        dx_memzero(&r, sizeof(r));
+    dx_present_size(bb, r.bottom - r.top, &w, &h);
+    return dx_gdi_bitblt(bb->hwnd, 0, 0, w, h, bb->pixels);
 }
 
 #endif /* DUETOS_DX_SHARED_H */

@@ -110,7 +110,8 @@ HARNESSES := $(BIN)/fuzz_iwl_fw $(BIN)/fuzz_rtl_fw $(BIN)/fuzz_bcm_fw $(BIN)/fuz
              $(BIN)/fuzz_spirv \
              $(BIN)/fuzz_uefi_elf $(BIN)/fuzz_mdns \
              $(BIN)/fuzz_http $(BIN)/fuzz_quic $(BIN)/fuzz_smb2 \
-             $(BIN)/fuzz_drsh_wire
+             $(BIN)/fuzz_drsh_wire \
+             $(BIN)/fuzz_win_image $(BIN)/fuzz_win_version
 
 .PHONY: all clean
 all: $(HARNESSES)
@@ -298,6 +299,13 @@ $(BIN)/fuzz_deflate: fuzz_deflate.cpp $(UTIL)/deflate.cpp | $(BIN)
 $(BIN)/fuzz_gzip: fuzz_gzip.cpp $(UTIL)/gzip.cpp $(UTIL)/deflate.cpp \
 		$(UTIL)/adler32.cpp $(UTIL)/crc32.cpp | $(BIN)
 	$(CXX) $(CXXFLAGS) $^ -o $@
+
+# Parsers that run inside a Win32 program (userland DLL headers, plain C).
+$(BIN)/fuzz_win_image: fuzz_win_image.cpp ../../userland/libs/common/duet_image_decode.h | $(BIN)
+	$(CXX) $(CXXFLAGS) $< -o $@
+
+$(BIN)/fuzz_win_version: fuzz_win_version.cpp ../../userland/libs/common/duet_version_info.h | $(BIN)
+	$(CXX) $(CXXFLAGS) $< -o $@
 
 $(BIN)/fuzz_zip: fuzz_zip.cpp $(UTIL)/zip.cpp $(UTIL)/deflate.cpp $(UTIL)/crc32.cpp | $(BIN)
 	$(CXX) $(CXXFLAGS) $^ -o $@

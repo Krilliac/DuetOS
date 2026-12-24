@@ -131,6 +131,7 @@ const u8* GlyphRowsForByte(u8 ch) noexcept
     return kMissingGlyph5x7;
 }
 
+// What is drawn when no font is registered or it has no outline for a byte.
 void RenderGlyph5x7(D2dRenderTarget& rt, const D2dRect& clip, const D2dBrush& brush, u8 ch, Fx16_16 gx0, Fx16_16 adv,
                     Fx16_16 gy0, Fx16_16 glyph_h, i32 py_begin, i32 py_end, u32& glyphs_rendered) noexcept
 {
@@ -175,6 +176,11 @@ void RenderGlyph5x7(D2dRenderTarget& rt, const D2dRect& clip, const D2dBrush& br
         {
             continue;
         }
+        // Ends early when the drawing must stop; the caller asks before the next letter.
+        if (!rt.Visit(static_cast<u32>(px_end - px_begin)))
+        {
+            return;
+        }
 
         for (i32 px_i = px_begin; px_i < px_end; ++px_i)
         {
@@ -184,12 +190,14 @@ void RenderGlyph5x7(D2dRenderTarget& rt, const D2dRect& clip, const D2dBrush& br
             {
                 continue;
             }
-            u32 col_idx = static_cast<u32>((dx * 5LL) / static_cast<i64>(adv));
-            if (col_idx >= 5u)
-            {
-                col_idx = 4u;
-            }
-            const u32 mask = 1u << (4u - col_idx);
+            // Below 5 pixels a column of the table can fall between two pixel
+            // centers, so a pixel shows every column it touches.
+            const i64 reach = (adv < FxFromInt(5)) ? static_cast<i64>(kFxHalf) - 1 : 0;
+            const i64 from = (dx > reach) ? dx - reach : 0;
+            const i64 to = (dx + reach < static_cast<i64>(adv)) ? dx + reach : static_cast<i64>(adv) - 1;
+            const u32 first_col = static_cast<u32>((from * 5LL) / static_cast<i64>(adv));
+            const u32 last_col = static_cast<u32>((to * 5LL) / static_cast<i64>(adv));
+            const u32 mask = (0x1Fu >> first_col) & (0x1Fu << (4u - last_col));
             if ((row_bits & mask) != 0u)
             {
                 const u32 col = D2dSampleBrush(brush, px_center, py_center);
@@ -202,14 +210,7 @@ void RenderGlyph5x7(D2dRenderTarget& rt, const D2dRect& clip, const D2dBrush& br
 bool RenderTextCommand(const D2dCommandList& list, const D2dCommand& cmd, D2dRenderTarget& rt,
                        D2dBridgeScratch& scratch) noexcept
 {
-    if (cmd.monospace)
-    {
-        DWriteInitMonospaceMetrics(scratch.font_metrics, cmd.p4);
-    }
-    else
-    {
-        DWriteInitProportionalMetrics(scratch.font_metrics, cmd.p4);
-    }
+    D2dInitTextMetrics(scratch.font_metrics, scratch.font, cmd.p4, cmd.monospace);
 
     scratch.text_layout.SetTabStopWidth(cmd.tab_stop_width);
     scratch.text_layout.SetTrimming(cmd.trimming, !cmd.disable_word_wrap);
@@ -231,10 +232,18 @@ bool RenderTextCommand(const D2dCommandList& list, const D2dCommand& cmd, D2dRen
     const Fx16_16 origin_y = cmd.p1;
     const Fx16_16 glyph_h = (scratch.font_metrics.ascent > kFxOne) ? scratch.font_metrics.ascent : kFxOne;
     const Fx16_16 dot_adv = scratch.font_metrics.GlyphAdvance(static_cast<u8>('.'));
+    const Fx16_16 em = scratch.font_metrics.em_size;
 
     for (u32 li = 0u; li < scratch.text_layout.line_count; ++li)
     {
         const DWriteLineMetrics& lm = scratch.text_layout.lines[li];
+        // The layout stops counting at the largest coordinate. What it puts there
+        // lies further out, so it must not come back with a negative origin, where
+        // every such line or letter would cover the same pixels again.
+        if (lm.y_top == kFxMax)
+        {
+            break;
+        }
         const Fx16_16 gy0 = FxAdd(origin_y, lm.y_top);
         const Fx16_16 gy1 = FxAdd(gy0, glyph_h);
 
@@ -248,10 +257,26 @@ bool RenderTextCommand(const D2dCommandList& list, const D2dCommand& cmd, D2dRen
         {
             py_end = clip.bottom;
         }
-        if (py_begin >= py_end)
+        // A letter reaches less than an em above and below its baseline.
+        if (FxAdd(gy1, em) < FxFromInt(clip.top) || FxSub(gy1, em) > FxFromInt(clip.bottom))
         {
             continue;
         }
+
+        // Whole pixels, so that level strokes stay sharp and lines look alike.
+        const i32 baseline = FxFloorToInt(FxAdd(gy1, kFxHalf));
+
+        const auto draw_glyph = [&](u8 ch, Fx16_16 x, Fx16_16 adv) noexcept
+        {
+            const u64 before = rt.pixels_blended;
+            if (D2dFillGlyph(rt, cmd.brush, scratch.font, scratch.glyph, ch, x, baseline, em,
+                             cmd.monospace ? adv : kFxZero))
+            {
+                scratch.glyphs_rendered += (rt.pixels_blended != before) ? 1u : 0u;
+                return;
+            }
+            RenderGlyph5x7(rt, clip, cmd.brush, ch, x, adv, gy0, glyph_h, py_begin, py_end, scratch.glyphs_rendered);
+        };
 
         const u32 line_end = lm.start_index + lm.visible_length;
         for (u32 idx = lm.start_index; idx < line_end && idx < scratch.text_layout.text_length; ++idx)
@@ -262,9 +287,17 @@ bool RenderTextCommand(const D2dCommandList& list, const D2dCommand& cmd, D2dRen
             {
                 continue;
             }
+            if (rt.Stopped())
+            {
+                return false;
+            }
+            if (scratch.text_layout.glyph_x[idx] == kFxMax)
+            {
+                break;
+            }
             const Fx16_16 adv = scratch.text_layout.glyph_advance[idx];
             const Fx16_16 gx0 = FxAdd(origin_x, scratch.text_layout.glyph_x[idx]);
-            RenderGlyph5x7(rt, clip, cmd.brush, ch, gx0, adv, gy0, glyph_h, py_begin, py_end, scratch.glyphs_rendered);
+            draw_glyph(ch, gx0, adv);
         }
 
         if (lm.has_ellipsis && dot_adv > kFxZero)
@@ -272,8 +305,7 @@ bool RenderTextCommand(const D2dCommandList& list, const D2dCommand& cmd, D2dRen
             Fx16_16 ex = FxAdd(origin_x, lm.ellipsis_x);
             for (u32 d = 0u; d < 3u; ++d)
             {
-                RenderGlyph5x7(rt, clip, cmd.brush, static_cast<u8>('.'), ex, dot_adv, gy0, glyph_h, py_begin, py_end,
-                               scratch.glyphs_rendered);
+                draw_glyph(static_cast<u8>('.'), ex, dot_adv);
                 ex = FxAdd(ex, dot_adv);
             }
         }
@@ -798,6 +830,24 @@ bool D2dCommandList::FillRoundedRect(Fx16_16 x, Fx16_16 y, Fx16_16 w, Fx16_16 h,
     return true;
 }
 
+bool D2dCommandList::DrawRoundedRect(Fx16_16 x, Fx16_16 y, Fx16_16 w, Fx16_16 h, Fx16_16 rx, Fx16_16 ry,
+                                     const D2dBrush& brush, Fx16_16 stroke_width) noexcept
+{
+    if (in_draw && stroke_width <= kFxZero)
+    {
+        last_error = D2dValidationError::InvalidLineParams;
+        return false;
+    }
+    if (!FillRoundedRect(x, y, w, h, rx, ry, brush))
+    {
+        return false;
+    }
+    D2dCommand& c = cmds[cmd_count - 1u];
+    c.kind = D2dCmdKind::DrawRoundedRect;
+    c.stroke_width = stroke_width;
+    return true;
+}
+
 bool D2dCommandList::DrawLine(Fx16_16 x0, Fx16_16 y0, Fx16_16 x1, Fx16_16 y1, const D2dBrush& brush,
                               Fx16_16 stroke_width) noexcept
 {
@@ -1038,6 +1088,7 @@ D2dValidationError D2dValidateCommandList(const D2dCommandList& list) noexcept
             }
             break;
         case D2dCmdKind::FillRoundedRect:
+        case D2dCmdKind::DrawRoundedRect:
             if (!active_draw)
             {
                 return D2dValidationError::NotInDrawSession;
@@ -1045,6 +1096,10 @@ D2dValidationError D2dValidateCommandList(const D2dCommandList& list) noexcept
             if (c.p2 <= kFxZero || c.p3 <= kFxZero || c.p4 < kFxZero || c.p5 < kFxZero)
             {
                 return D2dValidationError::DegenerateRect;
+            }
+            if (c.kind == D2dCmdKind::DrawRoundedRect && c.stroke_width <= kFxZero)
+            {
+                return D2dValidationError::InvalidLineParams;
             }
             break;
         case D2dCmdKind::DrawLine:
@@ -1140,6 +1195,11 @@ bool D2dExecuteCommandList(const D2dCommandList& list, D2dRenderTarget& rt, D2dB
 
     for (u32 i = 0u; i < list.cmd_count; ++i)
     {
+        if (rt.Stopped())
+        {
+            unwind_clips();
+            return false;
+        }
         const D2dCommand& c = list.cmds[i];
         bool ok = true;
         switch (c.kind)
@@ -1181,6 +1241,13 @@ bool D2dExecuteCommandList(const D2dCommandList& list, D2dRenderTarget& rt, D2dB
             break;
         case D2dCmdKind::FillRoundedRect:
             ok = D2dFillRoundedRect(rt, c.p0, c.p1, c.p2, c.p3, c.p4, c.p5, c.brush);
+            if (!ok)
+            {
+                scratch.last_error = D2dValidationError::InvalidRenderTarget;
+            }
+            break;
+        case D2dCmdKind::DrawRoundedRect:
+            ok = D2dDrawRoundedRect(rt, c.p0, c.p1, c.p2, c.p3, c.p4, c.p5, c.brush, c.stroke_width);
             if (!ok)
             {
                 scratch.last_error = D2dValidationError::InvalidRenderTarget;

@@ -721,7 +721,7 @@ void TestXInputKeystrokeButtonsTriggersAndSticks()
     DuetXInputKeystroke ks{};
 
     // Idle connected pad -> ERROR_EMPTY.
-    EXPECT_EQ(duet_xinput_get_keystroke(&ctx, 0u, 0u, &ks, &FakePadBank::Query, &bank), DUET_XINPUT_ERROR_EMPTY);
+    EXPECT_EQ(duet_xinput_get_keystroke(&ctx, 0u, 0u, &ks, &FakePadBank::Query, &bank, 0u), DUET_XINPUT_ERROR_EMPTY);
 
     // Press multiple buttons simultaneously: verify canonical VK_PAD_* values.
     bank.slots[0].buttons = DUET_XINPUT_GAMEPAD_A | DUET_XINPUT_GAMEPAD_RIGHT_SHOULDER |
@@ -735,57 +735,58 @@ void TestXInputKeystrokeButtonsTriggersAndSticks()
     };
     for (int i = 0; i < 4; ++i)
     {
-        EXPECT_EQ(duet_xinput_get_keystroke(&ctx, 0u, 0u, &ks, &FakePadBank::Query, &bank), DUET_XINPUT_ERROR_SUCCESS);
+        EXPECT_EQ(duet_xinput_get_keystroke(&ctx, 0u, 0u, &ks, &FakePadBank::Query, &bank, 0u),
+                  DUET_XINPUT_ERROR_SUCCESS);
         EXPECT_EQ(ks.VirtualKey, expected_vks[i]);
         EXPECT_EQ(ks.Unicode, 0u);
         EXPECT_EQ(ks.Flags, static_cast<uint16_t>(DUET_XINPUT_KEYSTROKE_KEYDOWN));
         EXPECT_EQ(static_cast<unsigned>(ks.UserIndex), 0u);
         EXPECT_EQ(static_cast<unsigned>(ks.HidCode), 0u);
     }
-    EXPECT_EQ(duet_xinput_get_keystroke(&ctx, 0u, 0u, &ks, &FakePadBank::Query, &bank), DUET_XINPUT_ERROR_EMPTY);
+    EXPECT_EQ(duet_xinput_get_keystroke(&ctx, 0u, 0u, &ks, &FakePadBank::Query, &bank, 0u), DUET_XINPUT_ERROR_EMPTY);
 
     // Release A and Left Shoulder only.
     bank.slots[0].buttons = DUET_XINPUT_GAMEPAD_RIGHT_SHOULDER | DUET_XINPUT_GAMEPAD_START;
-    EXPECT_EQ(duet_xinput_get_keystroke(&ctx, 0u, 0u, &ks, &FakePadBank::Query, &bank), DUET_XINPUT_ERROR_SUCCESS);
+    EXPECT_EQ(duet_xinput_get_keystroke(&ctx, 0u, 0u, &ks, &FakePadBank::Query, &bank, 0u), DUET_XINPUT_ERROR_SUCCESS);
     EXPECT_EQ(ks.VirtualKey, static_cast<uint16_t>(DUET_VK_PAD_A));
     EXPECT_EQ(ks.Flags, static_cast<uint16_t>(DUET_XINPUT_KEYSTROKE_KEYUP));
 
-    EXPECT_EQ(duet_xinput_get_keystroke(&ctx, 0u, 0u, &ks, &FakePadBank::Query, &bank), DUET_XINPUT_ERROR_SUCCESS);
+    EXPECT_EQ(duet_xinput_get_keystroke(&ctx, 0u, 0u, &ks, &FakePadBank::Query, &bank, 0u), DUET_XINPUT_ERROR_SUCCESS);
     EXPECT_EQ(ks.VirtualKey, static_cast<uint16_t>(DUET_VK_PAD_LSHOULDER));
     EXPECT_EQ(ks.Flags, static_cast<uint16_t>(DUET_XINPUT_KEYSTROKE_KEYUP));
 
-    EXPECT_EQ(duet_xinput_get_keystroke(&ctx, 0u, 0u, &ks, &FakePadBank::Query, &bank), DUET_XINPUT_ERROR_EMPTY);
+    EXPECT_EQ(duet_xinput_get_keystroke(&ctx, 0u, 0u, &ks, &FakePadBank::Query, &bank, 0u), DUET_XINPUT_ERROR_EMPTY);
 
     // Clear remaining buttons.
     bank.slots[0].buttons = 0u;
-    EXPECT_EQ(duet_xinput_get_keystroke(&ctx, 0u, 0u, &ks, &FakePadBank::Query, &bank), DUET_XINPUT_ERROR_SUCCESS);
+    EXPECT_EQ(duet_xinput_get_keystroke(&ctx, 0u, 0u, &ks, &FakePadBank::Query, &bank, 0u), DUET_XINPUT_ERROR_SUCCESS);
     EXPECT_EQ(ks.VirtualKey, static_cast<uint16_t>(DUET_VK_PAD_RSHOULDER));
     EXPECT_EQ(ks.Flags, static_cast<uint16_t>(DUET_XINPUT_KEYSTROKE_KEYUP));
-    EXPECT_EQ(duet_xinput_get_keystroke(&ctx, 0u, 0u, &ks, &FakePadBank::Query, &bank), DUET_XINPUT_ERROR_SUCCESS);
+    EXPECT_EQ(duet_xinput_get_keystroke(&ctx, 0u, 0u, &ks, &FakePadBank::Query, &bank, 0u), DUET_XINPUT_ERROR_SUCCESS);
     EXPECT_EQ(ks.VirtualKey, static_cast<uint16_t>(DUET_VK_PAD_START));
     EXPECT_EQ(ks.Flags, static_cast<uint16_t>(DUET_XINPUT_KEYSTROKE_KEYUP));
-    EXPECT_EQ(duet_xinput_get_keystroke(&ctx, 0u, 0u, &ks, &FakePadBank::Query, &bank), DUET_XINPUT_ERROR_EMPTY);
+    EXPECT_EQ(duet_xinput_get_keystroke(&ctx, 0u, 0u, &ks, &FakePadBank::Query, &bank, 0u), DUET_XINPUT_ERROR_EMPTY);
 
     // Trigger threshold checks (<= 30 stays neutral; >= 31 fires KEYDOWN).
     bank.slots[0].left_trigger = 30u;
     bank.slots[0].right_trigger = 30u;
-    EXPECT_EQ(duet_xinput_get_keystroke(&ctx, 0u, 0u, &ks, &FakePadBank::Query, &bank), DUET_XINPUT_ERROR_EMPTY);
+    EXPECT_EQ(duet_xinput_get_keystroke(&ctx, 0u, 0u, &ks, &FakePadBank::Query, &bank, 0u), DUET_XINPUT_ERROR_EMPTY);
 
     bank.slots[0].left_trigger = 31u;
     bank.slots[0].right_trigger = 255u;
-    EXPECT_EQ(duet_xinput_get_keystroke(&ctx, 0u, 0u, &ks, &FakePadBank::Query, &bank), DUET_XINPUT_ERROR_SUCCESS);
+    EXPECT_EQ(duet_xinput_get_keystroke(&ctx, 0u, 0u, &ks, &FakePadBank::Query, &bank, 0u), DUET_XINPUT_ERROR_SUCCESS);
     EXPECT_EQ(ks.VirtualKey, static_cast<uint16_t>(DUET_VK_PAD_LTRIGGER));
     EXPECT_EQ(ks.Flags, static_cast<uint16_t>(DUET_XINPUT_KEYSTROKE_KEYDOWN));
-    EXPECT_EQ(duet_xinput_get_keystroke(&ctx, 0u, 0u, &ks, &FakePadBank::Query, &bank), DUET_XINPUT_ERROR_SUCCESS);
+    EXPECT_EQ(duet_xinput_get_keystroke(&ctx, 0u, 0u, &ks, &FakePadBank::Query, &bank, 0u), DUET_XINPUT_ERROR_SUCCESS);
     EXPECT_EQ(ks.VirtualKey, static_cast<uint16_t>(DUET_VK_PAD_RTRIGGER));
     EXPECT_EQ(ks.Flags, static_cast<uint16_t>(DUET_XINPUT_KEYSTROKE_KEYDOWN));
 
     bank.slots[0].left_trigger = 0u;
     bank.slots[0].right_trigger = 0u;
-    EXPECT_EQ(duet_xinput_get_keystroke(&ctx, 0u, 0u, &ks, &FakePadBank::Query, &bank), DUET_XINPUT_ERROR_SUCCESS);
+    EXPECT_EQ(duet_xinput_get_keystroke(&ctx, 0u, 0u, &ks, &FakePadBank::Query, &bank, 0u), DUET_XINPUT_ERROR_SUCCESS);
     EXPECT_EQ(ks.VirtualKey, static_cast<uint16_t>(DUET_VK_PAD_LTRIGGER));
     EXPECT_EQ(ks.Flags, static_cast<uint16_t>(DUET_XINPUT_KEYSTROKE_KEYUP));
-    EXPECT_EQ(duet_xinput_get_keystroke(&ctx, 0u, 0u, &ks, &FakePadBank::Query, &bank), DUET_XINPUT_ERROR_SUCCESS);
+    EXPECT_EQ(duet_xinput_get_keystroke(&ctx, 0u, 0u, &ks, &FakePadBank::Query, &bank, 0u), DUET_XINPUT_ERROR_SUCCESS);
     EXPECT_EQ(ks.VirtualKey, static_cast<uint16_t>(DUET_VK_PAD_RTRIGGER));
     EXPECT_EQ(ks.Flags, static_cast<uint16_t>(DUET_XINPUT_KEYSTROKE_KEYUP));
 
@@ -794,30 +795,30 @@ void TestXInputKeystrokeButtonsTriggersAndSticks()
     bank.slots[0].thumb_ly = -DUET_XINPUT_LEFT_THUMB_DEADZONE;
     bank.slots[0].thumb_rx = DUET_XINPUT_RIGHT_THUMB_DEADZONE;
     bank.slots[0].thumb_ry = -DUET_XINPUT_RIGHT_THUMB_DEADZONE;
-    EXPECT_EQ(duet_xinput_get_keystroke(&ctx, 0u, 0u, &ks, &FakePadBank::Query, &bank), DUET_XINPUT_ERROR_EMPTY);
+    EXPECT_EQ(duet_xinput_get_keystroke(&ctx, 0u, 0u, &ks, &FakePadBank::Query, &bank, 0u), DUET_XINPUT_ERROR_EMPTY);
 
     // Left stick Up -> UpRight -> DownLeft (INT16_MIN) -> Neutral.
     bank.slots[0].thumb_lx = 0;
     bank.slots[0].thumb_ly = DUET_XINPUT_LEFT_THUMB_DEADZONE + 1;
-    EXPECT_EQ(duet_xinput_get_keystroke(&ctx, 0u, 0u, &ks, &FakePadBank::Query, &bank), DUET_XINPUT_ERROR_SUCCESS);
+    EXPECT_EQ(duet_xinput_get_keystroke(&ctx, 0u, 0u, &ks, &FakePadBank::Query, &bank, 0u), DUET_XINPUT_ERROR_SUCCESS);
     EXPECT_EQ(ks.VirtualKey, static_cast<uint16_t>(DUET_VK_PAD_LTHUMB_UP));
     EXPECT_EQ(ks.Flags, static_cast<uint16_t>(DUET_XINPUT_KEYSTROKE_KEYDOWN));
 
     bank.slots[0].thumb_lx = 20000;
     bank.slots[0].thumb_ly = 20000;
-    EXPECT_EQ(duet_xinput_get_keystroke(&ctx, 0u, 0u, &ks, &FakePadBank::Query, &bank), DUET_XINPUT_ERROR_SUCCESS);
+    EXPECT_EQ(duet_xinput_get_keystroke(&ctx, 0u, 0u, &ks, &FakePadBank::Query, &bank, 0u), DUET_XINPUT_ERROR_SUCCESS);
     EXPECT_EQ(ks.VirtualKey, static_cast<uint16_t>(DUET_VK_PAD_LTHUMB_UP));
     EXPECT_EQ(ks.Flags, static_cast<uint16_t>(DUET_XINPUT_KEYSTROKE_KEYUP));
-    EXPECT_EQ(duet_xinput_get_keystroke(&ctx, 0u, 0u, &ks, &FakePadBank::Query, &bank), DUET_XINPUT_ERROR_SUCCESS);
+    EXPECT_EQ(duet_xinput_get_keystroke(&ctx, 0u, 0u, &ks, &FakePadBank::Query, &bank, 0u), DUET_XINPUT_ERROR_SUCCESS);
     EXPECT_EQ(ks.VirtualKey, static_cast<uint16_t>(DUET_VK_PAD_LTHUMB_UPRIGHT));
     EXPECT_EQ(ks.Flags, static_cast<uint16_t>(DUET_XINPUT_KEYSTROKE_KEYDOWN));
 
     bank.slots[0].thumb_lx = -32768;
     bank.slots[0].thumb_ly = -32768;
-    EXPECT_EQ(duet_xinput_get_keystroke(&ctx, 0u, 0u, &ks, &FakePadBank::Query, &bank), DUET_XINPUT_ERROR_SUCCESS);
+    EXPECT_EQ(duet_xinput_get_keystroke(&ctx, 0u, 0u, &ks, &FakePadBank::Query, &bank, 0u), DUET_XINPUT_ERROR_SUCCESS);
     EXPECT_EQ(ks.VirtualKey, static_cast<uint16_t>(DUET_VK_PAD_LTHUMB_UPRIGHT));
     EXPECT_EQ(ks.Flags, static_cast<uint16_t>(DUET_XINPUT_KEYSTROKE_KEYUP));
-    EXPECT_EQ(duet_xinput_get_keystroke(&ctx, 0u, 0u, &ks, &FakePadBank::Query, &bank), DUET_XINPUT_ERROR_SUCCESS);
+    EXPECT_EQ(duet_xinput_get_keystroke(&ctx, 0u, 0u, &ks, &FakePadBank::Query, &bank, 0u), DUET_XINPUT_ERROR_SUCCESS);
     EXPECT_EQ(ks.VirtualKey, static_cast<uint16_t>(DUET_VK_PAD_LTHUMB_DOWNLEFT));
     EXPECT_EQ(ks.Flags, static_cast<uint16_t>(DUET_XINPUT_KEYSTROKE_KEYDOWN));
 
@@ -826,36 +827,99 @@ void TestXInputKeystrokeButtonsTriggersAndSticks()
     bank.slots[0].thumb_ly = 0;
     bank.slots[0].thumb_rx = DUET_XINPUT_RIGHT_THUMB_DEADZONE + 1;
     bank.slots[0].thumb_ry = -(DUET_XINPUT_RIGHT_THUMB_DEADZONE + 1);
-    EXPECT_EQ(duet_xinput_get_keystroke(&ctx, 0u, 0u, &ks, &FakePadBank::Query, &bank), DUET_XINPUT_ERROR_SUCCESS);
+    EXPECT_EQ(duet_xinput_get_keystroke(&ctx, 0u, 0u, &ks, &FakePadBank::Query, &bank, 0u), DUET_XINPUT_ERROR_SUCCESS);
     EXPECT_EQ(ks.VirtualKey, static_cast<uint16_t>(DUET_VK_PAD_LTHUMB_DOWNLEFT));
     EXPECT_EQ(ks.Flags, static_cast<uint16_t>(DUET_XINPUT_KEYSTROKE_KEYUP));
-    EXPECT_EQ(duet_xinput_get_keystroke(&ctx, 0u, 0u, &ks, &FakePadBank::Query, &bank), DUET_XINPUT_ERROR_SUCCESS);
+    EXPECT_EQ(duet_xinput_get_keystroke(&ctx, 0u, 0u, &ks, &FakePadBank::Query, &bank, 0u), DUET_XINPUT_ERROR_SUCCESS);
     EXPECT_EQ(ks.VirtualKey, static_cast<uint16_t>(DUET_VK_PAD_RTHUMB_DOWNRIGHT));
     EXPECT_EQ(ks.Flags, static_cast<uint16_t>(DUET_XINPUT_KEYSTROKE_KEYDOWN));
 
     bank.slots[0].thumb_rx = 0;
     bank.slots[0].thumb_ry = 0;
-    EXPECT_EQ(duet_xinput_get_keystroke(&ctx, 0u, 0u, &ks, &FakePadBank::Query, &bank), DUET_XINPUT_ERROR_SUCCESS);
+    EXPECT_EQ(duet_xinput_get_keystroke(&ctx, 0u, 0u, &ks, &FakePadBank::Query, &bank, 0u), DUET_XINPUT_ERROR_SUCCESS);
     EXPECT_EQ(ks.VirtualKey, static_cast<uint16_t>(DUET_VK_PAD_RTHUMB_DOWNRIGHT));
     EXPECT_EQ(ks.Flags, static_cast<uint16_t>(DUET_XINPUT_KEYSTROKE_KEYUP));
-    EXPECT_EQ(duet_xinput_get_keystroke(&ctx, 0u, 0u, &ks, &FakePadBank::Query, &bank), DUET_XINPUT_ERROR_EMPTY);
+    EXPECT_EQ(duet_xinput_get_keystroke(&ctx, 0u, 0u, &ks, &FakePadBank::Query, &bank, 0u), DUET_XINPUT_ERROR_EMPTY);
 
     // Muting while a button is held cleanly emits KEYUP and blocks new KEYDOWNs.
     bank.slots[0].buttons = DUET_XINPUT_GAMEPAD_B;
-    EXPECT_EQ(duet_xinput_get_keystroke(&ctx, 0u, 0u, &ks, &FakePadBank::Query, &bank), DUET_XINPUT_ERROR_SUCCESS);
+    EXPECT_EQ(duet_xinput_get_keystroke(&ctx, 0u, 0u, &ks, &FakePadBank::Query, &bank, 0u), DUET_XINPUT_ERROR_SUCCESS);
     EXPECT_EQ(ks.VirtualKey, static_cast<uint16_t>(DUET_VK_PAD_B));
     EXPECT_EQ(ks.Flags, static_cast<uint16_t>(DUET_XINPUT_KEYSTROKE_KEYDOWN));
 
     duet_xinput_enable(&ctx, 0);
     bank.slots[0].buttons = DUET_XINPUT_GAMEPAD_B | DUET_XINPUT_GAMEPAD_X;
-    EXPECT_EQ(duet_xinput_get_keystroke(&ctx, 0u, 0u, &ks, &FakePadBank::Query, &bank), DUET_XINPUT_ERROR_SUCCESS);
+    EXPECT_EQ(duet_xinput_get_keystroke(&ctx, 0u, 0u, &ks, &FakePadBank::Query, &bank, 0u), DUET_XINPUT_ERROR_SUCCESS);
     EXPECT_EQ(ks.VirtualKey, static_cast<uint16_t>(DUET_VK_PAD_B));
     EXPECT_EQ(ks.Flags, static_cast<uint16_t>(DUET_XINPUT_KEYSTROKE_KEYUP));
-    EXPECT_EQ(duet_xinput_get_keystroke(&ctx, 0u, 0u, &ks, &FakePadBank::Query, &bank), DUET_XINPUT_ERROR_EMPTY);
+    EXPECT_EQ(duet_xinput_get_keystroke(&ctx, 0u, 0u, &ks, &FakePadBank::Query, &bank, 0u), DUET_XINPUT_ERROR_EMPTY);
 
     bank.slots[0].buttons = 0u;
     duet_xinput_enable(&ctx, 1);
-    EXPECT_EQ(duet_xinput_get_keystroke(&ctx, 0u, 0u, &ks, &FakePadBank::Query, &bank), DUET_XINPUT_ERROR_EMPTY);
+    EXPECT_EQ(duet_xinput_get_keystroke(&ctx, 0u, 0u, &ks, &FakePadBank::Query, &bank, 0u), DUET_XINPUT_ERROR_EMPTY);
+}
+
+// A held button repeats, as a held key does: after a delay, then at an interval.
+void TestXInputKeystrokeRepeat()
+{
+    DuetXInputContext ctx{};
+    FakePadBank bank{};
+    bank.slots[0].connected = 1u;
+    DuetXInputKeystroke ks{};
+    const auto poll = [&](uint32_t now)
+    {
+        ks = DuetXInputKeystroke{};
+        return duet_xinput_get_keystroke(&ctx, 0u, 0u, &ks, &FakePadBank::Query, &bank, now);
+    };
+    constexpr uint16_t kRepeat = DUET_XINPUT_KEYSTROKE_KEYDOWN | DUET_XINPUT_KEYSTROKE_REPEAT;
+
+    // Close to the 32-bit wrap of the clock, which happens after 49 days.
+    const uint32_t t0 = 0xFFFFFF00u;
+    bank.slots[0].buttons = DUET_XINPUT_GAMEPAD_DPAD_DOWN;
+    EXPECT_EQ(poll(t0), DUET_XINPUT_ERROR_SUCCESS);
+    EXPECT_EQ(ks.Flags, static_cast<uint16_t>(DUET_XINPUT_KEYSTROKE_KEYDOWN));
+    EXPECT_EQ(poll(t0 + 10u), DUET_XINPUT_ERROR_EMPTY);
+    EXPECT_EQ(poll(t0 + 1000u), DUET_XINPUT_ERROR_SUCCESS);
+    EXPECT_EQ(ks.VirtualKey, static_cast<uint16_t>(DUET_VK_PAD_DPAD_DOWN));
+    EXPECT_EQ(ks.Flags, static_cast<uint16_t>(0x0005u));
+    // One repeat, not all those missed while the program did not ask.
+    EXPECT_EQ(poll(t0 + 1000u), DUET_XINPUT_ERROR_EMPTY);
+    EXPECT_EQ(poll(t0 + 1500u), DUET_XINPUT_ERROR_SUCCESS);
+    EXPECT_EQ(ks.Flags, kRepeat);
+
+    // The button pressed last is the one that repeats.
+    bank.slots[0].buttons = DUET_XINPUT_GAMEPAD_DPAD_DOWN | DUET_XINPUT_GAMEPAD_A;
+    EXPECT_EQ(poll(t0 + 1510u), DUET_XINPUT_ERROR_SUCCESS);
+    EXPECT_EQ(ks.VirtualKey, static_cast<uint16_t>(DUET_VK_PAD_A));
+    EXPECT_EQ(ks.Flags, static_cast<uint16_t>(DUET_XINPUT_KEYSTROKE_KEYDOWN));
+    EXPECT_EQ(poll(t0 + 1520u), DUET_XINPUT_ERROR_EMPTY);
+    EXPECT_EQ(poll(t0 + 3000u), DUET_XINPUT_ERROR_SUCCESS);
+    EXPECT_EQ(ks.VirtualKey, static_cast<uint16_t>(DUET_VK_PAD_A));
+    EXPECT_EQ(ks.Flags, kRepeat);
+
+    // Letting it go ends the repeat.
+    bank.slots[0].buttons = 0u;
+    EXPECT_EQ(poll(t0 + 3010u), DUET_XINPUT_ERROR_SUCCESS);
+    EXPECT_EQ(ks.Flags, static_cast<uint16_t>(DUET_XINPUT_KEYSTROKE_KEYUP));
+    EXPECT_EQ(poll(t0 + 3010u), DUET_XINPUT_ERROR_SUCCESS);
+    EXPECT_EQ(ks.Flags, static_cast<uint16_t>(DUET_XINPUT_KEYSTROKE_KEYUP));
+    EXPECT_EQ(poll(t0 + 9000u), DUET_XINPUT_ERROR_EMPTY);
+
+    // So does XInputEnable(FALSE), even with the button still down, and unplugging the pad.
+    bank.slots[0].buttons = DUET_XINPUT_GAMEPAD_B;
+    EXPECT_EQ(poll(t0 + 9010u), DUET_XINPUT_ERROR_SUCCESS);
+    duet_xinput_enable(&ctx, 0);
+    EXPECT_EQ(poll(t0 + 12000u), DUET_XINPUT_ERROR_SUCCESS);
+    EXPECT_EQ(ks.Flags, static_cast<uint16_t>(DUET_XINPUT_KEYSTROKE_KEYUP));
+    EXPECT_EQ(poll(t0 + 20000u), DUET_XINPUT_ERROR_EMPTY);
+    duet_xinput_enable(&ctx, 1);
+    EXPECT_EQ(poll(t0 + 20010u), DUET_XINPUT_ERROR_SUCCESS);
+    EXPECT_EQ(ks.Flags, static_cast<uint16_t>(DUET_XINPUT_KEYSTROKE_KEYDOWN));
+    bank.slots[0].connected = 0u;
+    EXPECT_EQ(poll(t0 + 30000u), DUET_XINPUT_ERROR_DEVICE_NOT_CONNECTED);
+    bank.slots[0].connected = 1u;
+    EXPECT_EQ(poll(t0 + 30010u), DUET_XINPUT_ERROR_SUCCESS);
+    EXPECT_EQ(ks.Flags, static_cast<uint16_t>(DUET_XINPUT_KEYSTROKE_KEYDOWN));
 }
 
 void TestXInputKeystrokeAnySlotAndInvalidArgs()
@@ -865,47 +929,47 @@ void TestXInputKeystrokeAnySlotAndInvalidArgs()
     DuetXInputKeystroke ks{};
 
     // Invalid parameters.
-    EXPECT_EQ(duet_xinput_get_keystroke(&ctx, 0u, 0u, nullptr, &FakePadBank::Query, &bank),
+    EXPECT_EQ(duet_xinput_get_keystroke(&ctx, 0u, 0u, nullptr, &FakePadBank::Query, &bank, 0u),
               DUET_XINPUT_ERROR_BAD_ARGUMENTS);
-    EXPECT_EQ(duet_xinput_get_keystroke(&ctx, 4u, 0u, &ks, &FakePadBank::Query, &bank),
+    EXPECT_EQ(duet_xinput_get_keystroke(&ctx, 4u, 0u, &ks, &FakePadBank::Query, &bank, 0u),
               DUET_XINPUT_ERROR_BAD_ARGUMENTS);
-    EXPECT_EQ(duet_xinput_get_keystroke(&ctx, 0xFEu, 0u, &ks, &FakePadBank::Query, &bank),
+    EXPECT_EQ(duet_xinput_get_keystroke(&ctx, 0xFEu, 0u, &ks, &FakePadBank::Query, &bank, 0u),
               DUET_XINPUT_ERROR_BAD_ARGUMENTS);
-    EXPECT_EQ(duet_xinput_get_keystroke(&ctx, 0x100u, 0u, &ks, &FakePadBank::Query, &bank),
+    EXPECT_EQ(duet_xinput_get_keystroke(&ctx, 0x100u, 0u, &ks, &FakePadBank::Query, &bank, 0u),
               DUET_XINPUT_ERROR_BAD_ARGUMENTS);
-    EXPECT_EQ(duet_xinput_get_keystroke(&ctx, 0xFFFFFFFFu, 0u, &ks, &FakePadBank::Query, &bank),
+    EXPECT_EQ(duet_xinput_get_keystroke(&ctx, 0xFFFFFFFFu, 0u, &ks, &FakePadBank::Query, &bank, 0u),
               DUET_XINPUT_ERROR_BAD_ARGUMENTS);
 
     // All slots disconnected -> XUSER_INDEX_ANY returns ERROR_DEVICE_NOT_CONNECTED.
-    EXPECT_EQ(duet_xinput_get_keystroke(&ctx, DUET_XUSER_INDEX_ANY, 0u, &ks, &FakePadBank::Query, &bank),
+    EXPECT_EQ(duet_xinput_get_keystroke(&ctx, DUET_XUSER_INDEX_ANY, 0u, &ks, &FakePadBank::Query, &bank, 0u),
               DUET_XINPUT_ERROR_DEVICE_NOT_CONNECTED);
 
     // Connect slots 1 and 3.
     bank.slots[1].connected = 1u;
     bank.slots[3].connected = 1u;
-    EXPECT_EQ(duet_xinput_get_keystroke(&ctx, DUET_XUSER_INDEX_ANY, 0u, &ks, &FakePadBank::Query, &bank),
+    EXPECT_EQ(duet_xinput_get_keystroke(&ctx, DUET_XUSER_INDEX_ANY, 0u, &ks, &FakePadBank::Query, &bank, 0u),
               DUET_XINPUT_ERROR_EMPTY);
 
     // Slot 1 queues 2 events, slot 3 queues 1 event -> round-robin ensures slot 3 is not starved.
     bank.slots[1].buttons = DUET_XINPUT_GAMEPAD_A | DUET_XINPUT_GAMEPAD_B;
     bank.slots[3].buttons = DUET_XINPUT_GAMEPAD_Y;
 
-    EXPECT_EQ(duet_xinput_get_keystroke(&ctx, DUET_XUSER_INDEX_ANY, 0u, &ks, &FakePadBank::Query, &bank),
+    EXPECT_EQ(duet_xinput_get_keystroke(&ctx, DUET_XUSER_INDEX_ANY, 0u, &ks, &FakePadBank::Query, &bank, 0u),
               DUET_XINPUT_ERROR_SUCCESS);
     EXPECT_EQ(static_cast<unsigned>(ks.UserIndex), 1u);
     EXPECT_EQ(ks.VirtualKey, static_cast<uint16_t>(DUET_VK_PAD_A));
 
-    EXPECT_EQ(duet_xinput_get_keystroke(&ctx, DUET_XUSER_INDEX_ANY, 0u, &ks, &FakePadBank::Query, &bank),
+    EXPECT_EQ(duet_xinput_get_keystroke(&ctx, DUET_XUSER_INDEX_ANY, 0u, &ks, &FakePadBank::Query, &bank, 0u),
               DUET_XINPUT_ERROR_SUCCESS);
     EXPECT_EQ(static_cast<unsigned>(ks.UserIndex), 3u);
     EXPECT_EQ(ks.VirtualKey, static_cast<uint16_t>(DUET_VK_PAD_Y));
 
-    EXPECT_EQ(duet_xinput_get_keystroke(&ctx, DUET_XUSER_INDEX_ANY, 0u, &ks, &FakePadBank::Query, &bank),
+    EXPECT_EQ(duet_xinput_get_keystroke(&ctx, DUET_XUSER_INDEX_ANY, 0u, &ks, &FakePadBank::Query, &bank, 0u),
               DUET_XINPUT_ERROR_SUCCESS);
     EXPECT_EQ(static_cast<unsigned>(ks.UserIndex), 1u);
     EXPECT_EQ(ks.VirtualKey, static_cast<uint16_t>(DUET_VK_PAD_B));
 
-    EXPECT_EQ(duet_xinput_get_keystroke(&ctx, DUET_XUSER_INDEX_ANY, 0u, &ks, &FakePadBank::Query, &bank),
+    EXPECT_EQ(duet_xinput_get_keystroke(&ctx, DUET_XUSER_INDEX_ANY, 0u, &ks, &FakePadBank::Query, &bank, 0u),
               DUET_XINPUT_ERROR_EMPTY);
 }
 
@@ -928,7 +992,8 @@ void TestXInputKeystrokeRingOverflowAndDisconnect()
     for (int round = 0; round < 5; ++round)
     {
         bank.slots[0].buttons = (round % 2 == 0) ? kTenButtons : 0u;
-        EXPECT_EQ(duet_xinput_get_keystroke(&ctx, 0u, 0u, &ks, &FakePadBank::Query, &bank), DUET_XINPUT_ERROR_SUCCESS);
+        EXPECT_EQ(duet_xinput_get_keystroke(&ctx, 0u, 0u, &ks, &FakePadBank::Query, &bank, 0u),
+                  DUET_XINPUT_ERROR_SUCCESS);
     }
 
     EXPECT_EQ(static_cast<unsigned>(ctx.slots[0].count), DUET_XINPUT_KEYSTROKE_QUEUE_CAP - 1u);
@@ -936,7 +1001,7 @@ void TestXInputKeystrokeRingOverflowAndDisconnect()
 
     // Drain remaining queued events: must yield exact count then ERROR_EMPTY.
     uint32_t drained = 0;
-    while (duet_xinput_get_keystroke(&ctx, 0u, 0u, &ks, &FakePadBank::Query, &bank) == DUET_XINPUT_ERROR_SUCCESS)
+    while (duet_xinput_get_keystroke(&ctx, 0u, 0u, &ks, &FakePadBank::Query, &bank, 0u) == DUET_XINPUT_ERROR_SUCCESS)
     {
         EXPECT_EQ(static_cast<unsigned>(ks.UserIndex), 0u);
         EXPECT_TRUE(ks.Flags == DUET_XINPUT_KEYSTROKE_KEYDOWN || ks.Flags == DUET_XINPUT_KEYSTROKE_KEYUP);
@@ -948,19 +1013,19 @@ void TestXInputKeystrokeRingOverflowAndDisconnect()
     // Disconnect must flush pending queued keystrokes and clear prev_mask.
     bank.slots[2].connected = 1u;
     bank.slots[2].buttons = DUET_XINPUT_GAMEPAD_A | DUET_XINPUT_GAMEPAD_B | DUET_XINPUT_GAMEPAD_X;
-    EXPECT_EQ(duet_xinput_get_keystroke(&ctx, 2u, 0u, &ks, &FakePadBank::Query, &bank), DUET_XINPUT_ERROR_SUCCESS);
+    EXPECT_EQ(duet_xinput_get_keystroke(&ctx, 2u, 0u, &ks, &FakePadBank::Query, &bank, 0u), DUET_XINPUT_ERROR_SUCCESS);
     EXPECT_EQ(static_cast<unsigned>(ctx.slots[2].count), 2u);
 
     // Now disconnect slot 2: must return ERROR_DEVICE_NOT_CONNECTED and drop stale events.
     bank.slots[2].connected = 0u;
     bank.slots[2].buttons = 0u;
-    EXPECT_EQ(duet_xinput_get_keystroke(&ctx, 2u, 0u, &ks, &FakePadBank::Query, &bank),
+    EXPECT_EQ(duet_xinput_get_keystroke(&ctx, 2u, 0u, &ks, &FakePadBank::Query, &bank, 0u),
               DUET_XINPUT_ERROR_DEVICE_NOT_CONNECTED);
     EXPECT_EQ(static_cast<unsigned>(ctx.slots[2].count), 0u);
 
     // Reconnect slot 2 idle: must report ERROR_EMPTY (no leaked events from prior session).
     bank.slots[2].connected = 1u;
-    EXPECT_EQ(duet_xinput_get_keystroke(&ctx, 2u, 0u, &ks, &FakePadBank::Query, &bank), DUET_XINPUT_ERROR_EMPTY);
+    EXPECT_EQ(duet_xinput_get_keystroke(&ctx, 2u, 0u, &ks, &FakePadBank::Query, &bank, 0u), DUET_XINPUT_ERROR_EMPTY);
 }
 
 void TestXInputConcurrentEnableAndPoll()
@@ -1013,7 +1078,7 @@ void TestXInputConcurrentEnableAndPoll()
             {
                 DuetXInputKeystroke ks{};
                 const uint32_t rc =
-                    duet_xinput_get_keystroke(&ctx, DUET_XUSER_INDEX_ANY, 0u, &ks, query_atomic, &shared_buttons);
+                    duet_xinput_get_keystroke(&ctx, DUET_XUSER_INDEX_ANY, 0u, &ks, query_atomic, &shared_buttons, 0u);
                 EXPECT_TRUE(rc == DUET_XINPUT_ERROR_SUCCESS || rc == DUET_XINPUT_ERROR_EMPTY);
             }
         });
@@ -1037,6 +1102,7 @@ int main()
 
     TestXInputEnableMuteLatch();
     TestXInputKeystrokeButtonsTriggersAndSticks();
+    TestXInputKeystrokeRepeat();
     TestXInputKeystrokeAnySlotAndInvalidArgs();
     TestXInputKeystrokeRingOverflowAndDisconnect();
     TestXInputConcurrentEnableAndPoll();

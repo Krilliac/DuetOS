@@ -7,9 +7,15 @@
 #if defined(_MSC_VER) && !defined(__clang__)
 #include <intrin.h>
 #endif
+#include <atomic>
+#include <cstdlib>
 #else
+#include "mm/address_space.h"
+#include "mm/frame_allocator.h"
+#include "mm/page.h"
 #include "mm/paging.h"
 #include "proc/process.h"
+#include "sched/sched.h"
 #include "sync/adaptive_mutex.h"
 #endif
 
@@ -33,33 +39,59 @@ inline constexpr u32 kD2dHandleSlotMask = 0x000000FFu;
 
 inline constexpr u32 kD2dWireValidFlags = kD2dWireFlagMonospace | kD2dWireFlagAlignMask | kD2dWireFlagLinearGradient;
 
+inline constexpr u64 kD2dPageBytes = 4096u;
+
+#if defined(DUETOS_HOST_TEST) || defined(DUETOS_HOSTED_TEST)
+using D2dPayer = D2dHostMemory;
+#else
+using D2dPayer = mm::AddressSpace;
+#endif
+
+// What one batch is recorded and drawn with. Too large for a kernel stack, so
+// every target has its own.
+struct D2dDrawState
+{
+    char wire_text[kD2dMaxTextPool];
+    D2dCommandList list;
+    D2dBridgeScratch scratch;
+};
+
+inline constexpr u64 kD2dDrawStatePages = (sizeof(D2dDrawState) + kD2dPageBytes - 1u) / kD2dPageBytes;
+
+// The pages of one target: its D2dDrawState, then its pixels.
+struct D2dTargetMemory
+{
+    void* block;     // owned; null = none
+    u64 pages;       // of `block`
+    D2dPayer* payer; // process the pages are charged to; null for a kernel-mode target. Not a
+                     // reference: D2dReapByOwner runs before the process lets go of its address space.
+};
+
 struct D2dTargetSlot
 {
-    bool active;
+    bool active;  // taken and counted, whether or not the handle still works
+    bool closing; // the handle is dead; the last user gives the slot back
+    u32 users;    // calls working on the target outside g_d2d_target_mutex
     u32 generation;
     u64 owner_pid;
     u32 width;
     u32 height;
-    u32 slab_offset;
-    u32 slab_count;
-    bool kernel_owned; // created by a kernel-mode caller; not charged against the user cap
+    D2dTargetMemory memory;
+    D2dDrawState* state; // in `memory`
+    u32* pixels;         // in `memory`; null while CreateTarget still fills it, and then no other call may use the slot
+    u32 pixel_count;     // counted against owner_pid from the moment the slot is taken
+    bool kernel_owned;   // created by a kernel-mode caller; not charged against the user cap
+    D2dRect changed;     // written since the last kD2dReadFlagChangedOnly read
     u64 total_pixels_blended;
 };
 
-struct SlabRange
-{
-    u32 offset;
-    u32 count;
-};
-
-// Static BSS state — zero heap allocation, < 2 KiB stack frames.
 constinit D2dTargetSlot g_target_slots[kMaxD2dSyscallTargets] = {};
-u32 g_pixel_slab[kD2dSyscallPixelSlabPixels];
-u8 g_readback_staging[kMaxD2dSyscallPixels * 4u];
-D2dCommandList g_cmd_list;
-D2dBridgeScratch g_bridge_scratch;
-char g_wire_text_buf[kD2dMaxTextPool];
+// ReadPixels converts and copies out this much at a time. One row of the
+// largest target in the widest format fits.
+u8 g_readback_staging[128u * 1024u];
+static_assert(sizeof(g_readback_staging) >= static_cast<usize>(kMaxD2dSyscallWidth) * 16u);
 DWriteFontMetrics g_measure_metrics;
+D2dFontTable g_measure_font;
 DWriteTextLayout g_measure_layout;
 D2dSyscallLineMetrics g_measure_lines[kMaxLines];
 
@@ -82,25 +114,58 @@ struct D2dMutex
 #endif
 };
 
-// Strict 2-level acyclic lock hierarchy:
-//   Level 1 (staging, never nested with each other):
-//     g_d2d_batch_mutex    -> g_wire_text_buf, g_cmd_list, g_bridge_scratch
-//     g_d2d_readback_mutex -> g_readback_staging
-//     g_d2d_text_mutex     -> g_measure_metrics, g_measure_layout, g_measure_lines
-//   Level 2 (leaf target-table lock, NEVER held across CopyIn/CopyOut uaccess):
-//     g_d2d_target_mutex   -> g_target_slots, g_pixel_slab
+// See the kernel definitions below for what each lock guards.
 constinit D2dMutex g_d2d_target_mutex = {};
-constinit D2dMutex g_d2d_batch_mutex = {};
+constinit D2dMutex g_d2d_pixel_mutexes[kMaxD2dSyscallTargets] = {};
 constinit D2dMutex g_d2d_readback_mutex = {};
 constinit D2dMutex g_d2d_text_mutex = {};
 constinit u64 g_host_current_pid = 1ULL;
 constinit bool g_host_fail_copy_from_user = false;
 constinit bool g_host_fail_copy_to_user = false;
+constinit bool g_host_fail_pixel_alloc = false;
+constinit std::atomic<u32> g_host_live_pixel_blocks{0u};
+constinit D2dHostMemory g_host_memory = {};
+constinit bool (*g_host_stop_hook)() = nullptr;
+// How long the locks that every program shares are held, in pixels.
+constinit std::atomic<u64> g_host_pixels_worked{0ULL};
+constinit std::atomic<u64> g_host_max_pixels_per_hold{0ULL};
+constinit std::atomic<u32> g_host_shared_locks_held{0u};
+constinit std::atomic<u32> g_host_frees_under_lock{0u};
 
 class D2dLockGuard
 {
   public:
-    explicit D2dLockGuard(D2dMutex& mutex) noexcept : m_mutex(mutex)
+    explicit D2dLockGuard(D2dMutex& mutex) noexcept
+        : m_mutex(mutex),
+          m_shared(&mutex == &g_d2d_target_mutex || &mutex == &g_d2d_readback_mutex || &mutex == &g_d2d_text_mutex)
+    {
+        Acquire();
+        if (m_shared)
+        {
+            ++g_host_shared_locks_held;
+            m_pixels_before = g_host_pixels_worked;
+        }
+    }
+
+    ~D2dLockGuard() noexcept
+    {
+        if (m_shared)
+        {
+            const u64 pixels = g_host_pixels_worked - m_pixels_before;
+            if (pixels > g_host_max_pixels_per_hold)
+            {
+                g_host_max_pixels_per_hold = pixels;
+            }
+            --g_host_shared_locks_held;
+        }
+        Release();
+    }
+
+    D2dLockGuard(const D2dLockGuard&) = delete;
+    D2dLockGuard& operator=(const D2dLockGuard&) = delete;
+
+  private:
+    void Acquire() noexcept
     {
 #if defined(_MSC_VER) && !defined(__clang__)
         while (_InterlockedExchange(&m_mutex.state, 1L) != 0L)
@@ -113,7 +178,7 @@ class D2dLockGuard
 #endif
     }
 
-    ~D2dLockGuard() noexcept
+    void Release() noexcept
     {
 #if defined(_MSC_VER) && !defined(__clang__)
         _InterlockedExchange(&m_mutex.state, 0L);
@@ -122,27 +187,25 @@ class D2dLockGuard
 #endif
     }
 
-    D2dLockGuard(const D2dLockGuard&) = delete;
-    D2dLockGuard& operator=(const D2dLockGuard&) = delete;
-
-  private:
     D2dMutex& m_mutex;
+    bool m_shared; // every program may wait for it
+    u64 m_pixels_before = 0ULL;
 };
 
 #else
 
-// Strict 2-level acyclic lock hierarchy (all sleeping AdaptiveMutexes, IF=1):
-//   Level 1 (staging, never nested with each other):
-//     g_d2d_batch_mutex    -> g_wire_text_buf, g_cmd_list, g_bridge_scratch
-//     g_d2d_readback_mutex -> g_readback_staging
-//     g_d2d_text_mutex     -> g_measure_metrics, g_measure_layout, g_measure_lines
-//   Level 2 (leaf target-table lock, NEVER held across CopyIn/CopyOut uaccess):
-//     g_d2d_target_mutex   -> g_target_slots, g_pixel_slab
-// Request header CopyIn/CopyOut always runs completely unlocked on small
-// (< 512 B) stack frames; D2dReapByOwner/CreateTarget/DestroyTarget acquire
-// only Level 2 and never wait on unrelated ReadPixels/MeasureText uaccess.
+// Sleeping locks, taken in this order:
+//   1. g_d2d_pixel_mutexes[slot]: the pixels and D2dDrawState of one target.
+//      Held while a batch is drawn or the target is read, which takes seconds
+//      at worst; only calls for the same target wait for it, and only after
+//      they pinned the slot (D2dPinnedTarget).
+//   2. g_d2d_readback_mutex: g_readback_staging, for one band of rows.
+//      g_d2d_text_mutex: g_measure_metrics, g_measure_layout, g_measure_lines.
+//   3. g_d2d_target_mutex: g_target_slots, but not the pixels. Never held
+//      across drawing, user copies, allocation or free, so CreateTarget,
+//      DestroyTarget and D2dReapByOwner never wait for another program's work.
 constinit sync::AdaptiveMutex g_d2d_target_mutex{};
-constinit sync::AdaptiveMutex g_d2d_batch_mutex{};
+constinit sync::AdaptiveMutex g_d2d_pixel_mutexes[kMaxD2dSyscallTargets]{};
 constinit sync::AdaptiveMutex g_d2d_readback_mutex{};
 constinit sync::AdaptiveMutex g_d2d_text_mutex{};
 
@@ -160,6 +223,128 @@ class D2dLockGuard
 };
 
 #endif
+
+// The process that pays for a target; null for a kernel-mode caller.
+D2dPayer* CurrentPayer(bool user_mode) noexcept
+{
+    if (!user_mode)
+    {
+        return nullptr;
+    }
+#if defined(DUETOS_HOST_TEST) || defined(DUETOS_HOSTED_TEST)
+    return &g_host_memory;
+#else
+    core::Process* proc = core::CurrentProcess();
+    return (proc != nullptr) ? proc->as : nullptr;
+#endif
+}
+
+bool ChargePages(D2dPayer* payer, u64 pages) noexcept
+{
+#if defined(DUETOS_HOST_TEST) || defined(DUETOS_HOSTED_TEST)
+    if (payer->charged_pages + pages > payer->budget_pages)
+    {
+        return false;
+    }
+    payer->charged_pages += pages;
+    return true;
+#else
+    return mm::AddressSpaceChargeKernelPages(payer, pages);
+#endif
+}
+
+void UnchargePages(D2dPayer* payer, u64 pages) noexcept
+{
+#if defined(DUETOS_HOST_TEST) || defined(DUETOS_HOSTED_TEST)
+    payer->charged_pages -= pages;
+#else
+    mm::AddressSpaceUnchargeKernelPages(payer, pages);
+#endif
+}
+
+// An eighth of the memory stays free for everything else.
+bool MachineHasRoom(u64 pages) noexcept
+{
+#if defined(DUETOS_HOST_TEST) || defined(DUETOS_HOSTED_TEST)
+    const u64 total = g_host_memory.total_pages;
+    const u64 free = g_host_memory.free_pages;
+#else
+    const u64 total = mm::TotalFrames();
+    const u64 free = mm::FreeFramesCount();
+#endif
+    return free >= pages + total / 8u;
+}
+
+void* AllocPages(u64 pages) noexcept
+{
+#if defined(DUETOS_HOST_TEST) || defined(DUETOS_HOSTED_TEST)
+    void* p = g_host_fail_pixel_alloc ? nullptr : std::malloc(static_cast<usize>(pages * kD2dPageBytes));
+    g_host_live_pixel_blocks += (p != nullptr) ? 1u : 0u;
+    return p;
+#else
+    static_assert(kD2dPageBytes == mm::kPageSize);
+    const auto run = mm::TryAllocateContiguousFrames(pages);
+    return run ? mm::PhysToVirt(run.value()) : nullptr;
+#endif
+}
+
+void FreePages(void* block, u64 pages) noexcept
+{
+#if defined(DUETOS_HOST_TEST) || defined(DUETOS_HOSTED_TEST)
+    (void)pages;
+    --g_host_live_pixel_blocks;
+    g_host_frees_under_lock += (g_host_shared_locks_held != 0u) ? 1u : 0u;
+    std::free(block);
+#else
+    mm::FreeContiguousFrames(mm::VirtToPhys(block), pages);
+#endif
+}
+
+// Charged before it is allocated. `block` is null if the process or the
+// machine cannot afford it.
+D2dTargetMemory AllocTargetMemory(u32 pixel_count, D2dPayer* payer) noexcept
+{
+    const u64 pixel_bytes = static_cast<u64>(pixel_count) * sizeof(u32);
+    const u64 pages = kD2dDrawStatePages + (pixel_bytes + kD2dPageBytes - 1u) / kD2dPageBytes;
+    if (!MachineHasRoom(pages) || (payer != nullptr && !ChargePages(payer, pages)))
+    {
+        return D2dTargetMemory{};
+    }
+    void* block = AllocPages(pages);
+    if (block == nullptr)
+    {
+        if (payer != nullptr)
+        {
+            UnchargePages(payer, pages);
+        }
+        return D2dTargetMemory{};
+    }
+    return D2dTargetMemory{block, pages, payer};
+}
+
+// Never under g_d2d_target_mutex: 32 MiB are overwritten when they are freed.
+void FreeTargetMemory(const D2dTargetMemory& memory) noexcept
+{
+    if (memory.block == nullptr)
+    {
+        return;
+    }
+    FreePages(memory.block, memory.pages);
+    if (memory.payer != nullptr)
+    {
+        UnchargePages(memory.payer, memory.pages);
+    }
+}
+
+// Asked between two drawing steps: is the thread being killed?
+bool DrawingShouldStop() noexcept
+{
+#if defined(DUETOS_HOST_TEST) || defined(DUETOS_HOSTED_TEST)
+    return g_host_stop_hook != nullptr && g_host_stop_hook();
+#else
+    return sched::SchedCurrentTaskKillPending();
+#endif
+}
 
 constexpr u64 EncodeStatus(i64 status) noexcept
 {
@@ -289,28 +474,23 @@ D2dTargetSlot* LookupOwnedSlotLocked(u64 handle, u64 owner_pid) noexcept
         return nullptr;
     }
     D2dTargetSlot& slot = g_target_slots[slot_idx];
-    if (!slot.active || slot.generation != gen || slot.owner_pid != owner_pid)
+    if (!slot.active || slot.closing || slot.pixels == nullptr || slot.generation != gen || slot.owner_pid != owner_pid)
     {
         return nullptr;
     }
     return &slot;
 }
 
-// User-mode targets live strictly inside [0, kD2dUserSlabLimitPixels) so the
-// tail [kD2dUserSlabLimitPixels, kD2dSyscallPixelSlabPixels) — one full
-// 256x256 contiguous reserve — can never be fragmented by user allocations,
-// even while another kernel target is live.
-constexpr u32 kD2dUserSlabLimitPixels = kD2dSyscallPixelSlabPixels - kD2dSystemReservePixels;
+// What user-mode callers may hold together.
+constexpr u32 kD2dUserPoolPixels = kD2dSyscallPoolPixels - kD2dSystemReservePixels;
 
 // Would one more target of `pixel_count` pixels keep `owner_pid` within its
 // share of the pool (kMaxD2dTargetsPerOwner slots, kMaxD2dPixelsPerOwner
 // pixels)? Caller holds g_d2d_target_mutex; O(kMaxD2dSyscallTargets) scan.
 // User-mode callers are also held to the pool minus the system reserve
 // (kD2dSystemReserveTargets / kD2dSystemReservePixels), counted over every
-// user-mode owner, so cooperating PIDs cannot fill the whole pool, and user
-// placement is bounded to [0, kD2dUserSlabLimitPixels) in FindSlabOffsetLocked
-// so slab fragmentation never touches the reserve tail. Kernel-mode callers
-// (`user_mode == false`) may use the full slab (preferring the reserve tail).
+// user-mode owner, so cooperating PIDs cannot fill the whole pool. Every
+// caller is held to the pool itself.
 // GAP: the 14-slot user share is still global: cooperating PIDs can fill all
 // of it.
 bool OwnerQuotaFitsLocked(u64 owner_pid, u32 pixel_count, bool user_mode) noexcept
@@ -319,17 +499,22 @@ bool OwnerQuotaFitsLocked(u64 owner_pid, u32 pixel_count, bool user_mode) noexce
     u32 owner_pixels = 0u;
     u32 all_targets = 0u;
     u32 all_pixels = 0u;
+    u32 pool_pixels = 0u;
     for (u32 i = 0u; i < kMaxD2dSyscallTargets; ++i)
     {
+        if (g_target_slots[i].active)
+        {
+            pool_pixels += g_target_slots[i].pixel_count;
+        }
         if (g_target_slots[i].active && !g_target_slots[i].kernel_owned)
         {
             ++all_targets;
-            all_pixels += g_target_slots[i].slab_count;
+            all_pixels += g_target_slots[i].pixel_count;
         }
         if (g_target_slots[i].active && g_target_slots[i].owner_pid == owner_pid)
         {
             ++owner_targets;
-            owner_pixels += g_target_slots[i].slab_count;
+            owner_pixels += g_target_slots[i].pixel_count;
         }
     }
     if (user_mode)
@@ -339,136 +524,86 @@ bool OwnerQuotaFitsLocked(u64 owner_pid, u32 pixel_count, bool user_mode) noexce
         {
             return false;
         }
-        if (pixel_count > kD2dUserSlabLimitPixels || all_pixels > kD2dUserSlabLimitPixels - pixel_count)
+        if (pixel_count > kD2dUserPoolPixels || all_pixels > kD2dUserPoolPixels - pixel_count)
         {
             return false;
         }
     }
     // The `pixel_count <= kMaxD2dPixelsPerOwner` term short-circuits first,
-    // so the subtraction cannot wrap.
-    return owner_targets < kMaxD2dTargetsPerOwner && pixel_count <= kMaxD2dPixelsPerOwner &&
-           owner_pixels <= kMaxD2dPixelsPerOwner - pixel_count;
+    // so the subtractions cannot wrap.
+    return pixel_count <= kMaxD2dPixelsPerOwner && pool_pixels <= kD2dSyscallPoolPixels - pixel_count &&
+           owner_targets < kMaxD2dTargetsPerOwner && owner_pixels <= kMaxD2dPixelsPerOwner - pixel_count;
 }
 
-// Insertion-sort slab ranges by offset (at most kMaxD2dSyscallTargets + 1).
-void SortRanges(SlabRange* ranges, u32 count) noexcept
+// Give the slot back. The caller frees the returned memory after it dropped
+// g_d2d_target_mutex.
+[[nodiscard]] D2dTargetMemory ReleaseSlotLocked(D2dTargetSlot& slot) noexcept
 {
-    for (u32 i = 1u; i < count; ++i)
-    {
-        const SlabRange key = ranges[i];
-        u32 j = i;
-        while (j > 0u && ranges[j - 1u].offset > key.offset)
-        {
-            ranges[j] = ranges[j - 1u];
-            --j;
-        }
-        ranges[j] = key;
-    }
+    const D2dTargetMemory memory = slot.memory;
+    const u32 next_generation = NextGeneration(slot.generation);
+    slot = D2dTargetSlot{};
+    slot.generation = next_generation;
+    return memory;
 }
 
-// Collect the active slab ranges (all of them, or only user-owned ones).
-u32 CollectRangesLocked(SlabRange* out, bool user_only) noexcept
+// The handle stops working now. The slot goes back at once if no call works on
+// the target, or else when the last one is done (UnpinSlot).
+[[nodiscard]] D2dTargetMemory CloseSlotLocked(D2dTargetSlot& slot) noexcept
 {
-    u32 count = 0u;
-    for (u32 i = 0u; i < kMaxD2dSyscallTargets; ++i)
-    {
-        const D2dTargetSlot& s = g_target_slots[i];
-        if (s.active && s.slab_count > 0u && !(user_only && s.kernel_owned))
-        {
-            out[count++] = SlabRange{s.slab_offset, s.slab_count};
-        }
-    }
-    SortRanges(out, count);
-    return count;
+    slot.closing = true;
+    return (slot.users == 0u) ? ReleaseSlotLocked(slot) : D2dTargetMemory{};
 }
 
-// First-fit within [range_begin, range_end) over offset-sorted active ranges.
-bool FirstFitInRange(const SlabRange* used, u32 used_count, u32 pixel_count, u32 range_begin, u32 range_end,
-                     u32* out_offset) noexcept
+void UnpinSlot(D2dTargetSlot& slot) noexcept
 {
-    if (range_begin > range_end || pixel_count > (range_end - range_begin))
+    D2dTargetMemory memory{};
     {
-        return false;
-    }
-    u32 cursor = range_begin;
-    for (u32 i = 0u; i < used_count; ++i)
-    {
-        const u32 seg_start = used[i].offset;
-        const u32 seg_end = used[i].offset + used[i].count;
-        if (seg_end <= range_begin)
+        D2dLockGuard target_guard(g_d2d_target_mutex);
+        --slot.users;
+        if (slot.closing && slot.users == 0u)
         {
-            continue;
-        }
-        if (seg_start >= range_end)
-        {
-            break;
-        }
-        if (seg_start > cursor && (seg_start - cursor) >= pixel_count)
-        {
-            *out_offset = cursor;
-            return true;
-        }
-        if (seg_end > cursor)
-        {
-            cursor = seg_end;
-            if (cursor >= range_end)
-            {
-                return false;
-            }
+            memory = ReleaseSlotLocked(slot);
         }
     }
-
-    if (cursor <= range_end && (range_end - cursor) >= pixel_count)
-    {
-        *out_offset = cursor;
-        return true;
-    }
-    return false;
+    FreeTargetMemory(memory);
 }
 
-bool FindSlabOffsetLocked(u32 pixel_count, bool user_mode, u32* out_offset) noexcept
+// Keeps a target's slot and memory in place without holding g_d2d_target_mutex.
+// Size, pixels and draw state of a pinned slot do not change; its other fields
+// still need the lock.
+class D2dPinnedTarget
 {
-    if (pixel_count == 0u || pixel_count > kD2dSyscallPixelSlabPixels || out_offset == nullptr)
+  public:
+    D2dPinnedTarget(u64 handle, u64 owner_pid) noexcept
     {
-        return false;
-    }
-    SlabRange used[kMaxD2dSyscallTargets];
-    const u32 used_count = CollectRangesLocked(used, false);
-    if (user_mode)
-    {
-        // User targets stay strictly inside [0, kD2dUserSlabLimitPixels) so the
-        // contiguous system-reserve tail can never be touched or fragmented.
-        return FirstFitInRange(used, used_count, pixel_count, 0u, kD2dUserSlabLimitPixels, out_offset);
-    }
-    // Kernel targets prefer the dedicated reserve tail first so they avoid
-    // eating user-region space unnecessarily, then fall back to the full slab.
-    if (FirstFitInRange(used, used_count, pixel_count, kD2dUserSlabLimitPixels, kD2dSyscallPixelSlabPixels, out_offset))
-    {
-        return true;
-    }
-    return FirstFitInRange(used, used_count, pixel_count, 0u, kD2dSyscallPixelSlabPixels, out_offset);
-}
-
-void ReleaseSlotLocked(D2dTargetSlot& slot) noexcept
-{
-    if (slot.active && slot.slab_count > 0u && slot.slab_offset <= kD2dSyscallPixelSlabPixels &&
-        slot.slab_count <= (kD2dSyscallPixelSlabPixels - slot.slab_offset))
-    {
-        u32* base = g_pixel_slab + slot.slab_offset;
-        for (u32 i = 0u; i < slot.slab_count; ++i)
+        D2dLockGuard target_guard(g_d2d_target_mutex);
+        m_slot = LookupOwnedSlotLocked(handle, owner_pid);
+        if (m_slot != nullptr)
         {
-            base[i] = 0u;
+            ++m_slot->users;
         }
     }
-    slot.active = false;
-    slot.generation = NextGeneration(slot.generation);
-    slot.owner_pid = 0ULL;
-    slot.width = 0u;
-    slot.height = 0u;
-    slot.slab_offset = 0u;
-    slot.slab_count = 0u;
-    slot.kernel_owned = false;
-    slot.total_pixels_blended = 0ULL;
+
+    ~D2dPinnedTarget() noexcept
+    {
+        if (m_slot != nullptr)
+        {
+            UnpinSlot(*m_slot);
+        }
+    }
+
+    D2dPinnedTarget(const D2dPinnedTarget&) = delete;
+    D2dPinnedTarget& operator=(const D2dPinnedTarget&) = delete;
+
+    D2dTargetSlot* Slot() const noexcept { return m_slot; }
+
+  private:
+    D2dTargetSlot* m_slot = nullptr;
+};
+
+auto& PixelMutexOf(const D2dTargetSlot& slot) noexcept
+{
+    return g_d2d_pixel_mutexes[&slot - g_target_slots];
 }
 
 bool DecodeAlignment(u32 raw, DWriteTextAlignment* out_align) noexcept
@@ -569,17 +704,17 @@ D2D_SYSCALL_NOINLINE i64 HandleCreateTarget(u64 owner_pid, u64 req_ptr, u64 req_
         return kD2dSyscallErrInvalidArg;
     }
 
-    u64 allocated_handle = 0ULL;
+    const u32 pixel_count = req.width * req.height; // both are bounded, so no overflow
+    u32 free_idx = kMaxD2dSyscallTargets;
+    u32 gen = 0u;
     {
+        // Take the slot, and with it the quota, before the memory: threads
+        // that create targets at the same time cannot allocate past the limit.
         D2dLockGuard target_guard(g_d2d_target_mutex);
-
-        const u32 pixel_count = req.width * req.height;
         if (!OwnerQuotaFitsLocked(owner_pid, pixel_count, user_mode))
         {
             return kD2dSyscallErrNoSpace;
         }
-
-        u32 free_idx = kMaxD2dSyscallTargets;
         for (u32 i = 0u; i < kMaxD2dSyscallTargets; ++i)
         {
             if (!g_target_slots[i].active)
@@ -592,47 +727,61 @@ D2D_SYSCALL_NOINLINE i64 HandleCreateTarget(u64 owner_pid, u64 req_ptr, u64 req_
         {
             return kD2dSyscallErrNoSpace;
         }
-
-        u32 slab_offset = 0u;
-        if (!FindSlabOffsetLocked(pixel_count, user_mode, &slab_offset))
-        {
-            return kD2dSyscallErrNoSpace;
-        }
-
         D2dTargetSlot& slot = g_target_slots[free_idx];
-        const u32 gen = NextGeneration(slot.generation);
-        allocated_handle = EncodeHandle(free_idx, gen);
-
-        u32* pixels = g_pixel_slab + slab_offset;
-        for (u32 i = 0u; i < pixel_count; ++i)
-        {
-            pixels[i] = req.clear_argb;
-        }
-
+        gen = NextGeneration(slot.generation);
+        slot = D2dTargetSlot{};
         slot.active = true;
+        slot.users = 1u; // this call, until it has delivered the handle
         slot.generation = gen;
         slot.owner_pid = owner_pid;
         slot.width = req.width;
         slot.height = req.height;
-        slot.slab_offset = slab_offset;
-        slot.slab_count = pixel_count;
+        slot.pixel_count = pixel_count;
         slot.kernel_owned = !user_mode;
-        slot.total_pixels_blended = 0ULL;
+        slot.changed = D2dRect{0, 0, static_cast<i32>(req.width), static_cast<i32>(req.height)};
+    }
+    D2dTargetSlot& slot = g_target_slots[free_idx];
+
+    // Filled without the lock: the largest target takes milliseconds. Every
+    // byte the program can read is written, so no old content reaches it.
+    D2dPayer* const payer = CurrentPayer(user_mode);
+    const D2dTargetMemory memory =
+        (user_mode && payer == nullptr) ? D2dTargetMemory{} : AllocTargetMemory(pixel_count, payer);
+    if (memory.block == nullptr)
+    {
+        {
+            D2dLockGuard target_guard(g_d2d_target_mutex);
+            slot.closing = true;
+        }
+        UnpinSlot(slot);
+        return kD2dSyscallErrNoSpace;
+    }
+    ByteZero(memory.block, sizeof(D2dDrawState));
+    u32* pixels = reinterpret_cast<u32*>(static_cast<u8*>(memory.block) + kD2dDrawStatePages * kD2dPageBytes);
+    for (u32 i = 0u; i < pixel_count; ++i)
+    {
+        pixels[i] = req.clear_argb;
+    }
+    {
+        D2dLockGuard target_guard(g_d2d_target_mutex);
+        slot.memory = memory;
+        slot.state = static_cast<D2dDrawState*>(memory.block);
+        slot.pixels = pixels;
     }
 
-    req.out_handle = allocated_handle;
+    req.out_handle = EncodeHandle(free_idx, gen);
     req.out_stride = req.width;
     req.reserved = 0u;
 
-    if (!CopyOut(req_ptr, &req, sizeof(req), user_mode))
+    const bool delivered = CopyOut(req_ptr, &req, sizeof(req), user_mode);
+    if (!delivered)
     {
-        // Roll back the exact generation-tagged slot on user-copy fault.
         D2dLockGuard target_guard(g_d2d_target_mutex);
-        D2dTargetSlot* slot = LookupOwnedSlotLocked(allocated_handle, owner_pid);
-        if (slot != nullptr)
-        {
-            ReleaseSlotLocked(*slot);
-        }
+        slot.closing = true;
+    }
+    UnpinSlot(slot);
+    if (!delivered)
+    {
         return kD2dSyscallErrFault;
     }
     return kD2dSyscallOk;
@@ -655,14 +804,17 @@ D2D_SYSCALL_NOINLINE i64 HandleDestroyTarget(u64 owner_pid, u64 req_ptr, u64 req
         return kD2dSyscallErrInvalidArg;
     }
 
-    D2dLockGuard target_guard(g_d2d_target_mutex);
-    D2dTargetSlot* slot = LookupOwnedSlotLocked(req.handle, owner_pid);
-    if (slot == nullptr)
+    D2dTargetMemory memory{};
     {
-        return kD2dSyscallErrNotFound;
+        D2dLockGuard target_guard(g_d2d_target_mutex);
+        D2dTargetSlot* slot = LookupOwnedSlotLocked(req.handle, owner_pid);
+        if (slot == nullptr)
+        {
+            return kD2dSyscallErrNotFound;
+        }
+        memory = CloseSlotLocked(*slot);
     }
-
-    ReleaseSlotLocked(*slot);
+    FreeTargetMemory(memory);
     return kD2dSyscallOk;
 }
 
@@ -698,35 +850,33 @@ D2D_SYSCALL_NOINLINE i64 HandleExecuteBatch(u64 owner_pid, u64 req_ptr, u64 req_
         return kD2dSyscallErrInvalidArg;
     }
 
-    // Fail-fast ownership probe before staging user commands (target lock released immediately).
+    const D2dPinnedTarget target(req.target_handle, owner_pid);
+    D2dTargetSlot* const slot = target.Slot();
+    if (slot == nullptr)
     {
-        D2dLockGuard target_guard(g_d2d_target_mutex);
-        if (LookupOwnedSlotLocked(req.target_handle, owner_pid) == nullptr)
-        {
-            return kD2dSyscallErrNotFound;
-        }
+        return kD2dSyscallErrNotFound;
     }
 
     i64 status = kD2dSyscallOk;
     bool write_back_req = false;
 
     {
-        // Level 1 staging mutex guards static BSS command-list & text buffers.
-        // Level 2 g_d2d_target_mutex is NOT held during user CopyIn or validation.
-        D2dLockGuard batch_guard(g_d2d_batch_mutex);
+        // Threads that draw on the same target take turns; nobody else waits.
+        D2dLockGuard pixel_guard(PixelMutexOf(*slot));
+        D2dDrawState& state = *slot->state;
 
         if (req.text_bytes > 0u)
         {
-            if (!CopyIn(g_wire_text_buf, req.text_user_ptr, static_cast<usize>(req.text_bytes), user_mode))
+            if (!CopyIn(state.wire_text, req.text_user_ptr, static_cast<usize>(req.text_bytes), user_mode))
             {
                 return kD2dSyscallErrFault;
             }
         }
 
-        g_cmd_list.Reset();
-        if (!g_cmd_list.BeginDraw())
+        state.list.Reset();
+        if (!state.list.BeginDraw())
         {
-            req.out_validation_error = static_cast<u32>(g_cmd_list.last_error);
+            req.out_validation_error = static_cast<u32>(state.list.last_error);
             status = kD2dSyscallErrValidation;
             write_back_req = true;
         }
@@ -761,22 +911,32 @@ D2D_SYSCALL_NOINLINE i64 HandleExecuteBatch(u64 owner_pid, u64 req_ptr, u64 req_
             switch (static_cast<D2dWireCmdKind>(wire.kind))
             {
             case D2dWireCmdKind::Clear:
-                record_ok = g_cmd_list.Clear(wire.color0);
+                record_ok = state.list.Clear(wire.color0);
                 break;
             case D2dWireCmdKind::PushClip:
-                record_ok = g_cmd_list.PushClip(D2dRect{wire.p0, wire.p1, wire.p2, wire.p3});
+                record_ok = state.list.PushClip(D2dRect{wire.p0, wire.p1, wire.p2, wire.p3});
                 break;
             case D2dWireCmdKind::PopClip:
-                record_ok = g_cmd_list.PopClip();
+                record_ok = state.list.PopClip();
                 break;
             case D2dWireCmdKind::FillRect:
-                record_ok = g_cmd_list.FillRect(wire.p0, wire.p1, wire.p2, wire.p3, brush);
+                record_ok = state.list.FillRect(wire.p0, wire.p1, wire.p2, wire.p3, brush);
                 break;
             case D2dWireCmdKind::FillRoundedRect:
-                record_ok = g_cmd_list.FillRoundedRect(wire.p0, wire.p1, wire.p2, wire.p3, wire.p4, wire.p5, brush);
+                record_ok = state.list.FillRoundedRect(wire.p0, wire.p1, wire.p2, wire.p3, wire.p4, wire.p5, brush);
+                break;
+            case D2dWireCmdKind::DrawRoundedRect:
+                if ((wire.flags & kD2dWireFlagLinearGradient) != 0u)
+                {
+                    record_ok = false;
+                    record_err = D2dValidationError::CorruptCommandStream;
+                    break;
+                }
+                record_ok = state.list.DrawRoundedRect(wire.p0, wire.p1, wire.p2, wire.p3, wire.p4, wire.p5, brush,
+                                                       wire.grad_x0);
                 break;
             case D2dWireCmdKind::DrawLine:
-                record_ok = g_cmd_list.DrawLine(wire.p0, wire.p1, wire.p2, wire.p3, brush, wire.p4);
+                record_ok = state.list.DrawLine(wire.p0, wire.p1, wire.p2, wire.p3, brush, wire.p4);
                 break;
             case D2dWireCmdKind::DrawText:
             {
@@ -796,7 +956,7 @@ D2D_SYSCALL_NOINLINE i64 HandleExecuteBatch(u64 owner_pid, u64 req_ptr, u64 req_
                     break;
                 }
                 const bool use_mono = (wire.flags & kD2dWireFlagMonospace) != 0u;
-                record_ok = g_cmd_list.DrawText(g_wire_text_buf + wire.text_offset, wire.text_length, wire.p0, wire.p1,
+                record_ok = state.list.DrawText(state.wire_text + wire.text_offset, wire.text_length, wire.p0, wire.p1,
                                                 wire.p2, wire.p3, brush, wire.p4, use_mono, align);
                 break;
             }
@@ -810,16 +970,16 @@ D2D_SYSCALL_NOINLINE i64 HandleExecuteBatch(u64 owner_pid, u64 req_ptr, u64 req_
             {
                 if (record_err == D2dValidationError::Ok)
                 {
-                    record_err = g_cmd_list.last_error;
+                    record_err = state.list.last_error;
                 }
                 break;
             }
         }
 
-        if (status == kD2dSyscallOk && record_ok && !g_cmd_list.EndDraw())
+        if (status == kD2dSyscallOk && record_ok && !state.list.EndDraw())
         {
             record_ok = false;
-            record_err = g_cmd_list.last_error;
+            record_err = state.list.last_error;
         }
 
         if (status == kD2dSyscallOk && !record_ok)
@@ -831,7 +991,7 @@ D2D_SYSCALL_NOINLINE i64 HandleExecuteBatch(u64 owner_pid, u64 req_ptr, u64 req_
 
         if (status == kD2dSyscallOk)
         {
-            const D2dValidationError val_err = D2dValidateCommandList(g_cmd_list);
+            const D2dValidationError val_err = D2dValidateCommandList(state.list);
             if (val_err != D2dValidationError::Ok)
             {
                 req.out_validation_error = static_cast<u32>(val_err);
@@ -842,15 +1002,7 @@ D2D_SYSCALL_NOINLINE i64 HandleExecuteBatch(u64 owner_pid, u64 req_ptr, u64 req_
 
         if (status == kD2dSyscallOk)
         {
-            // Level 1 -> Level 2: re-validate generation + PID atomically and execute against target slab.
-            D2dLockGuard target_guard(g_d2d_target_mutex);
-            D2dTargetSlot* slot = LookupOwnedSlotLocked(req.target_handle, owner_pid);
-            if (slot == nullptr)
-            {
-                return kD2dSyscallErrNotFound;
-            }
-
-            D2dSurfaceView view{g_pixel_slab + slot->slab_offset, slot->width, slot->height, slot->width};
+            D2dSurfaceView view{slot->pixels, slot->width, slot->height, slot->width};
             D2dRenderTarget rt{};
             if (!rt.Init(view))
             {
@@ -860,18 +1012,32 @@ D2D_SYSCALL_NOINLINE i64 HandleExecuteBatch(u64 owner_pid, u64 req_ptr, u64 req_
             }
             else
             {
-                g_bridge_scratch.Reset();
-                if (!D2dExecuteCommandList(g_cmd_list, rt, g_bridge_scratch))
+                rt.should_stop = user_mode ? DrawingShouldStop : nullptr;
+                state.scratch.Reset();
+                const bool executed = D2dExecuteCommandList(state.list, rt, state.scratch);
+#if defined(DUETOS_HOST_TEST) || defined(DUETOS_HOSTED_TEST)
+                g_host_pixels_worked += rt.pixels_blended;
+#endif
                 {
-                    req.out_validation_error = static_cast<u32>(g_bridge_scratch.last_error);
+                    // A batch that fails half way has drawn its first half.
+                    D2dLockGuard target_guard(g_d2d_target_mutex);
+                    if (!rt.touched.IsEmpty())
+                    {
+                        rt.Touch(slot->changed.IsEmpty() ? rt.touched : slot->changed);
+                        slot->changed = rt.touched;
+                    }
+                    slot->total_pixels_blended += rt.pixels_blended;
+                }
+                if (!executed)
+                {
+                    req.out_validation_error = static_cast<u32>(state.scratch.last_error);
                     status = kD2dSyscallErrExecFailed;
                     write_back_req = true;
                 }
                 else
                 {
-                    slot->total_pixels_blended += rt.pixels_blended;
-                    req.out_commands_executed = g_bridge_scratch.commands_executed;
-                    req.out_glyphs_rendered = g_bridge_scratch.glyphs_rendered;
+                    req.out_commands_executed = state.scratch.commands_executed;
+                    req.out_glyphs_rendered = state.scratch.glyphs_rendered;
                     req.out_validation_error = static_cast<u32>(D2dValidationError::Ok);
                     req.out_pixels_blended = rt.pixels_blended;
                     write_back_req = true;
@@ -903,7 +1069,7 @@ D2D_SYSCALL_NOINLINE i64 HandleReadPixels(u64 owner_pid, u64 req_ptr, u64 req_by
         return kD2dSyscallErrFault;
     }
 
-    if (req.flags != 0u || req.dst_user_ptr == 0ULL || req.dst_format > 7u)
+    if ((req.flags & ~kD2dReadFlagChangedOnly) != 0u || req.dst_user_ptr == 0ULL || req.dst_format > 7u)
     {
         return kD2dSyscallErrInvalidArg;
     }
@@ -916,94 +1082,86 @@ D2D_SYSCALL_NOINLINE i64 HandleReadPixels(u64 owner_pid, u64 req_ptr, u64 req_by
 
     const u32 bpp = vk_depth::BytesPerPixel(dst_fmt);
 
+    const bool changed_only = (req.flags & kD2dReadFlagChangedOnly) != 0u;
+
+    const D2dPinnedTarget target(req.target_handle, owner_pid);
+    D2dTargetSlot* const slot = target.Slot();
+    if (slot == nullptr)
     {
-        // Level 1 readback staging mutex protects g_readback_staging;
-        // Level 2 target mutex is released immediately after blitting into BSS staging,
-        // before any CopyOut pixel transfer to user memory.
-        D2dLockGuard readback_guard(g_d2d_readback_mutex);
-
-        u32 width = 0u;
-        u32 height = 0u;
-        u32 tight_stride = 0u;
-        u32 eff_stride = 0u;
-        u64 required_bytes = 0ULL;
-
-        {
-            D2dLockGuard target_guard(g_d2d_target_mutex);
-            D2dTargetSlot* slot = LookupOwnedSlotLocked(req.target_handle, owner_pid);
-            if (slot == nullptr)
-            {
-                return kD2dSyscallErrNotFound;
-            }
-
-            width = slot->width;
-            height = slot->height;
-            tight_stride = width * bpp;
-            eff_stride = (req.dst_stride_bytes == 0u) ? tight_stride : req.dst_stride_bytes;
-            if (eff_stride < tight_stride)
-            {
-                return kD2dSyscallErrInvalidArg;
-            }
-
-            u64 prior_rows_bytes = 0ULL;
-            if (!vk_depth::CheckedMulU64(static_cast<u64>(height - 1u), static_cast<u64>(eff_stride),
-                                         &prior_rows_bytes) ||
-                !vk_depth::CheckedAddU64(prior_rows_bytes, static_cast<u64>(tight_stride), &required_bytes))
-            {
-                return kD2dSyscallErrInvalidArg;
-            }
-            if (required_bytes > static_cast<u64>(req.dst_size_bytes))
-            {
-                return kD2dSyscallErrInvalidArg;
-            }
-
-            u64 dst_end = 0ULL;
-            if (!vk_depth::CheckedAddU64(req.dst_user_ptr, required_bytes, &dst_end))
-            {
-                return kD2dSyscallErrInvalidArg;
-            }
-
-            D2dSurfaceView view{g_pixel_slab + slot->slab_offset, width, height, width};
-            D2dRenderTarget rt{};
-            if (!rt.Init(view))
-            {
-                return kD2dSyscallErrExecFailed;
-            }
-
-            if (!D2dBlitRenderTargetToFormatChecked(rt, dst_fmt, g_readback_staging, static_cast<usize>(tight_stride),
-                                                    sizeof(g_readback_staging)))
-            {
-                return kD2dSyscallErrExecFailed;
-            }
-        }
-
-        // Target lock is released; copy staged pixels out under readback staging mutex only.
-        if (eff_stride == tight_stride)
-        {
-            const usize total_tight = static_cast<usize>(height) * static_cast<usize>(tight_stride);
-            if (!CopyOut(req.dst_user_ptr, g_readback_staging, total_tight, user_mode))
-            {
-                return kD2dSyscallErrFault;
-            }
-        }
-        else
-        {
-            for (u32 y = 0u; y < height; ++y)
-            {
-                const u64 dst_row = req.dst_user_ptr + static_cast<u64>(y) * static_cast<u64>(eff_stride);
-                const u8* src_row = g_readback_staging + static_cast<usize>(y) * static_cast<usize>(tight_stride);
-                if (!CopyOut(dst_row, src_row, static_cast<usize>(tight_stride), user_mode))
-                {
-                    return kD2dSyscallErrFault;
-                }
-            }
-        }
-
-        req.out_width = width;
-        req.out_height = height;
-        req.out_bytes_written = static_cast<u32>(required_bytes);
-        req.reserved = 0u;
+        return kD2dSyscallErrNotFound;
     }
+
+    // Bounded by kMaxD2dSyscallWidth, so this fits.
+    const u32 tight_stride = slot->width * bpp;
+    const u32 dst_stride = (req.dst_stride_bytes == 0u) ? tight_stride : req.dst_stride_bytes;
+    u64 required_bytes = 0ULL;
+    u64 dst_end = 0ULL;
+    if (dst_stride < tight_stride ||
+        !vk_depth::CheckedMulU64(static_cast<u64>(slot->height - 1u), static_cast<u64>(dst_stride), &required_bytes) ||
+        !vk_depth::CheckedAddU64(required_bytes, static_cast<u64>(tight_stride), &required_bytes) ||
+        required_bytes > static_cast<u64>(req.dst_size_bytes) ||
+        !vk_depth::CheckedAddU64(req.dst_user_ptr, required_bytes, &dst_end))
+    {
+        return kD2dSyscallErrInvalidArg;
+    }
+    req.out_width = slot->width;
+    req.out_height = slot->height;
+
+    // No drawing in between: the caller gets one state of the picture.
+    D2dLockGuard pixel_guard(PixelMutexOf(*slot));
+
+    D2dRect area{0, 0, static_cast<i32>(slot->width), static_cast<i32>(slot->height)};
+    if (changed_only)
+    {
+        D2dLockGuard target_guard(g_d2d_target_mutex);
+        area = slot->changed;
+        slot->changed = D2dRect{0, 0, 0, 0};
+    }
+
+    i64 status = kD2dSyscallOk;
+    u64 written = 0ULL;
+    for (i32 y = area.top; !area.IsEmpty() && y < area.bottom && status == kD2dSyscallOk;)
+    {
+        const u32 area_width = static_cast<u32>(area.right - area.left);
+        const u32 rows_left = static_cast<u32>(area.bottom - y);
+        const u32 row_bytes = area_width * bpp;
+        const u32 rows_fit = static_cast<u32>(sizeof(g_readback_staging)) / row_bytes;
+        const u32 band_rows = (rows_left < rows_fit) ? rows_left : rows_fit;
+        const usize first_px = static_cast<usize>(static_cast<u32>(y)) * slot->width + static_cast<u32>(area.left);
+
+        // Every program shares the staging buffer: give it up after each band.
+        D2dLockGuard readback_guard(g_d2d_readback_mutex);
+        const D2dSurfaceView view{slot->pixels + first_px, area_width, band_rows, slot->width};
+        D2dRenderTarget rt{};
+        if (!rt.Init(view) ||
+            !D2dBlitRenderTargetToFormatChecked(rt, dst_fmt, g_readback_staging, row_bytes, sizeof(g_readback_staging)))
+        {
+            status = kD2dSyscallErrExecFailed;
+        }
+#if defined(DUETOS_HOST_TEST) || defined(DUETOS_HOSTED_TEST)
+        g_host_pixels_worked += static_cast<u64>(area_width) * band_rows;
+#endif
+        for (u32 row = 0u; row < band_rows && status == kD2dSyscallOk; ++row)
+        {
+            const u64 dst = req.dst_user_ptr + static_cast<u64>(static_cast<u32>(y) + row) * dst_stride +
+                            static_cast<u64>(static_cast<u32>(area.left)) * bpp;
+            if (!CopyOut(dst, g_readback_staging + static_cast<usize>(row) * row_bytes, row_bytes, user_mode))
+            {
+                status = kD2dSyscallErrFault;
+            }
+        }
+        written += static_cast<u64>(band_rows) * row_bytes;
+        y += static_cast<i32>(band_rows);
+    }
+    if (status != kD2dSyscallOk)
+    {
+        // Part of the change is lost to the caller: the next read brings everything.
+        D2dLockGuard target_guard(g_d2d_target_mutex);
+        slot->changed = D2dRect{0, 0, static_cast<i32>(slot->width), static_cast<i32>(slot->height)};
+        return status;
+    }
+    req.out_bytes_written = static_cast<u32>(written);
+    req.reserved = 0u;
 
     if (!CopyOut(req_ptr, &req, sizeof(req), user_mode))
     {
@@ -1048,14 +1206,7 @@ D2D_SYSCALL_NOINLINE i64 HandleMeasureText(u64 req_ptr, u64 req_bytes, bool user
         D2dLockGuard text_guard(g_d2d_text_mutex);
 
         const bool monospace = (req.flags & kD2dTextFlagMonospace) != 0u;
-        if (monospace)
-        {
-            DWriteInitMonospaceMetrics(g_measure_metrics, req.em_size);
-        }
-        else
-        {
-            DWriteInitProportionalMetrics(g_measure_metrics, req.em_size);
-        }
+        D2dInitTextMetrics(g_measure_metrics, g_measure_font, req.em_size, monospace);
 
         if (!g_measure_layout.Layout(req.text, req.text_length, g_measure_metrics, req.max_width, req.max_height,
                                      align))
@@ -1188,14 +1339,7 @@ D2D_SYSCALL_NOINLINE i64 HandleHitTestText(u64 req_ptr, u64 req_bytes, bool user
         D2dLockGuard text_guard(g_d2d_text_mutex);
 
         const bool monospace = (req.flags & kD2dTextFlagMonospace) != 0u;
-        if (monospace)
-        {
-            DWriteInitMonospaceMetrics(g_measure_metrics, req.em_size);
-        }
-        else
-        {
-            DWriteInitProportionalMetrics(g_measure_metrics, req.em_size);
-        }
+        D2dInitTextMetrics(g_measure_metrics, g_measure_font, req.em_size, monospace);
 
         if (!g_measure_layout.Layout(req.text, req.text_length, g_measure_metrics, req.max_width, req.max_height,
                                      align))
@@ -1534,13 +1678,20 @@ void D2dReapByOwner(u64 pid) noexcept
     {
         return;
     }
-    D2dLockGuard target_guard(g_d2d_target_mutex);
-    for (u32 i = 0u; i < kMaxD2dSyscallTargets; ++i)
+    D2dTargetMemory memory[kMaxD2dSyscallTargets] = {};
     {
-        if (g_target_slots[i].active && g_target_slots[i].owner_pid == pid)
+        D2dLockGuard target_guard(g_d2d_target_mutex);
+        for (u32 i = 0u; i < kMaxD2dSyscallTargets; ++i)
         {
-            ReleaseSlotLocked(g_target_slots[i]);
+            if (g_target_slots[i].active && g_target_slots[i].owner_pid == pid)
+            {
+                memory[i] = CloseSlotLocked(g_target_slots[i]);
+            }
         }
+    }
+    for (const D2dTargetMemory& m : memory)
+    {
+        FreeTargetMemory(m);
     }
 }
 
@@ -1577,12 +1728,17 @@ void D2dSyscallSelfTest()
 
 void D2dHostResetAll() noexcept
 {
-    D2dLockGuard target_guard(g_d2d_target_mutex);
-    for (u32 i = 0u; i < kMaxD2dSyscallTargets; ++i)
+    for (D2dTargetSlot& slot : g_target_slots)
     {
-        g_target_slots[i] = D2dTargetSlot{};
+        FreeTargetMemory(slot.memory);
+        slot = D2dTargetSlot{};
     }
-    ByteZero(g_pixel_slab, sizeof(g_pixel_slab));
+    g_host_frees_under_lock = 0u;
+    g_host_fail_pixel_alloc = false;
+    g_host_memory = D2dHostMemory{};
+    g_host_stop_hook = nullptr;
+    g_host_pixels_worked = 0ULL;
+    g_host_max_pixels_per_hold = 0ULL;
     g_host_current_pid = 1ULL;
     g_host_fail_copy_from_user = false;
     g_host_fail_copy_to_user = false;
@@ -1597,6 +1753,31 @@ void D2dHostSetFaultInject(bool fail_copy_from_user, bool fail_copy_to_user) noe
 {
     g_host_fail_copy_from_user = fail_copy_from_user;
     g_host_fail_copy_to_user = fail_copy_to_user;
+}
+
+u32 D2dHostLivePixelBlocks() noexcept
+{
+    return g_host_live_pixel_blocks;
+}
+
+void D2dHostFailPixelAlloc(bool fail) noexcept
+{
+    g_host_fail_pixel_alloc = fail;
+}
+
+D2dHostMemory& D2dHostMachineMemory() noexcept
+{
+    return g_host_memory;
+}
+
+D2dHostWork D2dHostWorkDone() noexcept
+{
+    return D2dHostWork{g_host_pixels_worked, g_host_max_pixels_per_hold, g_host_frees_under_lock};
+}
+
+void D2dHostSetStopHook(bool (*hook)()) noexcept
+{
+    g_host_stop_hook = hook;
 }
 
 u64 D2dHostDispatchKernelMode(u64 pid, u64 op, u64 req_ptr, u64 req_bytes) noexcept

@@ -401,6 +401,8 @@ case "${PROFILE}" in
             # failure lines read "<case>: FAIL", which the forbidden
             # "] FAIL" pattern does not match, so the PASS lines are named.
             "[mm/as] no-access leaf self-test OK"
+            # Direct2D targets and mapped pages share one frame budget.
+            "[mm/as] kernel page charge self-test OK"
             "[guard_smoke] guard-exception-delivered: PASS"
             "[guard_smoke] guard-one-shot: PASS"
             "[guard_smoke] read-guard-delivered: PASS"

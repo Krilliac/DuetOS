@@ -15,7 +15,9 @@
  *     digital edge detection across all 14 buttons, 2 analog triggers,
  *     and 2x8-way analog thumbsticks -> bounded per-slot VK_PAD_* ring
  *     buffer, with full XUSER_INDEX_ANY (0xFF) support, invalid-index
- *     rejection (ERROR_BAD_ARGUMENTS), and disconnect queue flush.
+ *     rejection (ERROR_BAD_ARGUMENTS), and disconnect queue flush. The
+ *     control pressed last repeats (KEYDOWN | REPEAT) while it is held;
+ *     the caller passes the time in milliseconds.
  *
  * Freestanding: <stdint.h> + ../xinput1_4/xinput_wire.h only, no libc.
  */
@@ -117,6 +119,11 @@ extern "C"
     } DuetXInputKeystroke;
     DUET_XINPUT_STATIC_ASSERT(sizeof(DuetXInputKeystroke) == 8, "must match XINPUT_KEYSTROKE");
 
+/* A held button repeats like a held key. Microsoft documents the REPEAT flag
+ * but not the times; these two are assumptions, close to keyboard defaults. */
+#define DUET_XINPUT_REPEAT_DELAY_MS 400u
+#define DUET_XINPUT_REPEAT_INTERVAL_MS 100u
+
 /* Bounded per-slot keystroke FIFO capacity (power of two). */
 #define DUET_XINPUT_KEYSTROKE_QUEUE_CAP 32u
 
@@ -134,6 +141,10 @@ extern "C"
          * XInputEnable(TRUE) can restore them. */
         uint16_t rumble_left;
         uint16_t rumble_right;
+        /* The one mask bit that repeats, i.e. the control pressed last (0: none),
+         * and the time of its next repeat. */
+        uint32_t repeat_mask;
+        uint32_t repeat_at_ms;
     } DuetXInputSlotState;
 
     /* Process-wide XInput state. All-zero initialization is valid and
@@ -463,6 +474,7 @@ extern "C"
         slot->tail = 0u;
         slot->count = 0u;
         slot->was_connected = 0u;
+        slot->repeat_mask = 0u;
     }
 
     DUET_XINPUT_INLINE void duet_xinput_slot_push_locked_(DuetXInputSlotState* slot, DuetXInputKeystroke ks)
@@ -490,8 +502,20 @@ extern "C"
         return 1;
     }
 
+    DUET_XINPUT_INLINE void duet_xinput_slot_push_bit_locked_(DuetXInputSlotState* slot, uint8_t slot_idx, uint32_t bit,
+                                                              uint32_t flags)
+    {
+        DuetXInputKeystroke ks;
+        ks.VirtualKey = duet_xinput_bit_to_vk_(bit);
+        ks.Unicode = 0u;
+        ks.Flags = (uint16_t)flags;
+        ks.UserIndex = slot_idx;
+        ks.HidCode = 0u;
+        duet_xinput_slot_push_locked_(slot, ks);
+    }
+
     DUET_XINPUT_INLINE void duet_xinput_slot_update_locked_(DuetXInputSlotState* slot, uint8_t slot_idx, int connected,
-                                                            const DuetGamepadWire* wire, int muted)
+                                                            const DuetGamepadWire* wire, int muted, uint32_t now_ms)
     {
         if (!connected)
         {
@@ -522,13 +546,7 @@ extern "C"
             {
                 if ((released & (1u << bit)) != 0u)
                 {
-                    DuetXInputKeystroke ks;
-                    ks.VirtualKey = duet_xinput_bit_to_vk_(bit);
-                    ks.Unicode = 0u;
-                    ks.Flags = (uint16_t)DUET_XINPUT_KEYSTROKE_KEYUP;
-                    ks.UserIndex = slot_idx;
-                    ks.HidCode = 0u;
-                    duet_xinput_slot_push_locked_(slot, ks);
+                    duet_xinput_slot_push_bit_locked_(slot, slot_idx, bit, DUET_XINPUT_KEYSTROKE_KEYUP);
                 }
             }
         }
@@ -539,23 +557,33 @@ extern "C"
             {
                 if ((pressed & (1u << bit)) != 0u)
                 {
-                    DuetXInputKeystroke ks;
-                    ks.VirtualKey = duet_xinput_bit_to_vk_(bit);
-                    ks.Unicode = 0u;
-                    ks.Flags = (uint16_t)DUET_XINPUT_KEYSTROKE_KEYDOWN;
-                    ks.UserIndex = slot_idx;
-                    ks.HidCode = 0u;
-                    duet_xinput_slot_push_locked_(slot, ks);
+                    duet_xinput_slot_push_bit_locked_(slot, slot_idx, bit, DUET_XINPUT_KEYSTROKE_KEYDOWN);
+                    slot->repeat_mask = 1u << bit;
+                    slot->repeat_at_ms = now_ms + DUET_XINPUT_REPEAT_DELAY_MS;
                 }
             }
         }
 
         slot->prev_mask = curr_mask;
+
+        /* Released, muted or unplugged: no repeat. While the program does not
+         * poll, repeats do not pile up; the difference is signed so that the
+         * clock may wrap. */
+        slot->repeat_mask &= curr_mask;
+        if (slot->repeat_mask != 0u && slot->count == 0u && (int32_t)(now_ms - slot->repeat_at_ms) >= 0)
+        {
+            uint32_t bit = 0u;
+            while ((slot->repeat_mask >> bit) != 1u)
+                ++bit;
+            duet_xinput_slot_push_bit_locked_(slot, slot_idx, bit,
+                                              DUET_XINPUT_KEYSTROKE_KEYDOWN | DUET_XINPUT_KEYSTROKE_REPEAT);
+            slot->repeat_at_ms = now_ms + DUET_XINPUT_REPEAT_INTERVAL_MS;
+        }
     }
 
     DUET_XINPUT_INLINE uint32_t duet_xinput_get_keystroke(DuetXInputContext* ctx, uint32_t user_index,
                                                           uint32_t reserved, DuetXInputKeystroke* out,
-                                                          DuetXInputQueryWireFn query_fn, void* fn_ctx)
+                                                          DuetXInputQueryWireFn query_fn, void* fn_ctx, uint32_t now_ms)
     {
         (void)reserved;
         if (out)
@@ -585,7 +613,7 @@ extern "C"
             const int muted = duet_xinput_is_disabled_(ctx);
             duet_xinput_lock_(ctx);
             for (uint32_t i = 0u; i < DUET_XINPUT_MAX_SLOTS; ++i)
-                duet_xinput_slot_update_locked_(&ctx->slots[i], (uint8_t)i, connected[i], &wires[i], muted);
+                duet_xinput_slot_update_locked_(&ctx->slots[i], (uint8_t)i, connected[i], &wires[i], muted, now_ms);
 
             if (!any_connected)
             {
@@ -615,7 +643,7 @@ extern "C"
         const int muted = duet_xinput_is_disabled_(ctx);
 
         duet_xinput_lock_(ctx);
-        duet_xinput_slot_update_locked_(&ctx->slots[user_index], (uint8_t)user_index, conn, &wire, muted);
+        duet_xinput_slot_update_locked_(&ctx->slots[user_index], (uint8_t)user_index, conn, &wire, muted, now_ms);
         if (!conn)
         {
             duet_xinput_unlock_(ctx);

@@ -46,13 +46,17 @@ void __cdecl mainCRTStartup(void)
         }
     }
 
-    /* GetFileVersionInfoSizeW for a known module. v0 has no real
-     * version resources; expect 0 / FAIL today. */
+    /* hello.exe has no version resource, and the other file does not exist:
+     * no size for either, and the last error tells them apart. */
     {
         DWORD handle = 0;
+        SetLastError(0);
         DWORD sz = GetFileVersionInfoSizeW(L"\\bin\\hello.exe", &handle);
-        SmokeOut("[version_smoke] GetFileVersionInfoSizeW = ");
-        SmokeExpect(sz > 0, "PASS\r\n", "FAIL (no resource)\r\n");
+        SmokeOut("[version_smoke] file without a version = ");
+        SmokeExpect(sz == 0 && GetLastError() == ERROR_RESOURCE_TYPE_NOT_FOUND, "PASS\r\n", "FAIL\r\n");
+        sz = GetFileVersionInfoSizeW(L"\\bin\\no-such-file.exe", &handle);
+        SmokeOut("[version_smoke] missing file = ");
+        SmokeExpect(sz == 0 && GetLastError() == ERROR_FILE_NOT_FOUND, "PASS\r\n", "FAIL\r\n");
     }
 
     /* VerifyVersionInfoW with VER_MAJORVERSION. */

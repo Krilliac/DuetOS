@@ -1176,10 +1176,8 @@ enum SyscallNumber : u64
     SYS_GDI_RECTANGLE_FILLED = 122,
 
     // SYS_GDI_ELLIPSE_FILLED — Win32 Ellipse. Same arg shape as
-    // SYS_GDI_RECTANGLE_FILLED. v0: memDC path fills via
-    // bounding-box ellipse scan (integer math, no sqrt); window
-    // path records the outline only (filled-ellipse display-list
-    // prim is a future slice).
+    // SYS_GDI_RECTANGLE_FILLED: the DC's brush fills, its pen draws the
+    // outline, on a memory DC and on a window alike.
     SYS_GDI_ELLIPSE_FILLED = 123,
 
     // SYS_GDI_PAT_BLT — fill a rect with the DC's current brush.
@@ -1220,9 +1218,11 @@ enum SyscallNumber : u64
     //   +0x30  int   x1
     //   +0x38  int   y1
     //   +0x40  DWORD rop    (treated as SRCCOPY for any value in v0)
-    // Effect: the pixels from `hdcSrc`'s selected HBITMAP, subrect
-    // `(x1, y1, cx, cy)`, are blitted into `hdcDst` (a window HWND)
-    // at `(x, y)` as a Blit display-list primitive. Recomposes.
+    // Effect: the pixels `(x1, y1, cx, cy)` of `hdcSrc` are copied to
+    // `(x, y)` of `hdcDst`. Either one is a memory DC (its selected
+    // HBITMAP) or an HWND of the caller. A window source reads the
+    // client area as the window's own display list composes it, black
+    // outside; a window destination records a Blit and recomposes.
     // rax = 1 on success, 0 on any validation failure.
     // Capped at `kWinBlitMaxPx` total pixels per call.
     SYS_GDI_BITBLT_DC = 113,

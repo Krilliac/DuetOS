@@ -21099,3 +21099,43 @@ Ruled out:
 
 - Gating the tool smokes and the installer smoke too: `env-powerbtn-smoke.sh`
   failed in two of those ten runs and passed on a re-run.
+
+### GDI+ draws through one layer per call (2026-12-21, g-win-draw)
+
+- **Decision:** `gdiplus.dll` sends opaque rectangles, ellipses and lines on a window to the kernel as shapes. Everything else (translucent colours, polygons, paths, pictures) is painted into one buffer of the touched rectangle, blended once over the pixels read back from the target, and written with one blit. A picture larger than the window's blit pool is flattened with the window's content and presented as its surface. `SYS_GDI_BITBLT_DC` therefore accepts the caller's own window as source; it reads the window's display list, never the screen.
+- **Why:** a window keeps 256 drawing commands and 64 Ki pixels. One command per scan line used that up with a single circle, and the oldest drawing vanished.
+- A call that cannot draw returns an error status. `uxtheme.dll` likewise says that no theme is active, instead of returning a handle whose drawing calls paint nothing: programs then draw their classic controls.
+
+Rejected:
+- Alpha in the kernel's shape commands: it needs a new system call number for something the DLL can do with the existing blits.
+- Reading the screen for the backdrop: it would show other windows to the program.
+
+### Direct2D outlines: one kernel command, not many lines (2026-12-22, g-win-draw)
+
+- **Decision:** `DrawEllipse` and `DrawRoundedRectangle` send one `DrawRoundedRect` command (wire kind 7). The kernel measures each pixel's distance to the edge and skips the hole in the middle. Only a shape turned by an odd angle is still sent as lines, with enough of them to stay within a quarter pixel of the curve.
+- **Why:** 12 lines to an ellipse were up to 7 pixels inside a circle of radius 200, and one line per corner cut across the round corners of the filled shape below.
+
+Rejected:
+- Enough lines for every shape: neighbouring lines overlap at their round ends, so a translucent outline would be blended two or three times and show as beads, and a large ellipse would take several batches.
+- Filling the outer shape and then the inner one: there is no colour that restores what was below.
+
+### Direct2D text: outlines filled in place, no shared rasteriser (2026-12-22, g-win-draw)
+
+- **Decision:** `d2d_glyph.cpp` reads glyph outlines from the registered chrome fonts and fills them straight into the target with exact area coverage. Its work space belongs to the target. `DrawText`, `MeasureText` and `HitTestText` all take their advances from the font.
+- **Why:** the 5x7 table on proportional advances of 3 pixels lost the stems of `i` and `l`, depending on the fraction of a pixel a letter starts at.
+
+Rejected:
+- `ttf_raster.cpp` and its glyph cache: their buffers are shared and need `CompositorLock()`, so a program that draws text would stall the desktop. They also place glyphs on whole pixels only and stop at 128 pixels.
+- A glyph cache per target: a small letter costs a few microseconds to fill, and the cache would be charged to every target.
+- Raising `kWinMaxPresentBytes` for 3840x2160: each present would take two 32 MiB blocks from a kernel heap that can be 128 MiB. `EndDraw` reports the refused frame instead.
+
+### Direct2D target pixels: whole pages, under a quota (2026-12-21, g-win-draw)
+
+- **Decision:** `d2d_syscall.cpp` takes each target's pixels from the frame allocator when it is created, up to 3840x2160, after charging them to the owner's slot quota and to its frame budget (`AddressSpace::kernel_pages`). Each target has its own lock and its own command buffers; the lock on the table is never held while pixels are drawn, copied or freed. This replaces the static slab of four 256x256 targets and its 256 KiB copy buffer, and with them the two entries above on slab shares and placement; the per-owner half and the system reserve stay, as counts.
+- **Why:** every window larger than 256x256 was drawn by the DLL's fallback (5x7 font, no rounded corners, no anti-aliasing), and 1.25 MiB of kernel memory was held on systems that never use Direct2D.
+
+Rejected:
+- `KMalloc` for the pixels: two targets take half of a small machine's 128 MiB kernel heap, and nothing charges them to the process.
+- One lock for all targets, given up between commands: a single text command can cover the target 256 times, and a process that exits would still queue behind every other program's drawing.
+- A larger static slab: 63 MiB of BSS for a feature most boots do not use.
+- Mapping the target into the process: the kernel draws into it while the program could change its pixels, and the mapping must outlive every handle error path. Reading back the changed rectangle is enough.

@@ -2,12 +2,12 @@
  * dwm_smoke — exercise Desktop Window Manager APIs.
  *
  *   DwmIsCompositionEnabled
- *   DwmGetWindowAttribute (skipped — needs HWND)
+ *   DwmGetWindowAttribute (no window: must fail, not leave the output unwritten)
  *   DwmEnableComposition
  *   DwmGetColorizationColor
  *   DwmFlush
  *
- * v0: DWM is not implemented; calls return E_NOTIMPL or sentinel.
+ * DuetOS has no DWM effects; the facade must still answer truthfully.
  */
 #include "smoke_common.h"
 #include <dwmapi.h>
@@ -26,6 +26,11 @@ void __cdecl mainCRTStartup(void)
     hr = DwmGetColorizationColor(&color, &opaque);
     SmokeOut("[dwm_smoke] DwmGetColorizationColor = ");
     SmokeExpect(SUCCEEDED(hr) || hr == E_NOTIMPL, "PASS\r\n", "FAIL\r\n");
+
+    RECT bounds;
+    hr = DwmGetWindowAttribute(NULL, DWMWA_EXTENDED_FRAME_BOUNDS, &bounds, sizeof(bounds));
+    SmokeOut("[dwm_smoke] DwmGetWindowAttribute  = ");
+    SmokeExpect(FAILED(hr), "PASS\r\n", "FAIL\r\n");
 
     hr = DwmFlush();
     SmokeOut("[dwm_smoke] DwmFlush               = ");

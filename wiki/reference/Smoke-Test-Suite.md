@@ -216,7 +216,7 @@ the closest existing smoke before adding a new one.
 
 | Smoke | What it checks |
 |-------|----------------|
-| `d2d1_smoke` | Direct2D factory + render target |
+| `d2d1_smoke` | Direct2D factory + render target; draws on a 640x480 window and reads the pixels back |
 | `d3d9_smoke` | D3D9 device + clear + present |
 | `d3d11_smoke` | D3D11 device + immediate context + clear + present |
 | `d3d12_smoke` | D3D12 device + command queue + present |
@@ -256,7 +256,7 @@ the closest existing smoke before adding a new one.
 | `eventlog_smoke` | `ReportEvent` |
 | `wmi_smoke` | WMI query surface |
 | `setupapi_smoke` | device installation surface |
-| `version_smoke` | `GetFileVersionInfo` |
+| `version_smoke` | `GetVersion`, `VerifyVersionInfo`, the errors of `GetFileVersionInfoSize` |
 | `xml_smoke` | XML lite |
 | `winerr_smoke` | `GetLastError`, `FormatMessage` |
 

@@ -14,6 +14,7 @@
  */
 
 #include "../dx_shared.h"
+#include "../common/duet_d2d_text.h"
 
 /* ---------------------------------------------------------------- *
  * SYS_D2D_CALL (237) ABI mirror (kernel/subsystems/graphics/d2d_syscall.h)
@@ -659,10 +660,7 @@ static DwLayoutImpl* layout_alloc(const WORD* str, UINT text_len, float w, float
     {
         UINT n = (text_len > D2D_MAX_TEXT_CHARS) ? D2D_MAX_TEXT_CHARS : text_len;
         for (UINT i = 0u; i < n; ++i)
-        {
-            WORD wc = str[i];
-            l->utf8_text[i] = (wc < 128) ? (char)wc : '?';
-        }
+            l->utf8_text[i] = duet_d2d_text_byte(str[i]);
         l->utf8_text[n] = '\0';
         l->utf8_len = n;
     }

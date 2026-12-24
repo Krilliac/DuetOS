@@ -73,6 +73,14 @@ static int xi_query(DWORD user_index, DuetGamepadWire* wire)
     return wire->connected != 0;
 }
 
+/* SYS_PERF_COUNTER = 13: 10 ms ticks since boot, the clock behind GetTickCount. */
+static inline uint32_t xi_now_ms(void)
+{
+    long long ticks;
+    __asm__ volatile("int $0x80" : "=a"(ticks) : "a"((long long)13) /* SYS_PERF_COUNTER */ : "memory");
+    return (uint32_t)((unsigned long long)ticks * 10u);
+}
+
 static int xi_query_cb(uint32_t user_index, DuetGamepadWire* wire, void* fn_ctx)
 {
     (void)fn_ctx;
@@ -154,7 +162,7 @@ __declspec(dllexport) DWORD XInputGetBatteryInformation(DWORD user_index, BYTE d
 __declspec(dllexport) DWORD XInputGetKeystroke(DWORD user_index, DWORD reserved, void* keystroke)
 {
     return (DWORD)duet_xinput_get_keystroke(&g_xinput, (uint32_t)user_index, (uint32_t)reserved,
-                                            (DuetXInputKeystroke*)keystroke, xi_query_cb, NULL);
+                                            (DuetXInputKeystroke*)keystroke, xi_query_cb, NULL, xi_now_ms());
 }
 
 /* XInputEnable returns void; toggles XInput's mute latch so unfocused

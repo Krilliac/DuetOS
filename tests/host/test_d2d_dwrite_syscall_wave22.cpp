@@ -18,9 +18,11 @@
 #include "crypto_host_shims.h"
 #include "subsystems/graphics/d2d_syscall.h"
 
+#include <atomic>
 #include <cstring>
 #include <limits>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace
@@ -157,45 +159,45 @@ void TestTargetLifecyclePoolAndGenerationAba()
     sys_over.height = 8u;
     EXPECT_EQ(KernelCreate(103ULL, &sys_over), ErrCode(kD2dSyscallErrNoSpace));
 
-    // Clean up and test full 256x256 slab capacity + middle-hole reuse.
     D2dReapByOwner(100ULL);
     D2dReapByOwner(101ULL);
     D2dReapByOwner(103ULL);
     EXPECT_EQ(D2dSyscallActiveTargetCount(), 0u);
+    EXPECT_EQ(D2dHostLivePixelBlocks(), 0u);
 
-    // Max-size targets until the user pixel cap (slab minus the system reserve).
-    static_assert(kD2dSystemReservePixels == kMaxD2dSyscallPixels, "reserve is one max-size target");
-    constexpr u32 kUserBig = kD2dSyscallPixelSlabPixels / kMaxD2dSyscallPixels - 1u;
-    u64 big_h[kUserBig] = {};
-    for (u32 i = 0u; i < kUserBig; ++i)
+    // Two owners fill what user mode may hold: everything but the reserve.
+    auto create = [](u64 pid, u32 w, u32 h, u64* out_handle = nullptr) -> u64
     {
-        D2dHostSetCurrentPid((i % 2u == 0u) ? 100ULL : 101ULL);
-        D2dCreateTargetReq big{};
-        big.width = kMaxD2dSyscallWidth;
-        big.height = kMaxD2dSyscallHeight;
-        big.clear_argb = 0xFF000000u | i;
-        EXPECT_EQ(CallD2d(D2dSyscallOp::CreateTarget, &big), 0ULL);
-        big_h[i] = big.out_handle;
-    }
-    // User slab share is full; even a 1x1 from a fresh owner must fail.
-    D2dHostSetCurrentPid(102ULL);
-    D2dCreateTargetReq tiny{};
-    tiny.width = 1u;
-    tiny.height = 1u;
-    EXPECT_EQ(CallD2d(D2dSyscallOp::CreateTarget, &tiny), ErrCode(kD2dSyscallErrNoSpace));
-    // A kernel-mode caller still gets it from the reserve.
-    EXPECT_EQ(KernelCreate(103ULL, &tiny), 0ULL);
+        D2dHostSetCurrentPid(pid);
+        D2dCreateTargetReq req{};
+        req.width = w;
+        req.height = h;
+        const u64 rc = CallD2d(D2dSyscallOp::CreateTarget, &req);
+        if (out_handle != nullptr)
+        {
+            *out_handle = req.out_handle;
+        }
+        return rc;
+    };
+    u64 big = 0ULL;
+    EXPECT_EQ(create(100ULL, kMaxD2dSyscallWidth, kMaxD2dSyscallHeight, &big), 0ULL);
+    static_assert(kD2dSystemReservePixels <= 256u * kMaxD2dSyscallWidth, "256 rows less leave the reserve free");
+    EXPECT_EQ(create(101ULL, kMaxD2dSyscallWidth, kMaxD2dSyscallHeight), ErrCode(kD2dSyscallErrNoSpace));
+    EXPECT_EQ(create(101ULL, kMaxD2dSyscallWidth, kMaxD2dSyscallHeight - 256u), 0ULL);
+    EXPECT_EQ(create(102ULL, kMaxD2dSyscallWidth, 256u), ErrCode(kD2dSyscallErrNoSpace));
+    // A kernel-mode caller still gets its target from the reserve.
+    D2dCreateTargetReq sys_req{};
+    sys_req.width = 256u;
+    sys_req.height = 256u;
+    EXPECT_EQ(KernelCreate(103ULL, &sys_req), 0ULL);
 
-    // Destroy slot 1 (PID 101) in the middle and verify a fresh 256x256 fits into its gap.
-    D2dHostSetCurrentPid(101ULL);
-    D2dDestroyTargetReq d1{big_h[1], 0ULL};
+    // What one owner gives back, another can have.
+    D2dHostSetCurrentPid(100ULL);
+    D2dDestroyTargetReq d1{big, 0ULL};
     EXPECT_EQ(CallD2d(D2dSyscallOp::DestroyTarget, &d1), 0ULL);
-    D2dCreateTargetReq big_reuse{};
-    big_reuse.width = kMaxD2dSyscallWidth;
-    big_reuse.height = kMaxD2dSyscallHeight;
-    big_reuse.clear_argb = 0xFFAABBCCu;
-    EXPECT_EQ(CallD2d(D2dSyscallOp::CreateTarget, &big_reuse), 0ULL);
-    EXPECT_NE(big_reuse.out_handle, big_h[1]);
+    EXPECT_EQ(D2dHostLivePixelBlocks(), 2u);
+    EXPECT_EQ(create(102ULL, kMaxD2dSyscallWidth, 256u), 0ULL);
+    D2dReapByOwner(102ULL);
 
     D2dReapByOwner(100ULL);
     D2dReapByOwner(101ULL);
@@ -240,17 +242,14 @@ void TestPerOwnerQuota()
     D2dReapByOwner(kPidB);
     EXPECT_EQ(D2dSyscallActiveTargetCount(), 0u);
 
-    // Pixel quota: A fills its kMaxD2dPixelsPerOwner share with 256x256
-    // targets, then even a 1x1 is refused for A but not for B.
-    static_assert(kMaxD2dPixelsPerOwner % kMaxD2dSyscallPixels == 0u, "pixel share is whole max-size targets");
+    // Pixel quota: one target of the largest size is A's whole share, so even
+    // a 1x1 is refused for A but not for B.
+    static_assert(kMaxD2dPixelsPerOwner == kMaxD2dSyscallPixels, "pixel share is one max-size target");
     D2dHostSetCurrentPid(kPidA);
-    for (u32 i = 0u; i < kMaxD2dPixelsPerOwner / kMaxD2dSyscallPixels; ++i)
-    {
-        D2dCreateTargetReq big{};
-        big.width = kMaxD2dSyscallWidth;
-        big.height = kMaxD2dSyscallHeight;
-        EXPECT_EQ(CallD2d(D2dSyscallOp::CreateTarget, &big), 0ULL);
-    }
+    D2dCreateTargetReq big{};
+    big.width = kMaxD2dSyscallWidth;
+    big.height = kMaxD2dSyscallHeight;
+    EXPECT_EQ(CallD2d(D2dSyscallOp::CreateTarget, &big), 0ULL);
     D2dCreateTargetReq a_tiny{};
     a_tiny.width = 1u;
     a_tiny.height = 1u;
@@ -258,8 +257,8 @@ void TestPerOwnerQuota()
 
     D2dHostSetCurrentPid(kPidB);
     D2dCreateTargetReq b_big{};
-    b_big.width = kMaxD2dSyscallWidth;
-    b_big.height = kMaxD2dSyscallHeight;
+    b_big.width = 1920u;
+    b_big.height = 1080u;
     EXPECT_EQ(CallD2d(D2dSyscallOp::CreateTarget, &b_big), 0ULL);
 
     // Reaping A refunds its pixel share: a 1x1 fits again.
@@ -272,86 +271,443 @@ void TestPerOwnerQuota()
 }
 
 // ===========================================================================
-// 1c. Slab fragmentation cannot defeat the pixel reserve
+// 1c. The heap says no, and reads of only what changed
 // ===========================================================================
-// User callers split the free slab with small targets, stay under the user
-// pixel cap, then free the big ones: the last user create must be refused,
-// because it would leave no contiguous run for a kernel-mode max-size target.
-void TestFragmentationKeepsReserveContiguous()
+void TestAllocFailureKeepsNothing()
 {
     D2dHostResetAll();
-    auto user_create_rc = [](u64 pid, u32 w, u32 h, u64* out_handle) -> u64
+    D2dHostSetCurrentPid(100ULL);
+    D2dHostFailPixelAlloc(true);
+    D2dCreateTargetReq req{};
+    req.width = 64u;
+    req.height = 64u;
+    // More often than there are slots: a failure must hold neither slot nor quota.
+    for (u32 i = 0u; i < 2u * kMaxD2dSyscallTargets; ++i)
     {
-        D2dHostSetCurrentPid(pid);
-        D2dCreateTargetReq req{};
-        req.width = w;
-        req.height = h;
-        const u64 rc = CallD2d(D2dSyscallOp::CreateTarget, &req);
-        if (out_handle != nullptr)
-        {
-            *out_handle = (rc == 0ULL) ? req.out_handle : 0ULL;
-        }
+        EXPECT_EQ(CallD2d(D2dSyscallOp::CreateTarget, &req), ErrCode(kD2dSyscallErrNoSpace));
+        EXPECT_EQ(req.out_handle, 0ULL);
+    }
+    EXPECT_EQ(D2dSyscallActiveTargetCount(), 0u);
+    D2dHostFailPixelAlloc(false);
+    // The handle cannot be delivered: the target goes away again.
+    D2dHostSetFaultInject(false, true);
+    EXPECT_EQ(CallD2d(D2dSyscallOp::CreateTarget, &req), ErrCode(kD2dSyscallErrFault));
+    D2dHostSetFaultInject(false, false);
+    EXPECT_EQ(D2dHostLivePixelBlocks(), 0u);
+    EXPECT_EQ(CallD2d(D2dSyscallOp::CreateTarget, &req), 0ULL);
+    D2dReapByOwner(100ULL);
+    EXPECT_EQ(D2dHostLivePixelBlocks(), 0u);
+}
+
+void TestChangedOnlyRead()
+{
+    D2dHostResetAll();
+    D2dHostSetCurrentPid(100ULL);
+    // Wide and high enough that a full read takes several bands.
+    constexpr u32 kW = 300u;
+    constexpr u32 kH = 400u;
+    constexpr u32 kStride = kW * 4u + 8u;
+    static u8 out[kStride * kH];
+    std::memset(out, 0xEE, sizeof(out));
+    const auto px = [](u32 x, u32 y)
+    {
+        u32 v = 0u;
+        std::memcpy(&v, out + y * kStride + x * 4u, sizeof(v));
+        return v;
+    };
+
+    D2dCreateTargetReq creq{};
+    creq.width = kW;
+    creq.height = kH;
+    creq.clear_argb = 0xFF102030u;
+    EXPECT_EQ(CallD2d(D2dSyscallOp::CreateTarget, &creq), 0ULL);
+
+    D2dReadPixelsReq rreq{};
+    rreq.target_handle = creq.out_handle;
+    rreq.dst_user_ptr = AddrOf(out);
+    rreq.dst_format = 0u;
+    rreq.dst_stride_bytes = kStride;
+    rreq.dst_size_bytes = sizeof(out);
+    rreq.flags = 2u;
+    EXPECT_EQ(CallD2d(D2dSyscallOp::ReadPixels, &rreq), ErrCode(kD2dSyscallErrInvalidArg));
+
+    // The first read brings everything and leaves the gap between rows alone.
+    rreq.flags = kD2dReadFlagChangedOnly;
+    EXPECT_EQ(CallD2d(D2dSyscallOp::ReadPixels, &rreq), 0ULL);
+    EXPECT_EQ(rreq.out_bytes_written, kW * kH * 4u);
+    EXPECT_EQ(px(0u, 0u), 0xFF102030u);
+    EXPECT_EQ(px(kW - 1u, kH - 1u), 0xFF102030u);
+    EXPECT_EQ(px(kW, 0u), 0xEEEEEEEEu);
+
+    // Nothing changed, nothing written.
+    EXPECT_EQ(CallD2d(D2dSyscallOp::ReadPixels, &rreq), 0ULL);
+    EXPECT_EQ(rreq.out_bytes_written, 0u);
+    EXPECT_EQ(rreq.out_width, kW);
+
+    D2dWireCmd cmd{};
+    cmd.kind = static_cast<u32>(D2dWireCmdKind::FillRect);
+    cmd.color0 = 0xFFFF0000u;
+    cmd.p0 = FxFromInt(290);
+    cmd.p1 = FxFromInt(395);
+    cmd.p2 = FxFromInt(50); // runs out of the target
+    cmd.p3 = FxFromInt(2);
+    D2dExecuteBatchReq breq{};
+    breq.target_handle = creq.out_handle;
+    breq.cmds_user_ptr = AddrOf(&cmd);
+    breq.cmd_count = 1u;
+    EXPECT_EQ(CallD2d(D2dSyscallOp::ExecuteBatch, &breq), 0ULL);
+
+    // A read that faults keeps the change for the next one.
+    D2dHostSetFaultInject(false, true);
+    EXPECT_EQ(CallD2d(D2dSyscallOp::ReadPixels, &rreq), ErrCode(kD2dSyscallErrFault));
+    D2dHostSetFaultInject(false, false);
+    EXPECT_EQ(CallD2d(D2dSyscallOp::ReadPixels, &rreq), 0ULL);
+    EXPECT_EQ(rreq.out_bytes_written, kW * kH * 4u);
+    EXPECT_EQ(px(290u, 395u), 0xFFFF0000u);
+
+    cmd.color0 = 0xFF00FF00u;
+    std::memset(out, 0xEE, sizeof(out));
+    EXPECT_EQ(CallD2d(D2dSyscallOp::ExecuteBatch, &breq), 0ULL);
+    EXPECT_EQ(CallD2d(D2dSyscallOp::ReadPixels, &rreq), 0ULL);
+    EXPECT_EQ(rreq.out_bytes_written, 10u * 2u * 4u);
+    EXPECT_EQ(px(290u, 395u), 0xFF00FF00u);
+    EXPECT_EQ(px(299u, 396u), 0xFF00FF00u);
+    EXPECT_EQ(px(289u, 395u), 0xEEEEEEEEu);
+    EXPECT_EQ(px(290u, 397u), 0xEEEEEEEEu);
+
+    // Without the flag a read is complete, whatever changed.
+    rreq.flags = 0u;
+    EXPECT_EQ(CallD2d(D2dSyscallOp::ReadPixels, &rreq), 0ULL);
+    EXPECT_EQ(rreq.out_bytes_written, kW * kH * 4u);
+    EXPECT_EQ(px(0u, 0u), 0xFF102030u);
+    D2dReapByOwner(100ULL);
+}
+
+// ===========================================================================
+// 1d. Large targets: no long work under a shared lock, no shared kernel heap
+// ===========================================================================
+u64 g_hook_handle = 0ULL;
+u32 g_hook_calls = 0u;
+u32 g_hook_blocks = 0u;
+
+// Another process ends, and this one closes the target it is drawing on.
+bool DestroyWhileDrawing()
+{
+    if (g_hook_calls++ == 0u)
+    {
+        D2dReapByOwner(999ULL);
+        D2dDestroyTargetReq dreq{};
+        dreq.handle = g_hook_handle;
+        EXPECT_EQ(CallD2d(D2dSyscallOp::DestroyTarget, &dreq), 0ULL);
+        EXPECT_EQ(CallD2d(D2dSyscallOp::DestroyTarget, &dreq), ErrCode(kD2dSyscallErrNotFound));
+        g_hook_blocks = D2dHostLivePixelBlocks();
+    }
+    return false;
+}
+
+bool StopSoon()
+{
+    return ++g_hook_calls > 3u;
+}
+
+u64 CreateSized(u64 pid, u32 width, u32 height, u64* out_handle)
+{
+    D2dHostSetCurrentPid(pid);
+    D2dCreateTargetReq req{};
+    req.width = width;
+    req.height = height;
+    req.clear_argb = 0xFF000000u;
+    const u64 rc = CallD2d(D2dSyscallOp::CreateTarget, &req);
+    *out_handle = req.out_handle;
+    return rc;
+}
+
+// The most expensive batch: every command blends the whole target.
+u64 BlendWholeTarget(u64 handle, u32 width, u32 height)
+{
+    static D2dWireCmd cmds[kD2dMaxBatchCmds];
+    for (D2dWireCmd& cmd : cmds)
+    {
+        cmd = D2dWireCmd{};
+        cmd.kind = static_cast<u32>(D2dWireCmdKind::FillRect);
+        cmd.color0 = 0x40FF8020u;
+        cmd.p2 = FxFromInt(static_cast<i32>(width));
+        cmd.p3 = FxFromInt(static_cast<i32>(height));
+    }
+    D2dExecuteBatchReq req{};
+    req.target_handle = handle;
+    req.cmds_user_ptr = AddrOf(cmds);
+    req.cmd_count = kD2dMaxBatchCmds;
+    return CallD2d(D2dSyscallOp::ExecuteBatch, &req);
+}
+
+void TestNoLongWorkUnderSharedLocks()
+{
+    D2dHostResetAll();
+    constexpr u32 kW = 800u;
+    constexpr u32 kH = 600u;
+    u64 handle = 0ULL;
+    EXPECT_EQ(CreateSized(100ULL, kW, kH, &handle), 0ULL);
+    EXPECT_EQ(BlendWholeTarget(handle, kW, kH), 0ULL);
+    EXPECT_EQ(D2dHostWorkDone().pixels, static_cast<u64>(kD2dMaxBatchCmds) * kW * kH);
+    // Drawing keeps nobody waiting.
+    EXPECT_EQ(D2dHostWorkDone().max_pixels_per_hold, 0ULL);
+
+    // Reading shares one buffer, and gives it up after each fill of it.
+    std::vector<u8> out(static_cast<usize>(kW) * kH * 4u);
+    D2dReadPixelsReq rreq{};
+    rreq.target_handle = handle;
+    rreq.dst_user_ptr = AddrOf(out.data());
+    rreq.dst_size_bytes = static_cast<u32>(out.size());
+    EXPECT_EQ(CallD2d(D2dSyscallOp::ReadPixels, &rreq), 0ULL);
+    EXPECT_TRUE(D2dHostWorkDone().max_pixels_per_hold <= 128u * 1024u / 4u);
+    D2dReapByOwner(100ULL);
+}
+
+void TestDestroyWhileDrawing()
+{
+    D2dHostResetAll();
+    EXPECT_EQ(CreateSized(100ULL, 64u, 64u, &g_hook_handle), 0ULL);
+    g_hook_calls = 0u;
+    D2dHostSetStopHook(DestroyWhileDrawing);
+    (void)BlendWholeTarget(g_hook_handle, 64u, 64u);
+    D2dHostSetStopHook(nullptr);
+    EXPECT_TRUE(g_hook_calls > 0u);
+    EXPECT_EQ(g_hook_blocks, 1u); // the drawing still needed them
+    EXPECT_EQ(D2dHostLivePixelBlocks(), 0u);
+    EXPECT_EQ(D2dSyscallActiveTargetCount(), 0u);
+    EXPECT_EQ(D2dHostWorkDone().frees_under_lock, 0u);
+}
+
+void TestKilledThreadStopsDrawing()
+{
+    D2dHostResetAll();
+    u64 handle = 0ULL;
+    EXPECT_EQ(CreateSized(100ULL, 64u, 64u, &handle), 0ULL);
+    g_hook_calls = 0u;
+    D2dHostSetStopHook(StopSoon);
+    EXPECT_EQ(BlendWholeTarget(handle, 64u, 64u), ErrCode(kD2dSyscallErrExecFailed));
+    EXPECT_TRUE(D2dHostWorkDone().pixels < 4u * 64u * 64u);
+
+    // One text command can cover the target once per letter.
+    g_hook_calls = 0u;
+    char text[200];
+    std::memset(text, 'M', sizeof(text));
+    D2dWireCmd cmd{};
+    cmd.kind = static_cast<u32>(D2dWireCmdKind::DrawText);
+    cmd.color0 = 0xFFFFFFFFu;
+    cmd.p4 = FxFromInt(12);
+    cmd.flags = kD2dWireFlagMonospace;
+    cmd.text_length = sizeof(text);
+    D2dExecuteBatchReq req{};
+    req.target_handle = handle;
+    req.cmds_user_ptr = AddrOf(&cmd);
+    req.text_user_ptr = AddrOf(text);
+    req.cmd_count = 1u;
+    req.text_bytes = sizeof(text);
+    EXPECT_EQ(CallD2d(D2dSyscallOp::ExecuteBatch, &req), ErrCode(kD2dSyscallErrExecFailed));
+    EXPECT_TRUE(g_hook_calls < 10u);
+    D2dReapByOwner(100ULL);
+}
+
+void TestPixelsAreFreedOutsideTheLock()
+{
+    D2dHostResetAll();
+    u64 handle = 0ULL;
+    EXPECT_EQ(CreateSized(100ULL, 64u, 64u, &handle), 0ULL);
+    D2dDestroyTargetReq dreq{};
+    dreq.handle = handle;
+    EXPECT_EQ(CallD2d(D2dSyscallOp::DestroyTarget, &dreq), 0ULL);
+    EXPECT_EQ(D2dHostWorkDone().frees_under_lock, 0u);
+
+    EXPECT_EQ(CreateSized(100ULL, 64u, 64u, &handle), 0ULL);
+    EXPECT_EQ(CreateSized(100ULL, 32u, 32u, &handle), 0ULL);
+    D2dReapByOwner(100ULL);
+    EXPECT_EQ(D2dHostWorkDone().frees_under_lock, 0u);
+
+    D2dHostSetFaultInject(false, true);
+    EXPECT_EQ(CreateSized(100ULL, 64u, 64u, &handle), ErrCode(kD2dSyscallErrFault));
+    D2dHostSetFaultInject(false, false);
+    EXPECT_EQ(D2dHostWorkDone().frees_under_lock, 0u);
+    EXPECT_EQ(D2dHostLivePixelBlocks(), 0u);
+}
+
+void TestPixelsAreChargedToTheProcess()
+{
+    D2dHostResetAll();
+    D2dHostMemory& mem = D2dHostMachineMemory();
+    u64 handle = 0ULL;
+
+    // A sandboxed program with 8 pages gets no 64-page target.
+    mem.budget_pages = 8u;
+    EXPECT_EQ(CreateSized(100ULL, 256u, 256u, &handle), ErrCode(kD2dSyscallErrNoSpace));
+    EXPECT_EQ(mem.charged_pages, 0ULL);
+    EXPECT_EQ(D2dSyscallActiveTargetCount(), 0u);
+
+    // Every page is charged while the target lives, and given back with it.
+    mem.budget_pages = 1u << 16u;
+    EXPECT_EQ(CreateSized(100ULL, 1920u, 1080u, &handle), 0ULL);
+    EXPECT_TRUE(mem.charged_pages >= 1920u * 1080u * 4u / 4096u);
+    D2dReapByOwner(100ULL);
+    EXPECT_EQ(mem.charged_pages, 0ULL);
+    D2dHostFailPixelAlloc(true);
+    EXPECT_EQ(CreateSized(100ULL, 1920u, 1080u, &handle), ErrCode(kD2dSyscallErrNoSpace));
+    D2dHostFailPixelAlloc(false);
+    EXPECT_EQ(mem.charged_pages, 0ULL);
+
+    // 256 MiB machine with 40 MiB free: a 32 MiB target would leave too little.
+    mem.total_pages = 256u * 256u;
+    mem.free_pages = 40u * 256u;
+    EXPECT_EQ(CreateSized(100ULL, kMaxD2dSyscallWidth, kMaxD2dSyscallHeight, &handle), ErrCode(kD2dSyscallErrNoSpace));
+    EXPECT_EQ(D2dHostLivePixelBlocks(), 0u);
+    EXPECT_EQ(CreateSized(100ULL, 800u, 600u, &handle), 0ULL);
+    D2dReapByOwner(100ULL);
+    EXPECT_EQ(D2dSyscallActiveTargetCount(), 0u);
+}
+
+// The outline command takes any bit pattern from user mode: what makes no shape is
+// refused, everything else draws inside the clip or not at all.
+void TestOutlineOfRoundedRect()
+{
+    D2dHostResetAll();
+    D2dHostSetCurrentPid(100ULL);
+    u64 handle = 0ULL;
+    EXPECT_EQ(CreateSized(100ULL, 64u, 64u, &handle), 0ULL);
+    const auto draw = [&](const i32(&p)[7], u32 flags, u32* error)
+    {
+        D2dWireCmd cmds[3]{};
+        cmds[0].kind = static_cast<u32>(D2dWireCmdKind::PushClip);
+        cmds[0].p0 = 8;
+        cmds[0].p1 = 8;
+        cmds[0].p2 = 56;
+        cmds[0].p3 = 56;
+        cmds[1].kind = static_cast<u32>(D2dWireCmdKind::DrawRoundedRect);
+        cmds[1].color0 = 0xFFFF0000u;
+        cmds[1].flags = flags;
+        cmds[1].p0 = p[0];
+        cmds[1].p1 = p[1];
+        cmds[1].p2 = p[2];
+        cmds[1].p3 = p[3];
+        cmds[1].p4 = p[4];
+        cmds[1].p5 = p[5];
+        cmds[1].grad_x0 = p[6];
+        cmds[2].kind = static_cast<u32>(D2dWireCmdKind::PopClip);
+        D2dExecuteBatchReq req{};
+        req.target_handle = handle;
+        req.cmds_user_ptr = AddrOf(cmds);
+        req.cmd_count = 3u;
+        const u64 rc = CallD2d(D2dSyscallOp::ExecuteBatch, &req);
+        *error = req.out_validation_error;
         return rc;
     };
-    u64 a = 0ULL, b = 0ULL, tmp = 0ULL;
-    EXPECT_EQ(user_create_rc(100ULL, 255u, 256u, &a), 0ULL);
-    EXPECT_NE(a, 0ULL);
-    EXPECT_EQ(user_create_rc(101ULL, 16u, 16u, &tmp), 0ULL);
-    EXPECT_EQ(user_create_rc(102ULL, 255u, 256u, &b), 0ULL);
-    EXPECT_NE(b, 0ULL);
-    EXPECT_EQ(user_create_rc(101ULL, 16u, 16u, &tmp), 0ULL);
-    EXPECT_EQ(user_create_rc(103ULL, 255u, 256u, &tmp), 0ULL);
-    EXPECT_EQ(user_create_rc(101ULL, 16u, 16u, &tmp), 0ULL);
 
-    D2dHostSetCurrentPid(100ULL);
-    D2dDestroyTargetReq da{a, 0ULL};
-    EXPECT_EQ(CallD2d(D2dSyscallOp::DestroyTarget, &da), 0ULL);
-    D2dHostSetCurrentPid(102ULL);
-    D2dDestroyTargetReq db{b, 0ULL};
-    EXPECT_EQ(CallD2d(D2dSyscallOp::DestroyTarget, &db), 0ULL);
-
-    // Would spill past the user slab ceiling into the reserve tail: must fail
-    // specifically with kD2dSyscallErrNoSpace.
-    u64 denied = 0ULL;
-    EXPECT_EQ(user_create_rc(104ULL, kMaxD2dSyscallWidth, kMaxD2dSyscallHeight, &denied),
-              ErrCode(kD2dSyscallErrNoSpace));
-    EXPECT_EQ(denied, 0ULL);
-
-    // The kernel-mode max-size target still fits in the dedicated reserve tail.
-    D2dCreateTargetReq kreq{};
-    kreq.width = kMaxD2dSyscallWidth;
-    kreq.height = kMaxD2dSyscallHeight;
-    EXPECT_EQ(KernelCreate(105ULL, &kreq), 0ULL);
-
-    // Mixed-ownership boundary: destroy a kernel target and reuse its slot for
-    // a user target (verifying kernel_owned resets so user quota counts it).
-    D2dReapByOwner(105ULL);
-    for (u64 pid = 100ULL; pid <= 104ULL; ++pid)
+    u32 error = 0u;
+    const i32 k = kFxOne;
+    const i32 good[7] = {12 * k, 12 * k, 40 * k, 40 * k, 8 * k, 8 * k, 2 * k};
+    EXPECT_EQ(draw(good, 0u, &error), 0ULL);
+    EXPECT_EQ(draw(good, kD2dWireFlagLinearGradient, &error), ErrCode(kD2dSyscallErrValidation));
+    EXPECT_EQ(error, static_cast<u32>(D2dValidationError::CorruptCommandStream));
+    for (i32 stroke : {0, -1})
     {
-        D2dReapByOwner(pid);
+        const i32 thin[7] = {12 * k, 12 * k, 40 * k, 40 * k, 8 * k, 8 * k, stroke};
+        EXPECT_EQ(draw(thin, 0u, &error), ErrCode(kD2dSyscallErrValidation));
+        EXPECT_EQ(error, static_cast<u32>(D2dValidationError::InvalidLineParams));
     }
+
+    static constexpr i32 kOdd[] = {(-2147483647 - 1), -2147483647, -kFxOne, -1, 0, 1, 40 * kFxOne, 2147483647};
+    constexpr u32 kOdds = sizeof(kOdd) / sizeof(kOdd[0]);
+    u32 seed = 12345u;
+    for (u32 i = 0u; i < 6000u; ++i)
+    {
+        i32 p[7];
+        for (i32& v : p)
+        {
+            seed = seed * 1664525u + 1013904223u;
+            const u32 pick = (seed >> 16u) % (2u * kOdds);
+            v = pick < kOdds ? kOdd[pick] : static_cast<i32>(seed >> 9u) - 0x200000;
+        }
+        const bool shape = p[2] > 0 && p[3] > 0 && p[4] >= 0 && p[5] >= 0 && p[6] > 0;
+        EXPECT_EQ(draw(p, 0u, &error), shape ? 0ULL : ErrCode(kD2dSyscallErrValidation));
+    }
+
+    std::vector<u32> out(64u * 64u);
+    D2dReadPixelsReq read{};
+    read.target_handle = handle;
+    read.dst_user_ptr = AddrOf(out.data());
+    read.dst_size_bytes = 64u * 64u * 4u;
+    EXPECT_EQ(CallD2d(D2dSyscallOp::ReadPixels, &read), 0ULL);
+    const u32 blank = out[0];
+    for (u32 i = 0u; i < 64u * 64u; ++i)
+    {
+        const u32 x = i % 64u;
+        const u32 y = i / 64u;
+        EXPECT_TRUE((x >= 8u && x < 56u && y >= 8u && y < 56u) || out[i] == blank);
+    }
+    EXPECT_EQ(out[13u * 64u + 32u], 0xFFFF0000u);
+    D2dReapByOwner(100ULL);
+}
+
+// Threads of one program draw on, read and close the same targets; ASan watches.
+void TestThreadsShareTargets()
+{
+    D2dHostResetAll();
+    constexpr u64 kPid = 100ULL;
+    std::atomic<u64> shared{0ULL};
+    std::atomic<bool> done{false};
+    const auto call = [](D2dSyscallOp op, auto* req)
+    { return D2dHostDispatchKernelMode(kPid, static_cast<u64>(op), AddrOf(req), sizeof(*req)); };
+    const auto draw = [&]
+    {
+        D2dWireCmd cmd{};
+        cmd.kind = static_cast<u32>(D2dWireCmdKind::FillRect);
+        cmd.color0 = 0x80FF0000u;
+        cmd.p2 = FxFromInt(96);
+        cmd.p3 = FxFromInt(96);
+        while (!done)
+        {
+            D2dExecuteBatchReq req{};
+            req.target_handle = shared;
+            req.cmds_user_ptr = AddrOf(&cmd);
+            req.cmd_count = 1u;
+            const u64 rc = call(D2dSyscallOp::ExecuteBatch, &req);
+            EXPECT_TRUE(rc == 0ULL || rc == ErrCode(kD2dSyscallErrNotFound));
+        }
+    };
+    const auto read = [&]
+    {
+        std::vector<u8> out(96u * 96u * 4u);
+        while (!done)
+        {
+            D2dReadPixelsReq req{};
+            req.target_handle = shared;
+            req.dst_user_ptr = AddrOf(out.data());
+            req.dst_size_bytes = static_cast<u32>(out.size());
+            req.flags = kD2dReadFlagChangedOnly;
+            const u64 rc = call(D2dSyscallOp::ReadPixels, &req);
+            EXPECT_TRUE(rc == 0ULL || rc == ErrCode(kD2dSyscallErrNotFound));
+        }
+    };
+    std::thread a(draw);
+    std::thread b(draw);
+    std::thread c(read);
+    for (u32 i = 0u; i < 500u; ++i)
+    {
+        D2dCreateTargetReq creq{};
+        creq.width = 96u;
+        creq.height = 96u;
+        EXPECT_EQ(call(D2dSyscallOp::CreateTarget, &creq), 0ULL);
+        shared = creq.out_handle;
+        std::this_thread::yield();
+        D2dDestroyTargetReq dreq{};
+        dreq.handle = creq.out_handle;
+        EXPECT_EQ(call(D2dSyscallOp::DestroyTarget, &dreq), 0ULL);
+    }
+    done = true;
+    a.join();
+    b.join();
+    c.join();
+    EXPECT_EQ(D2dHostLivePixelBlocks(), 0u);
     EXPECT_EQ(D2dSyscallActiveTargetCount(), 0u);
-
-    // Create 1 kernel target (128x256 = 32768 px), destroy it, then fill the
-    // full user slot quota (14) to verify the destroyed kernel slot does not
-    // stay kernel_owned when reused by a user target.
-    D2dCreateTargetReq ksmall{};
-    ksmall.width = 128u;
-    ksmall.height = 256u;
-    EXPECT_EQ(KernelCreate(200ULL, &ksmall), 0ULL);
-    D2dReapByOwner(200ULL);
-    constexpr u32 kUserSlots = kMaxD2dSyscallTargets - kD2dSystemReserveTargets;
-    for (u32 i = 0u; i < kUserSlots; ++i)
-    {
-        EXPECT_EQ(user_create_rc(300ULL + (i / kMaxD2dTargetsPerOwner), 8u, 8u, &tmp), 0ULL);
-    }
-    EXPECT_EQ(user_create_rc(399ULL, 8u, 8u, &denied), ErrCode(kD2dSyscallErrNoSpace));
-    for (u64 pid = 300ULL; pid <= 302ULL; ++pid)
-    {
-        D2dReapByOwner(pid);
-    }
-    EXPECT_EQ(D2dSyscallActiveTargetCount(), 0u);
-    D2dHostSetCurrentPid(100ULL);
 }
 
 // ===========================================================================
@@ -1001,7 +1357,15 @@ int main()
 {
     TestTargetLifecyclePoolAndGenerationAba();
     TestPerOwnerQuota();
-    TestFragmentationKeepsReserveContiguous();
+    TestAllocFailureKeepsNothing();
+    TestChangedOnlyRead();
+    TestNoLongWorkUnderSharedLocks();
+    TestDestroyWhileDrawing();
+    TestKilledThreadStopsDrawing();
+    TestPixelsAreFreedOutsideTheLock();
+    TestPixelsAreChargedToTheProcess();
+    TestOutlineOfRoundedRect();
+    TestThreadsShareTargets();
     TestPidIsolationAndReap();
     TestBatchExecutionValidationAndReadback();
     TestUserCopyFaultSafety();

@@ -330,6 +330,10 @@ struct AddressSpace
     // time and immutable — a process's policy can't be widened
     // after it starts running.
     u64 frame_budget;
+    // Pages the kernel holds for this process outside its address space
+    // (Direct2D targets). They count against frame_budget as mapped pages do.
+    // Protected by regions_lock.
+    u64 kernel_pages;
 
     // User-VM region table. The backing storage is HEAP-ALLOCATED and
     // grows on demand (kInitialRegionCapacity, doubling up to
@@ -949,6 +953,13 @@ inline u16 AddressSpaceUserPageCount(const AddressSpace* as)
     sync::SpinLockGuard guard(as->regions_lock);
     return as->region_count;
 }
+
+/// [any thread, bounded/IRQ-safe] Count `pages` of kernel memory held for this
+/// process against frame_budget. False, with nothing charged, if they do not
+/// fit beside its mapped pages. The caller gives the same number back while the
+/// process still holds `as`.
+bool AddressSpaceChargeKernelPages(AddressSpace* as, u64 pages);
+void AddressSpaceUnchargeKernelPages(AddressSpace* as, u64 pages);
 
 /// Currently-active AS on this CPU (nullptr = kernel AS / boot PML4).
 AddressSpace* AddressSpaceCurrent();

@@ -3812,6 +3812,8 @@ target_sources(
     PRIVATE
         "${CMAKE_SOURCE_DIR}/../../kernel/subsystems/graphics/vk_depth_rt.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/subsystems/graphics/d2d_bridge.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/subsystems/graphics/d2d_glyph.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/video/ttf.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/subsystems/graphics/d2d_dwrite.cpp"
 )
 
@@ -4146,6 +4148,8 @@ target_sources(
     PRIVATE
         "${CMAKE_SOURCE_DIR}/../../kernel/subsystems/graphics/d2d_syscall.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/subsystems/graphics/d2d_bridge.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/subsystems/graphics/d2d_glyph.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/video/ttf.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/subsystems/graphics/d2d_dwrite.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/subsystems/graphics/vk_depth_rt.cpp"
 )
@@ -4766,6 +4770,8 @@ target_sources(
     PRIVATE
         "${CMAKE_SOURCE_DIR}/../../kernel/subsystems/graphics/vk_depth_rt.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/subsystems/graphics/d2d_bridge.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/subsystems/graphics/d2d_glyph.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/video/ttf.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/subsystems/graphics/d2d_dwrite.cpp"
 )
 
@@ -15242,3 +15248,78 @@ add_host_test(clipboard_smoke_gate)
 target_include_directories(test_clipboard_smoke_gate BEFORE PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/fake_win" "${CMAKE_SOURCE_DIR}/../../userland/apps")
 add_host_test(pe_compat_skip)
 host_kernel_function(pe_compat_skip proc/ring3_smoke.cpp "void PeCompatSmokeObserve" pe_compat_skip_observe)
+
+# g-win-draw: the Windows drawing and theme DLLs draw, or say that they do not. Each test compiles the shipping DLL source
+# with its int-0x80 helpers replaced by recorders; GNU inline asm keeps them off MSVC, like the w3eg4 loop above.
+if(NOT MSVC)
+    foreach(_gwd theme_dwm gdiplus gdiplus_load)
+        add_executable(test_gwd_${_gwd} test_gwd_${_gwd}.c)
+        target_compile_options(
+            test_gwd_${_gwd}
+            PRIVATE -Wno-conversion -Wno-sign-conversion -Wno-shadow -Wno-pedantic -Wno-incompatible-pointer-types
+                    -Wno-unused-function -Wno-unused-variable -Wno-pointer-to-int-cast -Wno-int-to-pointer-cast
+                    -Wno-unused-parameter -Wno-missing-field-initializers
+        )
+        add_test(NAME gwd_${_gwd} COMMAND test_gwd_${_gwd})
+    endforeach()
+endif()
+# BitBlt with a window DC as its source, which gdiplus.dll needs to blend with what the window shows.
+add_host_test(gwd_window_read)
+host_kernel_function_optional(gwd_window_read subsystems/win32/gdi_objects.cpp "bool ReadWindowDcBlock" gwd_read_window_dc_block)
+host_kernel_function(gwd_window_read subsystems/win32/gdi_objects.cpp "void DoGdiBitBltDC" gwd_bitblt_dc)
+# Direct2D: d2d1.dll in front of the real kernel renderer, for a window larger than 256 x 256.
+if(NOT MSVC)
+    add_executable(
+        test_gwd_d2d1
+        test_gwd_d2d1.c
+        gwd_d2d_kernel.cpp
+        "${CMAKE_SOURCE_DIR}/../../kernel/subsystems/graphics/d2d_syscall.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/subsystems/graphics/d2d_bridge.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/subsystems/graphics/d2d_glyph.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/video/ttf.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/subsystems/graphics/d2d_dwrite.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/subsystems/graphics/vk_depth_rt.cpp"
+    )
+    target_include_directories(test_gwd_d2d1 PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel")
+    target_compile_definitions(test_gwd_d2d1 PRIVATE DUETOS_HOST_TEST=1
+                                                     DUETOS_SOURCE_DIR="${CMAKE_SOURCE_DIR}/../..")
+    target_compile_options(
+        test_gwd_d2d1
+        PRIVATE
+            -Wno-conversion -Wno-sign-conversion -Wno-shadow -Wno-pedantic -Wno-unused-function -Wno-unused-variable
+            -Wno-unused-parameter
+            $<$<COMPILE_LANGUAGE:C>:-Wno-incompatible-pointer-types -Wno-pointer-to-int-cast -Wno-int-to-pointer-cast>
+    )
+    add_test(NAME gwd_d2d1 COMMAND test_gwd_d2d1)
+endif()
+# version.dll reads the version resource of the file it is asked about: the 64-bit and the i386 DLL.
+if(NOT MSVC)
+    foreach(_gwd version version_32)
+        add_executable(test_gwd_${_gwd} test_gwd_version.c)
+        target_compile_options(
+            test_gwd_${_gwd}
+            PRIVATE -Wno-conversion -Wno-sign-conversion -Wno-shadow -Wno-pedantic -Wno-unused-function
+                    -Wno-unused-variable -Wno-unused-parameter -Wno-pointer-to-int-cast -Wno-int-to-pointer-cast
+        )
+        add_test(NAME gwd_${_gwd} COMMAND test_gwd_${_gwd})
+    endforeach()
+    target_compile_definitions(test_gwd_version_32 PRIVATE GWD_VERSION_32=1)
+endif()
+# What a Direct2D shape or a line of text costs, counted in pixels.
+add_host_test(gwd_d2d_cost)
+target_compile_definitions(test_gwd_d2d_cost PRIVATE DUETOS_HOST_TEST=1)
+target_sources(
+    test_gwd_d2d_cost
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/subsystems/graphics/d2d_syscall.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/subsystems/graphics/d2d_bridge.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/subsystems/graphics/d2d_glyph.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/video/ttf.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/subsystems/graphics/d2d_dwrite.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/subsystems/graphics/vk_depth_rt.cpp"
+)
+# Kernel pages held for a process and its mapped pages share one budget.
+add_host_test(gwd_page_budget)
+host_kernel_function(gwd_page_budget mm/address_space.cpp "bool AddressSpaceChargeKernelPages" gwd_charge_kernel_pages)
+host_kernel_function(gwd_page_budget mm/address_space.cpp "void AddressSpaceUnchargeKernelPages" gwd_uncharge_kernel_pages)
+host_kernel_function(gwd_page_budget mm/address_space.cpp "u64 AddressSpaceFrameBudgetFree" gwd_frame_budget_free)

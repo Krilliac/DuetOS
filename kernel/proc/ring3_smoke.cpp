@@ -2376,7 +2376,7 @@ constexpr PeCompatEntry kPeCompatBattery[] = {
     PE_COMPAT("ring3-debug-smoke", kBinDebugSmokeBytes, BareMetal, true),
     PE_COMPAT("ring3-codepage-smoke", kBinCodepageSmokeBytes, BareMetal, true),
     PE_COMPAT("ring3-rng-smoke", kBinRngSmokeBytes, BareMetal, true),
-    PE_COMPAT("ring3-version-smoke", kBinVersionSmokeBytes, BareMetal, true),
+    PE_COMPAT("ring3-version-smoke", kBinVersionSmokeBytes, Always, true),
     PE_COMPAT("ring3-com-smoke", kBinComSmokeBytes, BareMetal, true),
     PE_COMPAT("ring3-dbghelp-smoke", kBinDbghelpSmokeBytes, BareMetal, true),
     PE_COMPAT("ring3-winhttp-smoke", kBinWinhttpSmokeBytes, BareMetal, true),
@@ -2460,7 +2460,9 @@ constexpr PeCompatEntry kPeCompatBattery[] = {
     PE_COMPAT("ring3-mbcs-smoke", kBinMbcsSmokeBytes, BareMetal, true),
     PE_COMPAT("ring3-fpcontrol-smoke", kBinFpcontrolSmokeBytes, BareMetal, true),
     PE_COMPAT("ring3-locale2-smoke", kBinLocale2SmokeBytes, BareMetal, true),
-    PE_COMPAT("ring3-gdiplus-smoke", kBinGdiplusSmokeBytes, BareMetal, true),
+    // Always: it reads back what GDI+ drew on a memory DC and on a window,
+    // which no host test can show (g-win-draw).
+    PE_COMPAT("ring3-gdiplus-smoke", kBinGdiplusSmokeBytes, Always, true),
     PE_COMPAT("ring3-dde-smoke", kBinDdeSmokeBytes, BareMetal, true),
     PE_COMPAT("ring3-stream-smoke", kBinStreamSmokeBytes, BareMetal, true),
     PE_COMPAT("ring3-setupapi-smoke", kBinSetupapiSmokeBytes, BareMetal, true),
@@ -2523,7 +2525,9 @@ constexpr PeCompatEntry kPeCompatBattery[] = {
     PE_COMPAT("ring3-xaudio2-smoke", kBinXaudio2SmokeBytes, BareMetal, true),
     PE_COMPAT("ring3-dsound-smoke", kBinDsoundSmokeBytes, BareMetal, true),
     PE_COMPAT("ring3-ddraw-smoke", kBinDdrawSmokeBytes, BareMetal, true),
-    PE_COMPAT("ring3-d2d1-smoke", kBinD2d1SmokeBytes, BareMetal, true),
+    // Always: the only run of a large Direct2D target on real page frames and
+    // a real frame budget (g-win-draw).
+    PE_COMPAT("ring3-d2d1-smoke", kBinD2d1SmokeBytes, Always, true),
     PE_COMPAT("ring3-dwrite-smoke", kBinDwriteSmokeBytes, BareMetal, true),
     // dx_demo: pre-transforms a 24-vertex cube to clip space,
     // rasterizes it through D3D9/D3D11/D3D12, reads back the back-
