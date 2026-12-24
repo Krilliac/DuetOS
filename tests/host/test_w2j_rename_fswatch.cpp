@@ -1257,6 +1257,21 @@ void TestWatchVolumeScopingFat32()
     ExpectScoped(va, vb, "/y");
 }
 
+// unlink(2) of a FAT32 directory is EISDIR, empty or not, and removes nothing.
+void TestUnlinkFat32DirectoryIsEisdir()
+{
+    Reset();
+    g_fat[0]["d"] = FakeNode{true, 31, 0};
+    g_fat[0]["e"] = FakeNode{true, 32, 0};
+    g_fat[0]["d/x"] = FakeNode{false, 33, 0};
+    EXPECT_EQ(UnlinkCanonical(&g_proc, "/fa/d"), kEISDIR);
+    EXPECT_EQ(UnlinkCanonical(&g_proc, "/fa/e"), kEISDIR);
+    EXPECT_EQ(g_fat[0].size(), 3u);
+    EXPECT_EQ(g_events.size(), 0u);
+    EXPECT_EQ(UnlinkCanonical(&g_proc, "/fa/missing"), kENOENT);
+    EXPECT_EQ(UnlinkCanonical(&g_proc, "/fa/d/x"), 0);
+}
+
 void TestWatchVolumeScopingRamVol()
 {
     // A DuetFS volume mounted with a "/tmp" directory must not see RamVol's
@@ -1289,6 +1304,7 @@ int main()
     TestWatchVolumeScopingDuetFs();
     TestWatchVolumeScopingFat32();
     TestWatchVolumeScopingRamVol();
+    TestUnlinkFat32DirectoryIsEisdir();
     TestMkdirStoresDuetFsMode();
     TestMkdirReadOnlyAndNotDirErrnos();
     // The sealed /tmp/s cannot be unlinked; release every frame still backing

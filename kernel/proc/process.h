@@ -10,6 +10,7 @@
 #include "proc/authorization_context.h"
 #include "proc/credentials.h"
 #include "proc/linux_sigqueue.h"
+#include "proc/path_grants.h"
 #include "proc/resource_domain.h"
 #include "proc/tls_layout_gate.h"
 #include "proc/user_stack.h"
@@ -468,6 +469,11 @@ struct Process
     fs::VfsNode root_node;
     bool has_custom_vfs_root;
     u8 _vfs_root_pad[7];
+    // Folders the launcher opened to this sandboxed process (its own folder,
+    // its data folder). Set while Private by ProcessSetPathGrantsBeforePublish
+    // or copied from the parent by ProcessCreate, constant afterwards: read
+    // without a lock.
+    PathGrantTable path_grants;
     // ASLR — randomised per process at spawn time. The payload
     // bytes installed in the user code page are patched to embed
     // these VAs, so two processes running "the same" user code
@@ -2399,6 +2405,19 @@ bool ProcessHasCustomVfsRoot(const Process* proc);
 /// `proc->root`), and optionally `*out_ramfs`.
 bool ProcessSnapshotVfsRoot(const Process* proc, fs::VfsNode* out_node, bool* out_has_custom,
                             const fs::RamfsNode** out_ramfs = nullptr);
+
+/// Give a process its path grants (proc/path_grants.h). Only on a Private,
+/// exclusively owned process in the plain sandbox root that has none yet and
+/// holds no kCapFsWrite; false (nothing changed) otherwise.
+bool ProcessSetPathGrantsBeforePublish(Process* process, const PathGrantTable& grants);
+
+/// True for a process with a write grant: whatever it changes on disk must lie
+/// inside that grant, and VfsMapPathForProcess reports every other target as
+/// read-only to it.
+inline bool ProcessWritesLimitedToGrants(const Process* process)
+{
+    return process != nullptr && PathGrantTableHasWrite(process->path_grants);
+}
 
 /// Copy `src`'s namespace root (`root`, `root_node`, `has_custom_vfs_root`)
 /// onto `dst` for `fork`/`spawn` without holding two process locks at once.

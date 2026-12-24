@@ -158,6 +158,20 @@ void BrowserResetForLogout()
     ++g_other_hooks_run;
 }
 } // namespace browser
+namespace hexview
+{
+void HexViewResetForLogout()
+{
+    ++g_other_hooks_run;
+}
+} // namespace hexview
+namespace imageview
+{
+void ImageViewResetForLogout()
+{
+    ++g_other_hooks_run;
+}
+} // namespace imageview
 namespace terminal
 {
 void TerminalResetForLogout()
@@ -568,8 +582,8 @@ void TestHandoverResetsTheDuetStartMenu()
     EXPECT_TRUE(std::strcmp(video::g_duet.UserLabel(), "alice") != 0);
     EXPECT_TRUE(WindowEntry(video::g_duet.Search(), "Payroll.txt - Notes") == nullptr);
     EXPECT_FALSE(DuetPress(video::kQuickKeyEnter).IsValid());
-    // The table's other rows still ran: seven apps, the clipboard, the console.
-    EXPECT_EQ(g_other_hooks_run, 9u);
+    // The table's other rows still ran: nine apps, the clipboard, the console.
+    EXPECT_EQ(g_other_hooks_run, 11u);
 
     // The next open is the new user's own: empty field, no recent rows.
     video::DuetStartMenuOpen();

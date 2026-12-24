@@ -87,6 +87,11 @@ void ImageViewInit(duetos::drivers::video::WindowHandle handle);
 /// Safe to call on window close or teardown; idempotent.
 void ImageViewClose();
 
+/// Desktop handover (security/login.cpp kDesktopScrubHooks): wipe and free
+/// the picture, the file list, the opened path and the status line, and close
+/// the window. Caller holds the compositor lock.
+void ImageViewResetForLogout();
+
 /// Default ImageView canvas background (`0x00RRGGBB`) used as the
 /// alpha-compositing backdrop for transparent PNG pixels.
 inline constexpr duetos::u32 kImageViewBg = 0x00080A0Eu;

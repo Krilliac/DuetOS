@@ -47,6 +47,7 @@
 #include "apps/screenshot.h"
 #include "apps/shortcut_table.h"
 #include "apps/terminal.h"
+#include "apps/user_scope.h"
 #include "arch/x86_64/serial.h"
 #include "core/init.h"
 #include "core/session_restore.h"
@@ -67,6 +68,7 @@
 #include "power/reboot.h"
 #include "proc/process.h"
 #include "proc/spawn.h"
+#include "proc/user_launch.h"
 #include "security/auth.h"
 #include "security/login.h"
 #include "util/types.h"
@@ -641,8 +643,17 @@ void DispatchMenuAction(duetos::u32 action, duetos::u32 ctx, duetos::u32 window_
                     if (vol != nullptr && duetos::fs::fat32::Fat32LookupPath(vol, path_buf, &ent) &&
                         (ent.attributes & 0x10) == 0 && ent.size_bytes > 0 && ent.size_bytes <= max_bytes)
                     {
+                        // What the program may reach on disk: its own folder
+                        // and its data folder.
+                        const bool is_pe = sk == duetos::drivers::video::ShortcutKind::Pe;
+                        char session_user[duetos::core::kAuthNameMax] = {};
+                        (void)duetos::apps::user_scope::DesktopSessionUser(session_user, sizeof(session_user));
+                        duetos::core::UserLaunchContext launch;
+                        duetos::core::UserLaunchContextInit(
+                            &launch, is_pe ? duetos::core::UserLaunchImage::Pe : duetos::core::UserLaunchImage::Elf,
+                            session_user, 0, path_buf, ent.mount_incarnation);
                         duetos::u64 pid = 0;
-                        if (sk == duetos::drivers::video::ShortcutKind::Pe)
+                        if (is_pe)
                         {
                             char cmdline_buf[256] = {};
                             duetos::u32 ci = 0;
@@ -658,8 +669,8 @@ void DispatchMenuAction(duetos::u32 action, duetos::u32 ctx, duetos::u32 window_
                             pid = duetos::core::SpawnPeFromFat32(
                                 launch_name, /*origin_volume=*/0, path_buf, ent.mount_incarnation,
                                 duetos::core::CapSetUserLaunch(), duetos::fs::RamfsSandboxRoot(), kAppsLaunchFrames,
-                                duetos::core::kTickBudgetTrusted, duetos::core::CapSetUserLaunch(), nullptr, nullptr,
-                                cmdline_buf);
+                                duetos::core::kTickBudgetTrusted, duetos::core::CapSetUserLaunch(),
+                                &duetos::core::UserLaunchPrepareChild, &launch, cmdline_buf);
                         }
                         else
                         {
@@ -672,7 +683,9 @@ void DispatchMenuAction(duetos::u32 action, duetos::u32 ctx, duetos::u32 window_
                                     pid = duetos::core::SpawnElfFile(
                                         launch_name, staging, static_cast<duetos::u64>(got),
                                         duetos::core::CapSetUserLaunch(), duetos::fs::RamfsSandboxRoot(),
-                                        kAppsLaunchFrames, duetos::core::kTickBudgetTrusted);
+                                        kAppsLaunchFrames, duetos::core::kTickBudgetTrusted,
+                                        duetos::core::CapSetUserLaunch(), &duetos::core::UserLaunchPrepareChild,
+                                        &launch);
                                 }
                                 duetos::mm::KFree(staging);
                             }

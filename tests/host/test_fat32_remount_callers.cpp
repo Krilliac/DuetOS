@@ -8,6 +8,7 @@
 // driver is a fake with one slot whose contents follow g_mount.
 
 #include "apps/files_path.h"
+#include "apps/user_scope.h"
 #include "arch/x86_64/serial.h"
 #include "drivers/storage/block.h"
 #include "drivers/video/console.h"
@@ -23,6 +24,8 @@
 #include "mm/kheap.h"
 #include "proc/process.h"
 #include "proc/spawn.h"
+#include "proc/user_launch.h"
+#include "security/auth.h"
 
 #include <cstdlib>
 #include <cstring>
@@ -39,6 +42,7 @@ i32 g_exit = 0; // what the shell command reported
 std::string g_console;
 std::string g_started; // first byte of the image a process was started from
 u64 g_started_mount = 0;
+u64 g_grants_for_mount = 0; // the mount Files asked the launch grants for
 } // namespace
 
 namespace duetos::arch
@@ -170,10 +174,23 @@ namespace duetos::core
 {
 void Log(LogLevel, const char*, const char*, const char*, u32) {}
 void LogAWithValue(LogLevel, LogArea, const char*, const char*, u64, const char*, u32) {}
-u64 SpawnElfFile(const char*, const u8* bytes, u64, CapSet, const fs::RamfsNode*, u64, u64)
+u64 SpawnElfFile(const char*, const u8* bytes, u64, CapSet, const fs::RamfsNode*, u64, u64, CapSet,
+                 SpawnPrepareCallback, void*)
 {
     g_started = static_cast<char>(bytes[0]);
     return 11;
+}
+// What the grants are is test_app_path_grants.cpp's subject; here only which
+// mount Files asks them for.
+void UserLaunchContextInit(UserLaunchContext* context, UserLaunchImage, const char*, u32, const char*,
+                           u64 mount_incarnation)
+{
+    *context = UserLaunchContext{};
+    g_grants_for_mount = mount_incarnation;
+}
+bool UserLaunchPrepareChild(Process*, void*)
+{
+    return true;
 }
 namespace
 {
@@ -220,6 +237,14 @@ bool ShellStopRequested()
 } // namespace shell::internal
 } // namespace duetos::core
 
+namespace duetos::apps::user_scope
+{
+bool DesktopSessionUser(char*, u32)
+{
+    return false;
+}
+} // namespace duetos::apps::user_scope
+
 namespace duetos::apps::files
 {
 namespace
@@ -264,12 +289,18 @@ void LaunchFromFiles()
         fs::fat32::DirEntry e = Listed(std::strcmp(name, "APP.ELF") == 0 ? "APP.EXE" : name);
         std::strcpy(e.name, name);
         g_started.clear();
+        g_grants_for_mount = 0;
         EXPECT_TRUE(MaybeLaunchFat32Entry(e));
         EXPECT_STREQ(g_started.c_str(), "A");
+        EXPECT_EQ(g_grants_for_mount, 5u);
         g_started.clear();
         g_mount = 6;
+        g_grants_for_mount = 0;
         EXPECT_TRUE(MaybeLaunchFat32Entry(e));
         EXPECT_STREQ(g_started.c_str(), "");
+        // Never for the volume that took the slot: the launch helper makes
+        // nothing for a mount other than the one it is given.
+        EXPECT_TRUE(g_grants_for_mount == 0u || g_grants_for_mount == 5u);
     }
     // Replaced between the lookup inside the spawn and its read.
     g_mount = 5;

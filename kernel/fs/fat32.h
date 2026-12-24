@@ -598,6 +598,7 @@ enum class Fat32CreateStatus : u8
 /// Created only) are one Fat32VolumeGuard hold, so of two racing creators
 /// exactly one gets Created. Task context; may sleep.
 Fat32CreateStatus Fat32CreateEmptyAtPath(const Volume* v, const char* path, DirEntry* out);
+/// Files only: a directory is refused, empty or not (Fat32RmdirAtPath).
 bool Fat32DeleteAtPath(const Volume* v, const char* path);
 i64 Fat32TruncateAtPath(const Volume* v, const char* path, u64 new_size);
 i64 Fat32AppendAtPath(const Volume* v, const char* path, const void* buf, u64 len);
@@ -733,7 +734,7 @@ enum class Fat32GuardedStatus : u8
 /// Fat32DeleteAtPath, with the lookup of `path`, the `allow` check of the
 /// regular file it names and the unlink all under ONE hold of the volume
 /// guard: no open / rename / unlink can slip between the check and the
-/// delete. Directories are not offered to `allow`.
+/// delete. A directory is not offered to `allow`; the call fails.
 Fat32GuardedStatus Fat32DeleteAtPathIf(const Volume* v, const char* path, Fat32MutationAllowFn allow, void* ctx);
 
 /// Fat32RenameAtPathOverwrite under one guard hold with the same contract:

@@ -8,6 +8,7 @@
 #include "apps/imageview.h"
 #include "apps/notes.h"
 #include "apps/trash.h"
+#include "apps/user_scope.h"
 #include "arch/x86_64/serial.h"
 #include "arch/x86_64/timer.h"
 #include "diag/fix_journal.h"
@@ -39,6 +40,7 @@
 #include "mm/kheap.h"
 #include "proc/process.h"
 #include "proc/spawn.h"
+#include "proc/user_launch.h"
 #include "security/auth.h"
 #include "security/canary.h"
 #include "sched/sched.h"
@@ -3247,7 +3249,8 @@ bool MaybeLaunchFat32Entry(const duetos::fs::fat32::DirEntry& e)
     // The path also selects the side-by-side DLL directory, so a cut or
     // inexact path would load DLLs from (or launch) a different file:
     // sized for the deepest exact path, and refused rather than cut. (An
-    // ELF launch reads the listed entry directly and needs no path.)
+    // ELF launch reads the listed entry directly; without a path it only
+    // goes without its folder and data grants.)
     char origin_path[kFat32PathCap];
     const fpath::PathStatus origin_st =
         BuildFat32EntryPath(e.name, origin_path, sizeof(origin_path), /*slash_at_root=*/false);
@@ -3258,6 +3261,10 @@ bool MaybeLaunchFat32Entry(const duetos::fs::fat32::DirEntry& e)
         return true;
     }
 
+    // What the program may reach on disk: its own folder and its data folder.
+    char session_user[duetos::core::kAuthNameMax] = {};
+    (void)duetos::apps::user_scope::DesktopSessionUser(session_user, sizeof(session_user));
+    duetos::core::UserLaunchContext launch;
     duetos::u64 pid = 0;
     if (is_exe)
     {
@@ -3266,10 +3273,12 @@ bool MaybeLaunchFat32Entry(const duetos::fs::fat32::DirEntry& e)
             duetos::drivers::video::NotifyShow("file too large to launch");
             return true;
         }
+        duetos::core::UserLaunchContextInit(&launch, duetos::core::UserLaunchImage::Pe, session_user, 0, origin_path,
+                                            e.mount_incarnation);
         pid = duetos::core::SpawnPeFromFat32(tag, /*origin_volume=*/0, origin_path, e.mount_incarnation,
                                              UserLaunchCaps(), duetos::fs::RamfsSandboxRoot(), kUserLaunchFrames,
-                                             duetos::core::kTickBudgetSandbox, UserLaunchCaps(), nullptr, nullptr,
-                                             origin_path);
+                                             duetos::core::kTickBudgetSandbox, UserLaunchCaps(),
+                                             &duetos::core::UserLaunchPrepareChild, &launch, origin_path);
     }
     else
     {
@@ -3292,8 +3301,12 @@ bool MaybeLaunchFat32Entry(const duetos::fs::fat32::DirEntry& e)
             duetos::drivers::video::NotifyShow("read failed");
             return true;
         }
+        duetos::core::UserLaunchContextInit(&launch, duetos::core::UserLaunchImage::Elf, session_user, 0,
+                                            origin_st == fpath::PathStatus::Ok ? origin_path : nullptr,
+                                            e.mount_incarnation);
         pid = duetos::core::SpawnElfFile(tag, staging, e.size_bytes, UserLaunchCaps(), duetos::fs::RamfsSandboxRoot(),
-                                         kUserLaunchFrames, duetos::core::kTickBudgetSandbox);
+                                         kUserLaunchFrames, duetos::core::kTickBudgetSandbox, UserLaunchCaps(),
+                                         &duetos::core::UserLaunchPrepareChild, &launch);
         duetos::mm::KFree(staging);
     }
     duetos::arch::SerialWrite("[files] launch ");
@@ -5702,6 +5715,16 @@ void FilesResetForLogout()
     // no admin check and the confirm checks only the session current then,
     // so one left behind the gate was committed by the next user's first 'y'.
     ClearPending();
+    // Quick Look: the inspected file's name, path and first bytes. Closed too,
+    // or the next paint would fill it again from the old selection.
+    volatile u8* ql = reinterpret_cast<volatile u8*>(&g_state.quick_look);
+    for (u32 i = 0; i < sizeof(g_state.quick_look); ++i)
+        ql[i] = 0;
+    g_state.quick_look = QuickLookState{};
+    volatile char* crumb = g_ql_cache.crumb;
+    for (u32 i = 0; i < sizeof(g_ql_cache.crumb); ++i)
+        crumb[i] = '\0';
+    g_ql_cache = QuickLookCacheKey{};
 }
 
 namespace

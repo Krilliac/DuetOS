@@ -31,6 +31,7 @@
 #include "loader/pe_loader.h"
 #include "proc/process.h"
 #include "proc/spawn.h"
+#include "proc/user_launch.h"
 #include "util/zip.h"
 
 namespace duetos::core::shell::internal
@@ -145,7 +146,21 @@ struct ShellPipePrepareContext
 {
     const duetos::core::SpawnStdioPipeConfig* stdio = nullptr;
     duetos::core::ScopedProcessRef retained_proc;
+    // PEEXEC of a FAT32 program: what it may reach on disk. No grants otherwise.
+    duetos::core::UserLaunchContext launch{};
 };
+
+// The launch grants of a PE this line starts. The data folder is the line's
+// own account's: a serial or remote line gets none from the user signed in at
+// the screen.
+void ShellUserLaunchInit(duetos::core::UserLaunchContext* launch, const char* fat_path, u64 mount_incarnation)
+{
+    char user[duetos::core::kAuthNameMax] = {};
+    const duetos::core::AuthSessionSnapshot session = duetos::core::AuthCurrentSessionUser(user, sizeof(user));
+    const bool own = duetos::core::AuthSnapshotOwnedByLine(session, ShellLineChannel());
+    duetos::core::UserLaunchContextInit(launch, duetos::core::UserLaunchImage::Pe, own ? user : nullptr, 0, fat_path,
+                                        mount_incarnation);
+}
 
 bool ShellPreparePipeChild(duetos::core::Process* child, void* raw_context)
 {
@@ -153,6 +168,8 @@ bool ShellPreparePipeChild(duetos::core::Process* child, void* raw_context)
     if (child == nullptr || ctx == nullptr || ctx->stdio == nullptr)
         return false;
     if (!duetos::core::SpawnAttachPipeStdio(child, *ctx->stdio))
+        return false;
+    if (ctx->launch.grants.count != 0 && !duetos::core::UserLaunchPrepareChild(child, &ctx->launch))
         return false;
     duetos::core::ProcessRetain(child);
     ctx->retained_proc.Reset(child);
@@ -393,6 +410,7 @@ bool ShellSpawnExternalStage(ShellExternalKind kind, u32 argc, char** argv,
                 ConsoleWriteln(duetos::core::PeStatusName(st));
                 return false;
             }
+            ShellUserLaunchInit(&prep_ctx.launch, fat_path, entry.mount_incarnation);
             const u64 pid = duetos::core::SpawnPeFromFat32(
                 fat_path, /*origin_volume=*/0, fat_path, entry.mount_incarnation, caps, duetos::fs::RamfsSandboxRoot(),
                 duetos::mm::kFrameBudgetTrusted, duetos::core::kTickBudgetSandbox, caps, &ShellPreparePipeChild,
@@ -664,9 +682,12 @@ void CmdPeexec(u32 argc, char** argv)
     }
     cmdline_buf[cn] = '\0';
 
-    const u64 pid = duetos::core::SpawnPeFromFat32(
-        path, /*origin_volume=*/0, path, entry.mount_incarnation, caps, duetos::fs::RamfsSandboxRoot(),
-        duetos::mm::kFrameBudgetTrusted, duetos::core::kTickBudgetSandbox, caps, nullptr, nullptr, cmdline_buf);
+    duetos::core::UserLaunchContext launch;
+    ShellUserLaunchInit(&launch, path, entry.mount_incarnation);
+    const u64 pid = duetos::core::SpawnPeFromFat32(path, /*origin_volume=*/0, path, entry.mount_incarnation, caps,
+                                                   duetos::fs::RamfsSandboxRoot(), duetos::mm::kFrameBudgetTrusted,
+                                                   duetos::core::kTickBudgetSandbox, caps,
+                                                   &duetos::core::UserLaunchPrepareChild, &launch, cmdline_buf);
     if (pid == 0)
     {
         ConsoleWriteln("PEEXEC: SPAWNPEFROMFAT32 FAILED (load/import-resolution error — see serial log)");

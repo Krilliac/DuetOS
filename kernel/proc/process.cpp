@@ -720,6 +720,10 @@ Process* ProcessCreate(const char* name, mm::AddressSpace* as, CapSet caps, cons
     {
         (void)ProcessInheritRoot(p, spawn_parent);
     }
+    // A child in its parent's namespace reaches the parent's granted folders
+    // and no others (p was zeroed above, so everyone else has none).
+    if (spawn_parent != nullptr && root == spawn_parent->root)
+        p->path_grants = spawn_parent->path_grants;
     p->user_code_va = user_code_va;
     p->user_stack_va = user_stack_va;
     p->user_rsp_init = 0; // loader overrides if it wants a custom rsp
@@ -1096,6 +1100,19 @@ bool ProcessSetVfsRoot(Process* proc, const fs::VfsNode& node)
     proc->has_custom_vfs_root = true;
     proc->root = fallback_ramfs;
     sync::SpinLockRelease(proc->vfs_root_lock, flags);
+    return true;
+}
+
+bool ProcessSetPathGrantsBeforePublish(Process* process, const PathGrantTable& grants)
+{
+    if (process == nullptr || grants.count == 0 || grants.count > kPathGrantMax || process->path_grants.count != 0 ||
+        __atomic_load_n(&process->refcount, __ATOMIC_ACQUIRE) != 1 ||
+        ProcessLifecycleLoad(process) != ProcessLifecycleState::Private || process->root != fs::RamfsSandboxRoot() ||
+        ProcessHasCustomVfsRoot(process) || ProcessHasCap(process, kCapFsWrite))
+    {
+        return false;
+    }
+    process->path_grants = grants;
     return true;
 }
 

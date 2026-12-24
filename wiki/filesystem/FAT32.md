@@ -460,9 +460,9 @@ other mount point uses it (`kernel/shell/shell_netfs_mount.cpp`). Both helpers:
 
 - **In-place + offset-write + append + create + delete + rename write paths
   shipped** — `Fat32WriteInPlace`, `Fat32AppendAtPath`,
-  `Fat32WriteAtPath`, `Fat32CreateAtPath`, `Fat32DeleteAtPath`,
-  `Fat32RenameAtPath` (files), `Fat32RenameDirAtPath` (folders, see
-  [Folder rename](#folder-rename-and-move)), exercised by Notes / Files / Screenshot /
+  `Fat32WriteAtPath`, `Fat32CreateAtPath`, `Fat32DeleteAtPath` (files only: a
+  directory is refused), `Fat32RenameAtPath` (files), `Fat32RenameDirAtPath`
+  (folders, see [Folder rename](#folder-rename-and-move)), exercised by Notes / Files / Screenshot /
   session restore. `Fat32WriteAtPath` may extend the cluster chain but
   rejects sparse writes (`offset > current size`). Every write computes
   its end with subtraction-first checked arithmetic and rejects anything

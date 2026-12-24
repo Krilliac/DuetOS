@@ -121,6 +121,7 @@ inline bool RegisterNotesA11y(u32 a11y_win_id, u32 locale_session_id = 0u)
 #include "drivers/video/theme.h"
 #include "fs/fat32.h"
 #include "i18n/live_ui_hooks.h"
+#include "security/auth.h"
 #include "security/login.h"
 
 namespace duetos::apps::notes
@@ -1392,8 +1393,18 @@ bool NotesOnDrop(const duetos::drivers::video::DndPayload& payload, u32 /*cx*/, 
     bool lossy = false;
     u64 slot_pos = 0;
     u64 slot_gen = 0;
+    const u64 session = duetos::core::AuthCurrentSession().generation;
     const bool ok = detail::StageLoadFromPath(name, staged, detail::kBufCap, &staged_len, &lossy, &slot_pos, &slot_gen);
     duetos::drivers::video::CompositorLock();
+    if (duetos::core::AuthCurrentSession().generation != session)
+    {
+        // The desktop changed hands during the read and Notes was scrubbed.
+        duetos::drivers::video::CompositorUnlock();
+        volatile char* text = staged;
+        for (u32 i = 0; i < sizeof(staged); ++i)
+            text[i] = '\0';
+        return false;
+    }
     if (ok)
     {
         // A dropped file is an opened file: Save asks, then writes it back

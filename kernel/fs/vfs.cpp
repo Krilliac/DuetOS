@@ -1427,6 +1427,86 @@ VfsNode VfsResolveFromNode(const VfsNode& root_node, const char* path, u64 path_
     return out;
 }
 
+namespace
+{
+
+// Mount point plus a full backend path.
+constexpr u32 kGrantGlobalPathCap = sizeof(MountEntry::mount_point) + sizeof(VfsBackendTarget::backend_path);
+
+// Map `path` for a sandboxed process through its path grants
+// (proc/path_grants.h): the FAT32 mount is looked up in the global namespace,
+// which the process's own root hides, and the result counts only when a grant
+// covers it. Paths below the Win32 profile folders fall back to the app's data
+// folder. `out_target` is read-only unless a write grant covers the path;
+// `out_global_path` gets the same place as a path of the trusted namespace.
+bool MapPathThroughGrant(const core::Process* proc, const char* path, u64 path_max, VfsBackendTarget* out_target,
+                         char (&out_global_path)[kGrantGlobalPathCap])
+{
+    if (proc->path_grants.count == 0 || path[0] != '/')
+    {
+        return false;
+    }
+    const char* sub = nullptr;
+    MountEntry me{};
+    VfsBackendTarget target{};
+    if (!VfsMountResolveVisibleCopy(RamfsTrustedRoot(), path, path_max, &me, &sub) || sub == nullptr ||
+        me.fs_type != FsType::Fat32 || !FillTargetFromMount(&me, sub, &target))
+    {
+        return false;
+    }
+    const u64 live = fat32::Fat32VolumeMountIncarnation(fat32::Fat32Volume(target.handle));
+    core::PathGrantAccess access = core::PathGrantLookup(proc->path_grants, target.handle, live, target.backend_path);
+    if (access == core::PathGrantAccess::None)
+    {
+        char redirected[sizeof(target.backend_path)];
+        if (!core::PathGrantRedirectProfile(proc->path_grants, target.backend_path, redirected, sizeof(redirected)))
+        {
+            return false;
+        }
+        access = core::PathGrantLookup(proc->path_grants, target.handle, live, redirected);
+        if (access == core::PathGrantAccess::None)
+        {
+            return false;
+        }
+        for (u32 i = 0; i < sizeof(redirected); ++i)
+        {
+            target.backend_path[i] = redirected[i];
+            if (redirected[i] == '\0')
+            {
+                break;
+            }
+        }
+    }
+    if (access == core::PathGrantAccess::ReadFiles)
+    {
+        // A neighbour's folder in /APPS: no stat, no listing. Anything that is
+        // not surely a file is refused.
+        fat32::DirEntry entry{};
+        if (!fat32::Fat32LookupPath(fat32::Fat32Volume(target.handle), target.backend_path, &entry) ||
+            (entry.attributes & 0x10) != 0) // ATTR_DIRECTORY
+        {
+            return false;
+        }
+    }
+    target.read_only = target.read_only || access != core::PathGrantAccess::Write;
+    target.expected_mount_incarnation = live; // pinned even when the mount itself is not
+
+    u32 o = 0;
+    for (u32 i = 0; me.mount_point[i] != '\0'; ++i)
+    {
+        out_global_path[o++] = me.mount_point[i];
+    }
+    for (u32 i = 0; target.backend_path[i] != '\0'; ++i)
+    {
+        out_global_path[o++] = target.backend_path[i];
+    }
+    out_global_path[o] = '\0';
+    *out_target = target;
+    return true;
+}
+
+} // namespace
+
 bool VfsRootForProcess(const core::Process* proc, VfsNode* out_node, const RamfsNode** out_ramfs)
 {
     return core::ProcessSnapshotVfsRoot(proc, out_node, nullptr, out_ramfs);
@@ -1450,6 +1530,20 @@ VfsNode VfsResolveForProcess(const core::Process* proc, const char* path, u64 pa
     if (has_custom)
     {
         return VfsResolveFromNode(root_node, path, path_max);
+    }
+    VfsBackendTarget granted{};
+    char global_path[kGrantGlobalPathCap];
+    if (MapPathThroughGrant(proc, path, path_max, &granted, global_path))
+    {
+        const VfsNode node = VfsResolve(RamfsTrustedRoot(), global_path, sizeof(global_path));
+        // The mount table may have changed since the match: only the granted
+        // volume counts.
+        if (node.backend == VfsBackend::Fat32 && node.fat32_volume_idx == granted.handle &&
+            node.expected_mount_incarnation == granted.expected_mount_incarnation)
+        {
+            return node;
+        }
+        return out;
     }
     return VfsResolve(ramfs_root, path, path_max);
 }
@@ -1666,17 +1760,13 @@ bool VfsMapPathFromNode(const VfsNode& root_node, const char* path, u64 path_max
     return false;
 }
 
-bool VfsMapPathForProcess(const core::Process* proc, const char* path, u64 path_max, VfsBackendTarget* out_target)
+namespace
 {
-    if (proc == nullptr || path == nullptr || path_max == 0 || out_target == nullptr)
-    {
-        return false;
-    }
-    *out_target = VfsBackendTarget{};
-    if (VfsPathHasTraversal(path, path_max) || !VfsPathComponentsWithinMax(path, path_max))
-    {
-        return false;
-    }
+
+// The mapping a process's root alone gives; VfsMapPathForProcess has checked
+// the arguments.
+bool MapPathByRoot(const core::Process* proc, const char* path, u64 path_max, VfsBackendTarget* out_target)
+{
     VfsNode root_node{};
     bool has_custom = false;
     const RamfsNode* ramfs_root = nullptr;
@@ -1728,6 +1818,39 @@ bool VfsMapPathForProcess(const core::Process* proc, const char* path, u64 path_
     out_target->read_only = true;
     out_target->custom_root = false;
     return VfsJoinSubtreePath("/", path, path_max, out_target->backend_path, sizeof(out_target->backend_path));
+}
+
+} // namespace
+
+bool VfsMapPathForProcess(const core::Process* proc, const char* path, u64 path_max, VfsBackendTarget* out_target)
+{
+    if (proc == nullptr || path == nullptr || path_max == 0 || out_target == nullptr)
+    {
+        return false;
+    }
+    *out_target = VfsBackendTarget{};
+    if (VfsPathHasTraversal(path, path_max) || !VfsPathComponentsWithinMax(path, path_max))
+    {
+        return false;
+    }
+    char global_path[kGrantGlobalPathCap];
+    // The count first: most processes have no grant and need not take the root lock here.
+    if (proc->path_grants.count != 0 && !core::ProcessHasCustomVfsRoot(proc) &&
+        MapPathThroughGrant(proc, path, path_max, out_target, global_path))
+    {
+        return true;
+    }
+    if (!MapPathByRoot(proc, path, path_max, out_target))
+    {
+        return false;
+    }
+    // The syscall gate lets a process with a write grant past kCapFsWrite
+    // (syscall/cap_gate.cpp), so nothing outside the grant may look writable.
+    if (core::ProcessWritesLimitedToGrants(proc))
+    {
+        out_target->read_only = true;
+    }
+    return true;
 }
 
 bool VfsPivotGlobalRoot(const VfsNode& new_root, bool allow_embedded_fallback)

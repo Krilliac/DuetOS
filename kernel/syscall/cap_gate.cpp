@@ -65,6 +65,31 @@ Cap FirstMissingCap(u64 required_mask, CapSet held)
     return kCapNone;
 }
 
+// A write grant (proc/path_grants.h) stands in for kCapFsWrite, and for no
+// other missing cap, on the calls whose target fs/file_route.cpp checks
+// against the grant. Links stay out: they could tie a file outside the data
+// folder to a name inside it.
+// GAP: SYS_FILE_SET_MODE, SetFileTime and the Linux file syscalls still need
+// kCapFsWrite, so a granted app cannot change attributes or times of its own
+// files, and a Linux ELF has its data folder read-only - revisit when
+// syscall_fs_mut.cpp / syscall_io.cpp check the mapped target's read_only.
+bool GrantCoversGate(u64 syscall_number, u64 required, CapSet held, const Process* proc)
+{
+    if ((required & ~held.bits) != (1ULL << static_cast<u32>(kCapFsWrite)) || !ProcessWritesLimitedToGrants(proc))
+        return false;
+    switch (syscall_number)
+    {
+    case SYS_FILE_CREATE:
+    case SYS_FILE_RENAME:
+    case SYS_FILE_MKDIR:
+    case SYS_FILE_WRITE_AT:
+    case SYS_FILE_TRUNCATE:
+        return true;
+    default:
+        return false;
+    }
+}
+
 void ResetSyntheticAuthorization(Process& process, CapSet durable, CapSet ceiling)
 {
     if (AuthorizationContextKeyIsValid(process.authorization) && !AuthorizationRelease(&process.authorization))
@@ -92,7 +117,7 @@ Result<void> SyscallGate(u64 syscall_number, const Process* proc)
     }
 
     const CapSet held = ProcessCapsSnapshot(proc);
-    const bool allowed = ((held.bits & required) == required);
+    const bool allowed = (held.bits & required) == required || GrantCoversGate(syscall_number, required, held, proc);
     const Cap missing = allowed ? kCapNone : FirstMissingCap(required, held);
 
     // Audit hook — fires on every cap-gated syscall regardless of

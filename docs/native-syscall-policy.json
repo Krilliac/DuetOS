@@ -1560,7 +1560,7 @@
       },
       "returns": "bytes written (0",
       "status": "implemented",
-      "summary": "SYS_FILE_WRITE: rdi = opaque positive Win32 file handle with low tag 0x100 through 0x10F and non-zero generation in bits 12 through 30, rsi = user pointer to source bytes, rdx = byte count. Writes `rdx` bytes at the handle's current cursor and advances the cursor by the bytes-written count. Returns bytes written (0..rdx) or u64(-1) on bad handle / bad user pointer / EOF-no-grow / I/O failure / cap",
+      "summary": "SYS_FILE_WRITE: rdi = opaque positive Win32 file handle with low tag 0x100 through 0x10F and non-zero generation in bits 12 through 30, rsi = user pointer to source bytes, rdx = byte count. Writes `rdx` bytes at the handle's current cursor and advances the cursor by the bytes-written count. Returns bytes written (0..rdx) or u64(-1) on bad handle / bad user pointer / EOF-no-grow / I/O failure / capability missing. File writes need kCapFsWrite, or a path grant that covers the target; pipes and PTYs need only the handle.",
       "trace": {
         "category": "filesystem",
         "sensitive": false
@@ -1595,7 +1595,7 @@
         ],
         "mode": "static",
         "owner": "kernel/syscall/cap_gate.cpp",
-        "rationale": "The generated pre-dispatch capability gate requires every listed capability."
+        "rationale": "The generated pre-dispatch capability gate requires every listed capability; a path grant that covers the target (proc/path_grants.h) stands in for kCapFsWrite."
       },
       "fuzz": {
         "enabled": true,
@@ -1611,7 +1611,7 @@
       },
       "returns": "an opaque positive Win32 file handle with low tag 0x100 through 0x10F and non-zero generation in bits 12 through 30 on success, u64(-1) on failure (bad path / cap denied / parent-dir missing / duplicate name / OOM / I/O failure)",
       "status": "implemented",
-      "summary": "SYS_FILE_CREATE: rdi = user pointer to NUL-terminated ASCII path, rsi = path-buffer cap (bytes), rdx = user pointer to initial bytes (may be 0/null for empty file), r10 = initial byte count. Creates the file at `path` with `r10` bytes of initial content; returns an opaque positive Win32 file handle with low tag 0x100 through 0x10F and non-zero generation in bits 12 through 30 on success, u64(-1) o",
+      "summary": "SYS_FILE_CREATE: rdi = user pointer to NUL-terminated ASCII path, rsi = path-buffer cap (bytes), rdx = user pointer to initial bytes (may be 0/null for empty file), r10 = initial byte count. Creates the file at `path` with `r10` bytes of initial content; returns an opaque positive Win32 file handle with low tag 0x100 through 0x10F and non-zero generation in bits 12 through 30 on success, u64(-1) on any failure. Needs kCapFsWrite, or a path grant that covers the target.",
       "trace": {
         "category": "filesystem",
         "sensitive": false
@@ -5455,7 +5455,7 @@
       },
       "returns": "Legacy documentation does not state the return contract.",
       "status": "implemented",
-      "summary": "Filesystem mutation. Path-based; routes through fs::routing (fat32 paths only in v0). Both gated on kCapFs at the syscall layer. SYS_FILE_UNLINK — rdi = const char* user_path, rsi = path_len (excluding NUL). rax = 0 on success, NTSTATUS on failure. SYS_FILE_RENAME — rdi = const char* user_src, rsi = src_len, rdx = const char* user_dst, r10 = dst_len.",
+      "summary": "Filesystem mutation. Path-based; routes through fs::routing (fat32 paths only in v0). Both need kCapFsWrite, or a path grant that covers the target. SYS_FILE_UNLINK refuses a directory. SYS_FILE_UNLINK — rdi = const char* user_path, rsi = path_len (excluding NUL). rax = 0 on success, NTSTATUS on failure. SYS_FILE_RENAME — rdi = const char* user_src, rsi = src_len, rdx = const char* user_dst, r10 = dst_len.",
       "trace": {
         "category": "filesystem",
         "sensitive": false
@@ -5469,7 +5469,7 @@
         ],
         "mode": "static",
         "owner": "kernel/syscall/cap_gate.cpp",
-        "rationale": "The generated pre-dispatch capability gate requires every listed capability."
+        "rationale": "The generated pre-dispatch capability gate requires every listed capability; a path grant that covers the target (proc/path_grants.h) stands in for kCapFsWrite."
       },
       "fuzz": {
         "enabled": true,
@@ -6658,7 +6658,7 @@
         ],
         "mode": "static",
         "owner": "kernel/syscall/cap_gate.cpp",
-        "rationale": "The generated pre-dispatch capability gate requires every listed capability."
+        "rationale": "The generated pre-dispatch capability gate requires every listed capability; a path grant that covers the target (proc/path_grants.h) stands in for kCapFsWrite."
       },
       "fuzz": {
         "enabled": true,
@@ -6674,7 +6674,7 @@
       },
       "returns": "-1 (other backends will hook in as they grow these primitives)",
       "status": "implemented",
-      "summary": "POSIX-shaped filesystem mutation surface for DuetFS-mounted paths. The kernel routes paths whose longest mount-prefix is a DuetFS mount through the duetfs FFI (kernel/fs/duetfs/); non-DuetFS paths return -1 (other backends will hook in as they grow these primitives). Every entry is gated on kCapFsWrite at the syscall layer.  SYS_FILE_MKDIR    — rdi = const char* user_path, rsi = path_len (excludin",
+      "summary": "POSIX-shaped filesystem mutation surface for DuetFS-mounted paths. The kernel routes paths whose longest mount-prefix is a DuetFS mount through the duetfs FFI (kernel/fs/duetfs/); non-DuetFS paths return -1 (other backends will hook in as they grow these primitives). Every entry is gated on kCapFsWrite at the syscall layer (SYS_FILE_MKDIR also accepts a path grant that covers the target).  SYS_FILE_MKDIR    — rdi = const char* user_path, rsi = path_len (excludin",
       "trace": {
         "category": "filesystem",
         "sensitive": false
@@ -8739,7 +8739,7 @@
         ],
         "mode": "static",
         "owner": "kernel/syscall/cap_gate.cpp",
-        "rationale": "The generated pre-dispatch capability gate requires every listed capability."
+        "rationale": "The generated pre-dispatch capability gate requires every listed capability; a path grant that covers the target (proc/path_grants.h) stands in for kCapFsWrite."
       },
       "fuzz": {
         "enabled": true,
@@ -8755,7 +8755,7 @@
       },
       "returns": "0 on success, or u64(-1) on bad handle, read-only backing, or I/O error",
       "status": "implemented",
-      "summary": "SYS_FILE_TRUNCATE - resize an open writable Win32 file handle. Backs kernel32 SetEndOfFile (rsi = u64(-1), truncating or extending to the current cursor) and UCRT _chsize/_chsize_s (rsi >= 0, setting an explicit byte size). Gated on kCapFsWrite.",
+      "summary": "SYS_FILE_TRUNCATE - resize an open writable Win32 file handle. Backs kernel32 SetEndOfFile (rsi = u64(-1), truncating or extending to the current cursor) and UCRT _chsize/_chsize_s (rsi >= 0, setting an explicit byte size). Needs kCapFsWrite, or a path grant that covers the target.",
       "trace": {
         "category": "filesystem",
         "sensitive": false
@@ -9265,7 +9265,7 @@
         ],
         "mode": "static",
         "owner": "kernel/syscall/cap_gate.cpp",
-        "rationale": "The generated pre-dispatch capability gate requires every listed capability."
+        "rationale": "The generated pre-dispatch capability gate requires every listed capability; a path grant that covers the target (proc/path_grants.h) stands in for kCapFsWrite."
       },
       "fuzz": {
         "enabled": true,
@@ -9281,7 +9281,7 @@
       },
       "returns": "bytes written on success, u64(-1) on failure (bad handle, pipe, offset past EOF, bad user pointer, I/O failure, missing cap)",
       "status": "implemented",
-      "summary": "SYS_FILE_WRITE_AT: positional WriteFile for OVERLAPPED.Offset. rdi = handle, rsi = user source pointer, rdx = byte count, r10/r8 = offset low/high 32 bits. The offset may equal but not exceed the current size (no holes); the write may grow the file. The per-handle cursor is neither used nor moved. Requires kCapFsWrite. Returns bytes written or u64(-1).",
+      "summary": "SYS_FILE_WRITE_AT: positional WriteFile for OVERLAPPED.Offset. rdi = handle, rsi = user source pointer, rdx = byte count, r10/r8 = offset low/high 32 bits. The offset may equal but not exceed the current size (no holes); the write may grow the file. The per-handle cursor is neither used nor moved. Needs kCapFsWrite, or a path grant that covers the target. Returns bytes written or u64(-1).",
       "trace": {
         "category": "filesystem",
         "sensitive": false

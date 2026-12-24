@@ -28,6 +28,8 @@
 #include "apps/calculator.h"
 #include "apps/calendar.h"
 #include "apps/files.h"
+#include "apps/hexview.h"
+#include "apps/imageview.h"
 #include "apps/notes.h"
 #include "apps/notify_center.h"
 #include "apps/terminal.h"
@@ -352,6 +354,8 @@ struct DesktopScrubHook
 constexpr DesktopScrubHook kDesktopScrubHooks[] = {
     {"notes", &duetos::apps::notes::NotesResetForLogout},
     {"files", &duetos::apps::files::FilesResetForLogout},
+    {"hexview", &duetos::apps::hexview::HexViewResetForLogout},
+    {"imageview", &duetos::apps::imageview::ImageViewResetForLogout},
     {"calendar", &duetos::apps::calendar::CalendarResetForLogout},
     {"browser", &duetos::apps::browser::BrowserResetForLogout},
     {"terminal", &duetos::apps::terminal::TerminalResetForLogout},
@@ -1160,10 +1164,12 @@ void LoginDesktopScrubSelfTest()
     // hook's behaviour is covered by its own app test.
     constexpr const char* kRequired[] = {"notes",      "files",  "calendar",  "browser",    "terminal",
                                          "calculator", "notify", "clipboard", "start-menu", "quick-launcher",
-                                         "aero-start", "dialog", "console"};
+                                         "aero-start", "dialog", "console",   "hexview",    "imageview"};
     // One bit per row, from bit 0; the clipboard behaviour check below owns
-    // 0x4000 and 0x8000 (the probe value carries 16 bits).
-    static_assert(sizeof(kRequired) / sizeof(kRequired[0]) <= 14u, "row bits run into the behaviour bits");
+    // the top two bits (the probe value carries 32 bits below the 0x5C0B tag).
+    constexpr u32 kSetupFailed = 1u << 30;
+    constexpr u32 kClipboardKept = 1u << 31;
+    static_assert(sizeof(kRequired) / sizeof(kRequired[0]) <= 30u, "row bits run into the behaviour bits");
     u32 fail = 0;
     u32 bit = 1;
     for (const char* name : kRequired)
@@ -1191,13 +1197,13 @@ void LoginDesktopScrubSelfTest()
         if (duetos::drivers::video::WindowClipboardGetText(probe, sizeof(probe)) == 0 ||
             duetos::drivers::video::WindowClipboardHistoryCount() == 0)
         {
-            fail |= 0x4000u; // setup did not land: the check below would be vacuous
+            fail |= kSetupFailed; // setup did not land: the check below would be vacuous
         }
         duetos::drivers::video::WindowClipboardClear();
         if (duetos::drivers::video::WindowClipboardGetText(probe, sizeof(probe)) != 0 ||
             duetos::drivers::video::WindowClipboardHistoryCount() != 0)
         {
-            fail |= 0x8000u;
+            fail |= kClipboardKept;
         }
     }
     if (fail == 0)
@@ -1207,7 +1213,7 @@ void LoginDesktopScrubSelfTest()
     }
     KLOG_WARN("login", "desktop scrub self-test FAILED: a desktop app's logout hook is missing");
     duetos::arch::SerialWrite("[login-scrub-selftest] FAIL\n");
-    KBP_PROBE_V(duetos::debug::ProbeId::kBootSelftestFail, 0x5C0B0000u | fail);
+    KBP_PROBE_V(duetos::debug::ProbeId::kBootSelftestFail, (0x5C0BULL << 32) | fail);
 }
 
 void LoginDesktopChannelSelfTest()

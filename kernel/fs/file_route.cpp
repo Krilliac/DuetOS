@@ -947,6 +947,9 @@ u64 OpenForProcess(::duetos::core::Process* proc, const char* path, u32 granted_
     using ::duetos::core::Process;
     if (proc == nullptr || path == nullptr)
         return u64(-1);
+    // The grant mark is this function's to give (FAT32 branch below), never
+    // the caller's: every branch stores a mask derived from this one.
+    granted_access &= ~::duetos::core::kPathGrantWriteRow;
 
     // Pseudo-terminal device nodes are not files on any volume.
     if (::duetos::drivers::tty::DevPtsNativeMatchPath(path, nullptr) !=
@@ -1114,6 +1117,10 @@ u64 OpenForProcess(::duetos::core::Process* proc, const char* path, u32 granted_
             h.granted_access = ApplyReadOnlyMountAccess(granted_access, &ro_denied);
             if (ro_denied)
                 return u64(-1);
+        }
+        else if (::duetos::core::ProcessWritesLimitedToGrants(proc))
+        {
+            h.granted_access |= ::duetos::core::kPathGrantWriteRow; // writable target = inside the write grant
         }
         fat32::DirEntry entry;
         ZeroDirEntry(entry);
@@ -1534,8 +1541,14 @@ static u64 WriteForProcessImpl(::duetos::core::Process* proc, u64 handle, const 
     Process::Win32FileHandle h = operation.Snapshot();
     if (!Win32FileAccessAllows(h.granted_access, kWin32FileNeedWrite))
         return u64(-1); // handle not opened for write (S5)
-    if (enforce_fs_write_cap && FileWriteKindRequiresFsWriteCap(h.kind) &&
-        !::duetos::core::ProcessHasCap(proc, ::duetos::core::kCapFsWrite))
+    // A process with a write grant writes through rows of that grant only,
+    // whichever entry it came in by: its positional writes pass the central
+    // gate without kCapFsWrite.
+    const bool may_write =
+        ::duetos::core::ProcessWritesLimitedToGrants(proc)
+            ? (h.granted_access & ::duetos::core::kPathGrantWriteRow) != 0
+            : (!enforce_fs_write_cap || ::duetos::core::ProcessHasCap(proc, ::duetos::core::kCapFsWrite));
+    if (FileWriteKindRequiresFsWriteCap(h.kind) && !may_write)
     {
         ::duetos::core::RecordSandboxDenial(::duetos::core::kCapFsWrite);
         return u64(-1);
@@ -1891,6 +1904,9 @@ u64 TruncateForProcess(::duetos::core::Process* proc, u64 handle, i64 new_size)
     Process::Win32FileHandle h = operation.Snapshot();
     if (!Win32FileAccessAllows(h.granted_access, kWin32FileNeedWrite))
         return u64(-1); // SetEndOfFile needs write access (S5)
+    if (::duetos::core::ProcessWritesLimitedToGrants(proc) &&
+        (h.granted_access & ::duetos::core::kPathGrantWriteRow) == 0)
+        return u64(-1); // not a file of the write grant (WriteForProcessImpl)
 
     if (h.is_canary)
     {
@@ -2343,6 +2359,8 @@ u64 CreateForProcess(::duetos::core::Process* proc, const char* path, const void
     // handle's is_canary is false. Stash it explicitly so the
     // write path doesn't read uninitialized state.
     h.is_canary = false;
+    if (::duetos::core::ProcessWritesLimitedToGrants(proc))
+        h.granted_access = ::duetos::core::kPathGrantWriteRow; // disk_read_only was false: inside the write grant
     (void)CopyPathInto(h.fat32_path, disk_rest);
     // Ransomware-rate guard. Counts the create's init_bytes
     // payload toward the calling process's window — a typical
@@ -2689,6 +2707,10 @@ u64 DuplicateForChild(::duetos::core::Process* parent, u64 parent_handle, ::duet
     // server handle; the child owns only one ordinary pipe end.
     candidate.named_pipe_registry_slot = -1;
     candidate.named_pipe_registry_gen = 0;
+    // The row writes on the parent's grant: only a child with the same grants
+    // may keep that.
+    if (!::duetos::core::PathGrantTablesEqual(parent->path_grants, child->path_grants))
+        candidate.granted_access &= ~::duetos::core::kPathGrantWriteRow;
 
     u64 child_handle = 0;
     if (!::duetos::core::ProcessPublishWin32FileHandle(child, child_reservation, candidate, &child_handle))
@@ -2831,6 +2853,10 @@ bool UnlinkForProcess(::duetos::core::Process* proc, const char* path, bool* out
         Fat32RoutePinGuard pin_guard(v, pin);
         if (!pin_guard.Valid())
             return false;
+        fat32::DirEntry entry;
+        ZeroDirEntry(entry);
+        if (!fat32::Fat32LookupPath(v, rest, &entry) || (entry.attributes & 0x10) != 0)
+            return false; // DeleteFile is for files, as on NTFS above
         deleted = Win32Fat32DeleteChecked(v, rest);
     }
     if (deleted != Win32Fat32MutateResult::Ok)

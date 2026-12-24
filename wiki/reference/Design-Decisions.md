@@ -21161,3 +21161,24 @@ Rejected:
 - Dropping the wallpaper that is on the screen: the next frame would build it again at once.
 - Stopping when enough bytes were freed: they may sit in a heap run that is still partly used, so no frame comes free while clean file pages could still go. The caller's own need is asked again after every cache.
 - Releasing a DLL's file copy when the load ends: `DllUnload`, `GetProcAddress` and crash dumps read headers and exports from it for as long as the image is loaded.
+
+### Launched apps reach the disk through path grants, not caps or a new root (2026-12-21, b1-data-isolation)
+
+- **Decision:** an app started from Files, Start or `peexec` keeps `CapSetUserLaunch()` and the sandbox root.
+  `proc/user_launch` adds a two-entry table of FAT32 folders (own folder read-only, `/APPDATA/<id>` read and
+  write), checked where the VFS maps a process path. The data folder is named by SHA-256 of account and
+  program path.
+- **Why:** programs could not open the files beside them or save a setting. The mapping functions are the one
+  place all file syscalls pass, so a new route cannot forget the check.
+- **Rules out:** giving launched apps `kCapFsWrite` with a deny list, and checking grants per syscall.
+- **Folders in `/APPS`:** the path alone does not tell a file from a neighbour's folder, so the mapping looks the
+  entry up and refuses everything but a regular file (2026-12-22).
+- **Unlink is for files:** the FAT32 driver itself refuses a directory, not only the callers. Launched apps can now
+  reach it, and unlinking a full folder lost the clusters of what was in it.
+
+Rejected:
+- A FAT32 folder as the process root (`ProcessSetVfsRoot`): one root cannot hold two folders, and `X:\` and `/disk/0` would change meaning.
+- Grants on DuetFS or the RAM volume: DuetFS has symlinks, so a prefix there does not bound what a path reaches.
+- Granting the program's folder wherever it is: an installer in `DOWNLOAD` would read every other download, a program in the root everything.
+- Naming the data folder after the program: two programs called `SETUP.EXE` would share one.
+- A user switch that only clears the previous user's Notes: HexView, ImageView and Quick Look hold file content too. Every app that does needs a row in `kDesktopScrubHooks`; `tools/test/test-app-scrub-hook-contract.py` checks it.

@@ -31,6 +31,7 @@
 #include "mm/kheap.h"
 #include "proc/process.h"
 #include "proc/spawn.h"
+#include "proc/user_launch.h"
 #include "sched/sched.h"
 #include "shell/shell_internal.h"
 #include "util/symbols.h"
@@ -99,6 +100,11 @@ struct SpawnRecord
     duetos::u64 mount = 0; // incarnation of the volume the program is on
 };
 std::vector<SpawnRecord> g_spawns;
+// What the PEEXEC sites hand to the launch helper (proc/user_launch.h).
+std::vector<std::string> g_launch_init_paths;
+duetos::u64 g_launch_init_mount = 0;
+duetos::u32 g_launch_prepare_calls = 0;
+duetos::u32 g_launch_prepare_grants = 0;
 duetos::core::Process g_fake_child{};
 duetos::fs::fat32::Volume g_fake_fat_vol{};
 bool g_fat_pe_present = false;
@@ -363,6 +369,13 @@ u64 SpawnPeFromFat32(const char*, u32, const char*, u64 origin_incarnation, CapS
     if (prepare != nullptr && !prepare(&g_fake_child, prepare_context))
         return 0;
     return 202;
+}
+bool UserLaunchPrepareChild(Process* child, void* context)
+{
+    ++g_launch_prepare_calls;
+    if (child == &g_fake_child && context != nullptr)
+        g_launch_prepare_grants = static_cast<UserLaunchContext*>(context)->grants.count;
+    return true;
 }
 u64 SpawnPeFile(const char*, const u8*, u64, CapSet caps, const fs::RamfsNode*, u64, u64, CapSet cap_ceiling, u32,
                 const char*, u64, SpawnPrepareCallback prepare, void* prepare_context, const char*, u64*)
@@ -684,10 +697,21 @@ static constexpr char kB64Table[65] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmno
 #include "dp_ks_elf_ptype_name.inc"
 #include "dp_ks_cmd_readelf.inc"
 #include "dp_ks_peer_launch_caps.inc"
+// What the grants hold is test_app_path_grants.cpp's subject. Here: one grant
+// for every FAT32 program, so that a site which drops them shows.
+void ShellUserLaunchInit(duetos::core::UserLaunchContext* launch, const char* fat_path, u64 mount_incarnation)
+{
+    *launch = {};
+    launch->grants.count = 1;
+    g_launch_init_paths.push_back(fat_path);
+    g_launch_init_mount = mount_incarnation;
+}
+// As in shell_exec.cpp.
 struct ShellPipePrepareContext
 {
     const duetos::core::SpawnStdioPipeConfig* stdio = nullptr;
     duetos::core::ScopedProcessRef retained_proc;
+    duetos::core::UserLaunchContext launch{};
 };
 bool ShellPreparePipeChild(duetos::core::Process* child, void* raw_context)
 {
@@ -695,6 +719,8 @@ bool ShellPreparePipeChild(duetos::core::Process* child, void* raw_context)
     if (child == nullptr || ctx == nullptr || ctx->stdio == nullptr)
         return false;
     if (!duetos::core::SpawnAttachPipeStdio(child, *ctx->stdio))
+        return false;
+    if (ctx->launch.grants.count != 0 && !duetos::core::UserLaunchPrepareChild(child, &ctx->launch))
         return false;
     duetos::core::ProcessRetain(child);
     ctx->retained_proc.Reset(child);
@@ -791,6 +817,10 @@ void ResetAll()
     g_perf_samples.clear();
     g_perf_snapshot_calls = 0;
     g_spawns.clear();
+    g_launch_init_paths.clear();
+    g_launch_init_mount = 0;
+    g_launch_prepare_calls = 0;
+    g_launch_prepare_grants = 0;
     g_readfile_map.clear();
     g_tmpfs_map.clear();
     g_vfs_resolve_calls = 0;
@@ -882,13 +912,25 @@ void TestPipedPeexecCaps()
         EXPECT_EQ(g_spawns[0].ceiling.bits, duetos::core::CapSetUserLaunch().bits);
         EXPECT_EQ(g_spawns[0].mount, 7u); // the volume whose header was checked
     }
+    // The stage's grants are worked out for this program and reach the child.
+    EXPECT_EQ(g_launch_init_paths.size(), 1u);
+    EXPECT_EQ(g_launch_init_mount, 7u); // for the volume the program was found on
+    EXPECT_EQ(g_launch_prepare_calls, 1u);
+    EXPECT_EQ(g_launch_prepare_grants, 1u);
 
     // PEEXEC on its own
     g_spawns.clear();
+    g_launch_init_mount = 0;
     sh::CmdPeexec(2, argv_fat);
+    EXPECT_EQ(g_launch_init_mount, 7u);
     EXPECT_EQ(g_spawns.size(), 1u);
     if (!g_spawns.empty())
         EXPECT_EQ(g_spawns[0].mount, 7u);
+    EXPECT_EQ(g_launch_init_paths.size(), 2u);
+    if (g_launch_init_paths.size() == 2u)
+        EXPECT_EQ(g_launch_init_paths[0], g_launch_init_paths[1]);
+    EXPECT_EQ(g_launch_prepare_calls, 2u);
+    EXPECT_EQ(g_launch_prepare_grants, 1u);
 
     // Ramfs PE pipeline stage
     g_fat_pe_present = false;
@@ -904,6 +946,9 @@ void TestPipedPeexecCaps()
         EXPECT_EQ(g_spawns[1].caps.bits, duetos::core::CapSetUserLaunch().bits);
         EXPECT_EQ(g_spawns[1].ceiling.bits, duetos::core::CapSetUserLaunch().bits);
     }
+    // A program in the RAM filesystem has no folder on disk: no grants.
+    EXPECT_EQ(g_launch_init_paths.size(), 2u);
+    EXPECT_EQ(g_launch_prepare_calls, 2u);
 }
 
 // db:s37:02: cat and fatcat must enforce kCapFsRead for non-admin users without FsRead.

@@ -85,6 +85,20 @@ bool CalendarLoad()
     return false;
 }
 } // namespace duetos::apps::calendar
+namespace duetos::apps::hexview
+{
+void HexViewResetForLogout()
+{
+    ++g_scrub_hook_calls;
+}
+} // namespace duetos::apps::hexview
+namespace duetos::apps::imageview
+{
+void ImageViewResetForLogout()
+{
+    ++g_scrub_hook_calls;
+}
+} // namespace duetos::apps::imageview
 namespace duetos::apps::terminal
 {
 void TerminalResetForLogout()
@@ -970,12 +984,23 @@ enum class Mode : u8
     Fat32,
     Trash,
 };
+// Quick Look's own scrub is test_app_logout_scrub.cpp's subject.
+struct QuickLookState
+{
+    char name[64];
+};
+struct QuickLookCacheKey
+{
+    char crumb[128];
+};
+QuickLookCacheKey g_ql_cache{};
 #include "w3s_e3_files_pending_enum.inc"
 struct FilesState
 {
     Mode mode;
     Pending pending;
     char pending_ramfs_name[64];
+    QuickLookState quick_look;
     duetos::fs::fat32::DirEntry fat_entries[kFatMax];
     u32 fat_count;
     u32 fat_depth;

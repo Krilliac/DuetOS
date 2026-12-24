@@ -2494,7 +2494,7 @@ enum SyscallNumber : u64
     //   rsi = target size in bytes, or (u64)-1 to use current cursor
     //   rax = 0 on success, (u64)-1 on bad handle / read-only backing /
     //         I/O error.
-    // Gated on kCapFsWrite (cap_table.def).
+    // Gated on kCapFsWrite (cap_table.def) or a path grant that covers the target.
     SYS_FILE_TRUNCATE = 232,
 
     // SYS_DLL_LIFECYCLE — kernel state machine supporting ring-3
@@ -2605,7 +2605,8 @@ enum SyscallNumber : u64
     // Returns the bytes written or u64(-1). The offset may equal but not
     // exceed the current file size (no holes); the write may grow the
     // file. The handle cursor is neither used nor moved; pipes fail.
-    // Requires kCapFsWrite (cap_table.def), like SYS_FILE_WRITE.
+    // Requires kCapFsWrite (cap_table.def) or a path grant that covers the
+    // target, like SYS_FILE_WRITE.
     SYS_FILE_WRITE_AT = 243,
 
     // SYS_PTY_IOCTL - terminal control on a pseudo-terminal handle.

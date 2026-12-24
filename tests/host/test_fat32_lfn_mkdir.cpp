@@ -696,6 +696,43 @@ void TestSpecialNamesLongBasenamesAndDeepPaths()
     EXPECT_FALSE(Fat32RmdirAtPath(&v, "/"));
 }
 
+// Unlink is for files. Removing a folder's record this way would leave whatever
+// it holds in clusters no record reaches (seen live: a lost cluster per
+// DeleteFile on a folder with one file in it).
+void TestUnlinkRefusesDirectories()
+{
+    using namespace duetos;
+    using namespace duetos::fs::fat32;
+
+    Volume v = MakeTestVolume(/*handle=*/0, /*sectors_per_cluster=*/1, /*data_clusters=*/128);
+    EXPECT_TRUE(Fat32MkdirAtPath(&v, "/EMPTY"));
+    EXPECT_TRUE(Fat32MkdirAtPath(&v, "/Full Folder"));
+    EXPECT_EQ(Fat32CreateAtPath(&v, "/Full Folder/inner.txt", "inner-file", 10), 10);
+    EXPECT_TRUE(Fat32MkdirAtPath(&v, "/Full Folder/sub"));
+    const std::vector<u8> before = g_disks[0].bytes;
+
+    const auto allow_all = [](const Volume*, const DirEntry&, void*) { return true; };
+    for (const char* dir : {"/EMPTY", "/Full Folder", "/Full Folder/sub"})
+    {
+        EXPECT_FALSE(Fat32DeleteAtPath(&v, dir));
+        EXPECT_TRUE(Fat32DeleteAtPathIf(&v, dir, allow_all, nullptr) == Fat32GuardedStatus::Failed);
+        EXPECT_TRUE(Fat32DeleteAtPathIf(&v, dir, nullptr, nullptr) == Fat32GuardedStatus::Failed);
+        DirEntry e{};
+        EXPECT_TRUE(Fat32LookupPath(&v, dir, &e));
+    }
+    EXPECT_FALSE(Fat32DeleteInRoot(&v, "EMPTY"));
+    EXPECT_FALSE(Fat32DeleteInRoot(&v, "Full Folder"));
+    EXPECT_TRUE(g_disks[0].bytes == before); // not one record or FAT entry changed
+
+    // The ordinary order still gives every cluster back.
+    EXPECT_TRUE(Fat32DeleteAtPath(&v, "/Full Folder/inner.txt"));
+    EXPECT_TRUE(Fat32RmdirAtPath(&v, "/Full Folder/sub"));
+    EXPECT_TRUE(Fat32RmdirAtPath(&v, "/Full Folder"));
+    EXPECT_TRUE(Fat32RmdirAtPath(&v, "/EMPTY"));
+    for (u32 cluster = 3; cluster < 130; ++cluster)
+        EXPECT_EQ(ReadFatDirect(v, cluster), 0u);
+}
+
 void TestDeletedSlotReuseAndDirGrowth()
 {
     using namespace duetos;
@@ -868,6 +905,7 @@ int main()
     TestGodotUserLogsSequence();
     TestSfnCollisionAvoidanceAndTails();
     TestSpecialNamesLongBasenamesAndDeepPaths();
+    TestUnlinkRefusesDirectories();
     TestDeletedSlotReuseAndDirGrowth();
     TestFullClusterReadsBounceThroughDirectMapScratch();
     TestConcurrentLookupAndMkdirTsan();

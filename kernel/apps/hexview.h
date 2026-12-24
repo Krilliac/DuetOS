@@ -54,6 +54,11 @@ inline constexpr duetos::u32 kHexViewMaxFileBytes = 1u * 1024 * 1024;
 /// decode happen on the next paint.
 void HexViewInit(duetos::drivers::video::WindowHandle handle);
 
+/// Desktop handover (security/login.cpp kDesktopScrubHooks): wipe and free
+/// the shown bytes, the file list and the status line, and close the window.
+/// Caller holds the compositor lock.
+void HexViewResetForLogout();
+
 /// Handle of the HexView window, or `kWindowInvalid` until Init.
 duetos::drivers::video::WindowHandle HexViewWindow();
 

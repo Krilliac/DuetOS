@@ -17,6 +17,7 @@
 #include "drivers/video/theme.h"
 #include "fs/fat32.h"
 #include "mm/kheap.h"
+#include "security/auth.h"
 #include "util/bmp.h"
 #include "util/saturating.h"
 #include "util/tga.h"
@@ -663,6 +664,11 @@ void FreePixels()
 {
     if (g_state.pixels != nullptr)
     {
+        // Volatile: a plain clear before a free is dead to the compiler.
+        volatile u32* px = g_state.pixels;
+        const u64 n = static_cast<u64>(g_state.alloc_w) * g_state.alloc_h;
+        for (u64 i = 0; i < n; ++i)
+            px[i] = 0;
         mm::KFree(g_state.pixels);
         g_state.pixels = nullptr;
     }
@@ -1284,6 +1290,8 @@ bool DecodeCurrent(u32 cw, u32 ch)
     StatusSet("");
     const bool by_path = (g_state.drop_path[0] != '\0');
     if (!by_path && g_state.count == 0)
+        RescanRoot(); // the scrub at a user switch emptied the list
+    if (!by_path && g_state.count == 0)
     {
         StatusSet("(no .BMP/.TGA/.PNG/.JPG files in root)");
         return false;
@@ -1348,20 +1356,6 @@ void DrawFn(u32 cx, u32 cy, u32 cw, u32 ch, void* /*cookie*/)
     const u32 dim = p.aurora ? p.ink_3 : kInkDim;
     FramebufferFillRect(cx, cy, cw, ch, bg);
 
-    // Pass D chrome: refresh the [i/N] header + footer text
-    // from live state, re-anchor the toolbar / labels to the
-    // current client rect, and paint the WidgetGroup. The
-    // image canvas (raw paint, carve-out) sits in the band
-    // between the status row and the footer label.
-    BindImageviewOnce();
-    ApplyImageviewPalette();
-    RefreshImageviewStatus();
-    RefreshImageviewFooter();
-    RebindImageviewBounds(cx, cy, cw, ch);
-
-    Compose compose_ctx{};
-    g_imageview.PaintAll(compose_ctx);
-
     // Image canvas band — between (status + header) at the top
     // and the AppLabel footer at the bottom. Mirrors the legacy
     // `reserved = kRowH * 2 + 2` carve-out the raw
@@ -1377,15 +1371,29 @@ void DrawFn(u32 cx, u32 cy, u32 cw, u32 ch, void* /*cookie*/)
     const u32 img_w = cw;
     const u32 img_h = (ch > top_band + bot_band) ? (ch - top_band - bot_band) : 0;
 
-    // Lazy decode: re-decode iff requested AND the image area is
-    // big enough to justify allocating a thumbnail. This runs on
+    // Lazy decode: re-decode iff requested. This runs on
     // the compositor tick (we hold the compositor lock indirectly
-    // via WindowDrawAllOrdered).
+    // via WindowDrawAllOrdered), before the labels: they name the
+    // file and count it finds.
     if (g_state.needs_decode)
     {
         DecodeCurrent(img_w, img_h);
         g_state.needs_decode = false;
     }
+
+    // Pass D chrome: refresh the [i/N] header + footer text
+    // from live state, re-anchor the toolbar / labels to the
+    // current client rect, and paint the WidgetGroup. The
+    // image canvas (raw paint, carve-out) sits in the band
+    // between the status row and the footer label.
+    BindImageviewOnce();
+    ApplyImageviewPalette();
+    RefreshImageviewStatus();
+    RefreshImageviewFooter();
+    RebindImageviewBounds(cx, cy, cw, ch);
+
+    Compose compose_ctx{};
+    g_imageview.PaintAll(compose_ctx);
 
     // Image area. At zoom == 100% we use the direct FramebufferBlit
     // path (matches v0 byte-for-byte — the thumbnail is already
@@ -1588,6 +1596,8 @@ void ImageViewInit(WindowHandle handle)
         {
             if (p.kind != duetos::drivers::video::DndKind::FileEntry)
                 return false;
+            // A user switch during the unlocked disk work below drops the result.
+            const u64 session = duetos::core::AuthCurrentSession().generation;
             char names[kMaxFiles][kNameCap];
             const u32 count = StageRootImages(names);
             // A Files drag from a subdirectory carries the full volume path
@@ -1596,6 +1606,11 @@ void ImageViewInit(WindowHandle handle)
             char path[kDropPathCap];
             const bool path_ok = ResolveDropPath(p.text, path, sizeof(path));
             duetos::drivers::video::CompositorLock();
+            if (duetos::core::AuthCurrentSession().generation != session)
+            {
+                duetos::drivers::video::CompositorUnlock();
+                return false;
+            }
             CommitRootImages(names, count);
             bool selected = SelectByNameLocked(p.text);
             if (!selected && path_ok)
@@ -1625,6 +1640,25 @@ void ImageViewClose()
     g_state.status[0] = '\0';
     g_state.needs_decode = false;
     ZoomReset();
+}
+
+void ImageViewResetForLogout()
+{
+    ImageViewClose();
+    volatile char* names = &g_state.names[0][0];
+    for (u32 i = 0; i < sizeof(g_state.names); ++i)
+        names[i] = '\0';
+    volatile char* path = g_state.drop_path;
+    for (u32 i = 0; i < sizeof(g_state.drop_path); ++i)
+        path[i] = '\0';
+    volatile char* status = g_state.status;
+    for (u32 i = 0; i < sizeof(g_state.status); ++i)
+        status[i] = '\0';
+    g_state.count = 0;
+    g_state.index = 0;
+    g_state.needs_decode = true; // the next user opens it on a fresh list, as after boot
+    if (g_state.handle != kWindowInvalid)
+        duetos::drivers::video::WindowSetVisible(g_state.handle, false);
 }
 
 void ImageViewOnWheel(duetos::i32 dz, duetos::u8 modifiers)

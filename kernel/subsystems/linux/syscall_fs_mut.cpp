@@ -367,6 +367,9 @@ i64 UnlinkCanonical(core::Process* p, const char* canon)
         return kEACCES;
     if (::duetos::security::PersistenceCheck(leaf, "unlink"))
         return kEACCES;
+    fs::fat32::DirEntry probe{};
+    if (fs::fat32::Fat32LookupPath(v, leaf, &probe) && (probe.attributes & 0x10) != 0)
+        return kEISDIR;
     if (!fs::fat32::Fat32DeleteAtPath(v, leaf))
     {
         fs::fat32::DirEntry e{};
