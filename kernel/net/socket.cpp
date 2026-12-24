@@ -2905,6 +2905,31 @@ bool SocketPeerClosed(u32 idx)
     return false;
 }
 
+bool SocketConnectionGone(u32 idx)
+{
+    if (idx >= kSocketPoolCap)
+        return true;
+    SocketOperationPin pin(idx);
+    if (!pin)
+        return true;
+    // A retired TCB leaves both directions shut.
+    (void)ReconcileRetiredStreamTcb(pin);
+    SocketSnapshot state;
+    {
+        sync::SpinLockGuard guard(g_sock_lock);
+        const Socket& s = *pin.socket;
+        if (!s.in_use || s.closing)
+            return true;
+        state = SnapshotSocketLocked(s);
+    }
+    if ((state.shutdown_flags & 0x3) == 0x3)
+        return true;
+    // Closed is a reset or a timed-out connection; a peer's FIN alone leaves
+    // the TCB in CloseWait.
+    return state.connected && !state.loopback_paired && state.tcb != tcp::kInvalidTcbId &&
+           tcp::GetState(state.tcb) == tcp::State::Closed;
+}
+
 bool SocketPollStateRead(u32 idx, SocketPollState* out)
 {
     *out = {};

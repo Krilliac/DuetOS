@@ -380,6 +380,20 @@ bool ResolveAddress(u64, SymbolResolution*)
 
 namespace duetos::fs
 {
+bool TmpFsReadAt(const char* name, u32 offset, char* out, u32 out_cap, u32* len_out, u64* generation)
+{
+    auto it = g_tmpfs_map.find(name);
+    if (it == g_tmpfs_map.end())
+        return false;
+    *generation = 1;
+    const u32 size = static_cast<u32>(it->second.size());
+    const u32 left = offset < size ? size - offset : 0;
+    const u32 n = left < out_cap ? left : out_cap;
+    if (n != 0)
+        std::memcpy(out, it->second.data() + offset, n);
+    *len_out = n;
+    return true;
+}
 bool TmpFsReadCopy(const char* name, char* out, u32 out_cap, u32* len_out)
 {
     auto it = g_tmpfs_map.find(name);
@@ -618,6 +632,32 @@ u32 ReadFileToBuf(const char* path, char* buf, u32 cap)
     const u32 n = static_cast<u32>(it->second.size()) < cap ? static_cast<u32>(it->second.size()) : cap;
     std::memcpy(buf, it->second.data(), n);
     return n;
+}
+
+// shell_fsio.cpp's loader, over the same fake files (test_shell_whole_file
+// runs the real one).
+std::map<const ShellFileBody*, std::string> g_bodies;
+
+bool ShellFileBody::Load(const char* cmd, const char* path, u32, ShellLookup)
+{
+    const auto it = g_readfile_map.find(path);
+    if (it == g_readfile_map.end())
+    {
+        ConsoleWrite(cmd);
+        ConsoleWrite(": NO SUCH FILE: ");
+        ConsoleWriteln(path);
+        return false;
+    }
+    // Exactly the file's bytes, so ASan sees a read past them.
+    std::string& body = g_bodies[this];
+    body = it->second;
+    m_data = reinterpret_cast<u8*>(body.data());
+    m_size = static_cast<u32>(body.size());
+    return true;
+}
+ShellFileBody::~ShellFileBody()
+{
+    g_bodies.erase(this);
 }
 
 bool VfsCatNode(const duetos::fs::VfsNode&)

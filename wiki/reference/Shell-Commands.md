@@ -82,7 +82,9 @@ the dispatcher (`RequireAdmin`).
   - GAP: `mkfs`, `install`, `fstrim`, `bench sched` (three windows of at most
     60 s), a TCP connect (10 s), a name lookup (3 s) and the bounded waits of
     `ping`, `ntp`, `dhcp`, `wifi`, `net up` and `net test` do not check. A
-    client of drsh cannot send a Ctrl+C.
+    client of drsh cannot send a Ctrl+C; what polls for it (`pause`, `sleep`,
+    `watch`, `repeat`, script loops, streaming commands) ends when the server
+    stops the session or the connection is reset.
 - `echo TEXT > /tmp/out` and `echo TEXT >> /tmp/out` write to a tmpfs file.
   Only `echo` supports redirection; use `script` to capture another command's
   output.
@@ -97,7 +99,11 @@ the dispatcher (`RequireAdmin`).
   the appended path is refused (`$?` = 1), in the external-process
   pipeline (`linuxexec` / `peexec` stages) as well. So is a stage whose
   first command already has 8 arguments (the path would be the 9th;
-  `$?` = 2).
+  `$?` = 2). A pipe carries 256 KiB (a heap-backed private file): a left
+  side that prints more is refused with `SHELL: PIPE OUTPUT TOO LARGE`
+  (`$?` = 1) and the right side does not run. Towards a `linuxexec` /
+  `peexec` stage a builtin's output goes through the 4096-byte kernel pipe,
+  and more than that is refused the same way.
 - A command takes at most 8 tokens (`kMaxArgs`, command word included).
   A longer line is refused with `SHELL: TOO MANY ARGUMENTS (MAX 8)` and
   `$?` = 2, never run with the extra tokens dropped. `echo`, `set` and
@@ -280,7 +286,7 @@ Outside the pre-login boot seed window, shell file-reading and directory-listing
 |---|---|---|
 | `ls [path]` | List directory contents | tmpfs + cross-mount `VfsResolve` (ramfs, FAT32 `/disk/<n>`, DuetFS); `ls /` enumerates every registered mount |
 | `cat <path>` | Print file contents | tmpfs + cross-mount `VfsResolve` (ramfs, FAT32 `/disk/<n>`, DuetFS "main drive", exFAT, ext4, NTFS) |
-| `head [-N] <path>` | First N lines (default 5) | |
+| `head [-N] <path>` | First N lines (default 5) | Stops reading once it has them |
 | `tail [-N] <path>` | Last N lines (default 5) | |
 | `wc [-l\|-w\|-c] <path>...` | Lines / words / bytes | |
 | `grep <pat> <path>` | Lines containing PAT | |
@@ -296,6 +302,33 @@ Outside the pre-login boot seed window, shell file-reading and directory-listing
 | `dirname <path>` | Strip trailing component | Pure string |
 | `checksum <path>` | FNV1a-32 hash of file content | |
 | `du <path>` | File size in bytes | |
+
+### Whole files or an error
+
+No command acts on part of a file. It processes all of it, or prints
+`<CMD>: NO SUCH FILE | IS A DIRECTORY | I/O ERROR: <path>` (or a limit
+below) and sets `$?` = 1.
+
+| Commands | Limit |
+|---|---|
+| `cat`, `sha256sum`, `crc32`, `checksum`, `xxd`, `wc`, `du`, `head`, `nl`, `man` | None (streamed; `^C` ends a long one) |
+| `grep` | 256 KiB per line |
+| `tail`, `uniq`, `rev`, `hexdump`, `readelf`, `exec`, `unzip`, `base64`, `tr`, `dd`, `tee` | 256 KiB per file (`FILE TOO LARGE`) |
+| `sort`, `tac`, `source` | 256 KiB and 4096 lines (`TOO MANY LINES`) |
+| `cmp` | 4 MiB per file; `$?` is 0 same, 1 different, 2 error |
+| `cp`, `mv` | 512 bytes (the public `/tmp` file size) |
+
+`sha256sum`, `crc32`, `xxd`, `wc`, `cmp`, `base64`, `tr`, `dd` and `tee`
+look a bare path (`/BIG.TXT`) up on FAT32 volume 0 first. The others, and
+`cat`, resolve it through the mount table only.
+
+A file on an exFAT, ext4 or NTFS volume whose metadata claims more bytes than
+the whole device holds is refused unread (`FILE CLAIMS MORE THAN ITS DEVICE
+HOLDS`, `$?` = 1). `base64 -d` refuses an incomplete group and anything after
+the padded one; empty or blank-only input decodes to nothing (`$?` = 0).
+
+`script` stores what the command printed only if all of it fits the 512-byte
+`/tmp` file; otherwise it writes no log and sets `$?` to 1.
 
 ## Filesystem (write)
 
@@ -657,10 +690,10 @@ The shell understands a small POSIX-flavoured scripting language (see
 summary:
 
 - **Exit codes** — `0` = success, `1` = generic failure, `2` = misuse, `127` =
-  command not found. `$?` is 0 unless the handler reports a failure; `cmp`,
-  `wc`, `sha256sum`, `crc32`, `base64`, `xxd`, `tr`, `dd`, `tee` and `wget`
-  leave 0 on their own errors (only a permission denial sets it). Read it back
-  via `$?` in any later argv token.
+  command not found. `$?` is 0 unless the handler reports a failure. A file
+  that cannot be read whole sets 1 (`cmp`: 2). Usage errors of `wc`,
+  `sha256sum`, `crc32`, `base64`, `xxd`, `tr`, `dd` and `tee`, and `wget`'s
+  own errors, still leave 0. Read it back via `$?` in any later argv token.
 - **Comments** — lines starting with `#` are skipped.
 - **Conditionals** — `if CMD ; then ... [elif CMD ; then ... ]
   [else ... ] fi`. The condition's `$?` decides which branch runs.

@@ -1211,6 +1211,9 @@ void TestWireTcpHalfCloseReportsFdWriteAndFdClose()
         // Peer sends FIN -> TCB enters CloseWait with free TX buffer.
         InjectTcp4(kPeerIp, 51020, 46010, 0x9001, synack1.seq + 1, kFin | kAck);
         EXPECT_EQ(SocketPollEvents(static_cast<u32>(c1)), kFdClose | kFdWrite);
+        // The FIN alone: the peer may still read, so the connection is not gone.
+        EXPECT_TRUE(SocketPeerClosed(static_cast<u32>(c1)));
+        EXPECT_FALSE(SocketConnectionGone(static_cast<u32>(c1)));
         // Local SHUT_WR (how == 1): kFdWrite clears while kFdClose stays.
         EXPECT_TRUE(SocketShutdown(static_cast<u32>(c1), 1));
         EXPECT_EQ(SocketPollEvents(static_cast<u32>(c1)), kFdClose);
@@ -1233,6 +1236,7 @@ void TestWireTcpHalfCloseReportsFdWriteAndFdClose()
         EXPECT_EQ(SocketPollEvents(static_cast<u32>(c2)), kFdWrite);
         InjectTcp4(kPeerIp, 51021, 46010, 0x9101, synack2.seq + 1, kRst | kAck);
         EXPECT_EQ(SocketPollEvents(static_cast<u32>(c2)), kFdClose);
+        EXPECT_TRUE(SocketConnectionGone(static_cast<u32>(c2)));
         SocketRelease(static_cast<u32>(c2));
     }
 

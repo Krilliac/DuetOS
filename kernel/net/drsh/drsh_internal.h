@@ -104,6 +104,8 @@ struct DrshTransport
     bool (*WriteAll)(void* ctx, const u8* buf, u32 len);
     // Hint that the peer should be torn down — best effort.
     void (*Close)(void* ctx);
+    // Non-blocking: has the peer gone? May be null (never).
+    bool (*PeerClosed)(void* ctx);
     void* ctx;
 };
 

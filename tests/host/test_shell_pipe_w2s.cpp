@@ -20,11 +20,13 @@
 
 #include "drivers/video/console_capture.h"
 #include "fs/tmpfs.h"
+#include "mm/kheap.h"
 #include "shell/shell_depth.h"
 #include "shell/shell_pipe.h"
 
 #include <atomic>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <map>
 #include <mutex>
@@ -52,6 +54,21 @@ std::map<std::string, std::string> g_fs;
 std::atomic<int> g_failures{0};
 std::atomic<int> g_checks{0};
 
+constexpr size_t kPipeMax = 256u * 1024u;
+
+// The heap fake behind the stage's capture buffer: counts live blocks, can
+// fail, and checks that a block holding text is freed wiped.
+std::mutex g_heap_lock;
+std::map<void*, size_t> g_heap;
+std::atomic<bool> g_fail_alloc{false};
+std::atomic<int> g_unwiped_frees{0};
+
+size_t LiveBlocks()
+{
+    std::lock_guard<std::mutex> g(g_heap_lock);
+    return g_heap.size();
+}
+
 void Check(bool cond, const char* name)
 {
     g_checks.fetch_add(1);
@@ -76,6 +93,39 @@ bool ShellStopRequested()
     return false;
 }
 } // namespace duetos::core::shell::internal
+
+namespace duetos::mm
+{
+void* KMalloc(u64 bytes)
+{
+    if (g_fail_alloc.load())
+        return nullptr;
+    void* p = std::calloc(1, static_cast<size_t>(bytes));
+    std::lock_guard<std::mutex> g(g_heap_lock);
+    g_heap[p] = static_cast<size_t>(bytes);
+    return p;
+}
+void KFree(void* p)
+{
+    if (p == nullptr)
+        return;
+    {
+        std::lock_guard<std::mutex> g(g_heap_lock);
+        const size_t n = g_heap.at(p);
+        const char* b = static_cast<const char*>(p);
+        for (size_t i = 0; i < n; ++i)
+        {
+            if (b[i] != '\0')
+            {
+                g_unwiped_frees.fetch_add(1);
+                break;
+            }
+        }
+        g_heap.erase(p);
+    }
+    std::free(p);
+}
+} // namespace duetos::mm
 
 namespace duetos::drivers::video
 {
@@ -108,8 +158,8 @@ bool TmpFsWritePrivate(const char* name, const char* bytes, u32 len)
     if (g_fail_publish.load())
         return false;
     std::lock_guard<std::mutex> g(g_fs_lock);
-    if (len > kTmpFsContentMax)
-        len = kTmpFsContentMax;
+    if (len > kPipeMax)
+        return false;
     g_fs[name] = std::string(bytes, len);
     return true;
 }
@@ -328,7 +378,11 @@ static_assert(std::is_trivially_destructible_v<decltype(t_key)> &&
 void Record(char* line)
 {
     if (std::strncmp(line, "emit ", 5) == 0)
+    {
         ++t_left_runs;
+        for (const char* p = line + 5; *p != '\0'; ++p)
+            (void)cap::CaptureChar(*p);
+    }
     else
         std::snprintf(t_last_line, sizeof(t_last_line), "%s", line);
 }
@@ -432,6 +486,191 @@ void TestThreadChurnReleasesSlots()
     Check(g_fs.empty(), "churn-pipe-files-unlinked");
 }
 
+// Large-output runner. "big N c": prints N bytes of a pattern seeded by c.
+// "a | b" lines are piped again, as Dispatch does. "relay FILE" copies the
+// pipe file to the output; "sink FILE" keeps what it read.
+thread_local u32 t_chain = 0;
+thread_local int t_bad_stages = 0;
+thread_local size_t t_heap_in_right = 0;
+std::mutex g_sink_lock;
+std::string g_sink;
+
+std::string Big(size_t n, unsigned seed)
+{
+    std::string s(n, '\0');
+    for (size_t i = 0; i < n; ++i)
+        s[i] = static_cast<char>('a' + (i * 7 + i / 512 + seed) % 26);
+    return s;
+}
+
+std::string ReadArg(const char* line)
+{
+    const char* last = std::strrchr(line, ' ');
+    if (last == nullptr || std::strncmp(last + 1, "/tmp/", 5) != 0)
+        return "<no pipe path>";
+    std::lock_guard<std::mutex> g(g_fs_lock);
+    auto it = g_fs.find(last + 6);
+    return it == g_fs.end() ? std::string("<no file>") : it->second;
+}
+
+void Chain(char* line)
+{
+    if (const char* bar = std::strchr(line, '|'); bar != nullptr)
+    {
+        std::string left(line, static_cast<size_t>(bar - line));
+        const std::string right(bar + 2);
+        while (!left.empty() && left.back() == ' ')
+            left.pop_back();
+        if (RunBuiltinPipeStage(left.data(), right.c_str(), t_chain, &Chain) != PipeStageResult::Ran)
+            ++t_bad_stages;
+        return;
+    }
+    if (std::strncmp(line, "big ", 4) == 0)
+    {
+        unsigned long n = 0;
+        unsigned seed = 0;
+        std::sscanf(line + 4, "%lu %u", &n, &seed);
+        for (char c : Big(n, seed))
+            (void)cap::CaptureChar(c);
+        return;
+    }
+    if (std::strncmp(line, "relay ", 6) == 0)
+    {
+        for (char c : ReadArg(line))
+            (void)cap::CaptureChar(c);
+        return;
+    }
+    // The last stage: the capture buffers of the stages before it are gone.
+    t_heap_in_right = LiveBlocks();
+    const std::string got = ReadArg(line);
+    std::lock_guard<std::mutex> g(g_sink_lock);
+    g_sink = got;
+}
+
+PipeStageResult BigPipe(size_t n, unsigned seed, const char* right, u32 chain_index)
+{
+    char left[64];
+    std::snprintf(left, sizeof(left), "big %lu %u", static_cast<unsigned long>(n), seed);
+    t_chain = chain_index;
+    return RunBuiltinPipeStage(left, right, chain_index, &Chain);
+}
+
+// More than 512 bytes, and exactly 256 KiB, reach the right half whole; one
+// byte more is refused. The capture buffer is heap, wiped and freed before
+// the right half runs.
+void TestLargeOutputReachesRightHalfWhole()
+{
+    std::thread th(
+        []
+        {
+            DispatchChain chain;
+            Check(chain.Ok(), "big-chain-ok");
+            for (const size_t n : {size_t{600}, size_t{70000}, kPipeMax})
+            {
+                g_sink.clear();
+                t_heap_in_right = 99;
+                Check(BigPipe(n, 1, "sink", chain.Index()) == PipeStageResult::Ran, "big-ran");
+                Check(g_sink == Big(n, 1), "big-arrived-whole");
+                Check(t_heap_in_right == 0, "buffer-freed-before-right-half");
+            }
+            g_sink = "untouched";
+            Check(BigPipe(kPipeMax + 1, 1, "sink", chain.Index()) == PipeStageResult::OutputTooLarge,
+                  "over-limit-refused");
+            Check(g_sink == "untouched", "over-limit-not-handed-on");
+            Check(LiveBlocks() == 0, "big-no-block-left");
+            Check(g_unwiped_frees.load() == 0, "big-freed-wiped");
+            std::lock_guard<std::mutex> g(g_fs_lock);
+            Check(g_fs.empty(), "big-no-file-left");
+        });
+    th.join();
+}
+
+void TestThreeStageChainKeepsOneBuffer()
+{
+    std::thread th(
+        []
+        {
+            DispatchChain chain;
+            Check(chain.Ok(), "three-chain-ok");
+            g_sink.clear();
+            t_bad_stages = 0;
+            t_heap_in_right = 99;
+            Check(BigPipe(100000, 2, "relay | sink", chain.Index()) == PipeStageResult::Ran, "three-ran");
+            Check(t_bad_stages == 0 && g_sink == Big(100000, 2), "three-arrived-whole");
+            Check(t_heap_in_right == 0, "three-no-buffer-per-stage");
+            Check(LiveBlocks() == 0, "three-no-block-left");
+            std::lock_guard<std::mutex> g(g_fs_lock);
+            Check(g_fs.empty(), "three-no-file-left");
+        });
+    th.join();
+}
+
+void TestTwoLargeChainsAtOnce()
+{
+    std::atomic<int> bad{0};
+    std::vector<std::thread> threads;
+    for (unsigned t = 0; t < 2; ++t)
+    {
+        threads.emplace_back(
+            [&bad, t]
+            {
+                DispatchChain chain;
+                if (!chain.Ok())
+                {
+                    bad.fetch_add(1);
+                    return;
+                }
+                for (unsigned i = 0; i < 8; ++i)
+                {
+                    char name[kPipeFileNameMax];
+                    PipeFileName(chain.Index(), name);
+                    const unsigned seed = t * 100 + i;
+                    char left[64];
+                    std::snprintf(left, sizeof(left), "big 50000 %u", seed);
+                    t_chain = chain.Index();
+                    static thread_local bool t_ok = false;
+                    static thread_local unsigned t_seed = 0;
+                    t_seed = seed;
+                    t_ok = false;
+                    const auto run = [](char* line)
+                    {
+                        if (std::strncmp(line, "big ", 4) == 0)
+                            Chain(line);
+                        else
+                            t_ok = ReadArg(line) == Big(50000, t_seed);
+                    };
+                    if (RunBuiltinPipeStage(left, "cat", chain.Index(), run) != PipeStageResult::Ran || !t_ok)
+                        bad.fetch_add(1);
+                }
+            });
+    }
+    for (auto& th : threads)
+        th.join();
+    Check(bad.load() == 0, "two-large-chains-stay-apart");
+    Check(LiveBlocks() == 0, "two-large-no-block-left");
+}
+
+void TestNoMemoryRunsNothing()
+{
+    std::thread th(
+        []
+        {
+            DispatchChain chain;
+            Check(chain.Ok(), "oom-chain-ok");
+            char left[] = "emit x";
+            t_left_runs = 0;
+            t_last_line[0] = '\0';
+            g_fail_alloc.store(true);
+            const PipeStageResult r = RunBuiltinPipeStage(left, "cat", chain.Index(), &Record);
+            g_fail_alloc.store(false);
+            Check(r == PipeStageResult::OutOfMemory, "oom-reported");
+            Check(t_left_runs == 0 && t_last_line[0] == '\0', "oom-runs-nothing");
+            std::lock_guard<std::mutex> g(g_fs_lock);
+            Check(g_fs.empty(), "oom-no-file-left");
+        });
+    th.join();
+}
+
 // A '|' or blank inside quotes is part of its argument (shell_tokenize.h):
 // the pipe path goes after the whole first command, and a quoted multi-word
 // argument counts as one token toward kMaxArgs (L04).
@@ -479,6 +718,10 @@ int main()
     TestStageWithMaxArgsRefused();
     TestThreadChurnReleasesSlots();
     TestQuotedPipeAndBlanksStayInTheirArgument();
+    TestLargeOutputReachesRightHalfWhole();
+    TestThreeStageChainKeepsOneBuffer();
+    TestTwoLargeChainsAtOnce();
+    TestNoMemoryRunsNothing();
     if (g_failures.load() != 0)
     {
         std::fprintf(stderr, "shell_pipe_w2s: %d of %d checks failed\n", g_failures.load(), g_checks.load());

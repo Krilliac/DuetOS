@@ -1266,8 +1266,8 @@ void CmdWget(u32 argc, char** argv)
 // ---------------------------------------------------------------------------
 // sha256sum — Unix-style file hash. Output format mirrors coreutils:
 //   "<lowercase-hex-digest>  <path>".
-// Streams the file in chunks via Fat32ReadFileStream so multi-MiB
-// archives don't need a heap allocation the size of the file. The
+// Streams the file in chunks (ShellStreamFile) so a file of any
+// size on any mount needs no allocation of its size. The
 // kernel SHA-256 implementation already exists (crypto/sha256.h) —
 // this is the shell-facing surface.
 // ---------------------------------------------------------------------------
@@ -1312,7 +1312,7 @@ void CmdSha256Sum(u32 argc, char** argv)
     {
         ConsoleWriteln("SHA256SUM: usage: sha256sum <path>");
         ConsoleWriteln("           Prints '<digest>  <path>' on success.");
-        ConsoleWriteln("           Works on ramfs (/etc, /bin, /lib) AND FAT32 disk paths.");
+        ConsoleWriteln("           Works on any file of any size, on every mounted volume.");
         return;
     }
     for (u32 a = 1; a < argc; ++a)
@@ -1321,43 +1321,13 @@ void CmdSha256Sum(u32 argc, char** argv)
         Sha256StreamCtx sctx{};
         duetos::crypto::Sha256Init(sctx.hash);
 
-        // Prefer FAT32 (real disk) — file sizes there are
-        // unbounded relative to the ramfs scratch cap. Fall
-        // back to ReadFileToBuf for ramfs / tmpfs paths.
-        const auto* vol = duetos::fs::fat32::Fat32Volume(0);
-        duetos::fs::fat32::DirEntry ent;
-        bool used_fat32 = false;
-        if (vol != nullptr && duetos::fs::fat32::Fat32LookupPath(vol, path, &ent))
+        const ShellReadStatus status = ShellStreamFile(path, &Sha256ChunkCb, &sctx, ShellLookup::Fat32RootDir);
+        if (status == ShellReadStatus::Stopped)
+            return;
+        if (status != ShellReadStatus::Ok)
         {
-            if ((ent.attributes & 0x10) != 0)
-            {
-                ConsoleWrite("SHA256SUM: IS A DIRECTORY: ");
-                ConsoleWriteln(path);
-                continue;
-            }
-            bool stopped = false;
-            if (!ShellStreamFat32(vol, &ent, &Sha256ChunkCb, &sctx, &stopped))
-            {
-                ConsoleWrite("SHA256SUM: I/O ERROR: ");
-                ConsoleWriteln(path);
-                continue;
-            }
-            if (stopped)
-                return;
-            used_fat32 = true;
-        }
-        else
-        {
-            char scratch[duetos::fs::kTmpFsContentMax];
-            const u32 n = ReadFileToBuf(path, scratch, sizeof(scratch));
-            if (n == static_cast<u32>(-1))
-            {
-                ConsoleWrite("SHA256SUM: NO SUCH FILE: ");
-                ConsoleWriteln(path);
-                continue;
-            }
-            duetos::crypto::Sha256Update(sctx.hash, reinterpret_cast<const u8*>(scratch), n);
-            sctx.byte_count = n;
+            ShellReportRead("SHA256SUM", path, status);
+            continue;
         }
 
         u8 digest[duetos::crypto::kSha256DigestBytes];
@@ -1366,14 +1336,6 @@ void CmdSha256Sum(u32 argc, char** argv)
             WriteHexLower(digest[i]);
         ConsoleWrite("  ");
         ConsoleWrite(path);
-        if (!used_fat32)
-        {
-            // Annotate ramfs reads so the user knows the
-            // 512-byte ramfs scratch cap might have truncated.
-            ConsoleWrite("  (ramfs; cap=");
-            WriteU64Dec(duetos::fs::kTmpFsContentMax);
-            ConsoleWriteChar(')');
-        }
         ConsoleWriteln("");
     }
 }
@@ -1388,9 +1350,7 @@ void CmdSha256Sum(u32 argc, char** argv)
 //   base64 -d <src> <dst>      decode to FAT32 path
 //   base64 <src> <dst>         encode to FAT32 path
 //
-// Source can be a ramfs path (capped at kTmpFsContentMax) or a
-// FAT32 path (capped by a 64 KiB heap stage — base64 of a 48 KiB
-// payload is exactly 64 KiB).
+// The source is any file of at most kShellFileMax bytes, on any mount.
 // ---------------------------------------------------------------------------
 
 namespace
@@ -1461,8 +1421,12 @@ u32 Base64Decode(const u8* src, u32 src_len, u8* dst, u32 dst_cap)
         const u8 c = src[i];
         if (c == ' ' || c == '\t' || c == '\r' || c == '\n')
             continue;
+        if (pad > 0 && qi == 0)
+            return 0; // input after the padded group
         if (c == '=')
         {
+            if (qi < 2)
+                return 0; // '=' only fills the last two places of a group
             quad[qi++] = 0;
             ++pad;
         }
@@ -1486,52 +1450,11 @@ u32 Base64Decode(const u8* src, u32 src_len, u8* dst, u32 dst_cap)
             if (pad < 1)
                 dst[di++] = static_cast<u8>(v & 0xFF);
             qi = 0;
-            if (pad > 0)
-                break;
         }
     }
-    if (qi != 0 && pad == 0)
-        return 0; // truncated input (not byte-aligned)
+    if (qi != 0)
+        return 0; // a partial last group, padded or not
     return di;
-}
-
-// Read a file into a heap buffer. Tries FAT32 first, then
-// ramfs (via ReadFileToBuf — capped at kTmpFsContentMax).
-// Returns nullptr on failure; on success, `*out_len` is the
-// data size and the caller must KFree the returned pointer.
-u8* ReadAnyFile(const char* path, u32* out_len)
-{
-    *out_len = 0;
-    const auto* vol = duetos::fs::fat32::Fat32Volume(0);
-    duetos::fs::fat32::DirEntry ent;
-    if (vol != nullptr && duetos::fs::fat32::Fat32LookupPath(vol, path, &ent) && (ent.attributes & 0x10) == 0)
-    {
-        if (ent.size_bytes == 0 || ent.size_bytes > 64 * 1024)
-            return nullptr;
-        auto* buf = static_cast<u8*>(duetos::mm::KMalloc(ent.size_bytes));
-        if (buf == nullptr)
-            return nullptr;
-        const auto got = duetos::fs::fat32::Fat32ReadFile(vol, &ent, buf, ent.size_bytes);
-        if (got != static_cast<duetos::i64>(ent.size_bytes))
-        {
-            duetos::mm::KFree(buf);
-            return nullptr;
-        }
-        *out_len = ent.size_bytes;
-        return buf;
-    }
-    // Fallback: ramfs / tmpfs via 512-byte scratch.
-    auto* buf = static_cast<u8*>(duetos::mm::KMalloc(duetos::fs::kTmpFsContentMax));
-    if (buf == nullptr)
-        return nullptr;
-    const u32 n = ReadFileToBuf(path, reinterpret_cast<char*>(buf), duetos::fs::kTmpFsContentMax);
-    if (n == static_cast<u32>(-1))
-    {
-        duetos::mm::KFree(buf);
-        return nullptr;
-    }
-    *out_len = n;
-    return buf;
 }
 
 } // namespace
@@ -1542,7 +1465,7 @@ void CmdBase64(u32 argc, char** argv)
     {
         ConsoleWriteln("BASE64: usage: base64 [-d] <src> [<dst>]");
         ConsoleWriteln("        -d     decode (default: encode)");
-        ConsoleWriteln("        <src>  source path (FAT32 or ramfs)");
+        ConsoleWriteln("        <src>  source path (any mount, at most 256 KiB)");
         ConsoleWriteln("        <dst>  optional FAT32 destination path");
         return;
     }
@@ -1561,74 +1484,83 @@ void CmdBase64(u32 argc, char** argv)
     const char* src_path = argv[arg++];
     const char* dst_path = (arg < argc) ? argv[arg] : nullptr;
 
-    u32 src_len = 0;
-    auto* src = ReadAnyFile(src_path, &src_len);
-    if (src == nullptr)
-    {
-        ConsoleWrite("BASE64: NO SUCH FILE: ");
-        ConsoleWriteln(src_path);
+    ShellFileBody body;
+    if (!body.Load("BASE64", src_path, kShellFileMax, ShellLookup::Fat32RootDir))
         return;
-    }
+    const u8* src = body.Data();
+    const u32 src_len = body.Size();
 
-    constexpr u32 kStageCap = 128 * 1024;
-    auto* stage = static_cast<u8*>(duetos::mm::KMalloc(kStageCap));
+    // Decoding never grows the text; encoding makes 4 bytes of every 3.
+    const u32 stage_cap = decode ? src_len + 4 : ((src_len + 2) / 3) * 4 + 1;
+    auto* stage = static_cast<u8*>(duetos::mm::KMalloc(stage_cap));
     if (stage == nullptr)
     {
-        duetos::mm::KFree(src);
+        ShellSetExit(1);
         ConsoleWriteln("BASE64: OOM staging buffer");
         return;
     }
 
+    // The stage holds file contents (keys included): wiped and freed on every exit.
+    struct Stage
+    {
+        u8* data;
+        u32 size;
+        ~Stage()
+        {
+            duetos::crypto::VolatileZero(data, size);
+            duetos::mm::KFree(data);
+        }
+    } const stage_owner{stage, stage_cap};
+
     u32 out_len = 0;
     if (decode)
     {
-        out_len = Base64Decode(src, src_len, stage, kStageCap);
-        if (out_len == 0 && src_len > 0)
+        out_len = Base64Decode(src, src_len, stage, stage_cap);
+        // Empty or blank-only text decodes to nothing and is not an error.
+        bool blank = true;
+        for (u32 i = 0; blank && i < src_len; ++i)
+            blank = src[i] == ' ' || src[i] == '\t' || src[i] == '\r' || src[i] == '\n';
+        if (out_len == 0 && !blank)
         {
+            ShellSetExit(1);
             ConsoleWriteln("BASE64: malformed input (bad char / truncated)");
-            duetos::mm::KFree(src);
-            duetos::mm::KFree(stage);
             return;
         }
     }
     else
     {
-        out_len = Base64Encode(src, src_len, stage, kStageCap);
+        out_len = Base64Encode(src, src_len, stage, stage_cap);
         if (out_len == 0 && src_len > 0)
         {
+            ShellSetExit(1);
             ConsoleWriteln("BASE64: encode buffer overflow");
-            duetos::mm::KFree(src);
-            duetos::mm::KFree(stage);
             return;
         }
     }
-    duetos::mm::KFree(src);
 
     if (dst_path == nullptr)
     {
         // Print to console.
-        for (u32 i = 0; i < out_len; ++i)
-            ConsoleWriteChar(static_cast<char>(stage[i]));
-        if (out_len == 0 || stage[out_len - 1] != '\n')
+        if (ShellPrintBytes(reinterpret_cast<const char*>(stage), out_len) && out_len != 0 &&
+            stage[out_len - 1] != '\n')
             ConsoleWriteChar('\n');
-        duetos::mm::KFree(stage);
         return;
     }
 
     const auto* vol = duetos::fs::fat32::Fat32Volume(0);
     if (vol == nullptr)
     {
+        ShellSetExit(1);
         ConsoleWriteln("BASE64: NO FAT32 VOLUME MOUNTED for dst");
-        duetos::mm::KFree(stage);
         return;
     }
     MkdirParents(vol, dst_path);
     const auto wrote = duetos::fs::fat32::Fat32CreateAtPath(vol, dst_path, stage, out_len);
     if (wrote != static_cast<duetos::i64>(out_len))
     {
+        ShellSetExit(1);
         ConsoleWrite("BASE64: CREATE FAIL ");
         ConsoleWriteln(dst_path);
-        duetos::mm::KFree(stage);
         return;
     }
     ConsoleWrite("BASE64: ");
@@ -1636,13 +1568,12 @@ void CmdBase64(u32 argc, char** argv)
     WriteU64Dec(out_len);
     ConsoleWrite(" bytes to ");
     ConsoleWriteln(dst_path);
-    duetos::mm::KFree(stage);
 }
 
 // ---------------------------------------------------------------------------
 // xxd — xxd-style hex dump. Differs from `hexdump` in two ways:
-//   1. Reads via FAT32 streaming (no 512-byte cap; works on
-//      multi-MiB files).
+//   1. Streams the file (ShellStreamFile), so any size on any
+//      mount works.
 //   2. Output is xxd-compatible: lowercase hex, 16-byte rows
 //      grouped in pairs (4-char groups), 8-character offset
 //      column, and a trailing printable-ASCII gutter.
@@ -1658,16 +1589,20 @@ void WriteHex2Lower(u8 b)
     ConsoleWriteChar(kHex[b & 0xF]);
 }
 
-void WriteHex8Lower(u32 v)
+// At least 8 hex digits; more only when the value needs them.
+void WriteHex8Lower(u64 v)
 {
-    for (int s = 28; s >= 0; s -= 4)
+    int s = 28;
+    while (s < 60 && (v >> (s + 4)) != 0)
+        s += 4;
+    for (; s >= 0; s -= 4)
     {
         static constexpr char kHex[] = "0123456789abcdef";
         ConsoleWriteChar(kHex[(v >> s) & 0xF]);
     }
 }
 
-void DumpXxdRow(u32 offset, const u8* row, u32 row_len)
+void DumpXxdRow(u64 offset, const u8* row, u32 row_len)
 {
     WriteHex8Lower(offset);
     ConsoleWriteChar(':');
@@ -1692,7 +1627,7 @@ void DumpXxdRow(u32 offset, const u8* row, u32 row_len)
 
 struct XxdStreamCtx
 {
-    u32 offset;
+    u64 offset;
     u8 carry[16];
     u32 carry_len;
 };
@@ -1723,45 +1658,22 @@ void CmdXxd(u32 argc, char** argv)
     if (argc < 2)
     {
         ConsoleWriteln("XXD: usage: xxd <path>");
-        ConsoleWriteln("     Streams a FAT32 / ramfs file as 16-byte hex rows.");
+        ConsoleWriteln("     Streams a file on any mount as 16-byte hex rows.");
         return;
     }
     const char* path = argv[1];
     XxdStreamCtx s{};
-    bool used_fat32 = false;
-    const auto* vol = duetos::fs::fat32::Fat32Volume(0);
-    duetos::fs::fat32::DirEntry ent;
-    if (vol != nullptr && duetos::fs::fat32::Fat32LookupPath(vol, path, &ent) && (ent.attributes & 0x10) == 0)
+    const ShellReadStatus status = ShellStreamFile(path, &XxdChunkCb, &s, ShellLookup::Fat32RootDir);
+    if (status != ShellReadStatus::Ok)
     {
-        bool stopped = false;
-        if (!ShellStreamFat32(vol, &ent, &XxdChunkCb, &s, &stopped))
-        {
-            ConsoleWrite("XXD: I/O ERROR: ");
-            ConsoleWriteln(path);
-            return;
-        }
-        if (stopped)
-            return;
-        used_fat32 = true;
-    }
-    else
-    {
-        char scratch[duetos::fs::kTmpFsContentMax];
-        const u32 n = ReadFileToBuf(path, scratch, sizeof(scratch));
-        if (n == static_cast<u32>(-1))
-        {
-            ConsoleWrite("XXD: NO SUCH FILE: ");
-            ConsoleWriteln(path);
-            return;
-        }
-        XxdChunkCb(reinterpret_cast<const u8*>(scratch), n, &s);
+        ShellReportRead("XXD", path, status);
+        return;
     }
     if (s.carry_len > 0)
     {
         DumpXxdRow(s.offset, s.carry, s.carry_len);
         s.offset += s.carry_len;
     }
-    (void)used_fat32;
 }
 
 // ---------------------------------------------------------------------------
@@ -1770,8 +1682,7 @@ void CmdXxd(u32 argc, char** argv)
 //   wc -l <path>       newlines only
 //   wc -w <path>       words only
 //   wc -c <path>       bytes only
-// Streams via Fat32ReadFileStream so multi-MiB files don't
-// hit the 512-byte ramfs scratch cap.
+// Streams the file (ShellStreamFile): any size, any mount.
 // ---------------------------------------------------------------------------
 
 namespace
@@ -1855,31 +1766,13 @@ void CmdWc(u32 argc, char** argv)
     for (u32 a = first; a < argc; ++a)
     {
         WcCtx w{};
-        const auto* vol = duetos::fs::fat32::Fat32Volume(0);
-        duetos::fs::fat32::DirEntry ent;
-        if (vol != nullptr && duetos::fs::fat32::Fat32LookupPath(vol, argv[a], &ent) && (ent.attributes & 0x10) == 0)
+        const ShellReadStatus status = ShellStreamFile(argv[a], &WcChunkCb, &w, ShellLookup::Fat32RootDir);
+        if (status == ShellReadStatus::Stopped)
+            return;
+        if (status != ShellReadStatus::Ok)
         {
-            bool stopped = false;
-            if (!ShellStreamFat32(vol, &ent, &WcChunkCb, &w, &stopped))
-            {
-                ConsoleWrite("WC: I/O ERROR: ");
-                ConsoleWriteln(argv[a]);
-                continue;
-            }
-            if (stopped)
-                return;
-        }
-        else
-        {
-            char scratch[duetos::fs::kTmpFsContentMax];
-            const u32 n = ReadFileToBuf(argv[a], scratch, sizeof(scratch));
-            if (n == static_cast<u32>(-1))
-            {
-                ConsoleWrite("WC: NO SUCH FILE: ");
-                ConsoleWriteln(argv[a]);
-                continue;
-            }
-            WcAccumulate(&w, reinterpret_cast<const u8*>(scratch), n);
+            ShellReportRead("WC", argv[a], status);
+            continue;
         }
         if (only_lines)
         {
@@ -1997,18 +1890,17 @@ void CmdTr(u32 argc, char** argv)
         }
     }
 
-    u32 src_len = 0;
-    auto* src = ReadAnyFile(path, &src_len);
-    if (src == nullptr)
-    {
-        ConsoleWrite("TR: NO SUCH FILE: ");
-        ConsoleWriteln(path);
+    ShellFileBody body;
+    if (!body.Load("TR", path, kShellFileMax, ShellLookup::Fat32RootDir))
         return;
-    }
+    const u8* src = body.Data();
+    const u32 src_len = body.Size();
     u8 last_emit = 0;
     bool have_last = false;
     for (u32 i = 0; i < src_len; ++i)
     {
+        if (i % 512 == 0 && ShellStopRequested())
+            return;
         u8 b = src[i];
         if (del)
         {
@@ -2032,7 +1924,6 @@ void CmdTr(u32 argc, char** argv)
     }
     if (!have_last || last_emit != '\n')
         ConsoleWriteChar('\n');
-    duetos::mm::KFree(src);
 }
 
 // ---------------------------------------------------------------------------
@@ -2142,17 +2033,13 @@ void CmdDd(u32 argc, char** argv)
         ConsoleWriteln("DD: count*bs overflow");
         return;
     }
-    u32 src_len = 0;
-    auto* src = ReadAnyFile(in_path, &src_len);
-    if (src == nullptr)
-    {
-        ConsoleWrite("DD: NO SUCH FILE: ");
-        ConsoleWriteln(in_path);
+    ShellFileBody body;
+    if (!body.Load("DD", in_path, kShellFileMax, ShellLookup::Fat32RootDir))
         return;
-    }
+    const u8* src = body.Data();
+    const u32 src_len = body.Size();
     if (skip_bytes >= src_len)
     {
-        duetos::mm::KFree(src);
         ConsoleWriteln("DD: 0+0 records in / out (skip past EOF)");
         return;
     }
@@ -2165,24 +2052,25 @@ void CmdDd(u32 argc, char** argv)
         const auto* vol = duetos::fs::fat32::Fat32Volume(0);
         if (vol == nullptr)
         {
+            ShellSetExit(1);
             ConsoleWriteln("DD: NO FAT32 VOLUME for of=");
-            duetos::mm::KFree(src);
             return;
         }
         MkdirParents(vol, out_path);
         const auto wrote = duetos::fs::fat32::Fat32CreateAtPath(vol, out_path, payload, want_bytes);
         if (wrote != static_cast<duetos::i64>(want_bytes))
         {
+            ShellSetExit(1);
             ConsoleWrite("DD: CREATE FAIL ");
             ConsoleWriteln(out_path);
-            duetos::mm::KFree(src);
             return;
         }
     }
     else
     {
-        for (u64 i = 0; i < want_bytes; ++i)
-            ConsoleWriteChar(static_cast<char>(payload[i]));
+        // At most kShellFileMax, so the count fits.
+        if (!ShellPrintBytes(reinterpret_cast<const char*>(payload), static_cast<u32>(want_bytes)))
+            return;
         if (want_bytes == 0 || payload[want_bytes - 1] != '\n')
             ConsoleWriteChar('\n');
     }
@@ -2191,7 +2079,6 @@ void CmdDd(u32 argc, char** argv)
     ConsoleWrite("+0 records in/out, ");
     WriteU64Dec(want_bytes);
     ConsoleWriteln(" bytes");
-    duetos::mm::KFree(src);
 }
 
 // ---------------------------------------------------------------------------
@@ -2202,7 +2089,8 @@ void CmdDd(u32 argc, char** argv)
 //
 //   <crc-hex-8>  <bytes>  <path>
 //
-// Streams from FAT32 to avoid the 512-byte ramfs scratch cap.
+// Streams the file (ShellStreamFile) through the incremental CRC:
+// any size, any mount.
 // ---------------------------------------------------------------------------
 
 namespace
@@ -2210,20 +2098,14 @@ namespace
 
 struct CrcStreamCtx
 {
-    u8* buf; // accumulator (KMalloc'd, freed by caller)
-    u64 buf_off;
-    u64 buf_cap;
+    u32 crc;
     u64 total;
 };
 
 bool CrcChunkCb(const u8* data, u64 len, void* ctx)
 {
     auto* s = static_cast<CrcStreamCtx*>(ctx);
-    if (s->buf_off + len > s->buf_cap)
-        return false; // overflow
-    for (u64 i = 0; i < len; ++i)
-        s->buf[s->buf_off + i] = data[i];
-    s->buf_off += len;
+    s->crc = duetos::util::Crc32Update(s->crc, data, len);
     s->total += len;
     return true;
 }
@@ -2241,56 +2123,23 @@ void CmdCrc32(u32 argc, char** argv)
     for (u32 a = 1; a < argc; ++a)
     {
         const char* path = argv[a];
-        // Cap at 4 MiB for crc32 — predictable scratch.
-        constexpr u64 kCrcCap = 4u * 1024 * 1024;
-        auto* buf = static_cast<u8*>(duetos::mm::KMalloc(kCrcCap));
-        if (buf == nullptr)
-        {
-            ConsoleWriteln("CRC32: OOM");
-            return;
-        }
         CrcStreamCtx s{};
-        s.buf = buf;
-        s.buf_cap = kCrcCap;
-        const auto* vol = duetos::fs::fat32::Fat32Volume(0);
-        duetos::fs::fat32::DirEntry ent;
-        bool ok = false;
-        if (vol != nullptr && duetos::fs::fat32::Fat32LookupPath(vol, path, &ent) && (ent.attributes & 0x10) == 0)
+        const ShellReadStatus status = ShellStreamFile(path, &CrcChunkCb, &s, ShellLookup::Fat32RootDir);
+        if (status == ShellReadStatus::Stopped)
+            return;
+        if (status != ShellReadStatus::Ok)
         {
-            bool stopped = false;
-            ok = ShellStreamFat32(vol, &ent, &CrcChunkCb, &s, &stopped);
-            if (stopped)
-            {
-                duetos::mm::KFree(buf);
-                return;
-            }
+            ShellReportRead("CRC32", path, status);
+            continue;
         }
-        if (!ok)
-        {
-            char scratch[duetos::fs::kTmpFsContentMax];
-            const u32 n = ReadFileToBuf(path, scratch, sizeof(scratch));
-            if (n == static_cast<u32>(-1))
-            {
-                ConsoleWrite("CRC32: NO SUCH FILE: ");
-                ConsoleWriteln(path);
-                duetos::mm::KFree(buf);
-                continue;
-            }
-            for (u32 i = 0; i < n; ++i)
-                buf[i] = static_cast<u8>(scratch[i]);
-            s.buf_off = n;
-            s.total = n;
-        }
-        const u32 crc = duetos::util::Crc32(buf, s.total);
         // 8-hex output.
         static constexpr char kHex[] = "0123456789abcdef";
         for (int sh = 28; sh >= 0; sh -= 4)
-            ConsoleWriteChar(kHex[(crc >> sh) & 0xF]);
+            ConsoleWriteChar(kHex[(s.crc >> sh) & 0xF]);
         ConsoleWrite("  ");
         WriteU64Dec(s.total);
         ConsoleWrite("  ");
         ConsoleWriteln(path);
-        duetos::mm::KFree(buf);
     }
 }
 
@@ -2300,8 +2149,8 @@ void CmdCrc32(u32 argc, char** argv)
 //   cmp -s <file1> <file2>     silent (exit-only result)
 //
 // Reports the offset (1-based) of the first differing byte, or
-// confirms equal-size + equal-content match. Streams via
-// Fat32ReadFile.
+// confirms equal-size + equal-content match. Compares two files of
+// at most 4 MiB each. `$?` is 0 (same), 1 (different) or 2 (error).
 // ---------------------------------------------------------------------------
 
 void CmdCmp(u32 argc, char** argv)
@@ -2315,37 +2164,32 @@ void CmdCmp(u32 argc, char** argv)
     }
     if (argc < first + 2)
     {
+        ShellSetExit(2);
         ConsoleWriteln("CMP: usage: cmp [-s] <file1> <file2>");
         return;
     }
-    u32 a_len = 0;
-    u32 b_len = 0;
-    auto* a = ReadAnyFile(argv[first + 0], &a_len);
-    if (a == nullptr)
+    constexpr u32 kCmpMax = 4u * 1024u * 1024u;
+    ShellFileBody left;
+    ShellFileBody right;
+    if (!left.Load("CMP", argv[first + 0], kCmpMax, ShellLookup::Fat32RootDir) ||
+        !right.Load("CMP", argv[first + 1], kCmpMax, ShellLookup::Fat32RootDir))
     {
-        if (!silent)
-        {
-            ConsoleWrite("CMP: NO SUCH FILE: ");
-            ConsoleWriteln(argv[first + 0]);
-        }
+        if (ShellLastExit() == 1) // an error; Ctrl+C keeps its 130
+            ShellSetExit(2);
         return;
     }
-    auto* b = ReadAnyFile(argv[first + 1], &b_len);
-    if (b == nullptr)
-    {
-        duetos::mm::KFree(a);
-        if (!silent)
-        {
-            ConsoleWrite("CMP: NO SUCH FILE: ");
-            ConsoleWriteln(argv[first + 1]);
-        }
-        return;
-    }
+    const u8* a = left.Data();
+    const u8* b = right.Data();
+    const u32 a_len = left.Size();
+    const u32 b_len = right.Size();
     const u32 n = a_len < b_len ? a_len : b_len;
     for (u32 i = 0; i < n; ++i)
     {
+        if (i % 512 == 0 && ShellStopRequested())
+            return;
         if (a[i] != b[i])
         {
+            ShellSetExit(1);
             if (!silent)
             {
                 ConsoleWrite("CMP: ");
@@ -2356,13 +2200,12 @@ void CmdCmp(u32 argc, char** argv)
                 WriteU64Dec(i + 1);
                 ConsoleWriteln("");
             }
-            duetos::mm::KFree(a);
-            duetos::mm::KFree(b);
             return;
         }
     }
     if (a_len != b_len)
     {
+        ShellSetExit(1);
         if (!silent)
         {
             ConsoleWrite("CMP: ");
@@ -2373,8 +2216,6 @@ void CmdCmp(u32 argc, char** argv)
             WriteU64Dec(b_len);
             ConsoleWriteln(")");
         }
-        duetos::mm::KFree(a);
-        duetos::mm::KFree(b);
         return;
     }
     if (!silent)
@@ -2383,8 +2224,6 @@ void CmdCmp(u32 argc, char** argv)
         WriteU64Dec(a_len);
         ConsoleWriteln(" bytes)");
     }
-    duetos::mm::KFree(a);
-    duetos::mm::KFree(b);
 }
 
 // ---------------------------------------------------------------------------
@@ -2416,25 +2255,22 @@ void CmdTee(u32 argc, char** argv)
         ConsoleWriteln("TEE: usage: tee [-a] <src> <dst>");
         return;
     }
-    u32 src_len = 0;
-    auto* src = ReadAnyFile(argv[first + 0], &src_len);
-    if (src == nullptr)
-    {
-        ConsoleWrite("TEE: NO SUCH FILE: ");
-        ConsoleWriteln(argv[first + 0]);
+    ShellFileBody body;
+    if (!body.Load("TEE", argv[first + 0], kShellFileMax, ShellLookup::Fat32RootDir))
         return;
-    }
+    const u8* src = body.Data();
+    const u32 src_len = body.Size();
     // Print to console (always).
-    for (u32 i = 0; i < src_len; ++i)
-        ConsoleWriteChar(static_cast<char>(src[i]));
+    if (!ShellPrintBytes(body.Text(), src_len))
+        return;
     if (src_len == 0 || src[src_len - 1] != '\n')
         ConsoleWriteChar('\n');
     // Write to dst on FAT32.
     const auto* vol = duetos::fs::fat32::Fat32Volume(0);
     if (vol == nullptr)
     {
+        ShellSetExit(1);
         ConsoleWriteln("TEE: NO FAT32 VOLUME for dst");
-        duetos::mm::KFree(src);
         return;
     }
     MkdirParents(vol, argv[first + 1]);
@@ -2446,6 +2282,7 @@ void CmdTee(u32 argc, char** argv)
     const auto wrote = duetos::fs::fat32::Fat32CreateAtPath(vol, argv[first + 1], src, src_len);
     if (wrote != static_cast<duetos::i64>(src_len))
     {
+        ShellSetExit(1);
         ConsoleWrite("TEE: CREATE FAIL ");
         ConsoleWriteln(argv[first + 1]);
     }
@@ -2456,7 +2293,6 @@ void CmdTee(u32 argc, char** argv)
         ConsoleWrite(" bytes to ");
         ConsoleWriteln(argv[first + 1]);
     }
-    duetos::mm::KFree(src);
 }
 
 } // namespace duetos::core::shell::internal

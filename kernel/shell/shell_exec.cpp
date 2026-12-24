@@ -786,15 +786,13 @@ void CmdExec(u32 argc, char** argv)
         ConsoleWriteln("EXEC: USAGE: EXEC PATH   (dry-run ELF loader)");
         return;
     }
-    char scratch[duetos::fs::kTmpFsContentMax];
-    const u32 n = ReadFileToBuf(argv[1], scratch, sizeof(scratch));
-    if (n == static_cast<u32>(-1))
+    ShellFileBody body;
+    if (!body.Load("EXEC", argv[1], kShellFileMax, ShellLookup::MountTable))
     {
-        ConsoleWrite("EXEC: NO SUCH FILE: ");
-        ConsoleWriteln(argv[1]);
         return;
     }
-    const u8* file = reinterpret_cast<const u8*>(scratch);
+    const u32 n = body.Size();
+    const u8* file = body.Data();
     const duetos::core::ElfStatus st = duetos::core::ElfValidate(file, n);
     if (st != duetos::core::ElfStatus::Ok)
     {
@@ -869,7 +867,7 @@ void CmdExec(u32 argc, char** argv)
 // extracts each one to the calling process's CWD-relative
 // /unzip/<entry-path> via Fat32CreateAtPath + Fat32MkdirAtPath.
 // Mirrors `unzip -l` and `unzip -d` from POSIX. v0 limits:
-//   - Archive must fit in kTmpFsContentMax (the shared scratch).
+//   - Archive must fit in kShellFileMax (256 KiB).
 //   - Extracted entries must fit in a 1 MiB per-entry decompress
 //     buffer.
 //   - Extract destination is a FAT32 volume (first mounted) —
@@ -885,14 +883,12 @@ void CmdUnzip(u32 argc, char** argv)
     }
     const bool list_only = (argc >= 3 && argv[2][0] == '-' && argv[2][1] == 'l' && argv[2][2] == '\0');
 
-    char scratch[duetos::fs::kTmpFsContentMax];
-    const u32 n = ReadFileToBuf(argv[1], scratch, sizeof(scratch));
-    if (n == static_cast<u32>(-1))
+    ShellFileBody body;
+    if (!body.Load("UNZIP", argv[1], kShellFileMax, ShellLookup::MountTable))
     {
-        ConsoleWrite("UNZIP: NO SUCH FILE: ");
-        ConsoleWriteln(argv[1]);
         return;
     }
+    const u32 n = body.Size();
     if (n == 0)
     {
         ConsoleWriteln("UNZIP: ARCHIVE IS EMPTY");
@@ -900,7 +896,7 @@ void CmdUnzip(u32 argc, char** argv)
     }
 
     duetos::util::ZipReader r{};
-    duetos::util::ZipStatus rc = duetos::util::ZipOpen(reinterpret_cast<const u8*>(scratch), n, &r);
+    duetos::util::ZipStatus rc = duetos::util::ZipOpen(body.Data(), n, &r);
     if (rc != duetos::util::ZipStatus::Ok)
     {
         ConsoleWrite("UNZIP: NOT A ZIP / OPEN FAILED: ");
@@ -939,6 +935,10 @@ void CmdUnzip(u32 argc, char** argv)
     u32 failed = 0;
     for (u32 i = 0; i < r.entry_count; ++i)
     {
+        if (ShellStopRequested())
+        {
+            return;
+        }
         duetos::util::ZipEntryInfo info{};
         rc = duetos::util::ZipReadEntry(r, i, &info);
         if (rc != duetos::util::ZipStatus::Ok)
@@ -1047,20 +1047,18 @@ void CmdReadelf(u32 argc, char** argv)
         ConsoleWriteln("READELF: USAGE: READELF PATH");
         return;
     }
-    char scratch[duetos::fs::kTmpFsContentMax];
-    const u32 n = ReadFileToBuf(argv[1], scratch, sizeof(scratch));
-    if (n == static_cast<u32>(-1))
+    ShellFileBody body;
+    if (!body.Load("READELF", argv[1], kShellFileMax, ShellLookup::MountTable))
     {
-        ConsoleWrite("READELF: NO SUCH FILE: ");
-        ConsoleWriteln(argv[1]);
         return;
     }
+    const u32 n = body.Size();
     if (n < 64)
     {
         ConsoleWriteln("READELF: FILE TOO SMALL FOR AN ELF HEADER");
         return;
     }
-    const u8* b = reinterpret_cast<const u8*>(scratch);
+    const u8* b = body.Data();
     if (!(b[0] == 0x7F && b[1] == 'E' && b[2] == 'L' && b[3] == 'F'))
     {
         ConsoleWriteln("READELF: NOT AN ELF FILE (BAD MAGIC)");
@@ -1136,6 +1134,10 @@ void CmdReadelf(u32 argc, char** argv)
     const u64 n64 = static_cast<u64>(n);
     for (u16 i = 0; i < e_phnum; ++i)
     {
+        if (ShellStopRequested())
+        {
+            return;
+        }
         const u64 step = static_cast<u64>(i) * static_cast<u64>(e_phentsize);
         if (e_phoff > n64 || step > n64 - e_phoff)
         {

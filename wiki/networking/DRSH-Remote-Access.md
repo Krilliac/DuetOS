@@ -254,6 +254,18 @@ DRSH does **not** provide:
   The password verifier cannot rotate while the
   listener or any session worker is active.
 
+While a line runs, the channel installs a stop hook on its Dispatch chain
+(`DispatchStopHook`). Both `ShellStopRequested` and `ShellInterruptRequested`
+ask it, so streaming commands, `pause`, `sleep`, `watch`, `repeat` and script
+loops end once `drshd stop` flags the session or the connection is reset or
+closed in both directions. If no chain slot is free the line is refused.
+
+A client's FIN alone does not stop a command: it may have half-closed and
+still read the result, and a full `close()` sends the same FIN. Nothing is
+sent while a command runs, so a client that closed this way is noticed only
+when the output is sent. A command that never ends on its own (`pause`,
+`while true`) then holds the shell channel until `drshd stop`.
+
 ## Wire protocol
 
 ### Frame format

@@ -245,6 +245,10 @@ bool ResolveImage(const char* path, char* tmp_scratch, u32 tmp_cap, const u8** b
         u32 n = 0;
         if (!duetos::fs::TmpFsReadCopy(tmp_leaf, tmp_scratch, tmp_cap, &n))
             return false;
+        // A pipe file can be longer than the scratch: refuse, never a prefix.
+        u32 size = 0;
+        if (!duetos::fs::TmpFsRead(tmp_leaf, nullptr, &size) || size > n)
+            return false;
         *bytes_out = reinterpret_cast<const u8*>(tmp_scratch);
         *len_out = n;
         return true;

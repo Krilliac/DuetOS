@@ -83,6 +83,11 @@ u64 RamfsCopyFileBytes(const RamfsNode*, u64, void*, u64)
 {
     return 0;
 }
+bool TmpFsRead(const char*, const char**, u32* len_out)
+{
+    *len_out = 0; // no file here is longer than the caller's scratch
+    return true;
+}
 bool TmpFsReadCopy(const char* name, char* out, u32 out_cap, u32* len_out)
 {
     const char good[8] = {0x7F, 'E', 'L', 'F', 2, 'G', 0, 0};

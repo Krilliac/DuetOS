@@ -54,6 +54,21 @@ FakeLock& LockOf(const void* key)
     return *slot;
 }
 
+// The heap fake: tracks live allocations, can fail, and can require that
+// every block of at least g_wipe_min bytes is zero when it is freed.
+std::mutex g_heap_mu;
+std::map<void*, u64> g_heap;
+std::atomic<bool> g_fail_alloc{false};
+std::atomic<u64> g_wipe_min{~u64{0}};
+std::atomic<int> g_unwiped_frees{0};
+std::atomic<int> g_bad_frees{0};
+
+u32 LiveBlocks()
+{
+    std::lock_guard<std::mutex> g(g_heap_mu);
+    return static_cast<u32>(g_heap.size());
+}
+
 std::mutex g_frames_mu;
 std::map<u64, std::unique_ptr<u8[]>> g_frames;
 u64 g_next_frame = 0x100000;
@@ -107,10 +122,39 @@ namespace duetos::mm
 {
 void* KMalloc(u64 bytes)
 {
-    return std::calloc(1, static_cast<std::size_t>(bytes));
+    if (g_fail_alloc.load())
+        return nullptr;
+    void* p = std::calloc(1, static_cast<std::size_t>(bytes));
+    std::lock_guard<std::mutex> g(g_heap_mu);
+    g_heap[p] = bytes;
+    return p;
 }
 void KFree(void* p)
 {
+    if (p == nullptr)
+        return;
+    {
+        std::lock_guard<std::mutex> g(g_heap_mu);
+        auto it = g_heap.find(p);
+        if (it == g_heap.end())
+        {
+            g_bad_frees.fetch_add(1); // double or foreign free
+            return;
+        }
+        if (it->second >= g_wipe_min.load())
+        {
+            const u8* b = static_cast<const u8*>(p);
+            for (u64 i = 0; i < it->second; ++i)
+            {
+                if (b[i] != 0)
+                {
+                    g_unwiped_frees.fetch_add(1);
+                    break;
+                }
+            }
+        }
+        g_heap.erase(it);
+    }
     std::free(p);
 }
 core::Result<PhysAddr> AllocateFrame()
@@ -304,6 +348,145 @@ void TestUnlinkZeroesSlot()
     EXPECT_TRUE(clean);
 }
 
+constexpr u32 kBig = 256u * 1024u;
+
+std::string Pattern(u32 n, u32 seed)
+{
+    std::string s(n, '\0');
+    for (u32 i = 0; i < n; ++i)
+        s[i] = static_cast<char>('a' + (i * 7u + i / 512u + seed) % 26u);
+    return s;
+}
+
+// The whole file, read the way the shell reads it: in small pieces.
+bool ReadPieces(const char* name, std::string* out)
+{
+    out->clear();
+    u64 generation = 0;
+    for (;;)
+    {
+        char piece[fs::kTmpFsContentMax];
+        u32 n = 0;
+        if (!fs::TmpFsReadAt(name, static_cast<u32>(out->size()), piece, sizeof(piece), &n, &generation))
+            return false;
+        if (n == 0)
+            return true;
+        out->append(piece, n);
+    }
+}
+
+// A private (pipe) file holds up to 256 KiB in a heap body; more is refused,
+// never cut. Public files keep their 512-byte slots.
+void TestLargePrivateBodies()
+{
+    static_assert(fs::kTmpFsPrivateContentMax == kBig);
+    fs::TmpFsSetCallerKeyFn(&TestCallerKey);
+    t_caller_key = 1;
+    const u32 baseline = LiveBlocks();
+    g_wipe_min.store(513);
+    const std::string body = Pattern(kBig, 1);
+    std::string got;
+    EXPECT_TRUE(fs::TmpFsWritePrivate("__pipe03__", body.data(), kBig));
+    EXPECT_TRUE(ReadPieces("__pipe03__", &got));
+    EXPECT_TRUE(got == body);
+    u32 len = 0;
+    const char* bytes = nullptr;
+    EXPECT_TRUE(fs::TmpFsRead("__pipe03__", &bytes, &len));
+    EXPECT_EQ(len, kBig);
+
+    const std::string over = Pattern(kBig + 1u, 2);
+    EXPECT_FALSE(fs::TmpFsWritePrivate("__pipe03__", over.data(), kBig + 1u));
+    EXPECT_TRUE(ReadPieces("__pipe03__", &got));
+    EXPECT_TRUE(got == body); // the refused write left the file alone
+
+    g_fail_alloc.store(true);
+    EXPECT_FALSE(fs::TmpFsWritePrivate("__pipe03__", body.data(), 600));
+    EXPECT_FALSE(fs::TmpFsWritePrivate("__pipe04__", body.data(), 600));
+    g_fail_alloc.store(false);
+    EXPECT_FALSE(ReadPieces("__pipe04__", &got));
+    EXPECT_TRUE(ReadPieces("__pipe03__", &got));
+    EXPECT_TRUE(got == body);
+
+    // Another key sees nothing of it, through any reader.
+    t_caller_key = 2;
+    char out[64] = {};
+    u32 n = 0;
+    u64 generation = 0;
+    EXPECT_FALSE(fs::TmpFsReadAt("__pipe03__", 1000, out, sizeof(out), &n, &generation));
+    EXPECT_FALSE(fs::TmpFsReadCopy("__pipe03__", out, sizeof(out), &n));
+    EXPECT_FALSE(fs::TmpFsRead("__pipe03__", &bytes, &len));
+    EXPECT_FALSE(fs::TmpFsUnlink("__pipe03__"));
+    EXPECT_FALSE(fs::TmpFsWritePrivate("__pipe03__", "x", 1));
+    t_caller_key = 1;
+
+    // Replaced between two pieces: an error, never a mix of two bodies.
+    generation = 0;
+    EXPECT_TRUE(fs::TmpFsReadAt("__pipe03__", 0, out, sizeof(out), &n, &generation));
+    EXPECT_EQ(n, static_cast<u32>(sizeof(out)));
+    const std::string next = Pattern(5000, 3);
+    EXPECT_TRUE(fs::TmpFsWritePrivate("__pipe03__", next.data(), 5000));
+    EXPECT_FALSE(fs::TmpFsReadAt("__pipe03__", n, out, sizeof(out), &n, &generation));
+    EXPECT_TRUE(ReadPieces("__pipe03__", &got));
+    EXPECT_TRUE(got == next);
+
+    // One heap block per file: the overwrite freed (wiped) the old body.
+    EXPECT_EQ(LiveBlocks(), baseline + 1u);
+    EXPECT_TRUE(fs::TmpFsWritePrivate("__pipe03__", "", 0));
+    EXPECT_EQ(LiveBlocks(), baseline);
+    EXPECT_TRUE(ReadPieces("__pipe03__", &got));
+    EXPECT_TRUE(got.empty());
+    EXPECT_TRUE(fs::TmpFsWritePrivate("__pipe03__", body.data(), 4000));
+    EXPECT_TRUE(fs::TmpFsUnlink("__pipe03__"));
+    EXPECT_EQ(LiveBlocks(), baseline);
+    EXPECT_EQ(g_unwiped_frees.load(), 0);
+    EXPECT_EQ(g_bad_frees.load(), 0);
+
+    // Public files are unchanged: 512 bytes, the rest dropped by TmpFsWrite.
+    EXPECT_TRUE(fs::TmpFsWrite("w2s_pub_cap", body.data(), 600));
+    EXPECT_TRUE(ReadPieces("w2s_pub_cap", &got));
+    EXPECT_TRUE(got == body.substr(0, fs::kTmpFsContentMax));
+    EXPECT_EQ(LiveBlocks(), baseline);
+    EXPECT_TRUE(fs::TmpFsUnlink("w2s_pub_cap"));
+
+    g_wipe_min.store(~u64{0});
+    t_caller_key = 0;
+    fs::TmpFsSetCallerKeyFn(nullptr);
+}
+
+// Two chains at once, each with its own large private file.
+void TestConcurrentLargePrivateFiles()
+{
+    fs::TmpFsSetCallerKeyFn(&TestCallerKey);
+    const u32 baseline = LiveBlocks();
+    std::atomic<int> bad{0};
+    std::vector<std::thread> threads;
+    for (u32 t = 0; t < 2; ++t)
+    {
+        threads.emplace_back(
+            [&bad, t]
+            {
+                t_caller_key = 10 + t;
+                const char* name = t == 0 ? "__pipe05__" : "__pipe06__";
+                for (u32 i = 0; i < 20; ++i)
+                {
+                    const std::string body = Pattern(20000u + i * 100u, t * 100u + i);
+                    std::string got;
+                    if (!fs::TmpFsWritePrivate(name, body.data(), static_cast<u32>(body.size())) ||
+                        !ReadPieces(name, &got) || got != body)
+                        bad.fetch_add(1);
+                    if (i % 3u == 0 && !fs::TmpFsUnlink(name))
+                        bad.fetch_add(1);
+                }
+                (void)fs::TmpFsUnlink(name);
+            });
+    }
+    for (auto& th : threads)
+        th.join();
+    EXPECT_EQ(bad.load(), 0);
+    EXPECT_EQ(LiveBlocks(), baseline);
+    fs::TmpFsSetCallerKeyFn(nullptr);
+}
+
 // An NMI that logs while its CPU holds the lock re-enters through the
 // boot.log sink: the operation must fail, not deadlock or panic.
 void TestSelfHeldLockFailsInsteadOfDeadlock()
@@ -324,6 +507,8 @@ int main()
     TestReadCopySnapshot();
     TestPrivateFilesInvisibleToOthers();
     TestUnlinkZeroesSlot();
+    TestLargePrivateBodies();
+    TestConcurrentLargePrivateFiles();
     TestSelfHeldLockFailsInsteadOfDeadlock();
     return duetos_host_test::finish_main("shell_tmpfs_w2s");
 }

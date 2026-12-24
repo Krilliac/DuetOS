@@ -5,6 +5,7 @@
 #include "log/klog.h"
 #include "sched/sched.h"
 #include "security/auth.h"
+#include "shell/shell_depth.h"
 #include "shell/shell_internal.h"
 
 /*
@@ -79,6 +80,26 @@ bool FlushCapturedOutput(DrshTransport& t, DrshSession& s, u8 channel_id, char* 
 }
 
 } // namespace
+
+// What a remote command asks while it runs (DispatchStopHook): the server
+// stopping the session, or the connection reset or closed. A client's FIN
+// alone does not stop a command: it may have half-closed and still read.
+// Both outlive the command.
+struct RemoteStop
+{
+    const volatile bool* stop_requested;
+    const DrshTransport* transport;
+};
+
+bool RemoteStopRequested(void* ctx)
+{
+    const auto* r = static_cast<const RemoteStop*>(ctx);
+    if (r->stop_requested != nullptr && *r->stop_requested)
+    {
+        return true;
+    }
+    return r->transport->PeerClosed != nullptr && r->transport->PeerClosed(r->transport->ctx);
+}
 
 bool ShellChannelService(DrshTransport& t, DrshSession& s, u8 channel_id, volatile bool* stop_requested)
 {
@@ -181,6 +202,7 @@ bool ShellChannelService(DrshTransport& t, DrshSession& s, u8 channel_id, volati
         // session; unlock --auth-store refuses) see where it was typed. No
         // free binding: refuse rather than run it as local input.
         chunk_len = 0;
+        bool stoppable = true;
         const u64 task_id = duetos::sched::CurrentTaskId();
         const bool bound = duetos::core::AuthTaskChannelBind(task_id, duetos::core::AuthChannel::Remote);
         bool captured = false;
@@ -188,7 +210,15 @@ bool ShellChannelService(DrshTransport& t, DrshSession& s, u8 channel_id, volati
         {
             captured = duetos::drivers::video::ConsoleBeginCapture(chunk_buf, kShellChunkBytes, &chunk_len);
             if (captured)
-                duetos::core::shell::internal::Dispatch(line_buf);
+            {
+                RemoteStop remote{stop_requested, &t};
+                const duetos::core::shell::internal::DispatchStopHook stop(&RemoteStopRequested, &remote);
+                stoppable = stop.Installed();
+                if (stoppable)
+                {
+                    duetos::core::shell::internal::Dispatch(line_buf);
+                }
+            }
             duetos::drivers::video::ConsoleEndCapture();
             duetos::core::AuthTaskChannelUnbind(task_id);
         }
@@ -199,6 +229,12 @@ bool ShellChannelService(DrshTransport& t, DrshSession& s, u8 channel_id, volati
         {
             const char busy[] = "drsh: console capture busy, command not run\n";
             if (!SendShellLine(t, s, channel_id, busy, sizeof(busy) - 1))
+                return false;
+        }
+        if (!stoppable)
+        {
+            const char full[] = "drsh: too many shell sessions, command not run\n";
+            if (!SendShellLine(t, s, channel_id, full, sizeof(full) - 1))
                 return false;
         }
         if (!FlushCapturedOutput(t, s, channel_id, chunk_buf, &chunk_len))

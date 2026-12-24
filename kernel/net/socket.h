@@ -366,6 +366,11 @@ bool SocketHasPendingAccept(u32 idx);
 bool SocketStreamReadReady(u32 idx);
 bool SocketStreamWriteReady(u32 idx);
 bool SocketPeerClosed(u32 idx);
+/// True when nothing can reach the peer any more: the slot is invalid or
+/// closing, both directions are shut down, or the connection was reset or
+/// timed out. Unlike SocketPeerClosed, a peer's FIN alone is false (it may
+/// have only half-closed and still read).
+bool SocketConnectionGone(u32 idx);
 
 /// What an edge-triggered or EPOLLRDHUP poll needs beside the ready probes
 /// above. The tokens behave like tcp::PollTokens / ipc::PipePollTokens;

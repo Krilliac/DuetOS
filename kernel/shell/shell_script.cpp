@@ -25,6 +25,7 @@
  * whether to keep going.
  */
 
+#include "shell/shell_depth.h"
 #include "shell/shell_internal.h"
 #include "shell/shell_tokenize.h"
 
@@ -208,12 +209,45 @@ bool ExtractCondition(const char* line, const char* keyword, const char* tail_kw
     return true;
 }
 
+// Deepest nesting of control blocks in the script, counted the way the block
+// executors match closers: every opener pushes, any `fi` / `done` pops.
+u32 MaxBlockDepth(char (*lines)[kScriptLineMax], u32 n)
+{
+    u32 depth = 0;
+    u32 deepest = 0;
+    for (u32 i = 0; i < n; ++i)
+    {
+        const char* L = SkipWs(lines[i]);
+        if (LineStartsWithKeyword(L, "if") || LineStartsWithKeyword(L, "while") || LineStartsWithKeyword(L, "for"))
+        {
+            ++depth;
+            deepest = depth > deepest ? depth : deepest;
+        }
+        else if ((LineStartsWithKeyword(L, "fi") || LineStartsWithKeyword(L, "done")) && depth > 0)
+        {
+            --depth;
+        }
+    }
+    return deepest;
+}
+
+// The chain's count of open blocks while one block runs: a `source` inside it
+// starts from there.
+struct OpenBlock
+{
+    u32& open;
+    explicit OpenBlock(u32& count) : open(count) { ++open; }
+    ~OpenBlock() { --open; }
+    OpenBlock(const OpenBlock&) = delete;
+    OpenBlock& operator=(const OpenBlock&) = delete;
+};
+
 // Forward declarations — the block executors recurse into the
 // top-level walker and call each other through the same surface.
-void ExecuteRange(char (*lines)[kScriptLineMax], u32 from, u32 to);
-u32 ExecuteIfBlock(char (*lines)[kScriptLineMax], u32 n, u32 idx);
-u32 ExecuteWhileBlock(char (*lines)[kScriptLineMax], u32 n, u32 idx);
-u32 ExecuteForBlock(char (*lines)[kScriptLineMax], u32 n, u32 idx);
+void ExecuteRange(char (*lines)[kScriptLineMax], u32 from, u32 to, u32& open);
+u32 ExecuteIfBlock(char (*lines)[kScriptLineMax], u32 n, u32 idx, u32& open);
+u32 ExecuteWhileBlock(char (*lines)[kScriptLineMax], u32 n, u32 idx, u32& open);
+u32 ExecuteForBlock(char (*lines)[kScriptLineMax], u32 n, u32 idx, u32& open);
 
 void ExecuteOneCommand(const char* src)
 {
@@ -226,7 +260,7 @@ void ExecuteOneCommand(const char* src)
     Dispatch(buf);
 }
 
-void ExecuteRange(char (*lines)[kScriptLineMax], u32 from, u32 to)
+void ExecuteRange(char (*lines)[kScriptLineMax], u32 from, u32 to, u32& open)
 {
     u32 i = from;
     while (i < to)
@@ -246,17 +280,17 @@ void ExecuteRange(char (*lines)[kScriptLineMax], u32 from, u32 to)
         }
         if (LineStartsWithKeyword(L, "if"))
         {
-            i = ExecuteIfBlock(lines, to, i);
+            i = ExecuteIfBlock(lines, to, i, open);
             continue;
         }
         if (LineStartsWithKeyword(L, "while"))
         {
-            i = ExecuteWhileBlock(lines, to, i);
+            i = ExecuteWhileBlock(lines, to, i, open);
             continue;
         }
         if (LineStartsWithKeyword(L, "for"))
         {
-            i = ExecuteForBlock(lines, to, i);
+            i = ExecuteForBlock(lines, to, i, open);
             continue;
         }
         // Plain command — dispatch via the public pipeline so
@@ -266,8 +300,9 @@ void ExecuteRange(char (*lines)[kScriptLineMax], u32 from, u32 to)
     }
 }
 
-u32 ExecuteIfBlock(char (*lines)[kScriptLineMax], u32 n, u32 idx)
+u32 ExecuteIfBlock(char (*lines)[kScriptLineMax], u32 n, u32 idx, u32& open)
 {
+    const OpenBlock block{open};
     const u32 fi = FindMatchingCloser(lines, n, idx);
     if (fi >= n)
     {
@@ -287,7 +322,7 @@ u32 ExecuteIfBlock(char (*lines)[kScriptLineMax], u32 n, u32 idx)
         if (LineStartsWithKeyword(header, "else"))
         {
             // Default arm — execute body and stop.
-            ExecuteRange(lines, clause_start + 1, fi);
+            ExecuteRange(lines, clause_start + 1, fi, open);
             return fi + 1;
         }
         const char* kw = LineStartsWithKeyword(header, "if") ? "if" : "elif";
@@ -304,7 +339,7 @@ u32 ExecuteIfBlock(char (*lines)[kScriptLineMax], u32 n, u32 idx)
         const u32 next = FindIfBranchPoint(lines, clause_start + 1, fi);
         if (truthy)
         {
-            ExecuteRange(lines, clause_start + 1, next);
+            ExecuteRange(lines, clause_start + 1, next, open);
             return fi + 1;
         }
         clause_start = next;
@@ -312,8 +347,9 @@ u32 ExecuteIfBlock(char (*lines)[kScriptLineMax], u32 n, u32 idx)
     return fi + 1;
 }
 
-u32 ExecuteWhileBlock(char (*lines)[kScriptLineMax], u32 n, u32 idx)
+u32 ExecuteWhileBlock(char (*lines)[kScriptLineMax], u32 n, u32 idx, u32& open)
 {
+    const OpenBlock block{open};
     const u32 done = FindMatchingCloser(lines, n, idx);
     if (done >= n)
     {
@@ -342,13 +378,14 @@ u32 ExecuteWhileBlock(char (*lines)[kScriptLineMax], u32 n, u32 idx)
         ExecuteOneCommand(cond);
         if (ShellLastExit() != 0)
             break;
-        ExecuteRange(lines, idx + 1, done);
+        ExecuteRange(lines, idx + 1, done, open);
     }
     return done + 1;
 }
 
-u32 ExecuteForBlock(char (*lines)[kScriptLineMax], u32 n, u32 idx)
+u32 ExecuteForBlock(char (*lines)[kScriptLineMax], u32 n, u32 idx, u32& open)
 {
+    const OpenBlock block{open};
     const u32 done = FindMatchingCloser(lines, n, idx);
     if (done >= n)
     {
@@ -426,21 +463,29 @@ u32 ExecuteForBlock(char (*lines)[kScriptLineMax], u32 n, u32 idx)
             ConsoleWriteln("^C");
             return done + 1;
         }
-        ExecuteRange(lines, idx + 1, done);
+        ExecuteRange(lines, idx + 1, done, open);
     }
     return done + 1;
 }
 
 } // namespace
 
-void ScriptExecute(char (*body_lines)[kScriptLineMax], u32 body_n)
+void ScriptExecute(char (*body_lines)[kScriptLineMax], u32 body_n, u32& open_blocks)
 {
+    // Checked before any line runs: half a script is worse than none.
+    if (open_blocks + MaxBlockDepth(body_lines, body_n) > kMaxScriptBlockDepth)
+    {
+        static_assert(kMaxScriptBlockDepth == 16u, "the message names the limit");
+        ShellSetExit(2);
+        ConsoleWriteln("SCRIPT: BLOCKS NEST DEEPER THAN 16, NOTHING RUN");
+        return;
+    }
     // Reset the sticky exit-requested flag at every script entry —
     // a previous `source` that ran `exit N` shouldn't poison this
     // run. The exit code itself stays in $? until the next command
     // overwrites it (POSIX flavour).
     g_script_exit_requested = false;
-    ExecuteRange(body_lines, 0, body_n);
+    ExecuteRange(body_lines, 0, body_n, open_blocks);
     g_script_exit_requested = false;
 }
 

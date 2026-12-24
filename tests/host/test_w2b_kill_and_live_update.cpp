@@ -226,6 +226,11 @@ u64 RamfsCopyFileBytes(const RamfsNode* n, u64 offset, void* dst, u64 len)
     std::memcpy(dst, n->file_bytes + offset, c);
     return c;
 }
+bool TmpFsRead(const char*, const char**, u32* len_out)
+{
+    *len_out = 0; // no file here is longer than the caller's scratch
+    return true;
+}
 bool TmpFsReadCopy(const char* name, char* out, u32 out_cap, u32* len_out)
 {
     if (!g_tmp_planted || std::strcmp(name, "app") != 0)
