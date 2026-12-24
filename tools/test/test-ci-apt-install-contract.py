@@ -11,8 +11,10 @@ CHECKS
     sleep: it installs without recommendations, asks only for what is missing,
     touches no mirror when nothing is, tries again and then fails.
     The workflows: no step runs apt itself, the script is there when a step
-    calls it (checkout first), every name is a package, and a package that
-    used to arrive as a recommendation is named by the jobs that need it.
+    calls it (checkout first, and not after a job has switched to the commit
+    it releases, which can be older than the script), every name is a package,
+    and a package that used to arrive as a recommendation is named by the jobs
+    that need it.
     Stdlib only: the job that runs this has no PyYAML.
 """
 
@@ -36,6 +38,9 @@ PACKAGE = re.compile(r"[a-z0-9][a-z0-9+.-]+")
 # Meta packages that pull in a second compiler of 60 MB; the default
 # x86_64-w64-mingw32-gcc is the win32 one with or without them.
 TOO_MUCH = {"gcc-mingw-w64", "gcc-mingw-w64-x86-64", "gcc-mingw-w64-i686", "mingw-w64"}
+# A step that puts another commit's tree in place: release.yml builds the commit
+# named by its source_ref input, and that commit need not have the script.
+OTHER_COMMIT = re.compile(r"^\s*ref:\s|\bgit\s+(?:checkout|switch|reset)\b")
 
 
 def commands(text: str) -> list[str]:
@@ -55,6 +60,12 @@ def violations(name: str, block: str) -> list[str]:
     first = next((i for i, ln in enumerate(lines) if CALL in ln), None)
     if first is not None and not any("uses: actions/checkout@" in ln for ln in lines[:first]):
         errs.append(f"{name}: calls {CALL} before actions/checkout")
+    seen_other = False
+    for ln in lines:
+        seen_other = seen_other or bool(OTHER_COMMIT.search(ln))
+        if CALL in ln and seen_other:
+            errs.append(f"{name}: calls {CALL} after a checkout of another commit, which may not have it")
+            break
     named = {p for call in calls(block) for p in call}
     for call in calls(block):
         errs += [f"{name}: {p!r} is not a package name" for p in call if not PACKAGE.fullmatch(p)]
@@ -67,6 +78,11 @@ def violations(name: str, block: str) -> list[str]:
     if re.search(r"cmake -S tests/host|tests/fuzz|fuzz-all\.sh", text) and "clang-18" in named \
             and "libclang-rt-18-dev" not in named:
         errs.append(f"{name}: links sanitizers but does not name libclang-rt-18-dev")
+    # Only qemu-system-x86 depends on the network card ROMs. Every other
+    # machine stops with 'failed to find romfile "efi-virtio.rom"' when it
+    # gets its default network card, as the aarch64 panic run does.
+    if any(p.startswith("qemu-system-") for p in named) and not {"qemu-system-x86", "ipxe-qemu"} & named:
+        errs.append(f"{name}: QEMU for another machine than x86 does not bring ipxe-qemu; name it")
     if "qemu-system-x86" in named and "ovmf" not in named:
         errs.append(f"{name}: has QEMU but does not name ovmf")
     if "grub-common" in named and not {"grub-pc-bin", "grub-efi-amd64-bin", "xorriso", "mtools"} <= named:
@@ -173,13 +189,21 @@ class Workflows(unittest.TestCase):
             CALL + " gcc-mingw-w64-x86-64": "second compiler",
             CALL + " clang-18\n          cmake -S tests/host -B b": "libclang-rt-18-dev",
             CALL + " qemu-system-x86": "ovmf",
+            CALL + " qemu-system-arm": "ipxe-qemu",
+            CALL + " qemu-system-misc qemu-efi-aarch64": "ipxe-qemu",
+            'git checkout --detach "${SOURCE_SHA}"\n          ' + CALL + " ovmf": "another commit",
+            "true\n        with:\n          ref: ${{ needs.a.outputs.sha }}\n      - run: " + CALL + " ovmf": "another commit",
             CALL + " grub-common \\\n            grub-pc-bin xorriso mtools": "grub-efi-amd64-bin",
         }
         for text, want in bad.items():
             with self.subTest(text):
                 self.assertIn(want, "\n".join(violations("job", checkout + text)))
         self.assertIn("before actions/checkout", "\n".join(violations("job", "        run: " + CALL + " ovmf")))
-        for text in (CALL + " \\\n            ovmf g++ # why", "# sudo apt-get install -y ovmf", "echo 'installs apt packages'"):
+        good = (CALL + " \\\n            ovmf g++ # why", "# sudo apt-get install -y ovmf", "echo 'installs apt packages'",
+                CALL + " qemu-system-arm ipxe-qemu", CALL + " qemu-system-x86 qemu-system-arm ovmf",
+                CALL + ' ovmf\n          git checkout --detach "${SOURCE_SHA}"',
+                CALL + " ovmf\n      - uses: actions/checkout@v4\n        with:\n          ref: ${{ needs.a.outputs.sha }}")
+        for text in good:
             with self.subTest(text):
                 self.assertEqual(violations("job", checkout + text), [])
 
