@@ -426,11 +426,15 @@ CI is wired in `.github/workflows/`:
   four times when a mirror fails. Jobs had been killed at their time limit
   because the mirror delivered 80 to 160 kB/s. A job names what it needs of the
   recommended packages: `ovmf`, `libclang-rt-18-dev` for sanitizers and
-  libFuzzer, and `gcc-mingw-w64-<arch>-win32` (the package without the suffix
-  adds a second compiler that is never the default). Download per job, before
+  libFuzzer, `ipxe-qemu` next to `qemu-system-arm` (only the x86 package
+  depends on the network card ROMs, and QEMU stops without them), and
+  `gcc-mingw-w64-<arch>-win32` (the package without the suffix adds a second
+  compiler that is never the default). `release.yml` calls the script before
+  it checks out `source_ref`, which may name a commit from before the script.
+  Download per job, before
   and after: kernel builds 234 to 135 MB, flavor matrix, domain-fault and
   installer 280 to 157 MB, tool smokes 49 to 24 MB, QEMU smokes 53 to 36 MB,
-  aarch64 60 to 29 MB. Pinned by `tools/test/test-ci-apt-install-contract.py`,
+  aarch64 60 to 30 MB. Pinned by `tools/test/test-ci-apt-install-contract.py`,
   which fails on a step that runs apt itself.
 - `diff-boot-smoke` (differential boot matrix) is a blocking gate (owner
   decision 16). QEMU rows A-C must pass and produce the same canonical sentinel

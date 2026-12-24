@@ -12,7 +12,8 @@
 #     What a job needs of such packages it names itself: ovmf for UEFI boots,
 #     libclang-rt-18-dev for sanitizers and libFuzzer, grub-pc-bin and
 #     grub-efi-amd64-bin for grub-mkrescue. The ROMs (seabios, ipxe-qemu) and
-#     virtio-vga are real dependencies of qemu-system-x86.
+#     virtio-vga are real dependencies of qemu-system-x86, but of no other
+#     qemu-system package: a job with qemu-system-arm names ipxe-qemu.
 #   * Packages that the runner image already has are left alone. When it has
 #     them all, not even the package lists (15 MB) are fetched.
 # For mingw name gcc-mingw-w64-<arch>-win32: the package without the suffix adds

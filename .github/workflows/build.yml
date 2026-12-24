@@ -515,7 +515,10 @@ jobs:
           key: aarch64
       - name: Install toolchain + QEMU
         run: |
-          tools/build/ci-apt-install.sh clang-18 lld-18 llvm-18 cmake ccache ninja-build python3 qemu-system-arm
+          # ipxe-qemu: the virt machine's default network card needs efi-virtio.rom,
+          # and only qemu-system-x86 depends on the package that has it.
+          tools/build/ci-apt-install.sh clang-18 lld-18 llvm-18 cmake ccache ninja-build python3 qemu-system-arm \
+            ipxe-qemu
           sudo ln -sf /usr/bin/clang-18 /usr/local/bin/clang
           sudo ln -sf /usr/bin/clang++-18 /usr/local/bin/clang++
           sudo ln -sf /usr/bin/llvm-objcopy-18 /usr/local/bin/llvm-objcopy
