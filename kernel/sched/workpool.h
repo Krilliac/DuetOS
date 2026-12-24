@@ -51,9 +51,12 @@
  *   - Workers run at TaskPriority::Normal. A pool dedicated to
  *     idle-class background scans would have to plumb the
  *     priority through Create — not needed yet.
- *   - No production consumer yet: retained as a documented kernel
- *     library backing the percpu-counter SMP self-test, classified
- *     under lockdep, and host-tested by `tests/host/test_workpool_ubsan.cpp`.
+ *
+ * USERS
+ *   The one system pool (`SystemWorkPool`) runs `ParallelRows`: the
+ *   desktop wallpaper and its blurred copy are built on it. The
+ *   percpu-counter SMP self-test makes a pool of its own. Host-tested by
+ *   `tests/host/test_workpool_ubsan.cpp`.
  */
 
 namespace duetos::sched
@@ -114,6 +117,46 @@ u32 WorkPoolPending(const WorkPool* p);
 /// Snapshot of workers that are currently executing an item
 /// (i.e. between dequeue and item-completion). Racy under SMP.
 u32 WorkPoolActive(const WorkPool* p);
+
+/// Worker threads the pool was created with; 0 for nullptr.
+u32 WorkPoolWorkerCount(const WorkPool* p);
+
+/// Most threads one ParallelRows call uses, the caller included. Callers size
+/// per-thread scratch with it (or with ParallelRowsSlots for a given pool).
+inline constexpr u32 kSystemWorkPoolMaxWorkers = 8;
+inline constexpr u32 kParallelRowsMaxSlots = kSystemWorkPoolMaxWorkers + 1;
+
+/// Part of a row range: handle rows [begin, end). `slot` is below
+/// ParallelRowsSlots(pool) and no two threads share one during a call, so it
+/// can index per-thread scratch.
+using RowsFn = void (*)(void* ctx, u32 begin, u32 end, u32 slot);
+
+/// Slots a ParallelRows call on `p` may hand out (1 for nullptr).
+u32 ParallelRowsSlots(const WorkPool* p);
+
+/// Run `fn` over [begin, end) in chunks of at most `grain` rows and return
+/// when every row is done. The caller works too (slot 0), so the call makes
+/// progress when every worker is busy, and it is safe from inside a work item.
+/// Chunks run in any order and at the same time: `fn` must not depend on
+/// another chunk and must not wait for the pool. With a null pool, one chunk
+/// or no memory for the shared state, the caller does all rows itself.
+///
+/// Task context. The wait for the last chunks sleeps, so never call it from
+/// a compose or with a lock held that `fn` takes.
+void ParallelRows(WorkPool* p, u32 begin, u32 end, u32 grain, RowsFn fn, void* ctx);
+
+/// Create the system pool with min(online CPUs - 1, 8) workers. Once, after
+/// the APs are online. A machine with one CPU gets none.
+void SystemWorkPoolInit();
+
+/// The system pool, or nullptr before SystemWorkPoolInit and on one CPU.
+WorkPool* SystemWorkPool();
+
+/// Keep the calling task on CPUs that no system pool worker is pinned to; for a
+/// task that hands out much ParallelRows work. On a worker's CPU it would keep
+/// that worker waiting while the CPU without one idles. No effect without a
+/// pool or when every CPU has a worker. Takes hold at the task's next switch.
+void SystemWorkPoolLeaveWorkerCpus();
 
 /// Boot-time self-test. Creates a 4-worker pool with a small
 /// queue, submits 256 items each of which atomically increments

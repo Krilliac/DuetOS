@@ -9,6 +9,11 @@ namespace duetos::drivers::video::app_widgets
 AppPalette AppPaletteFor(u32 body_rgb)
 {
     const Theme& t = ThemeCurrent();
+    if (ThemeCurrentId() == ThemeId::HighContrast)
+    {
+        // High Contrast has no glass and no ramp: one strong ink.
+        return AppPaletteMakeHighContrast(body_rgb, t.taskbar_accent);
+    }
     // `body_rgb` is used as it is. The body of an app window is solid
     // `colour_client` on every theme (WindowDrawInternal), glass themes
     // included, so the role colour an app passes in is the colour already

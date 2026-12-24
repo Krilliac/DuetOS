@@ -2,20 +2,21 @@
  * DuetOS boot splash — implementation.
  *
  * State machine: kUninitialised → kActive → kDismissed.
- * - SplashInit:          paints the wallpaper backdrop + initial ticker rect.
- * - SplashAdvancePhase:  re-renders the bottom-left ticker with the new name.
+ * - SplashInit:          wallpaper, mark, empty bar.
+ * - SplashAdvancePhase:  wallpaper, mark, bar one step further, caption.
  * - SplashTick:          forwards to WallpaperTick for ambient motion.
- * - SplashDismiss:       clears the ticker rect; backdrop pixels survive so
- *                        the login screen paints over them without a flash.
+ * - SplashDismiss:       wallpaper only, so the login screen paints over a
+ *                        clean backdrop.
+ *
+ * Nothing here clears with a flat rectangle: on a wallpaper that is not one
+ * colour (every Aurora theme) that left a visible band, which the dismiss
+ * then left behind for the login screen.
  *
  * None of these are thread-safe on their own — callers hold the compositor
  * lock, matching the contract in splash.h.
  *
- * Self-test (SplashSelfTest) walks the full state machine without emitting
- * any visible output, then logs a single PASS/FAIL sentinel on serial.
- *
- * Boot wiring (SplashInit in boot_bringup, self-test in boot umbrella) is
- * Task 11 — this TU is pure implementation only.
+ * Self-test (SplashSelfTest) walks the full state machine, then logs a
+ * single PASS/FAIL sentinel on serial.
  */
 
 #include "drivers/video/splash.h"
@@ -23,8 +24,11 @@
 #include "arch/x86_64/serial.h"
 #include "debug/probes.h"
 #include "drivers/video/chrome_text.h"
+#include "drivers/video/chrome_text_layout.h"
+#include "drivers/video/font8x8.h"
 #include "drivers/video/framebuffer.h"
 #include "drivers/video/theme.h"
+#include "drivers/video/ui_metrics.h"
 #include "drivers/video/wallpaper.h"
 #include "util/types.h"
 
@@ -46,73 +50,119 @@ enum class State : u8
 static State g_state = State::kUninitialised;
 
 // Current phase name displayed in the ticker. Bounded by kPhaseMax including
-// the NUL terminator so DrawTickerLine never reads past the buffer end.
+// the NUL terminator so the caption copy never reads past the buffer end.
 static constexpr u32 kPhaseMax = 64;
 static char g_phase[kPhaseMax] = {};
 
 // Set to true by SplashSelfTest on PASS; read by SplashSelfTestPassed().
 static bool g_selftest_passed = false;
 
-// ── Ticker geometry ───────────────────────────────────────────────────────────
+// Phases reported since SplashInit; drives the progress bar.
+static u32 g_phases_done = 0;
 
-// Left margin for the ticker text in pixels.
-static constexpr u32 kTickerX = 40;
+// ── Painting ─────────────────────────────────────────────────────────────────
 
-// Ticker rect height in pixels (one 8-px glyph + 4 px padding each side).
-static constexpr u32 kTickerH = 16;
+// Caption ink: the theme's text colour on its desktop, at the muted level
+// on the Aurora themes (5:1 or better on their backdrops, light or dark).
+// One fixed light grey was unreadable on the two light themes.
+u32 CaptionInk(const Theme& theme)
+{
+    const u32 ink = UiInk(theme);
+    return theme.aurora_wallpaper ? UiMutedInk(ink, theme.desktop_bg) : ink;
+}
 
-// Ticker baseline offset within the rect (top of glyph row).
-static constexpr u32 kTickerTextDY = 4;
+// The Duet mark: two interlocking rings, the left in the theme's accent and
+// the right in its peer accent, each with the inner curve of the asset
+// (userland/assets/wallpapers/duet-mark.svg). Arcs only, so it needs
+// neither the SVG set nor a font.
+void DrawMark(const SplashLayout& l, const Theme& theme)
+{
+    const u32 left_rgb = theme.taskbar_accent & 0x00FFFFFFU;
+    const u32 right_rgb = ((theme.accent_peer != 0) ? theme.accent_peer : theme.taskbar_accent) & 0x00FFFFFFU;
+    const i32 cy = static_cast<i32>(l.mark_cy);
+    const i32 left_cx = static_cast<i32>(l.mark_cx) - static_cast<i32>(l.ring_offset);
+    const i32 right_cx = static_cast<i32>(l.mark_cx) + static_cast<i32>(l.ring_offset);
+    const i32 r = static_cast<i32>(l.ring_radius);
+    FramebufferStrokeArc(left_cx, cy, r, 0, 360, l.ring_stroke, left_rgb);
+    FramebufferStrokeArc(right_cx, cy, r, 0, 360, l.ring_stroke, right_rgb);
+    // Inner curves: from the top of each ring to its bottom, bowed towards
+    // the other ring by 15/36 of the radius. That is a quarter turn of a
+    // circle 1.41 radii wide whose centre lies one radius outside.
+    const i32 inner_r = (r * 141) / 100;
+    const u32 inner_stroke = (l.ring_stroke > 2U) ? l.ring_stroke - 1U : l.ring_stroke;
+    FramebufferStrokeArc(left_cx - r, cy, inner_r, -45, 90, inner_stroke, left_rgb);
+    FramebufferStrokeArc(right_cx + r, cy, inner_r, 135, 90, inner_stroke, right_rgb);
+}
 
-// Ticker Y position: 730/768 of the framebuffer height, scaled to the actual
-// framebuffer. On a 1024×768 baseline this places the ticker at y = 730.
-// On taller resolutions it scales proportionally into the lower-left corner.
-static constexpr u32 kTickerYFrac = 730;
-static constexpr u32 kTickerYBase = 768;
+void DrawProgressBar(const SplashLayout& l, const Theme& theme)
+{
+    const u32 radius = l.bar_h / 2U;
+    // Track: a faint wash of the ink over the wallpaper.
+    FramebufferBlendRoundRect(l.bar_x, l.bar_y, l.bar_w, l.bar_h, radius, (40U << 24) | UiInk(theme));
+    u32 fill_w = (l.bar_w * SplashProgressPermille(g_phases_done)) / 1000U;
+    if (fill_w == 0)
+    {
+        return;
+    }
+    if (fill_w < l.bar_h)
+    {
+        fill_w = l.bar_h; // a full round cap, not a sliver
+    }
+    FramebufferFillRoundRect(l.bar_x, l.bar_y, fill_w, l.bar_h, radius, UiAccentFill(theme));
+}
 
-// Foreground and background for the ticker line.
-// Soft-grey on desktop background — visible on any theme, unobtrusive.
-static constexpr u32 kTickerFg = 0x00B0B8C0; // light slate
-// Background is filled from ThemeCurrent().desktop_bg at draw time.
+// Caption: the phase name with its first letter in upper case, centred in
+// its band. Drawn without a background, so the wallpaper stays whole.
+void DrawCaption(const SplashLayout& l, const Theme& theme, u32 fb_w)
+{
+    if (g_phase[0] == '\0')
+    {
+        return;
+    }
+    char caption[kPhaseMax];
+    u32 n = 0;
+    for (; g_phase[n] != '\0' && n < kPhaseMax - 1U; ++n)
+    {
+        caption[n] = g_phase[n];
+    }
+    caption[n] = '\0';
+    if (caption[0] >= 'a' && caption[0] <= 'z')
+    {
+        caption[0] = static_cast<char>(caption[0] - 'a' + 'A');
+    }
 
-// Prefix rendered before the phase name ("duetos . ").
-static constexpr const char* kTickerPrefix = "duetos . ";
+    const u32 ink = CaptionInk(theme);
+    if (ChromeTextUsesTtf())
+    {
+        const u32 w = ChromeTextMeasure(ChromeTextRole::Caption, caption);
+        const u32 x = (fb_w > w) ? (fb_w - w) / 2U : 0U;
+        ChromeTextDraw(ChromeTextRole::Caption, x, ChromeTextCenterY(ChromeTextRole::Caption, l.caption_y, l.caption_h),
+                       caption, ink, theme.desktop_bg);
+        return;
+    }
+    // No chrome face yet (the first phases of every boot) or a bitmap
+    // theme: the ROM font, glyph pixels only.
+    const u32 w = Font8x8CellCount(caption) * 8U;
+    const u32 x = (fb_w > w) ? (fb_w - w) / 2U : 0U;
+    FramebufferDrawStringTransparent(x, l.caption_y + (l.caption_h - 8U) / 2U, caption, ink);
+}
 
-// ── DrawTickerLine ───────────────────────────────────────────────────────────
-
-/// Clear the ticker rect to the desktop colour and render the current phase
-/// name. Returns immediately if the framebuffer is not available.
-void DrawTickerLine()
+/// Paint mark, bar and caption over a wallpaper that was just painted.
+void DrawSplashContent()
 {
     if (!FramebufferAvailable())
     {
         return;
     }
-
     const auto info = FramebufferGet();
-    const u32 fb_w = info.width;
-    const u32 fb_h = info.height;
-    const u32 ticker_y = (kTickerYFrac * fb_h) / kTickerYBase;
-    const u32 bg_rgb = ThemeCurrent().desktop_bg;
-
-    // Clear the ticker rect.
-    FramebufferFillRect(kTickerX, ticker_y, fb_w - kTickerX, kTickerH, bg_rgb);
-
-    // Build the label: "duetos . <phase>".  We concatenate into a small stack
-    // buffer so ChromeTextDraw gets one contiguous string.
-    char label[kPhaseMax + 16]; // prefix (≤15) + phase (≤63) + NUL
-    u32 lp = 0;
-    for (const char* s = kTickerPrefix; *s != '\0' && lp < sizeof(label) - 1; ++s)
+    const Theme& theme = ThemeCurrent();
+    const SplashLayout l = SplashLayoutFor(info.width, info.height);
+    if (l.show_mark)
     {
-        label[lp++] = *s;
+        DrawMark(l, theme);
+        DrawProgressBar(l, theme);
     }
-    for (u32 pi = 0; g_phase[pi] != '\0' && lp < sizeof(label) - 1; ++pi)
-    {
-        label[lp++] = g_phase[pi];
-    }
-    label[lp] = '\0';
-
-    ChromeTextDraw(ChromeTextRole::Caption, kTickerX, ticker_y + kTickerTextDY, label, kTickerFg, bg_rgb);
+    DrawCaption(l, theme, info.width);
 }
 
 } // anonymous namespace
@@ -136,10 +186,10 @@ void SplashInit()
     // Paint the initial backdrop using the active theme's desktop colour.
     WallpaperPaint(ThemeCurrent().desktop_bg);
 
-    // Clear g_phase and render the empty ticker rect so the background slot
-    // is pre-cleared before the first AdvancePhase call arrives.
+    // Mark and an empty bar; the first AdvancePhase adds the caption.
     g_phase[0] = '\0';
-    DrawTickerLine();
+    g_phases_done = 0;
+    DrawSplashContent();
 
     g_state = State::kActive;
 }
@@ -169,8 +219,12 @@ void SplashAdvancePhase(const char* name)
     // Re-running WallpaperPaint wipes those artifacts and leaves the
     // splash visually clean. Cost: ~6 wallpaper paints across boot,
     // ~10 ms total — invisible against subsystem-bringup wall time.
+    if (g_phases_done < 0xFFFFFFFFU)
+    {
+        ++g_phases_done;
+    }
     WallpaperPaint(ThemeCurrent().desktop_bg);
-    DrawTickerLine();
+    DrawSplashContent();
     // Drawn outside a compose: an adapter with a present hook (virtio-gpu,
     // SVGA II, live from GpuInit on) shows nothing it is not told about.
     FramebufferPresent();
@@ -193,18 +247,12 @@ void SplashDismiss()
         return; // Already dismissed or never initialised — idempotent.
     }
 
-    // Clear only the ticker rect; the wallpaper backdrop survives so the
-    // login screen can paint on top without a visible flash.
+    // Repaint the wallpaper: mark, bar and caption go, and what is left is
+    // exactly the backdrop, with no band where the caption was.
     if (FramebufferAvailable())
     {
-        const auto info = FramebufferGet();
-        const u32 fb_w = info.width;
-        const u32 fb_h = info.height;
-        const u32 ticker_y = (kTickerYFrac * fb_h) / kTickerYBase;
-        const u32 bg_rgb = ThemeCurrent().desktop_bg;
-
-        FramebufferFillRect(kTickerX, ticker_y, fb_w - kTickerX, kTickerH, bg_rgb);
-        FramebufferPresentRect(kTickerX, ticker_y, fb_w - kTickerX, kTickerH);
+        WallpaperPaint(ThemeCurrent().desktop_bg);
+        FramebufferPresent();
     }
 
     g_state = State::kDismissed;
@@ -235,6 +283,25 @@ void SplashSelfTest()
     for (u32 i = 0; i < kPhaseMax; ++i)
     {
         saved_phase[i] = g_phase[i];
+    }
+
+    const u32 saved_phases_done = g_phases_done;
+
+    // ── Step 0: the bar never goes backwards and ends full ───────────────
+    for (u32 done = 0; done < kSplashPhaseCount + 3U; ++done)
+    {
+        if (SplashProgressPermille(done + 1U) < SplashProgressPermille(done))
+        {
+            SerialWrite("[splash-selftest] FAIL progress went backwards\n");
+            KBP_PROBE_V(debug::ProbeId::kBootSelftestFail, 0xB6);
+            mark_fail(7);
+        }
+    }
+    if (SplashProgressPermille(0) != 0 || SplashProgressPermille(kSplashPhaseCount) != 1000U)
+    {
+        SerialWrite("[splash-selftest] FAIL progress does not run 0..1000\n");
+        KBP_PROBE_V(debug::ProbeId::kBootSelftestFail, 0xB6);
+        mark_fail(8);
     }
 
     // ── Step 1: SplashInit from kUninitialised ────────────────────────────
@@ -319,6 +386,16 @@ void SplashSelfTest()
     for (u32 i = 0; i < kPhaseMax; ++i)
     {
         g_phase[i] = saved_phase[i];
+    }
+    g_phases_done = saved_phases_done;
+
+    // The cycle above ended on a bare wallpaper. A splash that was showing
+    // before the test goes back up.
+    if (g_state == State::kActive && FramebufferAvailable())
+    {
+        WallpaperPaint(ThemeCurrent().desktop_bg);
+        DrawSplashContent();
+        FramebufferPresent(); // the cycle's last present was the bare wallpaper
     }
 
     // ── Report ────────────────────────────────────────────────────────────

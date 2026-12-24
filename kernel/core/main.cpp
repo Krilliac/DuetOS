@@ -775,6 +775,11 @@ extern "C" void kernel_main(duetos::u32 multiboot_magic, duetos::uptr multiboot_
     duetos::sched::SchedPlacementInit();
     duetos::cpu::TopologyDump();
 
+    // Worker threads for data-parallel kernel work, one per further CPU, and
+    // the task that builds the wallpaper on them.
+    duetos::sched::SystemWorkPoolInit();
+    duetos::sched::SchedCreate(duetos::drivers::video::AuroraWallpaperBuilderTask, nullptr, "wallpaper-build");
+
     // Post-SMP live S3 suspend/resume self-test (`s3test=smp`): proves APs
     // park and rejoin alongside storage/NIC suspend participants.
     if (CmdlineMatches(cmdline, "s3test", "smp"))

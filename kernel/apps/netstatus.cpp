@@ -9,7 +9,6 @@
 #include "drivers/video/app_widgets/app_label.h"
 #include "drivers/video/app_widgets/app_toolbar.h"
 #include "drivers/video/app_widgets/widget_group.h"
-#include "drivers/video/blend_math.h"
 #include "drivers/video/chrome_text.h"
 #include "drivers/video/framebuffer.h"
 #include "drivers/video/notify.h"
@@ -202,7 +201,6 @@ AppLabel& NsFooterLabel()
 
 void ApplyNetstatusPalette()
 {
-    using duetos::drivers::video::BlendOver;
     using duetos::drivers::video::app_widgets::HasFlag;
     using duetos::drivers::video::app_widgets::WidgetStateFlags;
     const auto surf = NetstatusSurface();
@@ -214,7 +212,7 @@ void ApplyNetstatusPalette()
     const bool hovered = HasFlag(btn->state.flags, WidgetStateFlags::Hover);
     if (surf.aurora)
     {
-        btn->bg_rgb = hovered ? BlendOver(surf.surface_recess, surf.header_fg, 32U) : surf.surface_recess;
+        btn->bg_rgb = surf.surface_recess; // AppButton adds the hover wash
         btn->fg_rgb = hovered ? surf.fg : surf.fg_muted;
     }
     else

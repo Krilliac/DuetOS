@@ -10,7 +10,6 @@
 #include "drivers/video/netpanel.h"
 #include "drivers/video/taskbar.h"
 #include "drivers/video/tray_flyout.h"
-#include "drivers/video/wallpaper_aurora.h"
 #include "drivers/video/widget.h"
 #include "util/string.h"
 
@@ -582,6 +581,7 @@ constexpr Theme kDuetLight = {
     .accent_peer = 0x00FFC046,
     .aurora_wallpaper = true,
     .glass_alpha = 148,
+    .accent_text = 0x000A665E, // teal 0x0F8C80 is 3.55:1 on the light surface; this is 5.88
 };
 
 // Duet accent variants. Each one duplicates the slate Duet
@@ -678,6 +678,7 @@ constexpr Theme kDuetBlue = {
     .accent_peer = 0x00FFC046,
     .aurora_wallpaper = true,
     .glass_alpha = 148,
+    .accent_text = 0x004AA3F0, // blue 0x0078D7 is 3.89:1 on slate; this is 6.49
 };
 
 constexpr Theme kDuetViolet = {
@@ -763,6 +764,7 @@ constexpr Theme kDuetViolet = {
     .accent_peer = 0x00FFC046,
     .aurora_wallpaper = true,
     .glass_alpha = 148,
+    .accent_text = 0x00A78BFA, // violet 0x8B5CF6 is 4.13:1 on slate; this is 6.43
 };
 
 constexpr Theme kDuetGreen = {
@@ -1266,6 +1268,7 @@ constexpr Theme kDuetAeroLight = {
     .accent_peer = 0x000D9488,
     .aurora_wallpaper = true,
     .glass_alpha = 224,
+    .accent_text = 0x000369A1, // sky 0x0284C7 is 3.84:1 on the light surface; this is 5.56
 };
 
 const Theme* const kThemes[static_cast<u32>(ThemeId::kCount)] = {
@@ -1333,7 +1336,6 @@ void ThemeSet(ThemeId id)
     }
     g_current = id;
     ShellStyleResetForTheme(id);
-    AuroraWallpaperInvalidate();
 }
 
 void ThemeCycle()
@@ -1341,7 +1343,6 @@ void ThemeCycle()
     const u32 next = (static_cast<u32>(g_current) + 1) % static_cast<u32>(ThemeId::kCount);
     g_current = static_cast<ThemeId>(next);
     ShellStyleResetForTheme(g_current);
-    AuroraWallpaperInvalidate();
 }
 
 bool ThemeIdFromName(const char* s, ThemeId* out)

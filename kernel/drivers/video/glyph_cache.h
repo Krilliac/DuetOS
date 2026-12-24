@@ -13,9 +13,9 @@
  * repaint becomes a lookup plus a blit.
  *
  * Key: the face (the address and length of its font bytes), the pixel
- * height and the glyph index. The rasteriser places glyphs on whole pixels
- * and has no sub-pixel phase, so there is none in the key; a rasteriser
- * that gains one must add it here, or two phases would share a bitmap.
+ * height, the glyph index and the horizontal sub-pixel phase the outline
+ * was rasterised at (string draws place a glyph to a quarter pixel, so one
+ * glyph can be held as up to four bitmaps).
  *
  * Memory: fixed, inside the object. One arena of coverage bytes used as a
  * ring, a fixed ring of entry records and a small hash index. Nothing is
@@ -45,6 +45,7 @@ struct GlyphCacheKey
     u32 face_size;        // TtfFont::size
     u32 pixel_height;     // em height the glyph was rasterised at
     u16 glyph_index;      // glyph id inside the face (not a code point)
+    u16 phase = 0;        // horizontal shift of the outline, in quarter pixels
 };
 
 /// A cached glyph. `pixels` points into the cache's arena and is valid only

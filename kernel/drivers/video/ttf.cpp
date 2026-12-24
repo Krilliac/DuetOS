@@ -57,6 +57,7 @@ constexpr u32 kTagHmtx = MakeTag('h', 'm', 't', 'x');
 constexpr u32 kTagCmap = MakeTag('c', 'm', 'a', 'p');
 constexpr u32 kTagLoca = MakeTag('l', 'o', 'c', 'a');
 constexpr u32 kTagGlyf = MakeTag('g', 'l', 'y', 'f');
+constexpr u32 kTagKern = MakeTag('k', 'e', 'r', 'n');
 
 constexpr u32 kSfntTrueType = 0x00010000u;                    // TrueType outlines
 constexpr u32 kSfntTrueTypeAlt = MakeTag('t', 'r', 'u', 'e'); // Apple variant
@@ -137,6 +138,56 @@ bool FindCmapFormat4(const u8* bytes, u32 size, u32 cmap_off, u32& fmt4_off, u32
 
 } // namespace
 
+// Locate the pair list of the first horizontal format-0 subtable of a
+// version-0 `kern` table that lies at [kern_off, kern_off + kern_len), which
+// the caller has already checked against the file size. On success
+// `pairs_off` is the file offset of the first 6-byte pair record and
+// `pair_count` the number of whole records that fit inside the table, never
+// more than the subtable claims. Anything else (other versions, other
+// formats, a table too short for its own headers) leaves both at 0: the
+// font then simply has no kerning.
+static void FindKernPairs(const u8* bytes, u32 kern_off, u32 kern_len, u32& pairs_off, u32& pair_count)
+{
+    pairs_off = 0;
+    pair_count = 0;
+    if (kern_len < 4 || ReadU16(bytes + kern_off) != 0)
+        return;
+    const u32 table_count = ReadU16(bytes + kern_off + 2);
+    // Subtable header: u16 version, u16 length, u16 coverage (format in the
+    // high byte; bit 0 horizontal, bit 1 minimum, bit 2 cross-stream).
+    // Format 0 follows with u16 nPairs, searchRange, entrySelector,
+    // rangeShift, then the pairs.
+    constexpr u32 kSubHeader = 6;
+    constexpr u32 kFormat0Header = 8;
+    constexpr u32 kPairSize = 6;
+    constexpr u32 kMaxSubtables = 8;
+    u32 cursor = 4;
+    for (u32 i = 0; i < table_count && i < kMaxSubtables; ++i)
+    {
+        if (kern_len < kSubHeader || cursor > kern_len - kSubHeader)
+            return;
+        const u8* sub = bytes + kern_off + cursor;
+        const u32 sub_len = ReadU16(sub + 2);
+        const u32 coverage = ReadU16(sub + 4);
+        const bool plain_horizontal = (coverage >> 8) == 0 && (coverage & 0x7u) == 0x1u;
+        if (plain_horizontal)
+        {
+            const u32 body = cursor + kSubHeader;
+            if (kern_len - body < kFormat0Header)
+                return;
+            const u32 claimed = ReadU16(bytes + kern_off + body);
+            const u32 first_pair = body + kFormat0Header;
+            const u32 fit = (kern_len - first_pair) / kPairSize;
+            pairs_off = kern_off + first_pair;
+            pair_count = (claimed < fit) ? claimed : fit;
+            return;
+        }
+        if (sub_len < kSubHeader || sub_len > kern_len - cursor)
+            return;
+        cursor += sub_len;
+    }
+}
+
 Result<TtfFont> TtfLoad(const u8* bytes, u32 size)
 {
     if (bytes == nullptr || size < 12)
@@ -162,6 +213,8 @@ Result<TtfFont> TtfLoad(const u8* bytes, u32 size)
     TtfFont f{};
     f.bytes = bytes;
     f.size = size;
+    u32 kern_off = 0;
+    u32 kern_len = 0;
 
     // Walk the table directory. Each entry is: u32 tag, u32 checksum,
     // u32 offset, u32 length. We don't validate the checksum (it's
@@ -207,6 +260,12 @@ Result<TtfFont> TtfLoad(const u8* bytes, u32 size)
         case kTagGlyf:
             f.glyf_offset = off;
             break;
+        case kTagKern:
+            // Optional. Bounds are checked above; the content is read
+            // once every required table has been accepted.
+            kern_off = off;
+            kern_len = len;
+            break;
         default:
             break; // ignore other tables (name, post, OS/2, etc.)
         }
@@ -235,7 +294,37 @@ Result<TtfFont> TtfLoad(const u8* bytes, u32 size)
     if (!FindCmapFormat4(bytes, size, f.cmap_offset, f.cmap_fmt4_off, f.cmap_fmt4_size))
         return Err{ErrorCode::Unsupported};
 
+    if (kern_len != 0)
+        FindKernPairs(bytes, kern_off, kern_len, f.kern_pairs_offset, f.kern_pair_count);
+
     return f;
+}
+
+i32 TtfKernAdjust(const TtfFont& font, u16 left_glyph, u16 right_glyph)
+{
+    if (font.kern_pair_count == 0 || font.bytes == nullptr)
+        return 0;
+    // Pairs are sorted by (left << 16 | right); TtfLoad proved that
+    // `kern_pair_count` whole 6-byte records lie inside the file. A table
+    // that is not sorted just misses pairs: the search still ends and
+    // every read stays inside those records.
+    const u32 key = (static_cast<u32>(left_glyph) << 16) | right_glyph;
+    const u8* pairs = font.bytes + font.kern_pairs_offset;
+    u32 lo = 0;
+    u32 hi = font.kern_pair_count;
+    while (lo < hi)
+    {
+        const u32 mid = lo + (hi - lo) / 2u;
+        const u8* rec = pairs + mid * 6u;
+        const u32 at = ReadU32(rec);
+        if (at == key)
+            return ReadI16(rec + 4);
+        if (at < key)
+            lo = mid + 1u;
+        else
+            hi = mid;
+    }
+    return 0;
 }
 
 u16 TtfGlyphIndex(const TtfFont& font, u32 codepoint)

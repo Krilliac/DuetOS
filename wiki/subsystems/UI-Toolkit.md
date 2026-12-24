@@ -80,6 +80,8 @@ and the compositor flushes through damage rects.
 | [`font8x8.h`](../../kernel/drivers/video/font8x8.h) / `.cpp` | 8×8 bitmap font: ASCII with real lowercase, plus Latin-1 U+00A0–U+00FF. |
 | [`ttf.h`](../../kernel/drivers/video/ttf.h) / `.cpp` | TrueType parser. |
 | [`ttf_raster.h`](../../kernel/drivers/video/ttf_raster.h) / `.cpp` | TrueType outline rasteriser. |
+| [`ui_metrics.h`](../../kernel/drivers/video/ui_metrics.h) / `.cpp` | The metrics table (two rows by screen width), colour roles, state alphas, ease-out table, `CornerSafeInset`. |
+| [`chrome_text_layout.h`](../../kernel/drivers/video/chrome_text_layout.h) / `.cpp` | Cap-band vertical centring (`ChromeTextCenterY`) and width-clipped draw. |
 | [`chrome_text.h`](../../kernel/drivers/video/chrome_text.h) / `.cpp` | Role- and weight-aware chrome text dispatch. Measurement selects the same regular or bold face as painting so centred labels and title/subtitle anchors use the rendered advance. |
 | [`svg.h`](../../kernel/drivers/video/svg.h) / `.cpp` | Static SVG parser for icons + the device theme spec. |
 | [`wallpaper.h`](../../kernel/drivers/video/wallpaper.h) / `.cpp` | Desktop wallpaper renderer. |
@@ -283,6 +285,73 @@ Themes are compiled in (`theme.cpp`); there is no on-disk theme format.
 See [Duet Theme Spec](../specifications/Duet-Theme-Spec.md) for the
 palette and chrome mapping.
 
+### UI metrics and colour roles
+
+[`ui_metrics.h`](../../kernel/drivers/video/ui_metrics.h) is the one table
+of sizes and the one set of named colours for every shell surface and app;
+nothing else hard-codes a control height, a padding, a text size or a text
+colour.
+
+- **Sizes.** `UiMetrics()` returns one of two constexpr rows, chosen from
+  the live framebuffer width: step 0 below 1600 px (1024x768, 1280x800),
+  step 1 from 1600 px (1920x1080). A row holds the text sizes
+  (display / heading / title / body / caption: 72 / 16 / 13 / 13 / 11, then
+  72 / 18 / 14 / 14 / 12), the 4 px grid and paddings, control and row
+  heights, bar heights, icon sizes and the scrollbar sizes.
+  `ChromeTextRoleHeight` reads its TrueType sizes from this table through
+  `UiTextMetrics()`. That accessor stays on the step-0 row for now
+  (`kUiTextFollowsStep` is false): Settings, About and System Monitor stack
+  body lines 12 px apart and most apps have row heights of their own, so
+  14 px text printed their lines into each other at 1920x1080. The rest of
+  the step-1 row (control heights, paddings, scrollbar sizes) applies from
+  1600 px. The bitmap themes keep their 8x8 cells.
+- **Colour roles**, derived from the active `Theme`: `UiInk` (`banner_fg`),
+  `UiSurface` (the Settings client fill), `UiMutedInk` (ink at alpha 166),
+  `UiDisabledInk` (96), `UiBorderStrong` (128, for an outline a person has
+  to find), `UiAccentText` (the accent as text, icon or focus ring;
+  `Theme::accent_text` where the accent itself is below 4.5:1: Duet Light,
+  Duet Blue, Duet Violet, Duet Aero Light), `UiAccentFill` (a filled
+  button: the accent, or `accent_text` on a light surface) and `UiOnAccent`
+  (near-black on a bright fill, white on a dark one).
+- **States.** Hover, pressed and selected are the accent at alpha 32, 56
+  and 72 over the surface (`UiStateWash`); text keeps its ink. `AppButton`
+  paints its hover and pressed fills this way on the TrueType themes (a key
+  that is already the accent lightens or darkens instead). An app sets the
+  resting fill and the label ink and adds no wash of its own
+  (`test-app-button-hover-wash-contract.py`); a selected key writes
+  `UiAccentText` on the selection wash at rest and the body's ink while it
+  is hovered or pressed, as the active view key in Files does. The other
+  consumers are still to come with the app and shell lanes: `UiOnAccent`,
+  `UiDisabledInk`, `UiBorderStrong`, `UiEaseOut`, `CornerSafeInset`, the
+  selected wash and the focus-ring width have no caller yet.
+- **Motion and corners.** `kEaseOut16` / `UiEaseOut` is the shared
+  ease-out curve; `CornerSafeInset(radius, row)` says how far a footer's
+  text must stay from the edge of a rounded surface.
+- **App palette.** `AppPaletteFor` (`app_widgets/app_palette.h`) resolves
+  the app-interior tokens; its muted ink (`ink_3`) reaches 4.5:1 on every
+  client fill the TrueType themes ship and on the wash, recess and
+  selection surfaces laid over it, and on High Contrast it returns a
+  row of its own (`AppPalette::high_contrast`: every text level at least
+  7:1, solid rules). On High Contrast `AppButton` also draws every label in
+  that row's ink for the key's own fill (black or white by its luma),
+  whatever ink the app set: an app's ink is often chosen for another
+  surface than the key.
+
+`tests/host/test_ui_metrics.cpp` recomputes every contrast figure from the
+shipped theme tables.
+
+A layout that holds text has to follow the step, because the same label is
+wider and taller at 1920x1080. Measure it (`ChromeTextMeasure`,
+`ChromeTextRoleHeight`) instead of assuming the 13 / 11 px sizes: the island
+dock's right-hand reserve is `TaskbarIslandRightReserve` (`taskbar_start.h`,
+fixed parts plus the measured pill and date text, pinned by
+`tests/host/test_ui_step_layout.cpp`), and the desktop System card is as tall
+as its rows (`test_gadget_glass_path.cpp`). A role height is a size, not a way
+to tell the font path: ask `ChromeTextUsesTtf()`. Comparing
+`ChromeTextRoleHeight(...)` with a pixel literal is refused by
+`tools/test/test-chrome-text-size-literal-contract.py` (the dock clock
+printed the time over the date at 1920x1080 that way).
+
 ## Text Rendering
 
 Two rasterisers ship side by side:
@@ -296,6 +365,35 @@ Two rasterisers ship side by side:
 
 The TTF rasteriser has no lock of its own. Chrome text is drawn under
 `CompositorLock()`, which protects the glyph cache.
+
+Spacing: the pen runs in 1/64 px, and neighbouring glyphs of one face are
+kerned from the font's `kern` table (first horizontal format-0 subtable;
+`TtfKernAdjust`). A glyph's ink goes at the pen plus its left side bearing,
+on a quarter-pixel grid: the rasteriser makes up to four bitmaps of a glyph,
+one per horizontal phase, and the glyph cache keys them by phase. Rounding
+the pen to a whole pixel per glyph and dropping the bearing, as the first
+version did, left gaps of 1 and 3 px inside one word at 11 and 13 px
+("DI SK", "Tue sday"); `tests/host/test_ttf_subpixel.cpp` measures the
+rendered ink of such words against the font's own metrics. Measure and draw
+walk the same pen; the measure rounds it once, at the end of the string, so
+a measured width is where the draw ends to within half a pixel. `GPOS` is
+not read.
+
+Vertical placement: `ChromeTextDraw(role, x, y)` puts the baseline at
+`y + px`. Centre text with `ChromeTextCenterY(role, box_y, box_h)`
+(`chrome_text_layout.h`), which centres the capital band and not the em
+box; `AppLabel` and `AppButton` do, and draw through
+`ChromeTextDrawClippedTo`, so a label never touches a pixel outside its
+bounds (TrueType themes; the 8x8 path is unchanged).
+
+Scrollbars have one painter (`ScrollbarPaintThumb` in `scrollbar.h`, used
+by `ScrollbarPaint` and the `AppScrollbar` widget): on TrueType themes no
+track, a pill thumb in ink at alpha 128 (166 hovered, the accent while
+dragged), at least 24 px long (32 at step 1), nothing when nothing
+overflows. Bitmap themes keep the square slab. `ScrollbarPaint` always
+draws the rest look: the thumb drag of an app's list is tracked by the
+mouse loop (`sb_drag` in `boot_tasks.cpp`), which does not tell the app, so
+only the `AppScrollbar` widget shows the hover and drag colours today.
 
 Small chrome text shares one em-square baseline and one supersample grid
 across the whole run.  Sub-half-pixel round-letter overshoot is snapped to
@@ -346,6 +444,11 @@ context. Userland apps reach it through the Win32 syscall surface
   restore and snap are (`WindowAnimate`).
 - **TTF rasteriser is grayscale-AA only.** Baseline grid fitting is present,
   but there is no TrueType bytecode interpreter or subpixel LCD AA yet.
+- **Kerning is `kern` format 0 only.** No `GPOS`, no kerning across a
+  font fallback boundary. Glyphs are placed to a quarter pixel across
+  and to whole pixels down; there is no hinting.
+- **`kScrollbarWidth` is still 8 px** in the apps' layouts; the metrics
+  table asks for a 10 / 12 px lane, which the app lanes pick up.
 - **Drag-and-drop within-process only.** There is no cross-process drag.
 
 ## Related Pages

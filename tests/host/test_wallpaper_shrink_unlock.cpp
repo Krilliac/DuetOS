@@ -104,19 +104,36 @@ void WakeWaitersNow(sched::WaitQueue*)
     ++g_cadence_wakes;
 }
 
-bool g_cache_valid = false;
-u64 g_cache_frames = 0;
-u64 g_preblurred_frames = 0;
-void FreeCaches()
+struct Surface
 {
-    g_cache_frames = 0;
-    g_preblurred_frames = 0;
+    u32* px;
+    u64 frames;
+};
+Surface g_picture{};
+Surface g_blurred{};
+bool g_unused = false;
+bool g_builder_reads_cache = false;
+bool g_failed = false;
+bool g_freed_under_lock = false;
+void DetachSurfaces(Surface* picture, Surface* blurred)
+{
+    EXPECT_TRUE(g_compositor_mutex.held);
+    *picture = g_picture;
+    *blurred = g_blurred;
+    g_picture = Surface{};
+    g_blurred = Surface{};
+}
+void FreeSurface(Surface* s)
+{
+    g_freed_under_lock = g_freed_under_lock || (s->frames != 0 && g_compositor_mutex.held);
+    *s = Surface{};
 }
 
 #include "wsu_lock.inc"
 #include "wsu_try_lock.inc"
 #include "wsu_unlock_only.inc"
 #include "wsu_unlock.inc"
+#include "wsu_release_unused.inc"
 #include "wsu_unused_bytes.inc"
 #include "wsu_shrink.inc"
 } // namespace drivers::video
@@ -127,14 +144,19 @@ int main()
     using namespace duetos;
     using namespace duetos::drivers::video;
     int buffer = 0;
-    g_cache_frames = 10;
+    g_picture.frames = 8;
+    g_blurred.frames = 2;
+    g_unused = true;
     g_pending_present_free[0] = &buffer;
     g_pending_present_free_count = 1;
     g_msg_wake_pending = true;
     g_cadence_kick_pending = true;
     i18n::g_cue_pending = true;
 
+    EXPECT_EQ(AuroraWallpaperUnusedBytes(), 10 * mm::kPageSize);
     EXPECT_EQ(AuroraWallpaperShrink({mm::kPageSize, false}), 10 * mm::kPageSize);
+    EXPECT_FALSE(g_freed_under_lock);
+    EXPECT_EQ(AuroraWallpaperUnusedBytes(), u64{0});
     EXPECT_FALSE(g_compositor_mutex.held);
     EXPECT_EQ(i18n::g_defer, 0);
     EXPECT_EQ(mm::g_frees, 0);
@@ -154,10 +176,20 @@ int main()
     EXPECT_EQ(i18n::g_defer, 0);
 
     // Somebody else holds the lock: leave it alone.
-    g_cache_frames = 10;
+    g_picture.frames = 10;
     CompositorLock();
     EXPECT_EQ(AuroraWallpaperShrink({mm::kPageSize, false}), u64{0});
     EXPECT_TRUE(g_compositor_mutex.held);
     CompositorUnlock();
+
+    // On the screen, or being blurred by the builder right now: kept.
+    g_unused = false;
+    EXPECT_EQ(AuroraWallpaperUnusedBytes(), u64{0});
+    EXPECT_EQ(AuroraWallpaperShrink({mm::kPageSize, false}), u64{0});
+    g_unused = true;
+    g_builder_reads_cache = true;
+    EXPECT_EQ(AuroraWallpaperUnusedBytes(), u64{0});
+    EXPECT_EQ(AuroraWallpaperShrink({mm::kPageSize, false}), u64{0});
+    EXPECT_EQ(g_picture.frames, u64{10});
     return ::duetos_host_test::finish_main("wallpaper_shrink_unlock");
 }

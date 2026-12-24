@@ -2,6 +2,7 @@
 
 #include "drivers/video/framebuffer.h"
 #include "drivers/video/theme.h"
+#include "drivers/video/ui_metrics.h"
 
 namespace duetos::drivers::video
 {
@@ -12,8 +13,11 @@ u32 ScrollbarThumbH(u32 h, ScrollbarState s)
         return h;
     const u64 raw = (static_cast<u64>(h) * s.visible) / s.total;
     u32 thumb_h = static_cast<u32>(raw);
-    if (thumb_h < 6)
-        thumb_h = 6;
+    // A pill needs length to read as one and to be grabbed; the square
+    // slab of the bitmap themes keeps its 6 px floor.
+    const u32 min_h = ThemeCurrent().aurora_wallpaper ? UiMetrics().scrollbar_thumb_min : 6U;
+    if (thumb_h < min_h)
+        thumb_h = min_h;
     if (thumb_h > h)
         thumb_h = h;
     return thumb_h;
@@ -36,15 +40,54 @@ u32 ScrollbarThumbY(u32 h, ScrollbarState s)
     return thumb_y;
 }
 
+void ScrollbarPaintThumb(u32 x, u32 y, u32 w, u32 h, u32 thumb_offset, u32 thumb_extent, bool horizontal,
+                         ScrollbarVisual visual)
+{
+    if (w == 0 || h == 0 || thumb_extent == 0)
+        return;
+    const Theme& theme = ThemeCurrent();
+    // Across the lane: the table's pill width, at least 1 px clear of each
+    // edge when the lane allows it.
+    const u32 lane = horizontal ? h : w;
+    u32 thick = UiMetrics().scrollbar_thumb_w;
+    if (lane > 2U && thick > lane - 2U)
+        thick = lane - 2U;
+    if (thick > lane)
+        thick = lane;
+    const u32 inset = (lane - thick) / 2U;
+    const u32 tx = horizontal ? x + thumb_offset : x + inset;
+    const u32 ty = horizontal ? y + inset : y + thumb_offset;
+    const u32 tw = horizontal ? thumb_extent : thick;
+    const u32 th = horizontal ? thick : thumb_extent;
+    const u32 radius = thick / 2U;
+    if (visual == ScrollbarVisual::Dragged)
+    {
+        FramebufferFillRoundRect(tx, ty, tw, th, radius, UiAccentText(theme));
+        return;
+    }
+    // Ink over whatever the app painted there, so the thumb reads on a
+    // list, a page or a wash alike.
+    const u32 alpha = (visual == ScrollbarVisual::Hover) ? kUiMutedAlpha : kUiBorderStrongAlpha;
+    FramebufferBlendRoundRect(tx, ty, tw, th, radius, (alpha << 24) | UiInk(theme));
+}
+
 void ScrollbarPaint(u32 x, u32 y, u32 w, u32 h, ScrollbarState s)
 {
     if (w == 0 || h == 0)
         return;
     const auto& th = ThemeCurrent();
+    const bool overflows = !(s.total == 0 || s.visible == 0 || s.visible >= s.total);
+    if (th.aurora_wallpaper)
+    {
+        if (overflows)
+            ScrollbarPaintThumb(x, y, w, h, ScrollbarThumbY(h, s), ScrollbarThumbH(h, s), false, ScrollbarVisual::Rest);
+        return;
+    }
+    // Bitmap themes: the historical slab, unchanged.
     constexpr u32 kTrackRgb = 0x00606878;
     constexpr u32 kThumbBorderRgb = 0x00202830;
     FramebufferFillRect(x, y, w, h, kTrackRgb);
-    if (s.total == 0 || s.visible == 0 || s.visible >= s.total)
+    if (!overflows)
         return;
     const u32 thumb_h = ScrollbarThumbH(h, s);
     const u32 thumb_y = ScrollbarThumbY(h, s);

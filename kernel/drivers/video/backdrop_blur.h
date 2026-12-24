@@ -16,6 +16,8 @@
  *     corner radius clamps to min(w, h) / 2 and kCornerUnderlayMaxRadius.
  *   - O(1) per pixel per axis via sliding-window running sums (independent
  *     of blur radius) using a caller-supplied 1-D line scratch buffer.
+ *   - Both passes walk the surface in row order: the vertical pass keeps
+ *     one running sum per column and sweeps strips of columns downwards.
  *   - Rounded-corner inset math (`RoundedCornerRowInset`) is identical to
  *     `FramebufferFillRoundRect` / `FramebufferDrawRoundRect` (`r1 = r - 1`,
  *     `(r1 - dx)^2 + (r1 - dy)^2 <= r1^2`), ensuring zero border clipping or
@@ -32,6 +34,9 @@ namespace duetos::drivers::video
 inline constexpr u32 kBackdropBlurMaxRadius = 16u;
 inline constexpr u32 kBackdropBlurMaxPasses = 3u;
 inline constexpr u32 kBackdropBlurMaxLine = 4096u;
+// Widest column strip of the vertical pass: 1 KiB of each row, so the strip's
+// sums and saved rows stay in the L1 cache at every radius.
+inline constexpr u32 kBackdropBlurMaxStrip = 256u;
 inline constexpr u32 kCornerUnderlayMaxRadius = 24u;
 // Max pixels outside all four corner arcs at radius == 24 is <= 644; 1024
 // gives ample headroom while keeping the static/BSS struct to ~4 KiB.
@@ -331,6 +336,126 @@ inline void BackdropBlurLineScalar(u32* line, u64 step, u32 n, u32 r, u32* line_
     }
 }
 
+/// Horizontal box blur of one `n` pixel wide row, in place. `scratch` holds at
+/// least `n` pixels. `n >= 1`, `1 <= r <= kBackdropBlurMaxRadius`.
+inline void BackdropBlurRow(u32* row, u32 n, u32 r, u32* scratch)
+{
+    BackdropBlurLineScalar(row, 1u, n, r, scratch);
+}
+
+/// Columns the vertical pass may take in one strip with `scratch_len` pixels
+/// of scratch (two rows of sums plus the last `r + 1` source rows). 0 when the
+/// scratch is too small for even one column. Whole cache lines when possible.
+constexpr u32 BackdropBlurStripWidth(usize scratch_len, u32 r)
+{
+    const usize fit = scratch_len / (static_cast<usize>(r) + 3u);
+    const u32 n = (fit < kBackdropBlurMaxStrip) ? static_cast<u32>(fit) : kBackdropBlurMaxStrip;
+    return (n >= 16u) ? (n & ~15u) : n;
+}
+
+/// Two neighbouring pixels (or running sums) as one word. Compilers turn both
+/// into a single 8-byte access.
+constexpr u64 BackdropBlurLoad2(const u32* p)
+{
+    return static_cast<u64>(p[0]) | (static_cast<u64>(p[1]) << 32);
+}
+
+constexpr void BackdropBlurStore2(u32* p, u64 v)
+{
+    p[0] = static_cast<u32>(v);
+    p[1] = static_cast<u32>(v >> 32);
+}
+
+/// Pixels of two columns from their sums (rounding term included). `rb` holds
+/// blue and red sums in 16-bit fields, `g` green sums in 32-bit fields. A
+/// quotient is at most 255, so `sum * recip` stays below 2^32 and one multiply
+/// divides the two values that sit 32 bits apart.
+constexpr u64 BackdropBlurQuotient2(u64 rb, u64 g, u64 recip)
+{
+    constexpr u64 kLow16 = 0x0000FFFF0000FFFFULL;
+    constexpr u64 kLow8 = 0x000000FF000000FFULL;
+    const u64 q_b = (((rb & kLow16) * recip) >> 24) & kLow8;
+    const u64 q_r = ((((rb >> 16) & kLow16) * recip) >> 24) & kLow8;
+    const u64 q_g = ((g * recip) >> 24) & kLow8;
+    return q_b | (q_g << 8) | (q_r << 16);
+}
+
+/// Vertical box blur of a strip of `n` columns and `h` rows starting at `top`,
+/// in place, with the glass tint blended in when `tint_a != 0`. Same pixels as
+/// blurring column by column, but the strip is swept row by row, so a cache
+/// line is loaded once per row and not once per pixel, and two columns share
+/// each step. `scratch` holds `(r + 3) * n` pixels: `n` red/blue sums, `n`
+/// green sums and the last `r + 1` source rows, which the sweep has already
+/// overwritten in `top` when they leave the window. A sum is at most
+/// 33 * 255 + 16, so red and blue share one word.
+inline void BackdropBlurColumns(u32* top, u64 stride, u32 n, u32 h, u32 r, u32 tint_rgb, u8 tint_a, u32* scratch)
+{
+    constexpr u64 kRedBlue = 0x00FF00FF00FF00FFULL;
+    constexpr u64 kGreen = 0x000000FF000000FFULL;
+    const u32 d = 2u * r + 1u;
+    const u32 half = d / 2u;
+    const u64 recip = ((1ULL << 24) + static_cast<u64>(d) - 1ULL) / static_cast<u64>(d);
+    u32* const sum_rb = scratch;
+    u32* const sum_g = scratch + n;
+    u32* const saved = scratch + 2u * static_cast<u64>(n);
+
+    for (u32 i = 0u; i < n; ++i)
+    {
+        sum_rb[i] = (top[i] & 0x00FF00FFu) * (r + 1u) + half * 0x00010001u;
+        sum_g[i] = ((top[i] >> 8) & 0xFFu) * (r + 1u) + half;
+    }
+    for (u32 k = 1u; k <= r; ++k)
+    {
+        const u32* src = top + static_cast<u64>((k < h) ? k : (h - 1u)) * stride;
+        for (u32 i = 0u; i < n; ++i)
+        {
+            sum_rb[i] += src[i] & 0x00FF00FFu;
+            sum_g[i] += (src[i] >> 8) & 0xFFu;
+        }
+    }
+
+    u32 slot = 0u; // y % (r + 1)
+    for (u32 y = 0u; y < h; ++y)
+    {
+        u32* row = top + static_cast<u64>(y) * stride;
+        u32* save = saved + static_cast<u64>(slot) * n;
+        for (u32 i = 0u; i < n; ++i)
+        {
+            save[i] = row[i];
+        }
+        slot = (slot == r) ? 0u : slot + 1u;
+        // Row y - r sits in the slot after row y (the ring has r + 1 slots).
+        const u32* rem = saved + static_cast<u64>((y >= r) ? slot : 0u) * n;
+        // On the last row this is the row being written; the sums it spoils
+        // are not read again.
+        const u32* add = top + static_cast<u64>((h - y > r + 1u) ? (y + r + 1u) : (h - 1u)) * stride;
+        u32 i = 0u;
+        for (; i + 1u < n; i += 2u)
+        {
+            const u64 rb = BackdropBlurLoad2(sum_rb + i);
+            const u64 g = BackdropBlurLoad2(sum_g + i);
+            BackdropBlurStore2(row + i, BackdropBlurQuotient2(rb, g, recip));
+            const u64 p_rem = BackdropBlurLoad2(rem + i);
+            const u64 p_add = BackdropBlurLoad2(add + i);
+            BackdropBlurStore2(sum_rb + i, rb + (p_add & kRedBlue) - (p_rem & kRedBlue));
+            BackdropBlurStore2(sum_g + i, g + ((p_add >> 8) & kGreen) - ((p_rem >> 8) & kGreen));
+        }
+        if (i < n)
+        {
+            row[i] = static_cast<u32>(BackdropBlurQuotient2(sum_rb[i], sum_g[i], recip));
+            sum_rb[i] = sum_rb[i] + (add[i] & 0x00FF00FFu) - (rem[i] & 0x00FF00FFu);
+            sum_g[i] = sum_g[i] + ((add[i] >> 8) & 0xFFu) - ((rem[i] >> 8) & 0xFFu);
+        }
+        if (tint_a != 0u)
+        {
+            for (i = 0u; i < n; ++i)
+            {
+                row[i] = BlendOver(row[i], tint_rgb, tint_a);
+            }
+        }
+    }
+}
+
 /// The pixel loops of `BackdropBlurAndTintRect`, one pixel at a time. `roi` is
 /// the clipped area on a surface with `stride` pixels per row. The kernel
 /// compositor passes `SurfaceBlurEngine` (blend_rows.h) instead, which must
@@ -343,11 +468,22 @@ struct BackdropBlurScalarEngine
         {
             for (u32 y = 0u; y < h; ++y)
             {
-                BackdropBlurLineScalar(roi + static_cast<u64>(y) * stride, 1u, w, r, line_scratch);
+                BackdropBlurRow(roi + static_cast<u64>(y) * stride, w, r, line_scratch);
             }
-            for (u32 x = 0u; x < w; ++x)
+            // The caller has checked that the scratch holds max(w, h) pixels.
+            const u32 strip = BackdropBlurStripWidth((w > h) ? w : h, r);
+            if (strip == 0u)
             {
-                BackdropBlurLineScalar(roi + x, stride, h, r, line_scratch);
+                for (u32 x = 0u; x < w; ++x)
+                {
+                    BackdropBlurLineScalar(roi + x, stride, h, r, line_scratch);
+                }
+                continue;
+            }
+            for (u32 x = 0u; x < w; x += strip)
+            {
+                const u32 n = (w - x < strip) ? (w - x) : strip;
+                BackdropBlurColumns(roi + x, stride, n, h, r, 0u, u8{0}, line_scratch);
             }
         }
     }

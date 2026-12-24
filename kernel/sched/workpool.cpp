@@ -155,6 +155,10 @@ void WorkerMain(void* arg)
     WorkPool* p = ctx->pool;
     const u32 my_idx = ctx->idx;
 
+    // An idle worker waits as long as nobody has work for it; that is no hang.
+    // A submitter that waits for a stuck item is still watched.
+    sched::SchedExemptCurrentFromHungTask();
+
     for (;;)
     {
         // ---- Sleep until there's work or shutdown ---------------
@@ -469,6 +473,166 @@ u32 WorkPoolPending(const WorkPool* p)
 u32 WorkPoolActive(const WorkPool* p)
 {
     return p == nullptr ? 0u : p->active;
+}
+
+u32 WorkPoolWorkerCount(const WorkPool* p)
+{
+    return p == nullptr ? 0u : p->worker_count;
+}
+
+// ---------------------------------------------------------------------------
+// ParallelRows and the system pool
+// ---------------------------------------------------------------------------
+
+namespace
+{
+
+// Shared state of one ParallelRows call. On the heap and reference counted,
+// because a helper item can still sit in the queue when the last row is done:
+// the caller must not wait for it (every worker may be blocked in a call of
+// its own), so whoever comes last frees the job.
+struct RowsJob
+{
+    RowsFn fn;
+    void* ctx;
+    u64 next; ///< First row nobody has claimed; atomic, may run past `end`.
+    u32 end;
+    u32 grain;
+    u32 rows_left; ///< Rows not finished yet; atomic.
+    u32 next_slot; ///< Atomic.
+    u32 refs;      ///< The caller plus every submitted helper; atomic.
+    sched::Mutex lock;
+    sched::Condvar done; ///< Signalled under `lock` when rows_left reaches 0.
+};
+
+void RowsJobRelease(RowsJob* job)
+{
+    if (__atomic_sub_fetch(&job->refs, 1u, __ATOMIC_ACQ_REL) == 0u)
+    {
+        duetos::mm::KFree(job);
+    }
+}
+
+void RowsJobRun(RowsJob* job, u32 slot)
+{
+    for (;;)
+    {
+        const u64 begin = __atomic_fetch_add(&job->next, static_cast<u64>(job->grain), __ATOMIC_RELAXED);
+        if (begin >= job->end)
+        {
+            return;
+        }
+        const u32 first = static_cast<u32>(begin);
+        const u32 count = (job->end - first < job->grain) ? (job->end - first) : job->grain;
+        job->fn(job->ctx, first, first + count, slot);
+        // Release: the caller's acquire load of 0 sees every chunk's writes.
+        if (__atomic_sub_fetch(&job->rows_left, count, __ATOMIC_ACQ_REL) == 0u)
+        {
+            sched::MutexLock(&job->lock);
+            sched::CondvarSignal(&job->done);
+            sched::MutexUnlock(&job->lock);
+        }
+    }
+}
+
+void RowsJobHelper(void* arg)
+{
+    auto* job = static_cast<RowsJob*>(arg);
+    RowsJobRun(job, __atomic_fetch_add(&job->next_slot, 1u, __ATOMIC_RELAXED));
+    RowsJobRelease(job);
+}
+
+constinit WorkPool* g_system_pool = nullptr;
+
+} // namespace
+
+u32 ParallelRowsSlots(const WorkPool* p)
+{
+    const u32 workers = WorkPoolWorkerCount(p);
+    return 1u + ((workers < kSystemWorkPoolMaxWorkers) ? workers : kSystemWorkPoolMaxWorkers);
+}
+
+void ParallelRows(WorkPool* p, u32 begin, u32 end, u32 grain, RowsFn fn, void* ctx)
+{
+    KASSERT(fn != nullptr, "workpool", "ParallelRows null fn");
+    if (begin >= end)
+    {
+        return;
+    }
+    const u32 step = (grain == 0u) ? 1u : grain;
+    const u32 rows = end - begin;
+    const u32 chunks = rows / step + ((rows % step != 0u) ? 1u : 0u);
+    u32 helpers = ParallelRowsSlots(p) - 1u;
+    helpers = (helpers < chunks - 1u) ? helpers : chunks - 1u;
+    auto* job = (helpers == 0u) ? nullptr : static_cast<RowsJob*>(duetos::mm::KMalloc(sizeof(RowsJob)));
+    if (job == nullptr)
+    {
+        fn(ctx, begin, end, 0u);
+        return;
+    }
+    *job = RowsJob{};
+    job->fn = fn;
+    job->ctx = ctx;
+    job->next = begin;
+    job->end = end;
+    job->grain = step;
+    job->rows_left = rows;
+    job->next_slot = 1u;
+    job->refs = 1u + helpers;
+
+    u32 submitted = 0u;
+    while (submitted < helpers && WorkPoolTrySubmit(p, &RowsJobHelper, job))
+    {
+        ++submitted;
+    }
+    for (u32 i = submitted; i < helpers; ++i)
+    {
+        RowsJobRelease(job); // the queue is full: go on with fewer helpers
+    }
+
+    RowsJobRun(job, 0u);
+    sched::MutexLock(&job->lock);
+    while (__atomic_load_n(&job->rows_left, __ATOMIC_ACQUIRE) != 0u)
+    {
+        sched::CondvarWait(&job->done, &job->lock);
+    }
+    sched::MutexUnlock(&job->lock);
+    RowsJobRelease(job);
+}
+
+void SystemWorkPoolInit()
+{
+    const u64 online = arch::SmpCpusOnline();
+    if (online < 2u || SystemWorkPool() != nullptr)
+    {
+        return;
+    }
+    const u32 workers =
+        (online - 1u < kSystemWorkPoolMaxWorkers) ? static_cast<u32>(online - 1u) : kSystemWorkPoolMaxWorkers;
+    // Room for the helpers of four calls at once; a call that finds the queue
+    // full runs with fewer.
+    __atomic_store_n(&g_system_pool, WorkPoolCreate(workers, workers * 4u, "syswork"), __ATOMIC_RELEASE);
+}
+
+WorkPool* SystemWorkPool()
+{
+    return __atomic_load_n(&g_system_pool, __ATOMIC_ACQUIRE);
+}
+
+void SystemWorkPoolLeaveWorkerCpus()
+{
+    const u32 workers = WorkPoolWorkerCount(SystemWorkPool());
+    if (workers == 0u)
+    {
+        return;
+    }
+    // WorkPoolCreate pins worker i to CPU i, and the system pool has fewer
+    // workers than CPUs, at most kSystemWorkPoolMaxWorkers.
+    const u32 worker_cpus = (1u << workers) - 1u;
+    if (!SchedSetAffinityMask(CurrentTask(), ~worker_cpus))
+    {
+        KLOG_WARN("workpool", "no CPU without a pool worker; the caller stays where it is");
+    }
 }
 
 // ---------------------------------------------------------------------------

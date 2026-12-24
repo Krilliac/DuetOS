@@ -148,7 +148,6 @@ void CursorSetDesktopBackground(u32 rgb)
 }
 void CursorSetColours(u32, u32) {}
 void FramebufferDropSnapshot() {}
-void AuroraWallpaperInvalidate() {}
 
 bool WindowIsAlive(WindowHandle h)
 {

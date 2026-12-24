@@ -18,26 +18,36 @@
  *   6. vignette
  *
  * Layers 1-3 and 6 are static for a given (framebuffer size, palette)
- * pair, and cost ~800 k per-pixel blends to produce. Recomputing them
- * on every DesktopCompose would roughly triple the compose cost, so
- * they are generated once into a full-screen RGB cache and blitted.
- * Layer 5 rotates with the ambient-motion phase and is therefore
- * painted live by wallpaper.cpp, on top of the blit.
+ * pair, and cost ~800 k per-pixel blends to produce, so they are
+ * generated once into a full-screen picture and blitted. Layer 5 is
+ * painted by wallpaper.cpp on top of the blit.
  *
- * Context: kernel, compositor thread only (the cache is a plain
- * global with no lock — every caller is already inside the
- * CompositorLock bracket that DesktopCompose holds).
+ * WHO BUILDS
+ *   A paint that finds no matching picture asks the builder task for one
+ *   and goes on with the old picture. The builder renders into new
+ *   memory on all cores (sched::ParallelRows) without the CompositorLock,
+ *   swaps the picture in under the lock and has the desktop composed
+ *   again. The blurred copy is built the same way, and only once a glass
+ *   surface has asked for it. Before the builder runs (boot) the first
+ *   paint builds in place.
+ *
+ * MEMORY
+ *   Up to two full-screen pictures. They are released three seconds after
+ *   the desktop started to show another wallpaper.
+ *
+ * Context: every function needs the CompositorLock (or boot) unless it
+ * says otherwise.
  */
 
 namespace duetos::drivers::video
 {
 
-/// Blit the cached Aurora base layers over the whole framebuffer,
-/// regenerating the cache first if the framebuffer geometry or the
-/// palette changed. Returns false when the layer could not be
-/// produced (no framebuffer, or the cache allocation failed) — the
-/// caller must then fall back to its flat painter so the desktop
-/// never ends up unpainted.
+/// Paint the Aurora base layers over the whole framebuffer. When the size or
+/// the palette changed, a new picture is requested and the old one (or, if it
+/// has another size, a gradient of the palette's base colours) is painted
+/// until it is ready. Returns false when there is no framebuffer or no memory
+/// for the picture: the caller must then fall back to its flat painter so the
+/// desktop never ends up unpainted.
 /// `light` selects the design's light-mode token column (README
 /// "Light"): a near-white gradient, dark hairlines, and a
 /// cooler, weaker vignette.
@@ -58,19 +68,35 @@ bool AuroraWallpaperPaint(u32 accent_native, u32 accent_peer, bool light);
 /// No-op when the cache is cold.
 void AuroraWallpaperRestoreCorners(u32 x, u32 y, u32 w, u32 h, u32 radius);
 
-/// Drop the cached surface so the next AuroraWallpaperPaint call
-/// regenerates it. Called on framebuffer rebind; a palette change is
-/// detected automatically from the accent pair.
-void AuroraWallpaperInvalidate();
+/// The desktop shows another wallpaper. After a grace period the builder
+/// releases both pictures.
+void AuroraWallpaperNotUsed();
 
-/// Shrinker for mm/reclaim. An invalidated cache keeps its frames for the next
-/// paint, which never comes when the new theme has another wallpaper: those
-/// frames can be freed. A cache that is on the screen is kept.
+/// Free the pictures now if AuroraWallpaperNotUsed was the last word. Returns
+/// the bytes freed, 0 when they are in use or the CompositorLock is taken. For
+/// the builder and for a memory shrinker. Call it without the CompositorLock:
+/// it try-locks it itself and frees after dropping it.
+u64 AuroraWallpaperReleaseUnused();
+
+/// The two halves of the mm/reclaim shrinker around AuroraWallpaperReleaseUnused:
+/// an estimate of what it would free now, and the release itself. A picture that
+/// is on the screen is kept. Deferred compositor work (heap frees, wakes, sound
+/// cues) waits for the next ordinary CompositorUnlock.
 u64 AuroraWallpaperUnusedBytes();
 u64 AuroraWallpaperShrink(const mm::ReclaimRequest& request);
 
-/// True when the O(1) pre-blurred wallpaper surface cache is populated and
-/// valid for the current framebuffer geometry and theme palette.
+/// One round of the builder: release, or build and publish what is asked for.
+/// `*published` is true when the desktop must be composed again. Returns the
+/// ticks after which it wants another round, 0 for "when asked". Takes the
+/// CompositorLock itself, never while it renders.
+u64 AuroraWallpaperBuildStep(bool* published);
+
+/// Kernel task (`wallpaper-build`) around AuroraWallpaperBuildStep. Start it
+/// once, after sched::SystemWorkPoolInit.
+void AuroraWallpaperBuilderTask(void*);
+
+/// True when the pre-blurred copy of the picture on screen is ready. Asking is
+/// what gets it built, so call it only from a surface that would use it.
 [[nodiscard]] bool AuroraWallpaperHasPreblurred() noexcept;
 
 /// Sample a single 0x00RRGGBB pixel from the pre-blurred wallpaper cache at
@@ -79,8 +105,11 @@ u64 AuroraWallpaperShrink(const mm::ReclaimRequest& request);
 
 /// Composite `[x, x+w) x [y, y+h)` of the O(1) pre-blurred wallpaper surface
 /// tinted by `(tint_argb, glass_alpha)` into the active framebuffer / compose
-/// shadow buffer. Falls back to `FramebufferBlendFill` if the pre-blurred
-/// cache is unavailable. No-op on empty rects or when `!FramebufferAvailable()`.
-void AuroraWallpaperBlitPreblurredGlass(u32 x, u32 y, u32 w, u32 h, u32 tint_argb, u8 glass_alpha) noexcept;
+/// shadow buffer. With `corner_radius` the pixels outside the four corner arcs
+/// stay as they are (same arcs as `FramebufferDrawRoundRect`). Falls back to
+/// `FramebufferBlendRoundRect` if the pre-blurred cache is unavailable. No-op
+/// on empty rects or when `!FramebufferAvailable()`.
+void AuroraWallpaperBlitPreblurredGlass(u32 x, u32 y, u32 w, u32 h, u32 tint_argb, u8 glass_alpha,
+                                        u32 corner_radius = 0u) noexcept;
 
 } // namespace duetos::drivers::video

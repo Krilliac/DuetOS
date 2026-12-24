@@ -14,14 +14,15 @@ DUETOS_NO_SANITIZE_WRAP u32 GlyphCache::BucketOf(const GlyphCacheKey& key)
     h ^= static_cast<u64>(key.face_size) << 20;
     h ^= static_cast<u64>(key.pixel_height) << 44;
     h ^= static_cast<u64>(key.glyph_index);
+    h ^= static_cast<u64>(key.phase) << 16;
     h *= 0x9E3779B97F4A7C15ULL;
     return static_cast<u32>(h >> 40) & (kBuckets - 1u);
 }
 
 bool GlyphCache::SameKey(const GlyphCacheKey& a, const GlyphCacheKey& b)
 {
-    return a.glyph_index == b.glyph_index && a.pixel_height == b.pixel_height && a.face_bytes == b.face_bytes &&
-           a.face_size == b.face_size;
+    return a.glyph_index == b.glyph_index && a.phase == b.phase && a.pixel_height == b.pixel_height &&
+           a.face_bytes == b.face_bytes && a.face_size == b.face_size;
 }
 
 bool GlyphCache::Find(const GlyphCacheKey& key, GlyphCacheBitmap* out)

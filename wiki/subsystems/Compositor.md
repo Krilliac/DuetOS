@@ -545,10 +545,41 @@ cached full-screen surface (`AllocateContiguousFrames`, ~3 MB at
 1024 × 768) and blitted per compose; `DesktopCompose` skips its own
 base gradient when `aurora_wallpaper` is set, since the blit covers
 every pixel. Layer 5 rides the ambient-motion phase and is painted
-live on top by `wallpaper.cpp`. A failed cache allocation logs
-`[video/aurora] backdrop cache alloc failed` and falls back to the
-pre-Aurora topo + arcs + brand-strap painter, so the desktop is never
-left unpainted.
+live on top by `wallpaper.cpp`.
+
+The `wallpaper-build` task makes the surfaces, not the compose. A compose
+that finds no picture for its (geometry, palette) asks for one and goes
+on with the previous picture. If there is none of this size, a gradient of
+the palette's base colours stands in for it. The flat topo + arcs painter
+runs only when there was no memory for the picture.
+The builder renders in bands on `ParallelRows` without the compositor
+lock, takes the lock to publish, and composes once. A picture that is
+needed before the builder task has started (boot) is rendered in place.
+The blurred copy behind the glass is a second surface and is built when a
+painter first asks for it (`AuroraWallpaperHasPreblurred`). A theme change
+holds the old pair until the new one is published; if the new blurred copy
+does not fit beside it, the builder publishes the picture, frees the old
+pair and tries the copy once more. Once no compose has used the picture for
+3 s (a plain theme is on), the builder frees both. Memory is always given
+back after the compositor lock is dropped, because freeing fills every page
+(8 MiB at 1280x800, 63 MiB at 4K).
+
+Measured in QEMU/WHPX at 1280x800 with measurement-only builds (2026-12-22),
+on a host shared with other work. Picture plus blurred copy take 22.9 ms on
+one CPU and 6.9 and 8.1 ms with the pool on four (medians of 60 builds per
+boot, about three times faster); in a live theme change, where the compositor
+shares the worker CPUs, 23 to 32 ms on one CPU and 8 to 21 ms, mostly 9 or
+10 ms, on four. These figures need a scheduler that leaves a task that is
+alone on its CPU running through a timer tick (see
+[Scheduler](../kernel/Scheduler.md)). Where every tick still forced a
+scheduler pass, a pool worker lost up to one 10 ms tick to the idle task in
+the middle of a band and four CPUs took 13 to 23 ms. The longest compositor
+lock hold in a change of Aurora theme, without and with the builder task on
+the same tree: 71-72 ms and 31-34 ms on four CPUs, 39-62 ms and 7-10 ms on
+one. What is left of it is the compose itself. The build times are
+`video/aurora` Info lines (`backdrop built`, `blurred copy built`, with `ms`
+and `threads`), so a release image prints them only once an administrator has
+set `loglevel I`.
 
 Layer 2's percentages are **viewport-corrected, not transcribed**. The
 design's blob layer is `inset:-10%` and each gradient ends at
@@ -613,23 +644,22 @@ identity.
 ### Desktop gadgets (`desktop_gadgets.cpp`)
 
 `README.md` §1's gadget column, at the right edge above the taskbar
-reserve. It now carries the three reference panels:
+reserve. It carries two of the three reference panels:
 
 - **Clock/date:** a glass round-rect carrying `HH:MM`, a `Weekday, Month
   D` line and a 36-px analogue dial with hour and minute hands over an
   accent hub. There is deliberately no second hand — the compose pump
   runs at 1 Hz at best, so a sweeping second hand would claim a
   freshness the reading does not have.
-- **Kernel:** the scheduler-owned 1 Hz sample ring feeds a 46-px CPU
-  sparkline plus cpu / ram / live / sleep / blocked / context-switch
-  rows, with the uptime (`FormatUptime`, `shell_stats_text.h`) beside the
-  sparkline. That slot showed frames per second until 2026-12-21; the
-  desktop repaints on change, so the honest idle reading was 0.4 to 7 FPS
-  and it looked like a failing machine.
-- **ABI peers:** the same scheduler sample carries process buckets for
-  native, Win32 PE and Linux peers. The scheduler maintains one counted
-  task representative per process so compositor paint can read the
-  bucketed totals without walking the task registry.
+- **System:** Processor, Memory and Up (`FormatUptime`,
+  `shell_stats_text.h`), labels muted and values in ink, with a 46-px CPU
+  sparkline fed by the scheduler-owned 1 Hz sample ring. The card is as
+  high as its text needs. Scheduler counters and the per-ABI process
+  counts are not here; Task Manager and the shell have them.
+
+The cards sit on the wallpaper itself, so their glass is a copy of the
+pre-blurred wallpaper (`AuroraWallpaperBlitPreblurredGlass`, which takes a
+corner radius). Until that copy is built they use the live blur.
 
 The panel is decoration: no hit-test, no click handler. It paints in
 the same compose slot as the desktop icons, so an open window occludes
@@ -1134,9 +1164,10 @@ finished 8-bit coverage bitmap, so a glyph is rasterised once and blitted
 after that.
 
 - **Key:** the face (address and length of its font bytes), the pixel
-  height and the glyph index. The rasteriser places glyphs on whole
-  pixels, so there is no sub-pixel phase in the key; a rasteriser that
-  gains one must add it.
+  height, the glyph index and the horizontal phase. A string draw places
+  each glyph to a quarter pixel across and to a whole pixel down, so one
+  glyph has at most four bitmaps, and each is its own entry (see
+  [UI Toolkit](UI-Toolkit.md#text-rendering)).
 - **Memory:** fixed, static, about 1.1 MiB of `.bss`: a 1 MiB arena of
   coverage bytes used as a ring, 2048 entry records and a hash index.
   Nothing is allocated. When a new bitmap does not fit, the oldest
@@ -1179,7 +1210,11 @@ open, over 30 s (two `gfx stats` readings):
 | edge tests | 1,176,086 | 939 |
 
 After the change the cache held 104 glyphs in 10,692 bytes, with a hit
-rate of 99.96 % over the window.
+rate of 99.96 % over the window. These readings, and the table, were taken
+when glyphs still sat on whole pixels. With the quarter-pixel phases the same
+desktop can need up to four entries per glyph: at most 416 entries in about
+42 KiB by that count, against room for 2048 entries in 1 MiB. Not measured
+again since.
 
 ### Anti-aliased strokes (`aa_stroke.h`)
 

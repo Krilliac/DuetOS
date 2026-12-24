@@ -619,7 +619,7 @@ void TopStripRedraw()
     {
         const TopStripTelemetry tel = ReadEffectiveTelemetry();
 
-        // "CPU 7%", as the dock pill and the Kernel gadget write it; the
+        // "CPU 7%", as the dock pill writes it; the
         // value is capped at 99 above, so it always fits the chip.
         char cpu_buf[12] = {'C', 'P', 'U', ' '};
         (void)FormatPercent(cpu_buf + 4, sizeof(cpu_buf) - 4u, tel.cpu_pct);

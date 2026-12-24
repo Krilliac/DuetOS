@@ -4,7 +4,7 @@
 
 /*
  * Text for the small system readouts the shell chrome shows: the dock's
- * stats pill and the desktop Kernel gadget.
+ * stats pill and the desktop System gadget.
  *
  * These replaced a frames-per-second figure. The compositor repaints on
  * change, so an idle desktop legitimately presents 0.4 to 7 frames a
@@ -71,10 +71,10 @@ constexpr u32 FormatPercent(char* dst, u32 cap, u32 pct) noexcept
     return at;
 }
 
-/// Write an uptime of `seconds`: "42s" in the first minute, then "7m",
-/// "3h 12m", "2d 04h". Seconds stop after the first minute on purpose: the
-/// desktop repaints about once a second when idle, and a seconds digit that
-/// skips reads as stutter. Returns the length written. `cap` >= 12 holds
+/// Write an uptime of `seconds`: "42 s" in the first minute, then "7 min",
+/// "3 h 12 min", "2 d 4 h". Seconds stop after the first minute on purpose:
+/// the desktop repaints about once a second when idle, and a seconds digit
+/// that skips reads as stutter. Returns the length written. `cap` >= 16 holds
 /// every value below 1000 days.
 constexpr u32 FormatUptime(char* dst, u32 cap, u64 seconds) noexcept
 {
@@ -83,7 +83,7 @@ constexpr u32 FormatUptime(char* dst, u32 cap, u64 seconds) noexcept
         return 0u;
     }
     u32 at = 0u;
-    auto put = [&](u64 v, bool pad2, char unit)
+    auto put = [&](u64 v, const char* unit)
     {
         char tmp[20] = {};
         u32 n = 0u;
@@ -92,24 +92,13 @@ constexpr u32 FormatUptime(char* dst, u32 cap, u64 seconds) noexcept
             tmp[n++] = static_cast<char>('0' + (v % 10u));
             v /= 10u;
         } while (v != 0u && n < sizeof(tmp));
-        if (pad2 && n == 1u)
-        {
-            tmp[n++] = '0';
-        }
         while (n > 0u && at + 1u < cap)
         {
             dst[at++] = tmp[--n];
         }
-        if (at + 1u < cap)
+        while (*unit != '\0' && at + 1u < cap)
         {
-            dst[at++] = unit;
-        }
-    };
-    auto space = [&]()
-    {
-        if (at + 1u < cap)
-        {
-            dst[at++] = ' ';
+            dst[at++] = *unit++;
         }
     };
     const u64 days = seconds / 86400u;
@@ -117,23 +106,21 @@ constexpr u32 FormatUptime(char* dst, u32 cap, u64 seconds) noexcept
     const u64 minutes = (seconds / 60u) % 60u;
     if (days != 0u)
     {
-        put(days, false, 'd');
-        space();
-        put(hours, true, 'h');
+        put(days, " d ");
+        put(hours, " h");
     }
     else if (hours != 0u)
     {
-        put(hours, false, 'h');
-        space();
-        put(minutes, true, 'm');
+        put(hours, " h ");
+        put(minutes, " min");
     }
     else if (minutes != 0u)
     {
-        put(minutes, false, 'm');
+        put(minutes, " min");
     }
     else
     {
-        put(seconds, false, 's');
+        put(seconds, " s");
     }
     dst[at] = '\0';
     return at;

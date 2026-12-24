@@ -259,6 +259,16 @@ In the real shell this belongs in the registry hive — see `IMPLEMENTATION.md` 
 
 ## Design tokens
 
+`--ink-3` (muted labels, units, tags, 11 px captions) was `#68737f` dark and
+`#7b8794` light in the first hand-off. Those are 3.6 to 4.1:1 on the dark
+window fills and 3.0 to 3.5:1 on the light ones, below the 4.5:1 reading
+minimum, so the shipped values are `#8d99a7` and `#525e6b` (4.5:1 or better,
+also on the wash, recess and selected-row surfaces; still dimmer than
+`--ink-2`). They live in
+`kernel/drivers/video/app_widgets/app_palette.h` and are checked against
+every client fill and those three surfaces by
+`tests/host/test_app_palette.cpp`.
+
 **Dark (default)**
 ```
 --bg-0 #04060a   --bg-1 #080c12   --bg-2 #0e141d   --bg-3 #131b25
@@ -266,7 +276,7 @@ In the real shell this belongs in the registry hive — see `IMPLEMENTATION.md` 
 --glass-3 rgba(255,255,255,.06)   --recess rgba(4,7,11,.42)
 --line rgba(255,255,255,.1)       --line-2 rgba(255,255,255,.2)
 --sheen rgba(255,255,255,.34)
---ink #eef3f9    --ink-2 #a7b3c2  --ink-3 #68737f
+--ink #eef3f9    --ink-2 #a7b3c2  --ink-3 #8d99a7
 --accent #31e0c0 --accent-2 #ffc046 --danger #ff5f57
 --hover rgba(255,255,255,.07)     --press rgba(255,255,255,.12)
 --shadow-win 0 44px 90px -28px rgba(0,0,0,.78)
@@ -283,7 +293,7 @@ In the real shell this belongs in the registry hive — see `IMPLEMENTATION.md` 
 --glass-3 rgba(9,20,38,.03)       --recess rgba(9,20,38,.045)
 --line rgba(9,20,38,.1)           --line-2 rgba(9,20,38,.14)
 --sheen #ffffff
---ink #111a24    --ink-2 #4b5765  --ink-3 #7b8794
+--ink #111a24    --ink-2 #4b5765  --ink-3 #525e6b
 --accent #0aa58f --accent-2 #b6791a (light-mode pair for the built-in Duet preset)
 --shadow-win 0 34px 70px -26px rgba(16,28,48,.34)
 --shadow-float 0 20px 44px -18px rgba(16,28,48,.28)

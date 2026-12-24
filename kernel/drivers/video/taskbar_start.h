@@ -201,6 +201,31 @@ constexpr TaskbarClockRows ComputeTaskbarClockRows(u32 bar_y, u32 bar_h, bool us
     return {top_y, bot_y};
 }
 
+/// Room on each side of the stats pill's divider hairline, and the width the
+/// divider takes between the sparkline and the memory half.
+inline constexpr u32 kStatsPillDividerGap = 7;
+inline constexpr u32 kStatsPillSepW = 2u * kStatsPillDividerGap + 1u;
+
+/// What the island's right-hand cluster takes besides its text: the
+/// show-desktop rail and its gap (8), the clock block's inset (12), the three
+/// tray cells with their gaps (82), and the stats pill's sparkline, gap and
+/// padding (84).
+inline constexpr u32 kTaskbarIslandClusterFixedW = 8u + 12u + 82u + 84u;
+
+/// Width the island dock keeps free, right of its app buttons, for the stats
+/// pill, the tray, the clock and the show-desktop rail. `pill_text_w` is the
+/// measured width of the pill's text ("CPU 100%", `kStatsPillSepW` and
+/// "MEM 100%"), `date_text_w` that of the clock's date row.
+///
+/// The pill and the clock are as wide as their text, and the text follows the
+/// UI metrics step, so the reserve is measured, not assumed: a fixed 330 px
+/// (right for 92 + 52 px of 11 px captions) let the wider 12 px pill slide
+/// over the last app button at 1920x1080.
+constexpr u32 TaskbarIslandRightReserve(u32 pill_text_w, u32 date_text_w)
+{
+    return kTaskbarIslandClusterFixedW + pill_text_w + date_text_w;
+}
+
 // ---------------------------------------------------------------------------
 // Wave 17: Duet Aero Studio — Concept D 36px Circular Start Orb &
 // 44px Grounded Glass Taskbar (Left / Centered dock + Show Desktop sliver).

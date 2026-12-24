@@ -21182,3 +21182,43 @@ Rejected:
 - Granting the program's folder wherever it is: an installer in `DOWNLOAD` would read every other download, a program in the root everything.
 - Naming the data folder after the program: two programs called `SETUP.EXE` would share one.
 - A user switch that only clears the previous user's Notes: HexView, ImageView and Quick Look hold file content too. Every app that does needs a row in `kDesktopScrubHooks`; `tools/test/test-app-scrub-hook-contract.py` checks it.
+
+### One UI metrics table, derived colour roles, kerned fractional text, one scrollbar, splash without a band (2026-12-21, b1-type-chrome)
+
+- **Sizes come from `UiMetrics()` (`ui_metrics.h`), two constexpr rows picked by the live framebuffer width** (step 1 from 1600 px). `ChromeTextRoleHeight` reads its TrueType sizes there through `UiTextMetrics()`, which stays on the step-0 row (13 / 11 px) on every screen while `kUiTextFollowsStep` is false; the 14 / 12 px sizes are in the table and switch on with that one constant. Bitmap themes keep the 8x8 cell.
+- **Colour roles are functions of the `Theme`, not new palette columns.** Muted, disabled, `border_strong`, state washes, accent fill and on-accent are computed (`UiMutedInk`, `UiStateWash`, ...). The one stored addition is `Theme::accent_text`, set on the four themes whose accent is below 4.5:1 on their surface; 0 means "reuse the accent".
+- **Text is centred on the capital band** (`ChromeTextCenterY`), and `AppLabel` / `AppButton` clip to their bounds (`ChromeTextDrawClippedTo`). On the 8x8 path both behave as before.
+- **The text pen is 26.6 fixed point with `kern` format-0 pairs, and a glyph's ink goes at the pen plus its left side bearing on a quarter-pixel grid.** The rasteriser makes up to four bitmaps per glyph (one per horizontal phase) and `GlyphCacheKey` carries the phase. A glyph that cannot be rendered now takes its `hmtx` advance in the draw as it always did in the measure.
+- **Scrollbars: one painter, no track, pill thumb** in ink at alpha 128 on TrueType themes, minimum length from the metrics table; bitmap themes keep the slab pixel for pixel.
+- **App muted ink is `#8D99A7` / `#525E6B`** (4.5:1 or better on every client fill and on the wash, recess and selection surfaces over it; the first pair, `#8A96A4` / `#5C6876`, was 4.40:1 on a selected row of Duet and 3.95 to 4.4:1 on the light themes' washes and selected rows), and High Contrast gets its own `AppPalette` row (`high_contrast`, every text level at least 7:1).
+- **The splash repaints the wallpaper instead of clearing with a flat rectangle**, draws the Duet mark with arcs (no SVG set, no font needed), a per-phase progress bar and a caption in the theme's muted ink; `SplashDismiss` leaves the bare wallpaper.
+
+Rejected:
+- Storing every role as a `Theme` field: twelve tables times eight roles to keep in step by hand, when all but `accent_text` follow from ink, surface and accent by a blend.
+- An in-kernel WCAG contrast function to pick inks at run time: it needs the sRGB transfer curve (floating point or a 256-entry table) for a choice the theme tables already fix; the ratios are recomputed in host tests instead.
+- Picking `on_accent` by best contrast instead of the direction's luma rule (above 140 is dark): Violet would get dark text at 4.56:1 instead of white at 4.23:1, but the direction sets Violet and Blue filled buttons in bold white; kept as written.
+- Applying the step-1 text sizes now: tried live at 1920x1080, 14 px body text ran the lines of About, Settings and System Monitor into each other (their 12 px line pitch is their own), the stats pill over the last dock button and the dock clock's time over its date. The dock, the clock and the gadget cards now measure their text; the apps are restyled by their own lanes, and the sizes switch on after that.
+- Whole-pixel glyph placement (round the fractional pen per glyph, one bitmap per glyph): shipped first to keep the glyph cache small, and looked wrong in review. The bitmap went at the pen, so the left side bearing was dropped and both bearings fell to the glyph's right, and rounding added half a pixel either way: at 11 and 13 px one word showed gaps of 1 and 3 px ("DI SK", "APP S", "Tue sday", the clock's "06: 35"). Four phases cost up to four cache entries per glyph and size; the cache is first in, first out and bounded as before.
+- Reading `GPOS` for kerning: 76 KB of lookups against a 5 KB `kern` table that holds the same Latin pairs for these two faces.
+- Changing `ScrollbarThumbH`'s 6 px floor on every theme: the bitmap themes are meant to stay pixel-identical.
+- Showing the mark from the SVG set (`WallpaperSvgInit`): the set is initialised after the first splash frames and lives in `wallpaper.cpp`; four arcs draw the same mark from the first frame.
+- Giving the splash its own save-under buffer to restore pixels: `WallpaperPaint` already repaints the backdrop in about 2 ms and allocates nothing.
+
+### The wallpaper is built off the compositor lock, and freed when unused (2026-12-21, b1-glass-wallpaper)
+
+- **Decision:** a `wallpaper-build` task renders the Aurora picture and its blurred copy in bands on the system work pool, and takes the compositor lock only to publish. A compose never renders them; it shows the previous picture until the new one is there. Both are freed 3 s after the last compose that used them.
+- **Decision:** the blurred copy is built when a painter first asks for it, not with every picture.
+- **Decision:** the blur's vertical pass runs row by row over strips that fit the existing line scratch, not over a ring of rows.
+- **Why:** a theme change rendered both pictures inside the compose and froze input for that long; a plain theme kept two screen images of memory for nothing.
+- **Rules out:** work items that take the compositor lock (the submitter of a `ParallelRows` job may hold it), and using a cached picture without `BlurredReady()` / `PictureShown()`.
+
+Rejected:
+- Freeing at once on a theme change: switching through the themes in Settings would allocate and render on every step.
+- A 272 KiB ring buffer for the vertical blur: permanent memory for the same speed.
+
+### The desktop shows one System card and no text on the wallpaper (2026-12-21, b1-glass-wallpaper)
+
+- **Decision:** the gadget column is the clock and one System card (Processor, Memory, Up). Live / sleeping / blocked task counts, context switches and per-ABI process counts are for Task Manager and the shell.
+- **Decision:** no wallpaper paints text, and the topo rings on Amber are tinted from its accent.
+- **Decision:** `FormatUptime` spells its units ("3 h 12 min").
+- **Rules out:** a card with a fixed height; it follows its rows.

@@ -5,7 +5,6 @@
 #include "debug/probes.h"
 #include "log/klog.h"
 #include "drivers/video/blend_math.h"
-#include "drivers/video/chrome_text.h"
 #include "drivers/video/framebuffer.h"
 #include "drivers/video/shadow.h"
 #include "drivers/video/svg.h"
@@ -15,7 +14,6 @@
 #include "generated_svg_duet-mark.h"
 #include "generated_svg_syscalls-grid.h"
 #include "generated_svg_topo.h"
-#include "mm/frame_allocator.h"
 #include "security/login.h"
 #include "time/timekeeper.h"
 
@@ -323,33 +321,14 @@ void PaintDuetArcs(u32 desktop_rgb, u32 fb_w, u32 fb_h, double pulse)
     FramebufferFillCircle(cx + offset, cy, 3u, amber);
 }
 
-// Paint the prototype's brand strap: small caps text in the
-// upper-left ("DUETOS · BUILD 0.9.4 · X86_64") and stats in the
-// lower-right ("SYSCALLS 57 · DLLS 29 · EXPORTS 760"). Painted
-// at low contrast so the rings + window chrome dominate. Used
-// only on Duet-family themes — the prototype is the only design
-// that calls for chrome-grade typography on the wallpaper.
-void PaintDuetBrandText(u32 desktop_rgb, u32 fb_w, u32 fb_h)
+// Colour of the topo rings on the Amber desktop: 40 % of the way from the
+// ground to the accent, a quiet amber (about 2:1). The asset's own stroke is a
+// blue-grey, the only cold colour on that screen. `pulse_alpha` (0 while the
+// wallpaper is still) lets the rings brighten with the motion pulse.
+u32 AmberRingTint(u32 desktop_rgb, u32 accent, u32 pulse_alpha)
 {
-    if (fb_w < 320U || fb_h < 200U)
-        return; // not enough room to read; skip
-    const u32 ink = AmbientStrokeRgb(desktop_rgb, 56);
-    constexpr const char* kHeader = "DUETOS  BUILD 0.9.4  X86_64";
-    constexpr const char* kFooter = "SYSCALLS 57  DLLS 29  EXPORTS 760";
-    // Header: 28-px from the top-left corner, Caption role.
-    // bg = desktop_rgb (closest match to the gradient at the
-    // anchor's row) so the glyph cell doesn't paint a hard rect.
-    ChromeTextDraw(ChromeTextRole::Caption, 28, 28, kHeader, ink, desktop_rgb);
-    // Footer: bottom-right, 28-px inset above the taskbar
-    // reserve. Width comes from the chrome-text dispatcher so the
-    // measurement matches the actual rendered advance regardless
-    // of whether TTF or bitmap is active under the theme.
-    const u32 fw = ChromeTextMeasure(ChromeTextRole::Caption, kFooter);
-    const u32 reserve = 80u; // matches Duet taskbar + spacing
-    if (fb_h > reserve + 28u && fb_w > fw + 28u)
-    {
-        ChromeTextDraw(ChromeTextRole::Caption, fb_w - fw - 28u, fb_h - reserve - 8u, kFooter, ink, desktop_rgb);
-    }
+    const u32 alpha = 102U + ((pulse_alpha < 64U) ? pulse_alpha : 64U);
+    return 0xFF000000U | BlendOver(desktop_rgb & 0x00FFFFFFU, accent & 0x00FFFFFFU, static_cast<u8>(alpha));
 }
 
 // Aurora arcs watermark — docs/aurora-theme/README.md §1 layer 5.
@@ -470,6 +449,10 @@ void WallpaperPaint(u32 desktop_rgb)
 
     const ThemeId tid = ThemeCurrentId();
     const Theme& cur_theme = ThemeCurrent();
+    if (!cur_theme.aurora_wallpaper)
+    {
+        AuroraWallpaperNotUsed(); // gives its pictures back after a while
+    }
     auto paint_fallback_gradient = [&]()
     {
         const u32 top = LightenRgb(desktop_rgb, 18);
@@ -494,7 +477,7 @@ void WallpaperPaint(u32 desktop_rgb)
         // it could join the cached layers; it has not been moved there
         // yet. Palettes that don't opt in — and a boot
         // where the cache allocation failed — fall through to the
-        // pre-Aurora topo + arcs + brand-strap painter below after ensuring
+        // pre-Aurora topo + arcs painter below after ensuring
         // the shadow surface is freshly filled.
         if (cur_theme.aurora_wallpaper)
         {
@@ -510,12 +493,10 @@ void WallpaperPaint(u32 desktop_rgb)
             // prior frames / cursor sprites never smear.
             paint_fallback_gradient();
         }
-        // Refined Duet wallpaper:
-        //   1. Concentric partial arcs in teal + amber, mirroring
-        //      the prototype's `ArcsWallpaper` motif.
-        //   2. Brand text strap (top-left build banner +
-        //      bottom-right stats footer) for the prototype's
-        //      "instrumented surface" feel.
+        // Refined Duet wallpaper: concentric partial arcs in teal +
+        // amber, mirroring the prototype's `ArcsWallpaper` motif. No
+        // text: the version and the counts belong in About, and a line
+        // of it behind the desktop icons reads as a drawing fault.
         //
         // Earlier slices stacked topo contour rings underneath
         // the arcs; the layered look read as visual noise once
@@ -555,13 +536,6 @@ void WallpaperPaint(u32 desktop_rgb)
             }
         }
         PaintDuetArcs(desktop_rgb, info.width, info.height, g_motion.pulse_boost);
-        PaintDuetBrandText(desktop_rgb, info.width, info.height);
-        // Live kernel-stats footer used to paint syscall / DLL / export
-        // counts in the bottom-right of the wallpaper. With the chrome
-        // polish slice (drag affordance, focus shadow, app glyphs) the
-        // wallpaper competes with window content for the eye; the
-        // stats are reachable from Sysmon + About anyway. Skipped to
-        // keep the desktop reading as "calm surface, sharp chrome".
         break;
     case ThemeId::Classic:
         PaintClassicBubbles(desktop_rgb, info.width, info.height);
@@ -599,15 +573,15 @@ void WallpaperPaint(u32 desktop_rgb)
         break;
     case ThemeId::Amber:
         // Topo contour rings under the phosphor scanlines: same drift+tint
-        // path as Duet and Slate10. The pulse tint pushes toward the amber
-        // accent so the contour lines breathe in the theme's own hue.
+        // path as Duet and Slate10, but in the theme's own hue also while the
+        // wallpaper is still.
         // Scanlines paint on top, preserving the CRT-phosphor identity while
         // adding the subtle landscape texture below.
         if (g_svg_inited && g_svg_topo.shape_count > 0)
         {
             const i32 drift = g_motion.topo_drift_px;
             const u32 pulse_alpha = static_cast<u32>(g_motion.pulse_boost * 255.0);
-            const u32 tint_argb = (pulse_alpha << 24) | (ThemeCurrent().taskbar_accent & 0x00FFFFFFU);
+            const u32 tint_argb = AmberRingTint(desktop_rgb, cur_theme.taskbar_accent, pulse_alpha);
             SvgRender(g_svg_topo, -drift, 0, info.width, info.height, tint_argb);
             if (drift > 0)
             {

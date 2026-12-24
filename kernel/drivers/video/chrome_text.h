@@ -14,13 +14,14 @@
  * ThemeCurrent().font_kind + TtfChromeFontGet() / TtfChromeBoldGet()
  * registration state.
  *
- * Four type roles per the design spec; mono path (terminal, kernel
+ * Five type roles (sizes: ui_metrics.h); mono path (terminal, kernel
  * shell, hex viewer) stays on the bitmap font intentionally and does
  * NOT route through this API.
  *
  * Scope limits:
  *   - GUI chrome only; mono paths route directly to FramebufferDrawString.
- *   - Integer pixel positions; TTF advances rounded to pixel grid.
+ *   - Callers pass whole pixel positions. Inside a string the TTF pen is
+ *     fractional (1/64 px, kerned) and a glyph is placed to a quarter pixel.
  *   - Regular + Bold only; italic / additional weights are YAGNI for v0.
  *   - No bidi / RTL / no HiDPI scaling. (TTF glyphs are cached below this
  *     API, in ttf_raster.cpp.)
@@ -37,6 +38,19 @@ enum class ChromeTextRole : u8
     Title = 1,   // ~16 px TTF / scale 2 bitmap — window titlebars, modal titles, card name
     Body = 2,    // ~13 px TTF / scale 1 bitmap — menu rows, button labels, dialog text
     Caption = 3, // ~11 px TTF / scale 1 bitmap — hints, status, tooltips, timestamps
+    Heading = 4, // ~16 px TTF / scale 2 bitmap — the one heading of a view (drawn Bold)
+};
+
+/// Number of roles; they are 0 .. kChromeTextRoleCount - 1.
+inline constexpr u32 kChromeTextRoleCount = 5;
+
+/// A pixel rectangle text is allowed to touch.
+struct ChromeTextClip
+{
+    u32 x;
+    u32 y;
+    u32 w;
+    u32 h;
 };
 
 enum class ChromeTextWeight : u8
@@ -52,13 +66,24 @@ enum class ChromeTextWeight : u8
 void ChromeTextDraw(ChromeTextRole role, u32 x, u32 y, const char* text, u32 fg, u32 bg,
                     ChromeTextWeight weight = ChromeTextWeight::Regular);
 
+/// ChromeTextDraw that touches no pixel outside `clip`: glyph rows and
+/// columns beyond it are cut. For text in a band that may be shorter than
+/// the line (status strips) or narrower than the string. TrueType path
+/// only; the 8x8 bitmap path has no clipped draw and paints exactly what
+/// ChromeTextDraw paints, so the bitmap themes do not change.
+/// Same context as ChromeTextDraw.
+void ChromeTextDrawClippedTo(ChromeTextRole role, u32 x, u32 y, const char* text, u32 fg, u32 bg,
+                             ChromeTextWeight weight, const ChromeTextClip& clip);
+
 /// Pixel width the string occupies at the role and weight under the active
 /// theme. TTF measurement uses the same regular/bold face that Draw selects;
 /// bitmap measurement returns strlen * scale * 8. Returns 0 for null/empty
 /// text.
 u32 ChromeTextMeasure(ChromeTextRole role, const char* text, ChromeTextWeight weight = ChromeTextWeight::Regular);
 
-/// Pixel height (ascent + descent) for the role under the active theme.
+/// Pixel height for the role under the active theme: the TrueType em size
+/// from the UI metrics table (ui_metrics.h, `UiTextMetrics()`: the step-0
+/// sizes on every screen for now), or the 8x8 cell times the role's scale.
 u32 ChromeTextRoleHeight(ChromeTextRole role);
 
 /// Boot-time self-test: validates role pixel sizes match the design

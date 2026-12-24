@@ -85,6 +85,28 @@ void FramebufferDrawString(u32 x, u32 y, const char* text, u32, u32)
         ++n;
     Drew(x, y, n * 8u, 8u);
 }
+// The mark, the bar and the caption of the splash.
+void FramebufferStrokeArc(duetos::i32 cx, duetos::i32 cy, duetos::i32 radius, duetos::i32, duetos::i32, u32 thickness,
+                          u32)
+{
+    const u32 reach = static_cast<u32>(radius) + thickness;
+    Drew(static_cast<u32>(cx) - reach, static_cast<u32>(cy) - reach, 2u * reach + 1u, 2u * reach + 1u);
+}
+void FramebufferBlendRoundRect(u32 x, u32 y, u32 w, u32 h, u32, u32)
+{
+    Drew(x, y, w, h);
+}
+void FramebufferFillRoundRect(u32 x, u32 y, u32 w, u32 h, u32, u32)
+{
+    Drew(x, y, w, h);
+}
+void FramebufferDrawStringTransparent(u32 x, u32 y, const char* text, u32)
+{
+    u32 n = 0u;
+    while (text[n] != '\0')
+        ++n;
+    Drew(x, y, n * 8u, 8u);
+}
 void FramebufferPresent()
 {
     g_unsent = Unsent{};
@@ -102,6 +124,18 @@ const Theme& ThemeCurrent()
 void ChromeTextDraw(ChromeTextRole, u32 x, u32 y, const char*, u32, u32, ChromeTextWeight)
 {
     Drew(x, y, 100u, 12u);
+}
+bool ChromeTextUsesTtf()
+{
+    return true;
+}
+u32 ChromeTextMeasure(ChromeTextRole, const char*, ChromeTextWeight)
+{
+    return 100u;
+}
+u32 ChromeTextCenterY(ChromeTextRole, u32 box_y, u32)
+{
+    return box_y;
 }
 void WallpaperPaint(u32)
 {

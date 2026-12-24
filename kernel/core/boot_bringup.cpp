@@ -4188,10 +4188,11 @@ void BootBringupDesktop(duetos::uptr multiboot_info)
     // firmware-level shutdown, so any on-screen state matches the
     // power request.
     duetos::drivers::gpu::DpmsInit();
-    // Pass B — splash ticker. SplashInit paints the wallpaper backdrop
-    // + opens the bottom-left phase ticker. Every milestone below fires
-    // SplashAdvancePhase to keep the user's boot visible. SplashDismiss
-    // clears the ticker before the login gate paints its own surface.
+    // Pass B — boot splash. SplashInit paints the wallpaper backdrop with
+    // the centred Duet mark and an empty progress bar. Every milestone
+    // below fires SplashAdvancePhase, which moves the bar one step and
+    // names the phase in a caption under it. SplashDismiss repaints the
+    // bare wallpaper before the login gate paints its own surface.
     duetos::drivers::video::SplashInit();
     duetos::drivers::video::SplashAdvancePhase("framebuffer up");
     if constexpr (duetos::core::kBootSelfTests)
@@ -5769,8 +5770,9 @@ void BootBringupDesktop(duetos::uptr multiboot_info)
         const auto mode = want_tty ? duetos::core::LoginMode::Tty : duetos::core::LoginMode::Gui;
         if (mode == duetos::core::LoginMode::Gui)
         {
-            // Splash ticker has done its job; clear it before the login
-            // gate paints its own surface. TTY path skips this — splash
+            // The splash has done its job; put the bare wallpaper back
+            // (mark, bar and caption go) before the login gate paints its
+            // own surface. TTY path skips this — splash
             // never started in TTY mode (SplashInit no-ops when FB is
             // unavailable) so Dismiss is a no-op there too, but we
             // avoid the call for clarity.

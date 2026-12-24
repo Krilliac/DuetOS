@@ -13604,6 +13604,7 @@ endif()
 # Bold text on the 8x8 themes: ChromeTextDraw's second pass must not erase the
 # first. The function is lifted out of chrome_text.cpp and paints into a buffer.
 add_host_test(chrome_text_bold)
+host_kernel_function(chrome_text_bold drivers/video/chrome_text.cpp "void DrawImpl" ctb_draw_impl)
 host_kernel_function(chrome_text_bold drivers/video/chrome_text.cpp "void ChromeTextDraw" ctb_draw)
 
 # fx-toolbar-launcher: an app's window is titled as the launcher lists the app
@@ -15361,6 +15362,7 @@ host_kernel_function(wallpaper_shrink_unlock drivers/video/widget.cpp "void Comp
 host_kernel_function(wallpaper_shrink_unlock drivers/video/widget.cpp "bool CompositorTryLock" wsu_try_lock)
 host_kernel_function(wallpaper_shrink_unlock drivers/video/widget.cpp "void CompositorUnlock" wsu_unlock)
 host_kernel_function(wallpaper_shrink_unlock drivers/video/widget.cpp "void CompositorUnlockOnly" wsu_unlock_only)
+host_kernel_function(wallpaper_shrink_unlock drivers/video/wallpaper_aurora.cpp "u64 AuroraWallpaperReleaseUnused" wsu_release_unused)
 host_kernel_function(wallpaper_shrink_unlock drivers/video/wallpaper_aurora.cpp "u64 AuroraWallpaperUnusedBytes" wsu_unused_bytes)
 host_kernel_function(wallpaper_shrink_unlock drivers/video/wallpaper_aurora.cpp "u64 AuroraWallpaperShrink" wsu_shrink)
 
@@ -15442,3 +15444,114 @@ add_test(
     NAME app_scrub_hook_contract
     COMMAND Python3::Interpreter -B "${CMAKE_SOURCE_DIR}/../../tools/test/test-app-scrub-hook-contract.py"
 )
+
+# b1-type-chrome: the shared UI pieces (metrics table, cap-band centring,
+# colour roles, kerned text, one scrollbar painter, boot splash). These link
+# the real theme tables through tests/host/ui_theme_host.h.
+set(_b1tc_video "${CMAKE_SOURCE_DIR}/../../kernel/drivers/video")
+add_host_test(ui_metrics)
+target_sources(test_ui_metrics PRIVATE
+    "${_b1tc_video}/theme.cpp"
+    "${_b1tc_video}/chrome_text.cpp"
+    "${_b1tc_video}/chrome_text_layout.cpp"
+    "${_b1tc_video}/ui_metrics.cpp"
+    "${_b1tc_video}/ttf.cpp"
+    "${_b1tc_video}/ttf_raster.cpp"
+    "${_b1tc_video}/glyph_cache.cpp"
+    "${_b1tc_video}/app_widgets/app_label.cpp"
+    "${_b1tc_video}/app_widgets/app_button.cpp"
+    "${_b1tc_video}/app_widgets/app_palette.cpp"
+)
+target_compile_definitions(test_ui_metrics PRIVATE DUETOS_SOURCE_DIR="${CMAKE_SOURCE_DIR}/../..")
+
+add_host_test(ttf_kerning)
+target_sources(test_ttf_kerning PRIVATE
+    "${_b1tc_video}/ttf.cpp"
+    "${_b1tc_video}/ttf_raster.cpp"
+    "${_b1tc_video}/glyph_cache.cpp"
+)
+target_compile_definitions(test_ttf_kerning PRIVATE DUETOS_SOURCE_DIR="${CMAKE_SOURCE_DIR}/../..")
+
+add_host_test(scrollbar_theme)
+target_sources(test_scrollbar_theme PRIVATE
+    "${_b1tc_video}/theme.cpp"
+    "${_b1tc_video}/scrollbar.cpp"
+    "${_b1tc_video}/ui_metrics.cpp"
+    "${_b1tc_video}/app_widgets/app_scrollbar.cpp"
+)
+
+add_host_test(splash_layout)
+target_sources(test_splash_layout PRIVATE
+    "${_b1tc_video}/theme.cpp"
+    "${_b1tc_video}/splash.cpp"
+    "${_b1tc_video}/chrome_text.cpp"
+    "${_b1tc_video}/chrome_text_layout.cpp"
+    "${_b1tc_video}/ui_metrics.cpp"
+    "${_b1tc_video}/ttf.cpp"
+    "${_b1tc_video}/ttf_raster.cpp"
+    "${_b1tc_video}/glyph_cache.cpp"
+)
+
+# test_app_palette (registered further up) reads the client fills from the
+# real theme tables.
+target_sources(test_app_palette PRIVATE
+    "${_b1tc_video}/theme.cpp"
+    "${_b1tc_video}/app_widgets/app_palette.cpp"
+)
+
+# b1-type-chrome: shell layouts that hold text follow the UI metrics step
+# (dock reserve, gadget card heights), and nobody tells the font path from a
+# role height.
+add_host_test(ui_step_layout)
+add_test(NAME app_button_hover_wash_contract COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/../../tools/test/test-app-button-hover-wash-contract.py")
+add_test(NAME chrome_text_size_literal_contract COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/../../tools/test/test-chrome-text-size-literal-contract.py")
+
+# b1-type-chrome: each letter's ink sits where the font puts it (pen plus
+# left side bearing, to a quarter pixel), measured on the rendered coverage.
+add_host_test(ttf_subpixel)
+target_sources(test_ttf_subpixel PRIVATE
+    "${_b1tc_video}/ttf.cpp"
+    "${_b1tc_video}/ttf_raster.cpp"
+    "${_b1tc_video}/glyph_cache.cpp"
+)
+target_compile_definitions(test_ttf_subpixel PRIVATE DUETOS_SOURCE_DIR="${CMAKE_SOURCE_DIR}/../..")
+
+# b1-type-chrome: hover and pressed fills of the shared app key follow the
+# UI metrics table's state washes.
+add_host_test(app_button_states)
+target_sources(test_app_button_states PRIVATE
+    "${_b1tc_video}/theme.cpp"
+    "${_b1tc_video}/ui_metrics.cpp"
+    "${_b1tc_video}/chrome_text.cpp"
+    "${_b1tc_video}/chrome_text_layout.cpp"
+    "${_b1tc_video}/ttf.cpp"
+    "${_b1tc_video}/ttf_raster.cpp"
+    "${_b1tc_video}/glyph_cache.cpp"
+    "${_b1tc_video}/app_widgets/app_button.cpp"
+    "${_b1tc_video}/app_widgets/app_palette.cpp"
+)
+
+# b1-glass-wallpaper: when the Aurora wallpaper's pictures are built, by whom,
+# and when their memory goes back. Real wallpaper_aurora.cpp over stand-ins.
+if(NOT MSVC)
+add_host_test(wallpaper_release)
+target_compile_definitions(test_wallpaper_release PRIVATE DUETOS_HOST_TEST=1)
+target_sources(test_wallpaper_release PRIVATE
+    "${CMAKE_SOURCE_DIR}/../../kernel/drivers/video/wallpaper_aurora.cpp"
+)
+target_link_libraries(test_wallpaper_release PRIVATE Threads::Threads)
+target_compile_options(test_wallpaper_release PRIVATE
+    -Wno-conversion -Wno-sign-conversion -Wno-shadow)
+endif()
+
+# b1-glass-wallpaper: the desktop gadget cards use the pre-blurred wallpaper,
+# say plain things and hold their text. Real desktop_gadgets.cpp.
+if(NOT MSVC)
+add_host_test(gadget_glass_path)
+target_compile_definitions(test_gadget_glass_path PRIVATE DUETOS_HOST_TEST=1)
+target_sources(test_gadget_glass_path PRIVATE
+    "${CMAKE_SOURCE_DIR}/../../kernel/drivers/video/desktop_gadgets.cpp"
+)
+target_compile_options(test_gadget_glass_path PRIVATE
+    -Wno-conversion -Wno-sign-conversion -Wno-shadow)
+endif()

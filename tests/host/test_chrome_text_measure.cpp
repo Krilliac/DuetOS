@@ -4,25 +4,19 @@
 // Verifies the bitmap-path exact math AND the TTF-path defensive
 // fallback estimate (`chars * px * 55 / 100`).
 //
-// As of the 2026-05-25 Pass C residuals slice, the kernel's TTF
-// branch routes through `TtfMeasureString` (real per-glyph `hmtx`
-// advance sum at the requested pixel size) — that path requires a
-// loaded TtfFont so it isn't exercisable from a hosted test that
-// doesn't link the kernel rasterizer + font asset. The kernel only
-// falls back to the proportional estimate when no chrome font is
-// registered (a defensive branch — UseTtf already gates on a
-// non-null font), so the estimate math still has to stay correct
-// to catch silent regressions in the fallback formula.
+// The kernel's TTF branch routes through `TtfMeasureString` (per-glyph
+// `hmtx` advances plus `kern` pairs, fractional pen); that path is tested
+// with the shipped fonts in test_ttf_kerning.cpp and test_ui_metrics.cpp.
+// The kernel only falls back to the proportional estimate when no chrome
+// font is registered (a defensive branch: UseTtf already gates on a
+// non-null font), so the estimate math still has to stay correct.
 //
-// This test does NOT link the kernel TU; it re-derives the bitmap
-// + fallback math inline. If a future change moves the fallback
-// constant or the 8x8 ROM-font stride, this test starts failing
-// and the regression is caught at host-CI time rather than in a
-// QEMU smoke. The real-advance TTF path is gated by the kernel
-// `[chrome-text-selftest]` boot sentinel + a future targeted hosted
-// fixture once a synthetic font binding is in scope.
+// This test does NOT link the kernel TU; it re-derives the bitmap and
+// fallback math inline and pins the role sizes to the UI metrics table.
 
 #include "host_test_helper.h"
+
+#include "drivers/video/ui_metrics.h"
 
 #include <cstdint>
 
@@ -36,11 +30,15 @@ struct RoleSpec
     uint32_t bitmap_scale; // 8x8 bitmap font integer scale factor
 };
 
+// These are the step-0 sizes (screens below 1600 px wide) of the UI metrics
+// table in kernel/drivers/video/ui_metrics.h, which chrome_text.cpp reads;
+// the static_asserts in main() tie this copy to that table.
 constexpr RoleSpec kRoles[] = {
     {72U, 8U}, // Display
     {13U, 2U}, // Title
     {13U, 1U}, // Body
     {11U, 1U}, // Caption
+    {16U, 2U}, // Heading
 };
 
 // Bitmap measure: chars * scale * 8. Mirrors the bitmap branch of
@@ -76,6 +74,19 @@ static uint32_t MeasureTtfEstimate(uint32_t px, const char* text)
 
 int main()
 {
+    // ----- The mirror above is the metrics table's small row. -----
+    {
+        using duetos::drivers::video::kUiMetricsRows;
+        static_assert(kUiMetricsRows[0].text_display == kRoles[0].ttf_px, "Display size drifted");
+        static_assert(kUiMetricsRows[0].text_title == kRoles[1].ttf_px, "Title size drifted");
+        static_assert(kUiMetricsRows[0].text_body == kRoles[2].ttf_px, "Body size drifted");
+        static_assert(kUiMetricsRows[0].text_caption == kRoles[3].ttf_px, "Caption size drifted");
+        static_assert(kUiMetricsRows[0].text_heading == kRoles[4].ttf_px, "Heading size drifted");
+        // The large row never shrinks a role.
+        static_assert(kUiMetricsRows[1].text_body >= kUiMetricsRows[0].text_body, "step 1 body shrank");
+        static_assert(kUiMetricsRows[1].text_caption >= kUiMetricsRows[0].text_caption, "step 1 caption shrank");
+    }
+
     // ----- Bitmap path: exact math. -----
     EXPECT_TRUE(MeasureBitmap(8U, "X") == 64U);                // 1 * 8 * 8
     EXPECT_TRUE(MeasureBitmap(2U, "Sign in") == 7U * 2U * 8U); // 112

@@ -556,9 +556,17 @@ invariants:
   `TryPushToLane` / `TryPopFromLane` hold `lane.lock -> inner`
   (lockdep classes `workpool-lane -> workpool-inner`) across
   `count_total` updates (PR #503 fix), dead per-lane `not_full`
-  was removed, and `WorkPool` is currently retained as a documented
-  kernel library backing the `percpu-counter` SMP self-test (no
-  production consumer yet). Boot self-test (`workpool-selftest`,
+  was removed. `SystemWorkPool()` is the shared instance, started by
+  `SystemWorkPoolInit()` once every CPU is up, with one worker per CPU
+  beyond the first (at most 8). `ParallelRows` splits a row range over it
+  and the calling task, and returns when every row is done; without a
+  pool or a free lane slot the caller does all rows itself. The Aurora
+  wallpaper builder is its first consumer. A `RowsFn` must not take a
+  lock its caller holds. Worker i is pinned to CPU i, so at least one CPU has no
+  worker; a task that hands out much `ParallelRows` work calls
+  `SystemWorkPoolLeaveWorkerCpus()` once and then runs there instead of
+  sharing a core with a worker. Idle workers are exempt from the hung-task
+  detector. Boot self-test (`workpool-selftest`,
   Phase::Sched) emits `[workpool-selftest] PASS` and verifies the
   `workpool-lane -> workpool-inner` lockdep edge; host coverage runs
   in `tests/host/test_workpool_ubsan.cpp`.

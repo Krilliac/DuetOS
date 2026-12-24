@@ -11,6 +11,7 @@
 #include "drivers/video/taskbar.h"
 #include "drivers/video/theme.h"
 #include "drivers/video/top_strip.h"
+#include "drivers/video/wallpaper_aurora.h"
 #include "sched/sched.h"
 #include "sched/sched_sample_ring.h"
 
@@ -29,13 +30,13 @@ constexpr u32 kColW = 220;
 constexpr u32 kEdgeInset = 24;
 constexpr u32 kClockH = 88;
 constexpr u32 kPanelGap = 12;
-constexpr u32 kKernelH = 142;
-constexpr u32 kAbiH = 92;
-constexpr u32 kColumnH = kClockH + kPanelGap + kKernelH + kPanelGap + kAbiH;
 constexpr u32 kPadX = 16;
 constexpr u32 kDialR = 18;
-constexpr u32 kKernelSparkW = 46;
-constexpr u32 kKernelSparkH = 18;
+constexpr u32 kCardPadY = 12; // above the first and below the last line
+constexpr u32 kSparkW = 46;
+constexpr u32 kSparkH = 14;
+constexpr u32 kSystemRows = 3;
+constexpr u32 kValueX = 64; // value column, right of the widest label ("Processor")
 
 // Sine of 6*k degrees in Q10, k = 0..15 (0..90 degrees). A minute hand
 // needs 60 distinct directions, so a 12-entry hour table won't do; the
@@ -97,53 +98,34 @@ void AppendU32(char* dst, u32* at, u32 cap, u32 v)
     dst[*at] = '\0';
 }
 
-void AppendU64(char* dst, u32* at, u32 cap, u64 v)
+void AppendMb(char* dst, u32* at, u32 cap, u32 mb)
 {
-    char tmp[21];
-    u32 n = 0;
-    do
-    {
-        tmp[n++] = static_cast<char>('0' + (v % 10U));
-        v /= 10U;
-    } while (v != 0 && n < sizeof(tmp));
-    while (n > 0 && *at + 1U < cap)
-    {
-        dst[(*at)++] = tmp[--n];
-    }
-    dst[*at] = '\0';
+    AppendU32(dst, at, cap, mb);
+    Append(dst, at, cap, " MB");
 }
 
-void FormatU64(char* dst, u32 cap, u64 v)
+// Distance between two lines of Caption text.
+u32 CaptionStep()
 {
-    u32 at = 0;
-    dst[0] = '\0';
-    AppendU64(dst, &at, cap, v);
+    const u32 h = ChromeTextRoleHeight(ChromeTextRole::Caption);
+    return h + h / 4U + 2U;
 }
 
-void FormatCpuPct(char* dst, u32 cap, u32 pct)
+// The System card: a heading line, a small gap, the rows.
+u32 SystemRowsY()
 {
-    if (cap == 0)
-    {
-        return;
-    }
-    if (pct > 99U)
-    {
-        pct = 99U;
-    }
-    u32 at = 0;
-    if (pct >= 10U && at + 1U < cap)
-    {
-        dst[at++] = static_cast<char>('0' + pct / 10U);
-    }
-    if (at + 1U < cap)
-    {
-        dst[at++] = static_cast<char>('0' + pct % 10U);
-    }
-    if (at + 1U < cap)
-    {
-        dst[at++] = '%';
-    }
-    dst[at] = '\0';
+    return kCardPadY + CaptionStep() + 4U;
+}
+
+u32 SystemCardH()
+{
+    return SystemRowsY() + (kSystemRows - 1U) * CaptionStep() + ChromeTextRoleHeight(ChromeTextRole::Caption) +
+           kCardPadY;
+}
+
+u32 ColumnH()
+{
+    return kClockH + kPanelGap + SystemCardH();
 }
 
 OverlayFrostedThemeInput BuildGadgetThemeInput(const Theme& th)
@@ -173,7 +155,16 @@ void DrawGlassPanel(u32 x, u32 y, u32 w, u32 h, const Theme& theme, const Overla
     }
     const u8 gadget_alpha = pal.is_light ? u8{206u} : u8{168u};
     const u32 gadget_argb = (static_cast<u32>(gadget_alpha) << 24) | (pal.surface_rgb & 0x00FFFFFFU);
-    FramebufferApplyBackdropBlur(x, y, w, h, 5u, 2u, gadget_argb, radius);
+    // The cards sit on the wallpaper itself, so its blurred copy is what a live
+    // blur would come to, at the cost of a copy.
+    if (AuroraWallpaperHasPreblurred())
+    {
+        AuroraWallpaperBlitPreblurredGlass(x, y, w, h, pal.surface_rgb & 0x00FFFFFFU, gadget_alpha, radius);
+    }
+    else
+    {
+        FramebufferApplyBackdropBlur(x, y, w, h, 5u, 2u, gadget_argb, radius);
+    }
     FramebufferDrawRoundRect(x, y, w, h, radius, pal.border_rgb);
     if (w > 2U * radius)
     {
@@ -181,11 +172,10 @@ void DrawGlassPanel(u32 x, u32 y, u32 w, u32 h, const Theme& theme, const Overla
     }
 }
 
-void DrawMetricRow(u32 x, u32 y, const char* label, const char* value, const OverlayFrostedPalette& pal, u32 value_ink)
+void DrawMetricRow(u32 x, u32 y, const char* label, const char* value, const OverlayFrostedPalette& pal)
 {
-    constexpr u32 kLabelW = 58;
     ChromeTextDraw(ChromeTextRole::Caption, x, y, label, pal.muted_ink_rgb, pal.surface_rgb);
-    ChromeTextDraw(ChromeTextRole::Caption, x + kLabelW, y, value, value_ink, pal.surface_rgb);
+    ChromeTextDraw(ChromeTextRole::Caption, x + kValueX, y, value, pal.ink_rgb, pal.surface_rgb);
 }
 
 void DrawCpuSparkline(u32 x, u32 y, u32 w, u32 h, const sched::SchedStatsSampleSnapshot& samples, u32 ink, u32 dim)
@@ -240,7 +230,7 @@ bool ColumnOrigin(u32* out_x, u32* out_y)
     const u32 strip_h = ShellTopStripHeight();
     const u32 top_y = (strip_h > 0U) ? (strip_h + 12U) : kEdgeInset;
     const u32 bottom_limit = (fb.height > TaskbarHeight()) ? fb.height - TaskbarHeight() : 0U;
-    if (top_y + kColumnH >= bottom_limit)
+    if (top_y + ColumnH() >= bottom_limit)
     {
         return false;
     }
@@ -327,97 +317,41 @@ void DesktopGadgetsPaint()
                                                 ? &samples.samples[samples.count - 1U]
                                                 : nullptr;
     const u32 cpu_pct = (latest != nullptr) ? latest->cpu_busy_pct : 0U;
-    const u32 live = (latest != nullptr) ? latest->tasks_live : 0U;
-    const u32 sleeping = (latest != nullptr) ? latest->tasks_sleeping : 0U;
-    const u32 blocked = (latest != nullptr) ? latest->tasks_blocked : 0U;
-    const u64 ctxsw = (latest != nullptr) ? latest->context_switches : 0U;
-    const u32 native = (latest != nullptr) ? latest->native_processes : 0U;
-    const u32 win32 = (latest != nullptr) ? latest->win32_processes : 0U;
-    const u32 linux = (latest != nullptr) ? latest->linux_processes : 0U;
-    const u32 peer_accent = pal.accent_peer_rgb;
 
-    const u32 kernel_y = py + kClockH + kPanelGap;
-    DrawGlassPanel(px, kernel_y, kColW, kKernelH, theme, pal);
-    ChromeTextDraw(ChromeTextRole::Caption, px + kPadX, kernel_y + 10U, "Kernel", accent, pal.surface_rgb,
+    const u32 system_y = py + kClockH + kPanelGap;
+    DrawGlassPanel(px, system_y, kColW, SystemCardH(), theme, pal);
+    ChromeTextDraw(ChromeTextRole::Caption, px + kPadX, system_y + kCardPadY, "System", pal.ink_rgb, pal.surface_rgb,
                    ChromeTextWeight::Bold);
-    DrawCpuSparkline(px + kPadX, kernel_y + 31U, kKernelSparkW, kKernelSparkH, samples, accent, pal.divider_rgb);
+    DrawCpuSparkline(px + kColW - kPadX - kSparkW, system_y + kCardPadY, kSparkW, kSparkH, samples, accent,
+                     pal.divider_rgb);
 
-    char cpu_val[8];
-    char ram_val[24];
-    char live_val[16];
-    char sleep_val[16];
-    char block_val[16];
-    char ctx_val[22];
-    char up_val[16];
-    FormatCpuPct(cpu_val, sizeof(cpu_val), cpu_pct);
+    char cpu_val[12];
+    u32 at_cpu = 0;
+    AppendU32(cpu_val, &at_cpu, sizeof(cpu_val), (cpu_pct < 100U) ? cpu_pct : 100U);
+    Append(cpu_val, &at_cpu, sizeof(cpu_val), " %");
+
+    char mem_val[32];
     {
+        // The once-a-second reading the strip and the dock show too: a memory
+        // read walks the heap under its lock, so no repaint makes one.
         const TopStripTelemetry tel = TopStripTelemetryRead();
-        u32 rat = 0;
-        ram_val[0] = '\0';
-        AppendU64(ram_val, &rat, sizeof(ram_val), tel.ram_used_mb);
-        Append(ram_val, &rat, sizeof(ram_val), "/");
-        AppendU64(ram_val, &rat, sizeof(ram_val), tel.ram_total_mb);
-        Append(ram_val, &rat, sizeof(ram_val), "M");
+        u32 at_mem = 0;
+        AppendMb(mem_val, &at_mem, sizeof(mem_val), tel.ram_used_mb);
+        Append(mem_val, &at_mem, sizeof(mem_val), " of ");
+        AppendMb(mem_val, &at_mem, sizeof(mem_val), tel.ram_total_mb);
     }
-    FormatU64(live_val, sizeof(live_val), live);
-    FormatU64(sleep_val, sizeof(sleep_val), sleeping);
-    FormatU64(block_val, sizeof(block_val), blocked);
-    FormatU64(ctx_val, sizeof(ctx_val), ctxsw);
-    // Uptime beside the sparkline. This slot used to show frames per
-    // second, which is low by design on a desktop that only repaints on
-    // change and read as a fault; time since boot is true at any rate.
+
+    // Time since boot, and not frames per second: a desktop that repaints on
+    // change has a low rate by design, which reads as a fault.
+    char up_val[20];
     (void)FormatUptime(up_val, sizeof(up_val), arch::TimerTicks() / arch::kTickFrequencyHz);
 
-    const u32 row_step = ChromeTextRoleHeight(ChromeTextRole::Caption) + 3U;
-    u32 row_y = kernel_y + 54U;
-    DrawMetricRow(px + kPadX, row_y, "cpu", cpu_val, pal, pal.ink_rgb);
-    row_y += row_step;
-    DrawMetricRow(px + kPadX, row_y, "ram", ram_val, pal, pal.ink_rgb);
-    row_y += row_step;
-    DrawMetricRow(px + kPadX, row_y, "live", live_val, pal, pal.ink_rgb);
-    row_y += row_step;
-    DrawMetricRow(px + kPadX, row_y, "sleep", sleep_val, pal, pal.ink_rgb);
-    row_y += row_step;
-    DrawMetricRow(px + kPadX, row_y, "block", block_val, pal, pal.ink_rgb);
-    row_y += row_step;
-    DrawMetricRow(px + kPadX, row_y, "ctx", ctx_val, pal, pal.ink_rgb);
-    // Right-aligned on the sparkline's row: "up" in muted ink, the value
-    // in the secondary accent.
-    {
-        const u32 val_w = ChromeTextMeasure(ChromeTextRole::Caption, up_val, ChromeTextWeight::Bold);
-        const u32 right = px + kColW - kPadX;
-        const u32 val_x = (right > val_w) ? right - val_w : px;
-        const u32 label_w = ChromeTextMeasure(ChromeTextRole::Caption, "up ");
-        ChromeTextDraw(ChromeTextRole::Caption, val_x, kernel_y + 32U, up_val, peer_accent, pal.surface_rgb,
-                       ChromeTextWeight::Bold);
-        if (val_x > px + kPadX + kKernelSparkW + label_w + 8U)
-        {
-            ChromeTextDraw(ChromeTextRole::Caption, val_x - label_w, kernel_y + 32U, "up", pal.muted_ink_rgb,
-                           pal.surface_rgb);
-        }
-    }
-
-    const u32 abi_y = kernel_y + kKernelH + kPanelGap;
-    DrawGlassPanel(px, abi_y, kColW, kAbiH, theme, pal);
-    ChromeTextDraw(ChromeTextRole::Caption, px + kPadX, abi_y + 10U, "ABI peers", peer_accent, pal.surface_rgb,
-                   ChromeTextWeight::Bold);
-
-    char native_val[16];
-    char win32_val[16];
-    char linux_val[16];
-    char total_val[16];
-    FormatU64(native_val, sizeof(native_val), native);
-    FormatU64(win32_val, sizeof(win32_val), win32);
-    FormatU64(linux_val, sizeof(linux_val), linux);
-    FormatU64(total_val, sizeof(total_val), native + win32 + linux);
-    row_y = abi_y + 31U;
-    DrawMetricRow(px + kPadX, row_y, "native", native_val, pal, accent);
-    row_y += row_step;
-    DrawMetricRow(px + kPadX, row_y, "win32", win32_val, pal, peer_accent);
-    row_y += row_step;
-    DrawMetricRow(px + kPadX, row_y, "linux", linux_val, pal, pal.ink_rgb);
-    row_y += row_step;
-    DrawMetricRow(px + kPadX, row_y, "total", total_val, pal, pal.ink_rgb);
+    u32 row_y = system_y + SystemRowsY();
+    DrawMetricRow(px + kPadX, row_y, "Processor", cpu_val, pal);
+    row_y += CaptionStep();
+    DrawMetricRow(px + kPadX, row_y, "Memory", mem_val, pal);
+    row_y += CaptionStep();
+    DrawMetricRow(px + kPadX, row_y, "Up", up_val, pal);
 }
 
 void DesktopGadgetsSelfTest()
@@ -431,7 +365,7 @@ void DesktopGadgetsSelfTest()
         // Fully on screen horizontally, and clear of the taskbar reserve.
         if (px + kColW > fb.width)
             ok = false;
-        if (py + kColumnH > fb.height - TaskbarHeight())
+        if (py + ColumnH() > fb.height - TaskbarHeight())
             ok = false;
     }
     arch::SerialWrite(ok ? "[desktop-gadgets] selftest PASS\n" : "[desktop-gadgets] selftest FAIL\n");

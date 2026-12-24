@@ -12,6 +12,7 @@
 #include "drivers/video/framebuffer.h"
 #include "drivers/video/theme.h"
 #include "drivers/video/ttf.h"
+#include "drivers/video/ttf_raster.h"
 
 #include <vector>
 
@@ -114,6 +115,15 @@ bool TtfDrawStringFont(const TtfFont& /*font*/, u32 /*x*/, u32 /*y*/, const char
 {
     return false;
 }
+
+bool TtfDrawStringFontClipped(const TtfFont& /*font*/, u32 /*x*/, u32 /*y*/, const char* /*text*/, u32 /*fg*/,
+                              u32 /*px*/, const TtfClipRect& /*clip*/)
+{
+    return false;
+}
+
+// ChromeTextDraw hands the string to DrawImpl, which does the work.
+#include "ctb_draw_impl.inc"
 
 #include "ctb_draw.inc"
 

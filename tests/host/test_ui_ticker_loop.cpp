@@ -342,6 +342,19 @@ void ChromeTextDraw(ChromeTextRole, u32, u32, const char*, u32, u32, ChromeTextW
 {
     ++g_toast_text_draws;
 }
+// AppLabel draws a toast's text clipped to its box: 8x8 text, set at the top.
+void ChromeTextDrawClippedTo(ChromeTextRole, u32, u32, const char*, u32, u32, ChromeTextWeight, const ChromeTextClip&)
+{
+    ++g_toast_text_draws;
+}
+bool ChromeTextUsesTtf()
+{
+    return false;
+}
+u32 ChromeTextCenterY(ChromeTextRole, u32 box_y, u32)
+{
+    return box_y;
+}
 void TopStripUpdateTelemetry(const TopStripTelemetry&) {}
 DisplayMode GetDisplayMode()
 {

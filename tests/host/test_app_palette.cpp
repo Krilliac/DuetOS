@@ -19,7 +19,11 @@
 
 #include "host_test_helper.h"
 
+#include "ui_theme_host.h"
+
 #include "drivers/video/app_widgets/app_palette.h"
+
+#include <cstdio>
 
 using duetos::u32;
 using duetos::drivers::video::app_widgets::AppPalette;
@@ -126,6 +130,76 @@ int main()
         static_assert(p.aurora, "AppPaletteMake must be usable in a constant expression");
         static_assert(p.ink == kAppInkDark, "dark client fill must select the dark ink ramp");
         EXPECT_EQ(p.danger, 0x00FF5F57u);
+    }
+
+    // ----- every ink level is readable on every shipped client fill -----
+    // The fills come from the real theme tables (theme.cpp is linked in).
+    // 4.5:1 is the WCAG minimum for body-size text; the muted level is
+    // what 11 px captions, units and column heads are drawn in.
+    {
+        using namespace duetos::drivers::video;
+        for (u32 id = 0; id < static_cast<u32>(ThemeId::kCount); ++id)
+        {
+            ThemeSet(static_cast<ThemeId>(id));
+            const Theme& theme = ThemeCurrent();
+            if (!theme.aurora_wallpaper)
+            {
+                // Bitmap themes do not paint from these tokens (AppPalette::aurora).
+                continue;
+            }
+            for (u32 role = 0; role < static_cast<u32>(ThemeRole::kCount); ++role)
+            {
+                const u32 fill = theme.role_client[role] & 0x00FFFFFFU;
+                const AppPalette pal = AppPaletteMake(fill, theme.taskbar_accent, theme.accent_peer, true);
+                const double muted = ui_theme_host::WcagContrast(pal.ink_3, fill);
+                if (muted < 4.5)
+                    std::fprintf(stderr, "%s role %u fill %06X: muted ink %06X is %.2f:1, needs 4.5:1\n", theme.name,
+                                 role, fill, pal.ink_3, muted);
+                EXPECT_TRUE(muted >= 4.5);
+                // Muted text is also drawn on the surfaces an app lays over
+                // its fill: toolbar and zebra wash, sunken panes, and the
+                // selected row (size and date columns of a selected file).
+                const struct
+                {
+                    const char* name;
+                    u32 rgb;
+                } surfaces[] = {{"wash", pal.wash}, {"recess", pal.recess}, {"selection", pal.sel}};
+                for (const auto& surface : surfaces)
+                {
+                    const double on_surface = ui_theme_host::WcagContrast(pal.ink_3, surface.rgb);
+                    if (on_surface < 4.5)
+                        std::fprintf(stderr, "%s role %u %s %06X: muted ink %06X is %.2f:1, needs 4.5:1\n", theme.name,
+                                     role, surface.name, surface.rgb & 0x00FFFFFFU, pal.ink_3, on_surface);
+                    EXPECT_TRUE(on_surface >= 4.5);
+                }
+                EXPECT_TRUE(ui_theme_host::WcagContrast(pal.ink_2, fill) >= 4.5);
+                EXPECT_TRUE(ui_theme_host::WcagContrast(pal.ink, fill) >= 7.0);
+                // Still a hierarchy: muted is dimmer than secondary.
+                EXPECT_TRUE(ui_theme_host::WcagContrast(pal.ink_3, fill) <
+                            ui_theme_host::WcagContrast(pal.ink_2, fill));
+            }
+        }
+    }
+
+    // ----- High Contrast: every text level is at least 7:1 -----
+    {
+        using namespace duetos::drivers::video;
+        ThemeSet(ThemeId::HighContrast);
+        const Theme& theme = ThemeCurrent();
+        for (u32 role = 0; role < static_cast<u32>(ThemeRole::kCount); ++role)
+        {
+            const u32 fill = theme.role_client[role] & 0x00FFFFFFU;
+            const AppPalette pal = duetos::drivers::video::app_widgets::AppPaletteFor(fill);
+            for (const u32 ink : {pal.ink, pal.ink_2, pal.ink_3})
+            {
+                const double ratio = ui_theme_host::WcagContrast(ink, pal.body);
+                if (ratio < 7.0)
+                    std::fprintf(stderr, "High Contrast role %u: text %06X on %06X is %.2f:1, needs 7:1\n", role, ink,
+                                 pal.body, ratio);
+                EXPECT_TRUE(ratio >= 7.0);
+            }
+        }
+        ThemeSet(ThemeId::Duet);
     }
 
     return ::duetos_host_test::finish_main(__FILE__);

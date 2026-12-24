@@ -30,7 +30,9 @@
  *   - OpenType CFF outlines (`CFF` / `CFF2` table) are out of scope —
  *     this parser reads `glyf`-flavour fonts only. CFF would need a
  *     separate Type-2 charstring decoder.
- *   - No kerning (`kern` / `GPOS`). Advance comes from `hmtx` only.
+ *   - Kerning comes from the `kern` table only: the first horizontal
+ *     format-0 subtable (pair adjustments, what Liberation Sans ships).
+ *     `GPOS` is not read.
  *   - No name-table parsing. Fonts are identified by their bytes,
  *     not by metadata.
  *
@@ -110,6 +112,12 @@ struct TtfFont
     // 0 = short (offsets in `loca` are u16 and stored / 2),
     // 1 = long (offsets in `loca` are u32). From `head`.
     u16 index_to_loc_format;
+    // `kern` pair records (6 bytes each: left glyph, right glyph, i16
+    // adjustment in design units), sorted by glyph pair. Count is 0 when
+    // the font has no usable kern table. `TtfLoad` guarantees that
+    // `kern_pair_count` whole records lie inside `bytes`.
+    u32 kern_pairs_offset;
+    u32 kern_pair_count;
 };
 
 /// Parse a font's table directory + every required table header.
@@ -131,6 +139,13 @@ u16 TtfGlyphIndex(const TtfFont& font, u32 codepoint);
 /// optimization). Returns ErrorCode::InvalidArgument if
 /// `glyph_index >= num_glyphs`.
 ::duetos::core::Result<TtfHMetric> TtfGetHMetric(const TtfFont& font, u16 glyph_index);
+
+/// Kerning between two neighbouring glyphs of `font`, in design units:
+/// what to add to the pen between `left_glyph` and `right_glyph` (negative
+/// pulls them together). 0 when the font has no kern table or does not
+/// list the pair. A binary search of at most 16 steps; no allocation,
+/// reads only the font bytes, safe from any context.
+i32 TtfKernAdjust(const TtfFont& font, u16 left_glyph, u16 right_glyph);
 
 /// Decode `glyph_index`'s outline. Output points + endpoints arrays
 /// are written into `*out`; their backing storage is the caller-

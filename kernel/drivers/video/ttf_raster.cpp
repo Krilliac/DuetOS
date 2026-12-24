@@ -331,14 +331,20 @@ void RasterizeEdgesIntoCoverage(u8* dst, u32 width, u32 height)
     }
 }
 
+// Horizontal placement grid of a string draw: a glyph's outline can sit at
+// one of this many positions inside a pixel, each with its own bitmap.
+constexpr u32 kGlyphPhases = 4;
+
 // Rasterise glyph `gid` of `font`. The body of `TtfRenderGlyph`, which maps
 // a code point to its glyph first; the cached draws look the glyph up
-// themselves because the glyph index is part of the cache key.
-bool RenderGlyphIndex(const TtfFont& font, u16 gid, u32 pixel_height, u8* dst, u32 dst_capacity,
+// themselves because the glyph index is part of the cache key. `phase`
+// (below kGlyphPhases) moves the outline right by that many quarter pixels
+// inside the bitmap; 0 is the bitmap `TtfRenderGlyph` returns.
+bool RenderGlyphIndex(const TtfFont& font, u16 gid, u32 pixel_height, u32 phase, u8* dst, u32 dst_capacity,
                       TtfPoint* points_scratch, u32 max_points, u16* endpoints_scratch, u16 max_contours,
                       TtfRenderedGlyph* out)
 {
-    if (out == nullptr || dst == nullptr || pixel_height == 0 || font.units_per_em == 0)
+    if (out == nullptr || dst == nullptr || pixel_height == 0 || font.units_per_em == 0 || phase >= kGlyphPhases)
         return false;
 
     auto glyph_r = TtfDecodeGlyph(font, gid, points_scratch, max_points, endpoints_scratch, max_contours);
@@ -358,7 +364,10 @@ bool RenderGlyphIndex(const TtfFont& font, u16 gid, u32 pixel_height, u8* dst, u
         static_cast<i32>(((static_cast<u64>(pixel_height) * 65536ULL) / font.units_per_em) * kSS);
 
     // Coverage bitmap dimensions: glyph bounding box scaled to pixels.
-    // Add a 1-pixel margin so AA at the edge isn't clipped.
+    // Add a 1-pixel margin so AA at the edge isn't clipped. The outline
+    // starts a quarter pixel in, plus up to three more for the phase, so
+    // its right edge stays at or below `ceil(width) + 1`: inside the two
+    // extra columns.
     const i32 design_w = glyph.x_max - glyph.x_min;
     const i32 design_h = glyph.y_max - glyph.y_min;
     if (design_w <= 0 || design_h <= 0)
@@ -399,7 +408,8 @@ bool RenderGlyphIndex(const TtfFont& font, u16 gid, u32 pixel_height, u8* dst, u
     // in a line samples against the same output-pixel grid. The extra row
     // on either side is an AA guard and cancels out during compositing via
     // `out->ascent` below.
-    const i32 origin_x_q16 = -static_cast<i32>(glyph.x_min) * px_to_q16_scale + static_cast<i32>(kSS << 14);
+    const i32 origin_x_q16 =
+        -static_cast<i32>(glyph.x_min) * px_to_q16_scale + static_cast<i32>((phase + 1u) * (kSS << 14));
     const i32 baseline_q16 = static_cast<i32>(raster_ascent * kSS * 65536u);
     const i32 origin_y_q16 = 0; // unused for flip_y=true path
 
@@ -437,8 +447,8 @@ bool TtfRenderGlyph(const TtfFont& font, u32 codepoint, u32 pixel_height, u8* ds
 {
     if (out == nullptr || dst == nullptr || pixel_height == 0 || font.units_per_em == 0)
         return false;
-    return RenderGlyphIndex(font, TtfGlyphIndex(font, codepoint), pixel_height, dst, dst_capacity, points_scratch,
-                            max_points, endpoints_scratch, max_contours, out);
+    return RenderGlyphIndex(font, TtfGlyphIndex(font, codepoint), pixel_height, /*phase=*/0, dst, dst_capacity,
+                            points_scratch, max_points, endpoints_scratch, max_contours, out);
 }
 
 bool TtfRasterSelfTest()
@@ -517,17 +527,33 @@ constinit u16 g_glyph_endpoints[64]{};
 // horizontal runs of identical non-zero alpha into a single
 // `FramebufferBlendFill` span to cut per-pixel call overhead while
 // staying 100% compatible with hosted TTF tests that stub only
-// `FramebufferBlendFill`.
-void CompositeCoverage(i32 dx, i32 dy, const u8* cover, u32 w, u32 h, u32 fg)
+// `FramebufferBlendFill`. With a `clip`, rows and columns outside it are
+// skipped, so nothing beyond the rectangle is blended.
+void CompositeCoverage(i32 dx, i32 dy, const u8* cover, u32 w, u32 h, u32 fg, const TtfClipRect* clip)
 {
     const u32 fg_rgb = fg & 0x00FFFFFFu;
+    // Visible columns of the bitmap: [first_cx, end_cx).
+    i32 first_cx = (dx < 0) ? -dx : 0;
+    i32 end_cx = static_cast<i32>(w);
+    if (clip != nullptr)
+    {
+        if (clip->x0 - dx > first_cx)
+            first_cx = clip->x0 - dx;
+        if (clip->x1 - dx < end_cx)
+            end_cx = clip->x1 - dx;
+    }
+    if (first_cx >= end_cx)
+        return;
     for (u32 cy = 0; cy < h; ++cy)
     {
         const i32 oy = dy + static_cast<i32>(cy);
         if (oy < 0)
             continue;
-        u32 cx = 0;
-        while (cx < w)
+        if (clip != nullptr && (oy < clip->y0 || oy >= clip->y1))
+            continue;
+        u32 cx = static_cast<u32>(first_cx);
+        const u32 stop = static_cast<u32>(end_cx);
+        while (cx < stop)
         {
             const u8 a = cover[cy * w + cx];
             if (a == 0)
@@ -535,19 +561,13 @@ void CompositeCoverage(i32 dx, i32 dy, const u8* cover, u32 w, u32 h, u32 fg)
                 ++cx;
                 continue;
             }
-            const i32 ox = dx + static_cast<i32>(cx);
-            if (ox < 0)
-            {
-                ++cx;
-                continue;
-            }
             u32 run = 1;
-            while (cx + run < w && cover[cy * w + cx + run] == a)
+            while (cx + run < stop && cover[cy * w + cx + run] == a)
             {
                 ++run;
             }
             const u32 argb = (static_cast<u32>(a) << 24) | fg_rgb;
-            FramebufferBlendFill(static_cast<u32>(ox), static_cast<u32>(oy), run, 1, argb);
+            FramebufferBlendFill(static_cast<u32>(dx + static_cast<i32>(cx)), static_cast<u32>(oy), run, 1, argb);
             cx += run;
         }
     }
@@ -629,21 +649,23 @@ class CacheClaim
     const bool m_owned;
 };
 
-// Coverage for `codepoint` in `face` at `pixel_height`: out of the cache
-// when this draw owns it, otherwise (and on a miss) rasterised into the
-// scratch and, when owned, remembered. `out->pixels` is good until the next
-// call. Returns false when the glyph cannot be rendered.
-bool GlyphCoverage(const TtfFont& face, u32 codepoint, u32 pixel_height, bool cache_owned, GlyphCacheBitmap* out)
+// Coverage for `codepoint` in `face` at `pixel_height` and `phase` (see
+// RenderGlyphIndex): out of the cache when this draw owns it, otherwise
+// (and on a miss) rasterised into the scratch and, when owned, remembered.
+// `out->pixels` is good until the next call. Returns false when the glyph
+// cannot be rendered.
+bool GlyphCoverage(const TtfFont& face, u32 codepoint, u32 pixel_height, u32 phase, bool cache_owned,
+                   GlyphCacheBitmap* out)
 {
-    if (pixel_height == 0 || face.units_per_em == 0)
+    if (pixel_height == 0 || face.units_per_em == 0 || phase >= kGlyphPhases)
         return false;
     const u16 gid = TtfGlyphIndex(face, codepoint);
-    const GlyphCacheKey key{face.bytes, face.size, pixel_height, gid};
+    const GlyphCacheKey key{face.bytes, face.size, pixel_height, gid, static_cast<u16>(phase)};
     if (cache_owned && g_glyph_cache.Find(key, out))
         return true;
 
     TtfRenderedGlyph rg{};
-    if (!RenderGlyphIndex(face, gid, pixel_height, g_glyph_cover, sizeof(g_glyph_cover), g_glyph_pts,
+    if (!RenderGlyphIndex(face, gid, pixel_height, phase, g_glyph_cover, sizeof(g_glyph_cover), g_glyph_pts,
                           sizeof(g_glyph_pts) / sizeof(g_glyph_pts[0]), g_glyph_endpoints,
                           sizeof(g_glyph_endpoints) / sizeof(g_glyph_endpoints[0]), &rg))
         return false;
@@ -662,11 +684,126 @@ bool GlyphCoverage(const TtfFont& face, u32 codepoint, u32 pixel_height, bool ca
 
 } // namespace
 
+// ---- Pen arithmetic shared by measure and draw ---------------------------
+//
+// The pen runs in 26.6 fixed point (1/64 px). Truncating every advance to a
+// whole pixel lost up to a pixel per glyph: forty letters at 13 px came out
+// nine pixels short and words looked cramped. The measure rounds the pen
+// once, at the end of the string. The draw does not round it to a whole
+// pixel at all: a glyph's ink goes at the pen plus its left side bearing,
+// on a quarter-pixel grid (GlyphSpot). Whole-pixel placement that also
+// dropped the bearing left gaps of 1 and 3 px inside one word ("DI SK").
+
+namespace
+{
+
+// `design_units` at `pixel_height`, in 1/64 px, rounded to nearest.
+i64 UnitsToPen(i64 design_units, u32 pixel_height, u32 units_per_em)
+{
+    const i64 scaled = design_units * static_cast<i64>(pixel_height) * 64;
+    const i64 half = static_cast<i64>(units_per_em) / 2;
+    return (scaled >= 0) ? (scaled + half) / static_cast<i64>(units_per_em)
+                         : -((-scaled + half) / static_cast<i64>(units_per_em));
+}
+
+// Whole pixels for a pen position that is never negative.
+i32 PenToPixel(i64 pen)
+{
+    return static_cast<i32>((pen + 32) >> 6);
+}
+
+// Where a glyph's coverage bitmap goes: the column of its first pixel
+// column relative to the string's x, and which phase of the glyph to use.
+struct GlyphSpot
+{
+    i32 column;
+    u32 phase;
+};
+
+// The spot that puts the glyph's ink `ink_left` (1/64 px, may be negative:
+// a glyph can reach left of its origin) from the string's x. The bitmap of
+// phase p holds the ink p + 1 quarter pixels in, so the nearest phase is
+// off by an eighth of a pixel at most.
+GlyphSpot SpotForInk(i64 ink_left)
+{
+    constexpr i64 kStep = 64 / static_cast<i64>(kGlyphPhases);
+    const i64 origin = ink_left - kStep;
+    // Floor division by 64 and its remainder, for either sign.
+    i64 column = origin >> 6;
+    u32 phase = static_cast<u32>(((origin & 63) + kStep / 2) / kStep);
+    if (phase == kGlyphPhases)
+    {
+        ++column;
+        phase = 0;
+    }
+    return GlyphSpot{static_cast<i32>(column), phase};
+}
+
+// Walks a string glyph by glyph and keeps the pen. Measure and draw both
+// step through this one object, so they cannot disagree.
+class PenWalker
+{
+  public:
+    explicit PenWalker(u32 pixel_height) : m_pixel_height(pixel_height) {}
+
+    // Pen position for the glyph `gid` of `face` that comes next: applies
+    // the kerning against the previous glyph when both are from one face,
+    // and reads the glyph's metric for InkLeft() and Advance().
+    i64 Place(const TtfFont& face, u16 gid)
+    {
+        if (m_prev_face == &face && face.units_per_em != 0)
+        {
+            m_pen += UnitsToPen(TtfKernAdjust(face, m_prev_gid, gid), m_pixel_height, face.units_per_em);
+            if (m_pen < 0)
+                m_pen = 0;
+        }
+        auto metric = TtfGetHMetric(face, gid);
+        m_has_metric = metric.has_value() && face.units_per_em != 0;
+        m_metric = m_has_metric ? metric.value() : TtfHMetric{0, 0};
+        m_units_per_em = face.units_per_em;
+        m_prev_face = &face;
+        m_prev_gid = gid;
+        return m_pen;
+    }
+
+    // Left edge of the placed glyph's ink: the pen plus its left side
+    // bearing. Negative when a glyph at the start of the line reaches left
+    // of its origin.
+    i64 InkLeft() const
+    {
+        return m_has_metric ? m_pen + UnitsToPen(m_metric.lsb, m_pixel_height, m_units_per_em) : m_pen;
+    }
+
+    // Move past the placed glyph: its hmtx advance, or one em when the face
+    // has no metric for it (keeps the rest of the line roughly in place).
+    void Advance()
+    {
+        if (m_has_metric)
+            m_pen += UnitsToPen(m_metric.advance_width, m_pixel_height, m_units_per_em);
+        else
+            m_pen += static_cast<i64>(m_pixel_height) * 64;
+    }
+
+    i64 Pen() const { return m_pen; }
+
+  private:
+    const u32 m_pixel_height;
+    i64 m_pen = 0;
+    const TtfFont* m_prev_face = nullptr;
+    u16 m_prev_gid = 0;
+    // Of the glyph last given to Place().
+    TtfHMetric m_metric{0, 0};
+    u32 m_units_per_em = 0;
+    bool m_has_metric = false;
+};
+
+} // namespace
+
 u32 TtfMeasureString(const TtfFont& font, const char* text, u32 pixel_height)
 {
     if (text == nullptr || text[0] == '\0' || pixel_height == 0 || font.units_per_em == 0)
         return 0;
-    u64 total = 0;
+    PenWalker walker(pixel_height);
     while (*text != '\0')
     {
         // One glyph per UTF-8 code point (bytes that are not well-formed
@@ -677,34 +814,26 @@ u32 TtfMeasureString(const TtfFont& font, const char* text, u32 pixel_height)
         // when `font` cannot draw it), so both use the same advance.
         const TtfFont& face = TtfResolveFace(font, cp);
         const u16 gid = TtfGlyphIndex(face, cp);
-        auto hm_r = TtfGetHMetric(face, gid);
-        if (hm_r.has_value() && face.units_per_em != 0)
-        {
-            // Same advance formula TtfRenderGlyph commits to `rg.advance`
-            // (see e.g. ttf_raster.cpp:310, :351). Keep this in lock-step
-            // so the measure matches the eventual pen position exactly.
-            total += (static_cast<u64>(hm_r.value().advance_width) * pixel_height) / face.units_per_em;
-        }
-        else
-        {
-            // Missing-metric fallback mirrors TtfDrawString's
-            // missing-glyph-render branch (advances one em-width so layout
-            // stays roughly stable). Keeps measure == paint in degenerate
-            // cases.
-            total += pixel_height;
-        }
+        (void)walker.Place(face, gid);
+        walker.Advance();
         text += used;
     }
-    return (total > static_cast<u64>(0xFFFFFFFFU)) ? 0xFFFFFFFFU : static_cast<u32>(total);
+    const i64 total = static_cast<i64>(PenToPixel(walker.Pen()));
+    return (walker.Pen() > (static_cast<i64>(0x7FFFFFFF) << 6)) ? 0x7FFFFFFFU : static_cast<u32>(total);
 }
 
-bool TtfDrawStringFont(const TtfFont& font, u32 x, u32 y, const char* text, u32 fg, u32 pixel_height)
+namespace
+{
+
+// The one string draw; `clip` is null for an unclipped draw.
+bool DrawStringImpl(const TtfFont& font, u32 x, u32 y, const char* text, u32 fg, u32 pixel_height,
+                    const TtfClipRect* clip)
 {
     if (text == nullptr || pixel_height == 0)
         return false;
 
     const CacheClaim cache;
-    i32 pen_x = static_cast<i32>(x);
+    PenWalker walker(pixel_height);
     const i32 baseline_y = static_cast<i32>(y) + static_cast<i32>(pixel_height);
     while (*text != '\0')
     {
@@ -714,23 +843,41 @@ bool TtfDrawStringFont(const TtfFont& font, u32 x, u32 y, const char* text, u32 
         // A code point `font` cannot draw (no glyph, or a composite one)
         // comes from the first fallback font that can.
         const TtfFont& face = TtfResolveFace(font, cp);
-        if (!GlyphCoverage(face, cp, pixel_height, cache.Owned(), &glyph))
+        const u16 gid = TtfGlyphIndex(face, cp);
+        // Where this glyph goes: the pen, kerned against the glyph before,
+        // plus the glyph's left side bearing, to a quarter pixel.
+        (void)walker.Place(face, gid);
+        const GlyphSpot spot = SpotForInk(walker.InkLeft());
+        // A glyph that cannot be rendered draws nothing and still takes its
+        // advance, exactly as the measure counts it.
+        if (GlyphCoverage(face, cp, pixel_height, spot.phase, cache.Owned(), &glyph))
         {
-            // Skip on render failure; advance an em-width so layout
-            // stays roughly stable for the rest of the line.
-            pen_x += static_cast<i32>(pixel_height);
-            text += used;
-            continue;
+            ++g_glyphs_drawn;
+            if (glyph.width != 0 && glyph.height != 0)
+            {
+                CompositeCoverage(static_cast<i32>(x) + spot.column, baseline_y - glyph.ascent, glyph.pixels,
+                                  glyph.width, glyph.height, fg, clip);
+            }
         }
-        ++g_glyphs_drawn;
-        if (glyph.width != 0 && glyph.height != 0)
-        {
-            CompositeCoverage(pen_x, baseline_y - glyph.ascent, glyph.pixels, glyph.width, glyph.height, fg);
-        }
-        pen_x += static_cast<i32>(glyph.advance);
+        walker.Advance();
         text += used;
     }
     return true;
+}
+
+} // namespace
+
+bool TtfDrawStringFont(const TtfFont& font, u32 x, u32 y, const char* text, u32 fg, u32 pixel_height)
+{
+    return DrawStringImpl(font, x, y, text, fg, pixel_height, nullptr);
+}
+
+bool TtfDrawStringFontClipped(const TtfFont& font, u32 x, u32 y, const char* text, u32 fg, u32 pixel_height,
+                              const TtfClipRect& clip)
+{
+    if (clip.x0 >= clip.x1 || clip.y0 >= clip.y1)
+        return text != nullptr && pixel_height != 0;
+    return DrawStringImpl(font, x, y, text, fg, pixel_height, &clip);
 }
 
 namespace
@@ -769,7 +916,7 @@ bool TtfDrawGlyphInCell(u32 x, u32 y, u32 cell_w, u32 cell_h, u32 codepoint, u32
         return false;
     const CacheClaim cache;
     GlyphCacheBitmap rg{};
-    if (!GlyphCoverage(*face, codepoint, cell_h, cache.Owned(), &rg))
+    if (!GlyphCoverage(*face, codepoint, cell_h, /*phase=*/0, cache.Owned(), &rg))
         return false;
     ++g_glyphs_drawn;
     if (rg.width == 0 || rg.height == 0)
@@ -783,7 +930,7 @@ bool TtfDrawGlyphInCell(u32 x, u32 y, u32 cell_w, u32 cell_h, u32 codepoint, u32
     const i32 baseline_y = static_cast<i32>(y) + static_cast<i32>(cell_h) - static_cast<i32>(cell_h / 8u);
     const u32 ink_w = (rg.width > 2u) ? rg.width - 2u : rg.width;
     const i32 pad_x = (ink_w < cell_w) ? static_cast<i32>((cell_w - ink_w) / 2u) : 0;
-    CompositeCoverage(static_cast<i32>(x) + pad_x, baseline_y - rg.ascent, rg.pixels, rg.width, rg.height, fg);
+    CompositeCoverage(static_cast<i32>(x) + pad_x, baseline_y - rg.ascent, rg.pixels, rg.width, rg.height, fg, nullptr);
     return true;
 }
 
