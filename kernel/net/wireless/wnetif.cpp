@@ -190,6 +190,8 @@ namespace
 // GAP: only the 3-address non-QoS data header (no QoS/A4/+HTC; the GCMP branch
 // also feeds the unmasked header as AAD) - revisit with a real hardware QoS
 // WirelessDevice (Roadmap: "Wireless: first hardware WirelessDevice").
+// GAP: no reassembly, fragments are refused - revisit with the same driver; 802.11 needs all fragments of an MSDU to
+// carry one key and consecutive PNs.
 Result<void> DecapFrame(const u8 tk[16], WNetifCipher cipher, const u8 a1[6], const u8 a2[6], bool from_ds,
                         const u8* in, u32 in_len, u64* out_pn, u8* eth_out, u32 eth_cap, u32* eth_len)
 {
@@ -205,6 +207,12 @@ Result<void> DecapFrame(const u8 tk[16], WNetifCipher cipher, const u8 a1[6], co
     // management, QoS, 4-address, or reversed-direction frame cannot alias here.
     const u8 expect_ds = from_ds ? 0x02u : 0x01u;
     if ((hdr[0] & 0x8Cu) != 0x08u || (hdr[1] & 0x40u) == 0u || (hdr[1] & 0x03u) != expect_ds)
+        return Err{ErrorCode::Corrupt};
+
+    // A fragment (More Fragments set, or a fragment number above 0) is not an
+    // MSDU: its payload may be the middle of somebody's packet. The ciphers
+    // authenticate it like any other frame, so it has to be refused here.
+    if ((hdr[1] & 0x04u) != 0u || (hdr[22] & 0x0Fu) != 0u)
         return Err{ErrorCode::Corrupt};
 
     // Validate the header addresses for the expected direction so a

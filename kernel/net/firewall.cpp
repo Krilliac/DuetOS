@@ -203,6 +203,12 @@ TcpState TcpStateAfterEgress(TcpState s, u8 flags)
     {
         return TcpState::Established;
     }
+    // A new connect on a finished tuple starts over; left as Closed it would
+    // be the first entry to be replaced.
+    if ((s == TcpState::Closed || s == TcpState::FinWait) && (flags & (kTcpSyn | kTcpAck)) == kTcpSyn)
+    {
+        return TcpState::New;
+    }
     return s;
 }
 
@@ -236,131 +242,71 @@ void ConntrackResetLocked()
     g_frag_admit_next = 0;
 }
 
-void ConntrackInsertOrRefreshLocked(Proto proto, Ipv4Address local_ip, u16 local_port, Ipv4Address peer_ip,
-                                    u16 peer_port, u8 tcp_flags, u64 now)
-{
-    if (proto != Proto::Tcp && proto != Proto::Udp)
-    {
-        return;
-    }
-    // Refresh-or-evict pass: walk once, look for a tuple match;
-    // along the way track the oldest `last_use_ticks` slot for a
-    // possible eviction. Inactive slots win over both — fill
-    // them first.
-    u32 free_idx = kConntrackCap;
-    u32 lru_idx = 0;
-    u64 lru_ticks = ~u64(0);
-    for (u32 i = 0; i < kConntrackCap; ++i)
-    {
-        if (g_conntrack[i].active &&
-            ConntrackTupleMatch(g_conntrack[i], proto, local_ip, local_port, peer_ip, peer_port))
-        {
-            g_conntrack[i].tcp_state = TcpStateAfterEgress(g_conntrack[i].tcp_state, tcp_flags);
-            const u32 ttl_secs = TtlSecsForState(proto, g_conntrack[i].tcp_state);
-            g_conntrack[i].expiry_ticks = now + u64(ttl_secs) * kSchedulerHz;
-            g_conntrack[i].last_use_ticks = now;
-            return;
-        }
-        if (!g_conntrack[i].active && free_idx == kConntrackCap)
-        {
-            free_idx = i;
-        }
-        if (g_conntrack[i].active && g_conntrack[i].last_use_ticks < lru_ticks)
-        {
-            lru_ticks = g_conntrack[i].last_use_ticks;
-            lru_idx = i;
-        }
-    }
+// Slots that a full table leaves to flows which are not established yet, so
+// that a burst of them replaces its own kind and not the established ones.
+constexpr u32 kConntrackOpeningReserve = 8;
 
-    u32 slot;
-    if (free_idx != kConntrackCap)
-    {
-        slot = free_idx;
-    }
-    else
-    {
-        slot = lru_idx;
-        ++g_stats.conntrack_evictions;
-    }
-    // First-observation state: TCP starts in NEW (refined when
-    // SYN/ACK or FIN/RST arrives); UDP / Any treated as
-    // Established for TTL purposes.
-    TcpState initial_state = (proto == Proto::Tcp) ? TcpState::New : TcpState::Established;
-    initial_state = TcpStateAfterEgress(initial_state, tcp_flags);
-    const u32 ttl_secs = TtlSecsForState(proto, initial_state);
-    g_conntrack[slot].active = true;
-    g_conntrack[slot].is_ipv6 = false;
-    g_conntrack[slot].proto = proto;
-    g_conntrack[slot].local_ip = local_ip;
-    g_conntrack[slot].local_ip6 = Ipv6Address{};
-    g_conntrack[slot].local_port = local_port;
-    g_conntrack[slot].peer_ip = peer_ip;
-    g_conntrack[slot].peer_ip6 = Ipv6Address{};
-    g_conntrack[slot].peer_port = peer_port;
-    g_conntrack[slot].expiry_ticks = now + u64(ttl_secs) * kSchedulerHz;
-    g_conntrack[slot].last_use_ticks = now;
-    g_conntrack[slot].tcp_state = initial_state;
-    ++g_stats.conntrack_inserts;
+// An egress packet that can start a flow of this host. A reset, or the
+// SYN+ACK that answers a peer's SYN, belongs to a flow the peer opened: the
+// rule that let the peer in keeps admitting it.
+bool CanOpenFlow(Proto proto, u8 tcp_flags)
+{
+    if (proto == Proto::Udp)
+        return true;
+    return proto == Proto::Tcp && (tcp_flags & kTcpRst) == 0 &&
+           (tcp_flags & (kTcpSyn | kTcpAck)) != (kTcpSyn | kTcpAck);
 }
 
-void ConntrackInsertOrRefreshV6Locked(Proto proto, const Ipv6Address& local_ip6, u16 local_port,
-                                      const Ipv6Address& peer_ip6, u16 peer_port, u8 tcp_flags, u64 now)
+// Drive a tracked flow on an egress packet of it.
+void ConntrackRefreshEgress(ConntrackEntry& e, u8 tcp_flags, u64 now)
 {
-    if (proto != Proto::Tcp && proto != Proto::Udp)
-    {
-        return;
-    }
-    u32 free_idx = kConntrackCap;
-    u32 lru_idx = 0;
-    u64 lru_ticks = ~u64(0);
+    e.tcp_state = TcpStateAfterEgress(e.tcp_state, tcp_flags);
+    e.expiry_ticks = now + u64(TtlSecsForState(e.proto, e.tcp_state)) * kSchedulerHz;
+    e.last_use_ticks = now;
+}
+
+// The slot for a new flow: a free or expired one, else the least recently
+// used one of the most expendable kind (closed, then not established TCP and
+// UDP, then established TCP).
+ConntrackEntry& ConntrackTakeSlotLocked(u64 now)
+{
+    constexpr u32 kKinds = 3;
+    u32 lru[kKinds] = {kConntrackCap, kConntrackCap, kConntrackCap};
+    u32 count[kKinds] = {};
     for (u32 i = 0; i < kConntrackCap; ++i)
     {
-        if (g_conntrack[i].active &&
-            ConntrackTupleMatchV6(g_conntrack[i], proto, local_ip6, local_port, peer_ip6, peer_port))
-        {
-            g_conntrack[i].tcp_state = TcpStateAfterEgress(g_conntrack[i].tcp_state, tcp_flags);
-            const u32 ttl_secs = TtlSecsForState(proto, g_conntrack[i].tcp_state);
-            g_conntrack[i].expiry_ticks = now + u64(ttl_secs) * kSchedulerHz;
-            g_conntrack[i].last_use_ticks = now;
-            return;
-        }
-        if (!g_conntrack[i].active && free_idx == kConntrackCap)
-        {
-            free_idx = i;
-        }
-        if (g_conntrack[i].active && g_conntrack[i].last_use_ticks < lru_ticks)
-        {
-            lru_ticks = g_conntrack[i].last_use_ticks;
-            lru_idx = i;
-        }
+        const ConntrackEntry& e = g_conntrack[i];
+        if (!e.active || now >= e.expiry_ticks)
+            return g_conntrack[i];
+        const bool established = e.proto == Proto::Tcp && e.tcp_state == TcpState::Established;
+        const bool closed = e.proto == Proto::Tcp && e.tcp_state == TcpState::Closed;
+        const u32 kind = closed ? 0 : (established ? 2 : 1);
+        ++count[kind];
+        if (lru[kind] == kConntrackCap || e.last_use_ticks < g_conntrack[lru[kind]].last_use_ticks)
+            lru[kind] = i;
     }
+    ++g_stats.conntrack_evictions;
+    if (count[0] != 0)
+        return g_conntrack[lru[0]];
+    const bool take_opening = count[1] >= kConntrackOpeningReserve || count[2] == 0;
+    return g_conntrack[lru[take_opening ? 1 : 2]];
+}
 
-    u32 slot;
-    if (free_idx != kConntrackCap)
-    {
-        slot = free_idx;
-    }
-    else
-    {
-        slot = lru_idx;
-        ++g_stats.conntrack_evictions;
-    }
-    TcpState initial_state = (proto == Proto::Tcp) ? TcpState::New : TcpState::Established;
-    initial_state = TcpStateAfterEgress(initial_state, tcp_flags);
-    const u32 ttl_secs = TtlSecsForState(proto, initial_state);
-    g_conntrack[slot].active = true;
-    g_conntrack[slot].is_ipv6 = true;
-    g_conntrack[slot].proto = proto;
-    g_conntrack[slot].local_ip = Ipv4Address{};
-    g_conntrack[slot].local_ip6 = local_ip6;
-    g_conntrack[slot].local_port = local_port;
-    g_conntrack[slot].peer_ip = Ipv4Address{};
-    g_conntrack[slot].peer_ip6 = peer_ip6;
-    g_conntrack[slot].peer_port = peer_port;
-    g_conntrack[slot].expiry_ticks = now + u64(ttl_secs) * kSchedulerHz;
-    g_conntrack[slot].last_use_ticks = now;
-    g_conntrack[slot].tcp_state = initial_state;
+// A fresh entry with everything but the addresses filled in.
+ConntrackEntry& ConntrackInsertLocked(Proto proto, u16 local_port, u16 peer_port, u8 tcp_flags, u64 now)
+{
+    ConntrackEntry& e = ConntrackTakeSlotLocked(now);
+    e = ConntrackEntry{};
+    e.active = true;
+    e.proto = proto;
+    e.local_port = local_port;
+    e.peer_port = peer_port;
+    // First-observation state: TCP starts in NEW (refined when SYN/ACK or
+    // FIN arrives); UDP is treated as Established for TTL purposes.
+    e.tcp_state = (proto == Proto::Tcp) ? TcpState::New : TcpState::Established;
+    ConntrackRefreshEgress(e, tcp_flags, now);
     ++g_stats.conntrack_inserts;
+    return e;
 }
 
 bool ConntrackLookupReverseV6Locked(Proto proto, const Ipv6Address& ingress_src_ip6, u16 ingress_src_port,
@@ -638,6 +584,59 @@ bool RuleMatches(const Rule& r, Direction dir, Proto proto, Ipv4Address src_ip, 
         }
     }
     return true;
+}
+
+// Track an allowed egress packet so that its return traffic passes a
+// default-deny ingress policy. An entry is made only where it can matter:
+// ingress rules are asked before the table, so when one of them covers the
+// return direction the entry would never be read. This is also what keeps
+// peers of an open service from filling the table with our answers to them.
+void ConntrackTrackEgressLocked(Proto proto, Ipv4Address local_ip, u16 local_port, Ipv4Address peer_ip, u16 peer_port,
+                                u8 tcp_flags, u64 now)
+{
+    for (ConntrackEntry& e : g_conntrack)
+    {
+        if (ConntrackTupleMatch(e, proto, local_ip, local_port, peer_ip, peer_port))
+        {
+            ConntrackRefreshEgress(e, tcp_flags, now);
+            return;
+        }
+    }
+    if (!CanOpenFlow(proto, tcp_flags))
+        return;
+    for (const Rule& r : g_rules)
+    {
+        if (RuleMatches(r, Direction::Ingress, proto, peer_ip, local_ip, peer_port, local_port))
+            return;
+    }
+    ConntrackEntry& e = ConntrackInsertLocked(proto, local_port, peer_port, tcp_flags, now);
+    e.local_ip = local_ip;
+    e.peer_ip = peer_ip;
+}
+
+// IPv6 half of ConntrackTrackEgressLocked.
+void ConntrackTrackEgressV6Locked(Proto proto, const Ipv6Address& local_ip6, u16 local_port,
+                                  const Ipv6Address& peer_ip6, u16 peer_port, u8 tcp_flags, u64 now)
+{
+    for (ConntrackEntry& e : g_conntrack)
+    {
+        if (ConntrackTupleMatchV6(e, proto, local_ip6, local_port, peer_ip6, peer_port))
+        {
+            ConntrackRefreshEgress(e, tcp_flags, now);
+            return;
+        }
+    }
+    if (!CanOpenFlow(proto, tcp_flags))
+        return;
+    for (const Rule& r : g_rules)
+    {
+        if (RuleMatchesV6(r, Direction::Ingress, proto, peer_ip6, local_ip6, peer_port, local_port))
+            return;
+    }
+    ConntrackEntry& e = ConntrackInsertLocked(proto, local_port, peer_port, tcp_flags, now);
+    e.is_ipv6 = true;
+    e.local_ip6 = local_ip6;
+    e.peer_ip6 = peer_ip6;
 }
 
 u32 FwAddLocked(const Rule& rule)
@@ -1039,7 +1038,10 @@ bool FwExceptionFromDenial(u64 sequence, u32* out_index)
     if (sequence_live)
     {
         const DenialRecord& d = g_log[(sequence - 1) % kFwLogCap];
-        if (d.sequence == sequence && !d.is_ipv6)
+        // Proto::Any stands for every protocol but ICMP, TCP and UDP in the
+        // log, but for all of them in a rule: no rule is as narrow as that
+        // packet was, so the operator has to spell out a wider one.
+        if (d.sequence == sequence && !d.is_ipv6 && d.proto != Proto::Any)
         {
             ExceptionSpec spec{};
             spec.egress = (d.dir == Direction::Egress);
@@ -1175,7 +1177,7 @@ Action FwEvaluate(Direction dir, Proto proto, Ipv4Address src_ip, Ipv4Address ds
             {
                 // Explicitly allowed egress must also register conntrack so its
                 // return traffic is accepted under default-deny ingress.
-                ConntrackInsertOrRefreshLocked(proto, src_ip, src_port, dst_ip, dst_port, tcp_flags, now);
+                ConntrackTrackEgressLocked(proto, src_ip, src_port, dst_ip, dst_port, tcp_flags, now);
             }
             else if (verdict == Action::Deny)
             {
@@ -1200,7 +1202,7 @@ Action FwEvaluate(Direction dir, Proto proto, Ipv4Address src_ip, Ipv4Address ds
         // Register conntrack ONLY for ALLOWED egress — never punch an ingress
         // pinhole for an outbound packet that default-deny egress rejected.
         if (dir == Direction::Egress && verdict == Action::Allow)
-            ConntrackInsertOrRefreshLocked(proto, src_ip, src_port, dst_ip, dst_port, tcp_flags, now);
+            ConntrackTrackEgressLocked(proto, src_ip, src_port, dst_ip, dst_port, tcp_flags, now);
 
         if (dir == Direction::Ingress && verdict == Action::Deny &&
             ConntrackLookupReverseLocked(proto, src_ip, src_port, dst_ip, dst_port, tcp_flags, now))
@@ -1351,7 +1353,7 @@ Action FwEvaluateV6(Direction dir, Proto proto, const Ipv6Address& src_ip, const
             verdict = g_rules[i].action;
             if (verdict == Action::Allow && dir == Direction::Egress)
             {
-                ConntrackInsertOrRefreshV6Locked(proto, src_ip, src_port, dst_ip, dst_port, tcp_flags, now);
+                ConntrackTrackEgressV6Locked(proto, src_ip, src_port, dst_ip, dst_port, tcp_flags, now);
             }
             else if (verdict == Action::Deny)
             {
@@ -1369,7 +1371,7 @@ Action FwEvaluateV6(Direction dir, Proto proto, const Ipv6Address& src_ip, const
     {
         verdict = dir == Direction::Ingress ? g_default_in : g_default_out;
         if (dir == Direction::Egress && verdict == Action::Allow)
-            ConntrackInsertOrRefreshV6Locked(proto, src_ip, src_port, dst_ip, dst_port, tcp_flags, now);
+            ConntrackTrackEgressV6Locked(proto, src_ip, src_port, dst_ip, dst_port, tcp_flags, now);
 
         if (dir == Direction::Ingress && verdict == Action::Deny &&
             ConntrackLookupReverseV6Locked(proto, src_ip, src_port, dst_ip, dst_port, tcp_flags, now))

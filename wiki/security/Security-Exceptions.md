@@ -420,8 +420,13 @@ same loud logging.
 | `fw-allow=<spec>[,...]` boot token | whoever sets the cmdline | seed at `FwInit` |
 
 Promoting a denial deliberately produces the *narrowest* rule that
-unblocks it — exactly the host that was blocked, exactly that port.
-Widening is a separate, deliberate act.
+unblocks it — exactly the host that was blocked, exactly that port,
+exactly that protocol. A logged packet that was neither ICMP, TCP nor UDP
+(its line shows protocol `any`) cannot be promoted: the only rule that would
+cover it is `any`, which also covers TCP and UDP from that host, so
+`firewall except <seq>` refuses and the operator has to write
+`firewall except add in:any:...` knowingly. IPv6 denials are not promoted
+either. Widening is a separate, deliberate act.
 
 ### Spec grammar
 

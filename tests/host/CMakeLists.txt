@@ -6138,6 +6138,16 @@ add_tcp_wire_test(tcp_rwin_scale)
 add_tcp_wire_test(net_dns_cache DUETOS_NET_STUBS_EXTERNAL_SCHED=1 DUETOS_NET_STUBS_EXTERNAL_WAIT=1 DUETOS_HOST_SPIN_HOOK=1)
 target_sources(test_net_dns_cache PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/net/dns_resolve.cpp")
 set_tests_properties(net_dns_cache PROPERTIES TIMEOUT 60)
+
+# Security re-audit of the network stack: firewall tracking, mapped addresses, SLAAC, one-copy ingress, slot reuse.
+add_tcp_wire_test(net_cve_reaudit DUETOS_NET_STUBS_EXTERNAL_PIPES=1 DUETOS_ENABLE_IPV6_WIRE_HOOK=1)
+target_sources(
+    test_net_cve_reaudit
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/ipv6_wire.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/subsystems/win32/sock_iocp.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/util/string.cpp"
+)
 endif()
 
 # w2h (U7): HPET disable paths zero the period with the MMIO window, and the

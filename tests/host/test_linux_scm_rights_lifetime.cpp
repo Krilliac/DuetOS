@@ -20,7 +20,7 @@ uptr g_stack_low = ~uptr{0};
 uptr g_stack_high = 0;
 u32 g_closes = 0;
 
-void OnSocketClose(u32)
+void OnSocketClose(u32, u64)
 {
     const uptr here = reinterpret_cast<uptr>(__builtin_frame_address(0));
     g_stack_low = here < g_stack_low ? here : g_stack_low;

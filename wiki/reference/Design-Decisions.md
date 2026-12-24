@@ -21222,3 +21222,62 @@ Rejected:
 - **Decision:** no wallpaper paints text, and the topo rings on Amber are tinted from its accent.
 - **Decision:** `FormatUptime` spells its units ("3 h 12 min").
 - **Rules out:** a card with a fixed height; it follows its rows.
+
+## 2026-12-23: network re-audit: one copy at ingress, mapped addresses stay inside the host, tracking only where it decides
+
+Ten findings of the security re-audit in `kernel/net` (lane v-cve-net). The
+choices that bind later work:
+
+- **A received frame is copied once, in `InjectRxInternal`, and only the copy
+  is parsed.** Drivers hand up DMA memory that the device can still write; the
+  stack reads header fields more than once. Cost and stack use are in
+  [Network Stack](../networking/Network-Stack.md) (Threading & Locking, RX).
+  The copy is placed at the end of its buffer so that sanitizer builds still
+  see a read past the frame.
+- **An IPv4-mapped IPv6 address is never accepted from the wire** (RFC 4291
+  2.5.5.2, RFC 4942 2.2). It is a socket-level notation; dual-stack sockets
+  reach IPv4 peers over IPv4.
+- **Connection tracking records a flow only where the table can decide its
+  return traffic**: not for answers to a peer (reset, SYN+ACK), not where an
+  ingress rule already decides. A full table gives up closed and half-open
+  entries before established ones.
+- **Router Advertisements follow RFC 4862 5.5.3 (e)**, and no advertisement
+  removes one of the first four SLAAC addresses before its valid lifetime ends.
+  A fifth place, for a default router of whose preferred prefixes none is
+  configured, is the only one that is ever taken over. The source address comes
+  from the prefix that the router in use announced last (RFC 6724 rule 5.5).
+  The table is emptied at unbind.
+- **A socket close hook gets the generation of the socket that closed.**
+  Per-slot state of other subsystems must be recorded with a generation and
+  dropped only on a match.
+- **A logged denial is promoted only when a rule can name exactly that
+  packet** (IPv4 ICMP, TCP or UDP).
+- **802.11 fragments are refused** until there is reassembly.
+
+Ruled out:
+
+- Copying in each driver: five drivers today, and the next one would forget.
+- Judging a mapped source by the IPv4 rules and delivering it: the packet did
+  not come over IPv4, and the peer can use a plain IPv6 address for the same
+  traffic; the mapped form only serves to pass for another host.
+- Keeping the both-mapped ingress branch: the socket layer sends to a mapped
+  peer over IPv4, so nothing of ours expects such a packet from the wire.
+- Skipping only resets and SYN+ACK in the tracking table: the data segments of
+  an accepted connection would still take a slot each.
+- Removing a SLAAC address on a zero valid lifetime, as before: any on-link
+  host could then take the host's address away with one packet.
+- A SLAAC table that the first sender owns, or one that the latest sender
+  owns: either lets one advertisement keep the network's router out. RA-Guard
+  and SEND are not implemented (GAP in the Network Stack page).
+- Taking over a place among the first four, for a router that holds few or no
+  entries: the address dropped is in use, and RFC 4862 5.5.3 (e) lets an
+  unauthenticated advertisement shorten a lifetime to two hours, not to zero.
+- Choosing deprecated addresses as victims first: one advertisement can
+  deprecate every address, and many source addresses then remove them all.
+- Counting what a router already holds by its source address: one forged
+  advertisement would use up the real router's claim for as long as it likes.
+- Clearing per-slot bindings by slot number in the close hook, with a lock
+  order that keeps the slot from being reused: the hooks run unlocked on
+  purpose (they release kernel objects).
+- Promoting an `any` denial to an `any` rule: it would open TCP and UDP from
+  that host on the strength of one unrelated packet.

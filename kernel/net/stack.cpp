@@ -4780,6 +4780,7 @@ NetInterfaceUnbindResult NetStackUnbindInterface(NetInterfaceBinding binding, u6
     sync::SpinLockRelease(g_icmp_lock, flags);
 
     ArpRetireBinding(binding);
+    Ipv6InterfaceReset(binding.iface_index);
 
     flags = sync::SpinLockAcquire(g_dhcp_lock);
     if (g_dhcp[binding.iface_index].binding_generation == binding.generation)
@@ -4906,7 +4907,21 @@ void InjectRxInternal(u32 iface_index, u64 expected_generation, const void* fram
         return;
     interface_lifetime::FetchAdd(&g_interfaces[iface_index].counters.rx_packets, 1);
     interface_lifetime::FetchAdd(&g_interfaces[iface_index].counters.rx_bytes, len);
-    const auto* eth = static_cast<const u8*>(frame);
+    // Parse a private copy. Drivers hand up their DMA buffer, which the device
+    // can still write to, and every layer below reads the headers more than
+    // once: the firewall and the checksum must judge the bytes that are
+    // delivered. One copy of at most 1514 bytes here covers every driver (cost:
+    // wiki/networking/Network-Stack.md).
+    // The copy ends where the buffer ends, so a parser that reads past `len`
+    // leaves the array: the sanitizer builds (host tests, fuzz_net) keep
+    // reporting such a read, as they did when the frame was parsed in place.
+    u8 copy_buffer[kEthFrameMaxBytes];
+    u8* const copy = copy_buffer + (sizeof(copy_buffer) - len);
+    memcpy(copy, frame, len);
+    // Keeps the compiler from reading `frame` again in place of `copy`.
+    __asm__ volatile("" : : : "memory");
+    frame = copy;
+    const u8* eth = copy;
     const u16 ether_type = (u16(eth[12]) << 8) | u16(eth[13]);
     switch (ether_type)
     {

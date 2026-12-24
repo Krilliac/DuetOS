@@ -9,6 +9,7 @@
 namespace
 {
 
+using duetos::u16;
 using duetos::u32;
 using duetos::u64;
 using duetos::u8;
@@ -303,9 +304,13 @@ constexpr u8 kZeroRsc[8] = {};
 // The AP's side of the link, built from the cipher primitives alone so the
 // test does not depend on the encapsulation helpers it checks. The MSDU is an
 // ARP request ("who has ... tell ..."); its bytes do not matter to the netif.
-u32 ApFrame(WNetifCipher cipher, const u8 key[16], u8 key_id, const u8 a1[6], const u8 a3[6], u64 pn, u8 (&wire)[256])
+u32 ApFrame(WNetifCipher cipher, const u8 key[16], u8 key_id, const u8 a1[6], const u8 a3[6], u64 pn, u8 (&wire)[256],
+            bool more_fragments = false, u16 sequence_control = 0)
 {
     u8 hdr[kWNetif80211Hdr] = {0x08, 0x42}; // Data, Protected | FromDS
+    hdr[1] = static_cast<u8>(hdr[1] | (more_fragments ? 0x04u : 0u));
+    hdr[22] = static_cast<u8>(sequence_control);
+    hdr[23] = static_cast<u8>(sequence_control >> 8u);
     std::memcpy(hdr + 4, a1, 6);
     std::memcpy(hdr + 10, kGrpAp, 6);
     std::memcpy(hdr + 16, a3, 6);
@@ -424,6 +429,49 @@ void TestGroupFramesFromAp()
     }
 }
 
+// There is no reassembly, so a genuine fragment must not pass for a whole frame (the ciphers authenticate it as is).
+void TestFragmentsAreRefused()
+{
+    WirelessDevice wdev{};
+    for (const WNetifCipher cipher : {WNetifCipher::Ccmp128, WNetifCipher::Gcmp128})
+    {
+        WNetifCtx* ctx = WNetifBind(&wdev, 2u, kGrpSta, kGrpAp, kGrpTk, cipher);
+        EXPECT_NE(ctx, nullptr);
+        if (ctx == nullptr)
+            return;
+        EXPECT_TRUE(InstallGtk(ctx, 1u, kGtkA, cipher, kZeroRsc));
+        g_rx_calls = 0;
+        u8 wire[256] = {};
+        u64 pn = 1;
+        struct Case
+        {
+            bool more;
+            u16 sequence_control; // fragment number in bits 0..3, sequence number above
+            bool whole;
+        };
+        const Case kCases[] = {{true, 0x0000, false},  {true, 0x0001, false},  {false, 0x0001, false},
+                               {false, 0x0008, false}, {false, 0x000F, false}, {false, 0xFFFF, false},
+                               {false, 0x0010, true},  {false, 0xFFF0, true}};
+        u32 delivered = 0;
+        for (const Case& c : kCases)
+        {
+            u32 len = ApFrame(cipher, kGrpTk, 0u, kGrpSta, kGrpPeer, pn, wire, c.more, c.sequence_control);
+            u8 eth[256] = {};
+            u32 eth_len = 0;
+            u64 seen = 0;
+            EXPECT_EQ(WNetifDecap(kGrpTk, cipher, kGrpSta, kGrpAp, true, wire, len, &seen, eth, sizeof(eth), &eth_len)
+                          .has_value(),
+                      c.whole);
+            EXPECT_EQ(WNetifInjectDecrypted(ctx, wire, len).has_value(), c.whole);
+            len = ApFrame(cipher, kGtkA, 1u, kBroadcast, kGrpPeer, pn, wire, c.more, c.sequence_control);
+            EXPECT_EQ(WNetifInjectDecrypted(ctx, wire, len).has_value(), c.whole);
+            delivered += c.whole ? 2u : 0u;
+            EXPECT_EQ(g_rx_calls, delivered);
+            ++pn;
+        }
+    }
+}
+
 void TestGroupKeyMisuseRefused()
 {
     WirelessDevice wdev{};
@@ -512,6 +560,7 @@ int main()
     TestTxTrampolineBoundsAndRebind();
     TestEncapGroupMatchesTheWireFormat();
     TestGroupFramesFromAp();
+    TestFragmentsAreRefused();
     TestGroupKeyMisuseRefused();
     return ::duetos_host_test::finish_main("wnetif_cipher");
 }

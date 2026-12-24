@@ -283,7 +283,7 @@ void TestIpv6SlaacRsRaAndRejections()
                   NdpParseStatus::MalformedOption);
     }
 
-    // 1d. SLAAC derivation & bounded 4-address table + expiration.
+    // 1d. SLAAC derivation & bounded address table + expiration.
     SlaacTable slaac{};
     slaac.Reset();
     EXPECT_EQ(slaac.IngestRaPacket(0u, host_mac, rtr_ll, all_nodes, 255u, raw.data(), raw.size(), 1000u),
@@ -297,8 +297,9 @@ void TestIpv6SlaacRsRaAndRejections()
     EXPECT_TRUE(slaac.HasAddress(0u, derived1, 1000u));
     EXPECT_FALSE(slaac.HasAddress(0u, derived2, 1000u)); // prefix2 had A=0
 
-    // Fill remaining 3 SLAAC slots and verify 5th prefix is bounded at kMaxSlaacAddresses (4).
-    for (u8 idx = 2u; idx <= 5u; ++idx)
+    // Fill the remaining 3 of kMaxSlaacAddresses (4). A default router's advertisement of which nothing is configured
+    // still gets the one place beyond them, and the next such advertisement takes that place: never more than 5.
+    for (u8 idx = 2u; idx <= 6u; ++idx)
     {
         RouterAdvertisement extra{};
         extra.router_ip = rtr_ll;
@@ -309,11 +310,14 @@ void TestIpv6SlaacRsRaAndRejections()
         extra.prefixes[0] = RaPrefixInfo{px, 64u, true, true, 100u, 50u};
         EXPECT_TRUE(slaac.ApplyRa(0u, host_mac, extra, 1000u));
     }
-    SlaacAddressEntry snap[kMaxSlaacAddresses] = {};
-    EXPECT_EQ(slaac.SnapshotAddresses(0u, 1000u, snap, kMaxSlaacAddresses), kMaxSlaacAddresses);
-    Ipv6Address px5 = prefix1;
-    px5.octets[7] = 5u;
-    EXPECT_FALSE(slaac.HasAddress(0u, DeriveSlaacAddress(px5, host_mac), 1000u));
+    SlaacAddressEntry snap[kSlaacTableSlots + 1u] = {};
+    EXPECT_EQ(slaac.SnapshotAddresses(0u, 1000u, snap, kSlaacTableSlots + 1u), kSlaacTableSlots);
+    for (u8 idx = 2u; idx <= 6u; ++idx)
+    {
+        Ipv6Address px = prefix1;
+        px.octets[7] = idx;
+        EXPECT_EQ(slaac.HasAddress(0u, DeriveSlaacAddress(px, host_mac), 1000u), idx != 5u);
+    }
 
     // Source selection chooses matching /64 SLAAC global over link-local for global destinations.
     Ipv6Address dst_global = prefix1;
@@ -324,19 +328,20 @@ void TestIpv6SlaacRsRaAndRejections()
     EXPECT_TRUE(slaac.SelectSourceAddress(0u, rtr_ll, host_ll, 1000u, &chosen));
     EXPECT_TRUE(Ipv6AddressEqual(chosen, host_ll));
 
-    // Aging past 100s (10,000 ticks) expires the 3 short-lived prefixes while keeping prefix1 (86400s).
-    EXPECT_EQ(slaac.Age(1000u + 100u * kNdpTicksPerSecond), 3u);
-    EXPECT_EQ(slaac.SnapshotAddresses(0u, 1000u + 100u * kNdpTicksPerSecond, snap, kMaxSlaacAddresses), 1u);
+    // Aging past 100s (10,000 ticks) expires the 4 short-lived prefixes while keeping prefix1 (86400s).
+    EXPECT_EQ(slaac.Age(1000u + 100u * kNdpTicksPerSecond), 4u);
+    EXPECT_EQ(slaac.SnapshotAddresses(0u, 1000u + 100u * kNdpTicksPerSecond, snap, kSlaacTableSlots + 1u), 1u);
     EXPECT_TRUE(slaac.HasAddress(0u, derived1, 1000u + 100u * kNdpTicksPerSecond));
 
-    // valid_lifetime == 0 withdraws an existing prefix.
+    // valid_lifetime == 0 deprecates an existing prefix; RFC 4862 5.5.3 (e) leaves the address valid for two hours.
     RouterAdvertisement withdraw{};
     withdraw.router_ip = rtr_ll;
     withdraw.router_lifetime = 0u;
     withdraw.prefix_count = 1u;
     withdraw.prefixes[0] = RaPrefixInfo{prefix1, 64u, true, true, 0u, 0u};
     EXPECT_TRUE(slaac.ApplyRa(0u, host_mac, withdraw, 2000u));
-    EXPECT_FALSE(slaac.HasAddress(0u, derived1, 2000u));
+    EXPECT_TRUE(slaac.HasAddress(0u, derived1, 2000u));
+    EXPECT_FALSE(slaac.HasAddress(0u, derived1, 2000u + 7200u * kNdpTicksPerSecond));
 
     // GlobalSlaac* round-trip + NetIpv6WireSelfTest().
     GlobalSlaacReset();

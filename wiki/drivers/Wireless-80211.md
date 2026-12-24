@@ -306,7 +306,12 @@ exists in the Wi-Fi layer. See
   each with its own replay floor starting at the Key RSC of message 3; a GTK
   installed again under another Key ID moves there with its floor. Group
   frames under the pairwise key and unicast frames under a GTK are refused, and
-  our own broadcasts relayed back by the AP are not injected. **No hardware driver registers a
+  our own broadcasts relayed back by the AP are not injected. A fragment (More
+  Fragments set, or a fragment number above 0) is refused before decryption:
+  CCMP and GCMP authenticate a fragment like any frame, and without reassembly
+  its payload is not an MSDU. GAP: no reassembly - revisit with the first
+  hardware driver (all fragments of an MSDU must carry one key and consecutive
+  packet numbers). **No hardware driver registers a
   `WirelessDevice` yet** — `ath9k_htc` HTC/WMI service bring-up and hardware
   `wdev` registration are tracked in
   [Roadmap](../reference/Roadmap.md#ath9k_htc--htc-service-negotiation).

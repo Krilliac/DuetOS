@@ -307,8 +307,8 @@ u32 Ipv6InterfaceGlobalAddresses(u32 iface_index, Ipv6Address* out_addrs, u32 ma
     if (!InterfaceIsBound(iface_index) || out_addrs == nullptr || max_addrs == 0u)
         return 0u;
 #if (!defined(DUETOS_HOST_TEST) && !defined(DUETOS_HOSTED_TEST)) || defined(DUETOS_ENABLE_IPV6_WIRE_HOOK)
-    ipv6::SlaacAddressEntry entries[ipv6::kMaxSlaacAddresses] = {};
-    const u32 cap = (max_addrs < ipv6::kMaxSlaacAddresses) ? max_addrs : ipv6::kMaxSlaacAddresses;
+    ipv6::SlaacAddressEntry entries[ipv6::kSlaacTableSlots] = {};
+    const u32 cap = (max_addrs < ipv6::kSlaacTableSlots) ? max_addrs : ipv6::kSlaacTableSlots;
     const u32 count = ipv6::GlobalSlaacSnapshotAddresses(iface_index, time::TickCount(), entries, cap);
     for (u32 i = 0u; i < count; ++i)
         out_addrs[i] = entries[i].address;
@@ -691,31 +691,15 @@ bool Ipv6IsMulticast(const Ipv6Address& a)
     return a.octets[0] == 0xFF;
 }
 
-bool Ipv6IsLoopbackOrV4Loopback(const Ipv6Address& a)
-{
-    return Ipv6AddressIsLoopback(a) || (Ipv6AddressIsV4Mapped(a) && Ipv6AddressExtractV4Mapped(a).octets[0] == 127u);
-}
-
 bool Ipv6WireDstAllowedOnInterface(u32 iface_index, const Ipv6Address& dst)
 {
-    if (Ipv6IsUnspecified(dst) || Ipv6IsLoopbackOrV4Loopback(dst))
+    if (Ipv6IsUnspecified(dst) || Ipv6AddressIsLoopback(dst))
         return false;
     if (Ipv6IsMulticast(dst))
         return true;
     if (!InterfaceIsBound(iface_index))
         return false;
-    if (Ipv6InterfaceHasAddress(iface_index, dst))
-        return true;
-    if (Ipv6AddressIsV4Mapped(dst))
-    {
-        const Ipv4Address if_ip = InterfaceIp(iface_index);
-        const Ipv4Address dst_v4 = Ipv6AddressExtractV4Mapped(dst);
-        const bool if_nonzero = (if_ip.octets[0] | if_ip.octets[1] | if_ip.octets[2] | if_ip.octets[3]) != 0;
-        if (if_nonzero && if_ip.octets[0] == dst_v4.octets[0] && if_ip.octets[1] == dst_v4.octets[1] &&
-            if_ip.octets[2] == dst_v4.octets[2] && if_ip.octets[3] == dst_v4.octets[3])
-            return true;
-    }
-    return false;
+    return Ipv6InterfaceHasAddress(iface_index, dst);
 }
 
 bool EthSrcMacIsValidUnicast(const u8* eth)
@@ -819,6 +803,16 @@ void HandleIcmpv6(u32 iface_index, const u8* eth, const Ipv6Header& hdr, const u
 
 } // namespace
 
+void Ipv6InterfaceReset(u32 iface_index)
+{
+#if (!defined(DUETOS_HOST_TEST) && !defined(DUETOS_HOSTED_TEST)) || defined(DUETOS_ENABLE_IPV6_WIRE_HOOK)
+    ipv6::GlobalSlaacResetInterface(iface_index);
+    ipv6::GlobalNdpResetInterface(iface_index);
+#else
+    (void)iface_index;
+#endif
+}
+
 bool Ipv6HandleIncoming(u32 iface_index, const void* frame, u64 len)
 {
     Ipv6StatIncrement(&Ipv6Stats::rx_packets);
@@ -844,6 +838,12 @@ bool Ipv6HandleIncoming(u32 iface_index, const void* frame, u64 len)
         Ipv6StatIncrement(&Ipv6Stats::rx_bad_version);
         return false;
     }
+
+    // An IPv4-mapped address (RFC 4291 2.5.5.2) is how an IPv6 socket names an IPv4 peer inside a host; RFC 4942 2.2
+    // advises against accepting one from the wire. Sockets would report such a sender as that IPv4 host, while the
+    // firewall's IPv4 rules never saw it.
+    if (Ipv6AddressIsV4Mapped(hdr.src) || Ipv6AddressIsV4Mapped(hdr.dst))
+        return true;
 
     const Ipv6ParsedChain chain = Ipv6ParseExtensionHeaders(hdr.next_header, ip + payload_off, hdr.payload_len);
     // GAP: no IPv6 reassembly - an inbound Fragment header drops the packet (fragment TX exists, ip_fragment.h);
@@ -896,18 +896,13 @@ bool Ipv6HandleIncoming(u32 iface_index, const void* frame, u64 len)
             return false;
         // Reject spoofed wire loopback / unspecified sources and foreign unicast
         // destinations so external NIC frames can never reach `[::1]`-bound sockets.
-        if (Ipv6IsLoopbackOrV4Loopback(hdr.src) || Ipv6IsUnspecified(hdr.src) ||
+        if (Ipv6AddressIsLoopback(hdr.src) || Ipv6IsUnspecified(hdr.src) ||
             !Ipv6WireDstAllowedOnInterface(iface_index, hdr.dst))
             return true;
         // Enforce ingress firewall before delivering to dual-stack IPv6 sockets:
         // native IPv6 goes through exact 128-bit FwEvaluateV6 (never aliasing 0.0.0.0).
-        const bool both_v4_mapped = Ipv6AddressIsV4Mapped(hdr.src) && Ipv6AddressIsV4Mapped(hdr.dst);
-        const firewall::Action fw_verdict =
-            both_v4_mapped ? firewall::FwEvaluate(firewall::Direction::Ingress, firewall::Proto::Udp,
-                                                  Ipv6AddressExtractV4Mapped(hdr.src),
-                                                  Ipv6AddressExtractV4Mapped(hdr.dst), src_port, dst_port, 0, nullptr)
-                           : firewall::FwEvaluateV6(firewall::Direction::Ingress, firewall::Proto::Udp, hdr.src,
-                                                    hdr.dst, src_port, dst_port, 0, nullptr);
+        const firewall::Action fw_verdict = firewall::FwEvaluateV6(firewall::Direction::Ingress, firewall::Proto::Udp,
+                                                                   hdr.src, hdr.dst, src_port, dst_port, 0, nullptr);
         if (fw_verdict == firewall::Action::Deny)
             return true;
         (void)SocketUdpDispatchV6(iface_index, hdr.src, hdr.dst, src_port, dst_port, l4 + 8u,
@@ -933,20 +928,15 @@ bool Ipv6HandleIncoming(u32 iface_index, const void* frame, u64 len)
         // TCP forbids multicast/unspecified src or dst, loopback spoofing,
         // non-unicast Ethernet src MAC, and foreign unicast destinations.
         if (Ipv6IsMulticast(hdr.src) || Ipv6IsUnspecified(hdr.src) || Ipv6IsMulticast(hdr.dst) ||
-            Ipv6IsUnspecified(hdr.dst) || Ipv6IsLoopbackOrV4Loopback(hdr.src) || !EthSrcMacIsValidUnicast(eth) ||
+            Ipv6IsUnspecified(hdr.dst) || Ipv6AddressIsLoopback(hdr.src) || !EthSrcMacIsValidUnicast(eth) ||
             !Ipv6WireDstAllowedOnInterface(iface_index, hdr.dst))
             return true;
         const u16 src_port = static_cast<u16>((static_cast<u16>(l4[0]) << 8) | static_cast<u16>(l4[1]));
         const u16 dst_port = static_cast<u16>((static_cast<u16>(l4[2]) << 8) | static_cast<u16>(l4[3]));
         const u8 tcp_flags = l4[13];
-        const bool both_v4_mapped = Ipv6AddressIsV4Mapped(hdr.src) && Ipv6AddressIsV4Mapped(hdr.dst);
         const firewall::Action fw_verdict =
-            both_v4_mapped
-                ? firewall::FwEvaluate(firewall::Direction::Ingress, firewall::Proto::Tcp,
-                                       Ipv6AddressExtractV4Mapped(hdr.src), Ipv6AddressExtractV4Mapped(hdr.dst),
-                                       src_port, dst_port, tcp_flags, nullptr)
-                : firewall::FwEvaluateV6(firewall::Direction::Ingress, firewall::Proto::Tcp, hdr.src, hdr.dst, src_port,
-                                         dst_port, tcp_flags, nullptr);
+            firewall::FwEvaluateV6(firewall::Direction::Ingress, firewall::Proto::Tcp, hdr.src, hdr.dst, src_port,
+                                   dst_port, tcp_flags, nullptr);
         if (fw_verdict == firewall::Action::Deny)
             return true;
         MacAddress peer_mac{};

@@ -21,19 +21,32 @@ counters.
 ## Today (landed)
 
 - **Connection tracking** for TCP / UDP with a real TCP
-  state machine. Every egress packet that no rule
-  explicitly matches registers a conntrack entry keyed on
+  state machine. An allowed egress packet of a flow that this
+  host opens registers a conntrack entry keyed on
   `(proto, local_ip, local_port, peer_ip, peer_port)`. On
   ingress, if no rule matches AND the default policy is
   Deny, the firewall consults conntrack for the reverse-
   direction tuple before denying — a hit yields Allow.
+  No entry is made for a packet that cannot open a flow of
+  ours (a TCP reset, or the SYN+ACK that answers a peer), nor
+  for one whose return direction an ingress rule already
+  decides: rules are asked before the table, so that entry
+  would never be read. Answers to the peers of an open
+  service therefore take no slots.
   Each TCP entry rides a four-state machine
   (NEW / Established / FinWait / Closed): SYN egress
   inserts NEW; SYN+ACK ingress graduates to Established;
   FIN moves to FinWait; RST collapses to Closed. UDP
   entries stay in Established. Per-state expiry replaces
   fixed proto TTLs — NEW=30s, Established=300s, FinWait=
-  60s, Closed=10s. Capacity 64; LRU eviction.
+  60s, Closed=10s. Capacity 64. A full table reuses an
+  expired entry, then a closed one, then the least recently
+  used entry that is not established TCP (half-open, closing,
+  UDP) once there are 8 of those, and an established TCP flow
+  last: a burst of new flows replaces its own kind. GAP: the
+  table is shared by all programs, with no per-process or
+  per-peer share. A flow whose entry is gone is tracked again
+  by its next outgoing packet.
 - **Recent-denial ring** (`kFwLogCap = 32`) captures
   every Deny verdict (timestamp ticks, direction,
   protocol, src/dst IP+port, matched rule index — or
@@ -63,10 +76,14 @@ counters.
     request, ICMP echo reply, ARP request, ARP reply) routes
     through this helper — the firewall cannot be bypassed
     from inside the stack.
-  - **IPv6:** `Ipv6SendTcpSegment`, `Ipv6SendUdp` (egress) and
-    `Ipv6HandleIncoming` (ingress TCP/UDP) call `FwEvaluate` for
-    IPv4-mapped address pairs and the exact 128-bit `FwEvaluateV6`
-    for native IPv6.
+  - **IPv6:** `Ipv6SendTcpSegment`, `Ipv6SendUdp` (egress) call
+    `FwEvaluate` for IPv4-mapped address pairs and the exact 128-bit
+    `FwEvaluateV6` for native IPv6. `Ipv6HandleIncoming` (ingress
+    TCP/UDP) calls `FwEvaluateV6` only: a packet from the wire whose
+    source or destination is IPv4-mapped is dropped before any rule is
+    asked (see [Network Stack](Network-Stack.md#spoofing-resistance)),
+    so an IPv4 rule is never side-stepped by writing the IPv4 address
+    in mapped form.
   - **ICMPv6:** `FwEvaluateIcmpv6` classifies native ICMPv6 on ingress
     (`Ipv6HandleIncoming`, before `HandleIcmpv6`) and on egress (echo
     reply, Neighbor Advertisement and Router Solicitation sends; the
@@ -128,7 +145,7 @@ firewall toggle <idx>                           — flip the active flag
 firewall default <in|out> <allow|deny>          — set per-direction default
 firewall reset                                  — wipe rule table + conntrack + log; defaults=allow/allow
 firewall except                                 — list operator exceptions (and how many came from `fw-allow=`)
-firewall except <seq>                           — allow the denial with that log sequence
+firewall except <seq>                           — allow the denial with that log sequence (IPv4 ICMP/TCP/UDP lines only)
 firewall except add <dir:proto:addr/mask:port>  — add an exception
 ```
 
@@ -221,6 +238,9 @@ surface is the next slice.
 - **A return packet is denied under default-deny inbound** — the egress
   packet must have registered a conntrack entry first; check
   `firewall conntrack` for the reverse-direction tuple and its state.
+  A flow that an ingress rule covers has no entry on purpose: the rule
+  decides it. After such a rule is removed or toggled off, the flow is
+  tracked from its next outgoing packet.
 - **Edits from the desktop app appear to do nothing** — the app is
   read-only today; edits go through the `firewall` shell command, gated
   on `kCapNetAdmin`.

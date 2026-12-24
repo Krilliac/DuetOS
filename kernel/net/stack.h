@@ -1239,6 +1239,11 @@ Ipv6Stats Ipv6StatsRead();
 /// shared demux. Returns true iff a counter was touched.
 bool Ipv6HandleIncoming(u32 iface_index, const void* frame, u64 len);
 
+/// Forget the SLAAC addresses, default router and neighbours learned on
+/// `iface_index`. Called at unbind, after the last frame of that binding: what
+/// one network announced must not be used on the next.
+void Ipv6InterfaceReset(u32 iface_index);
+
 /// Boot-time IPv6 self-test. Builds synthetic frames in memory and
 /// asserts header parse/build round-trip, ICMPv6 echo-reply
 /// generation, pseudo-header checksum, and hostile-length

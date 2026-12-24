@@ -89,7 +89,11 @@ inline constexpr u32 kSocketUnixPathCap = 108;
 using SocketPollWakeFn = void (*)();
 void SocketRegisterPollWakeCallback(SocketPollWakeFn fn);
 
-using SocketCloseHookFn = void (*)(u32 sock_idx);
+/// Runs without a lock after a socket closed. By then the slot may already
+/// belong to a newer socket: state kept per slot must be dropped only if it
+/// was recorded for `generation` (see SocketOwnedBy). May run twice for one
+/// socket.
+using SocketCloseHookFn = void (*)(u32 sock_idx, u64 generation);
 void SocketRegisterCloseHook(SocketCloseHookFn fn);
 
 /// Monotonic sequence counter and global wait queue signaled on every socket
@@ -285,8 +289,9 @@ u64 SocketOwnerOf(u32 idx);
 /// Atomically verify under `g_sock_lock` that `idx` is live (in_use && !closing)
 /// and owned by `pid`: userland callers (`pid != 0`) match ONLY a native
 /// handle of `pid` (never kernel-owned or Linux-KFile-held sockets); kernel
-/// callers (`pid == 0`) match only sockets with no native holder.
-bool SocketOwnedBy(u32 idx, u64 pid);
+/// callers (`pid == 0`) match only sockets with no native holder. On success
+/// `*out_generation` (optional) names this incarnation of the slot.
+bool SocketOwnedBy(u32 idx, u64 pid, u64* out_generation = nullptr);
 
 /// Resolve a native handle against its caller and pin it in one lock
 /// transaction: succeeds only when `idx` is live and its native handle
