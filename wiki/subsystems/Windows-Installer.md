@@ -33,7 +33,9 @@ The headers have no OS dependency, so `tests/host/test_msi_installer.cpp` and
 compiles `msi.c` over an in-memory Win32. Test packages come from
 `tools/build/make-msi-fixture.py`; the ring3 smoke `msi_smoke` installs and
 removes one of them in a booted kernel, then tries again without
-`kCapFsWrite`.
+`kCapFsWrite`. `tools/test/msi-lookup-mutants.py` undoes the "could not look"
+rule (below) one place at a time and reports the places no host test notices;
+run it by hand after changing a lookup.
 
 ## What a package may do
 
