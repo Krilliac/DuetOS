@@ -207,7 +207,7 @@ it before assuming a named export is real. Page-level limits:
    and refresh `docs/sync-wiki.sh` output.
 
 <!-- AUTO:dll_list -->
-*95 built-in DLLs.*
+*96 built-in DLLs.*
 
 | DLL | Exports (approx) | Path |
 |-----|------------------|------|
@@ -280,7 +280,8 @@ it before assuming a named export is real. Page-level limits:
 | `shlwapi` | 48 | `userland/libs/shlwapi/` |
 | `steam_api_32` | 135 | `userland/libs/steam_api_32/` |
 | `steam_api` | 135 | `userland/libs/steam_api/` |
-| `sxslib` | 2 | `userland/libs/sxslib/` |
+| `sxslib` | 3 | `userland/libs/sxslib/` |
+| `sxsplug` | 5 | `userland/libs/sxsplug/` |
 | `ucrtbase_32` | 240 | `userland/libs/ucrtbase_32/` |
 | `ucrtbase` | 390 | `userland/libs/ucrtbase/` |
 | `uiautomationcore` | 12 | `userland/libs/uiautomationcore/` |
