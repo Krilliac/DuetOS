@@ -962,10 +962,11 @@ i64 DoLinuxExecve(arch::TrapFrame* frame, i64 dirfd, u64 user_path, u64 user_arg
 
     // Everything that can refuse the image for its content is asked now,
     // while the caller still has its old image and no lock is held: a W+X
-    // segment or an image that does not fit around the stack is ENOEXEC and a
-    // guard refusal EACCES, returned to a caller that goes on running. The
-    // guard may prompt for seconds here. Running out of memory while the new
-    // image is mapped still ends the caller, as on Linux.
+    // segment or an image that does not fit around the stack is ENOEXEC, one
+    // larger than the frame budget ENOMEM and a guard refusal EACCES, returned
+    // to a caller that goes on running. The guard may prompt for seconds here.
+    // Running out of memory while the new image is mapped still ends the
+    // caller, as on Linux.
     core::ElfLoadOptions opts{};
     opts.stack_pages = core::ComputeLinuxStackPagesForBudget(caller->as->frame_budget);
     opts.pie_base = core::kElfPieDefaultBase;
@@ -974,12 +975,15 @@ i64 DoLinuxExecve(arch::TrapFrame* frame, i64 dirfd, u64 user_path, u64 user_arg
     opts.interp_len = interp_len;
     opts.image_name = cur_path;
     opts.interp_name = interp_path;
+    opts.frame_budget = mm::AddressSpaceNewImageBudget(caller->as);
     const core::ElfAdmitStatus admission = core::ElfAdmit(img_buf, img_len, opts);
     if (admission != core::ElfAdmitStatus::Ok)
     {
         if (interp_buf != nullptr)
             mm::KFree(interp_buf);
         mm::KFree(img_buf);
+        if (admission == core::ElfAdmitStatus::TooLarge)
+            return kENOMEM;
         return admission == core::ElfAdmitStatus::GuardRefused ? kEACCES : kExecEnoexec;
     }
     opts.admitted = true;

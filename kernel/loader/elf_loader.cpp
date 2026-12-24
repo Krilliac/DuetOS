@@ -181,6 +181,9 @@ namespace
 // mapping walk ever runs.
 constexpr u64 kMaxSegmentSpanBytes = 256ULL * 1024 * 1024;
 constexpr u64 kUserTopExclusive = ::duetos::mm::kUserVaTopExclusive;
+// What all segments of an image may add up to, shared pages counted each time:
+// LoadSegment visits every page of every segment, however many share it.
+constexpr u64 kMaxMappingSteps = 262144;
 constexpr u64 kMaxStackPages = 512; // 2 MiB hard cap
 
 // Allocation-ladder unwind for ElfLoad. PT_LOAD segments and the
@@ -502,11 +505,13 @@ bool ComputeImageLoadBias(const u8* img, u64 img_len, u64 requested_base, u64* b
     return true;
 }
 
-// Page-count pre-walk. The unwind tracker is sized per-image, and the
-// PE loader gets that count free from SizeOfImage — ELF has no
-// equivalent header field, so count the PT_LOAD pages before the
-// mapping walk. Overlapping PT_LOADs are double-counted here, which
-// only over-allocates the tracker (safe). Applying kMaxSegmentSpanBytes
+// Page-count pre-walk. ElfAdmit holds the count against the frame budget
+// and the unwind tracker is sized per-image. The PE loader gets that count
+// free from SizeOfImage — ELF has no equivalent header field, so count the
+// PT_LOAD pages before the mapping walk. `pages` counts a page that several
+// segments share once: exact for segments in ascending order, which the ELF
+// format demands, and never too low for any other order (a page can count
+// again there). `steps` counts it each time. Applying kMaxSegmentSpanBytes
 // here too keeps a hostile p_memsz from inflating the count into a
 // multi-megabyte KMalloc; `over` makes PlanElfLayout refuse the image.
 struct PageCountCtx
@@ -515,6 +520,9 @@ struct PageCountCtx
     u64 forbidden_lo;
     u64 forbidden_hi;
     u64 pages;
+    u64 steps;
+    u64 run_start; // the newest stretch of counted pages without a hole
+    u64 run_end;
     u64 min_vaddr_start;
     u64 max_vaddr_end;
     bool has_range;
@@ -565,7 +573,24 @@ void CountSegmentPages(PageCountCtx& ctx, const ElfSegment& seg)
     if (!ctx.has_range || end > ctx.max_vaddr_end)
         ctx.max_vaddr_end = end;
     ctx.has_range = true;
-    ctx.pages += (end - start) / duetos::mm::kPageSize;
+
+    const u64 span = end - start;
+    u64 counted = 0; // of this segment, the part inside the run
+    if (start <= ctx.run_end && end >= ctx.run_start)
+    {
+        const u64 shared_start = start > ctx.run_start ? start : ctx.run_start;
+        const u64 shared_end = end < ctx.run_end ? end : ctx.run_end;
+        counted = shared_end - shared_start;
+        ctx.run_start = start < ctx.run_start ? start : ctx.run_start;
+        ctx.run_end = end > ctx.run_end ? end : ctx.run_end;
+    }
+    else if (start > ctx.run_end)
+    {
+        ctx.run_start = start;
+        ctx.run_end = end;
+    }
+    ctx.pages += (span - counted) / duetos::mm::kPageSize;
+    ctx.steps += span / duetos::mm::kPageSize;
 }
 
 // Where an image, its dynamic linker and the stack go.
@@ -577,7 +602,8 @@ struct ElfLayoutPlan
     u64 initial_entry_va; // the dynamic linker's, if there is one
     u64 stack_va;
     u64 stack_guard_va;
-    u64 segment_pages; // both images; a page two segments share counts twice
+    u64 segment_pages; // both images; a page two segments share counts once
+    u64 mapping_steps; // both images; it counts each time
     u64 main_max_vaddr_end;
 };
 
@@ -633,7 +659,7 @@ bool PlanElfLayout(const u8* file, u64 file_len, const ElfLoadOptions& opts, Elf
 
     const auto count_pages = [](const ElfSegment& seg, void* cookie)
     { CountSegmentPages(*static_cast<PageCountCtx*>(cookie), seg); };
-    PageCountCtx main_pc{out->main_load_bias, out->stack_guard_va, kElfStackTopVa, 0, 0, 0, false, false};
+    PageCountCtx main_pc{out->main_load_bias, out->stack_guard_va, kElfStackTopVa, 0, 0, 0, 0, 0, 0, false, false};
     ElfForEachPtLoad(file, file_len, count_pages, &main_pc);
     if (main_pc.over)
     {
@@ -641,7 +667,7 @@ bool PlanElfLayout(const u8* file, u64 file_len, const ElfLoadOptions& opts, Elf
         KBP_PROBE_V(::duetos::debug::ProbeId::kElfLoaderOom, main_pc.pages);
         return false;
     }
-    PageCountCtx interp_pc{out->interp_load_bias, out->stack_guard_va, kElfStackTopVa, 0, 0, 0, false, false};
+    PageCountCtx interp_pc{out->interp_load_bias, out->stack_guard_va, kElfStackTopVa, 0, 0, 0, 0, 0, 0, false, false};
     if (has_interp)
     {
         ElfForEachPtLoad(opts.interp_bytes, opts.interp_len, count_pages, &interp_pc);
@@ -659,6 +685,7 @@ bool PlanElfLayout(const u8* file, u64 file_len, const ElfLoadOptions& opts, Elf
         }
     }
     out->segment_pages = main_pc.pages + interp_pc.pages;
+    out->mapping_steps = main_pc.steps + interp_pc.steps;
     out->main_max_vaddr_end = main_pc.max_vaddr_end;
     return true;
 }
@@ -693,6 +720,15 @@ ElfAdmitStatus ElfAdmit(const u8* file, u64 file_len, const ElfLoadOptions& opts
     ElfLayoutPlan plan{};
     if (!PlanElfLayout(file, file_len, opts, &plan))
         return ElfAdmitStatus::LayoutRefused;
+    const u64 budget =
+        opts.frame_budget < duetos::mm::kFrameBudgetTrusted ? opts.frame_budget : duetos::mm::kFrameBudgetTrusted;
+    if (opts.stack_pages > budget || plan.segment_pages > budget - opts.stack_pages ||
+        plan.mapping_steps > kMaxMappingSteps)
+    {
+        KLOG_WARN_AV(LogArea::Loader, "elf-loader", "image needs more pages than its address space may own",
+                     plan.segment_pages);
+        return ElfAdmitStatus::TooLarge;
+    }
 
     // Only now the guard, which may put a prompt on the screen: never for an
     // image the loader would refuse anyway. Under the program's own name, so

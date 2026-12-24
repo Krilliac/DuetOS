@@ -15815,6 +15815,7 @@ add_host_test(gwd_page_budget)
 host_kernel_function(gwd_page_budget mm/address_space.cpp "bool AddressSpaceChargeKernelPages" gwd_charge_kernel_pages)
 host_kernel_function(gwd_page_budget mm/address_space.cpp "void AddressSpaceUnchargeKernelPages" gwd_uncharge_kernel_pages)
 host_kernel_function(gwd_page_budget mm/address_space.cpp "u64 AddressSpaceFrameBudgetFree" gwd_frame_budget_free)
+host_kernel_function(gwd_page_budget mm/address_space.cpp "u64 AddressSpaceNewImageBudget" gwd_new_image_budget)
 
 # b1-high-memory (MEM-02): the second kernel map of RAM above 1 GiB.
 add_host_test(mm_high_alias)

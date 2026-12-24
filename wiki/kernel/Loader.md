@@ -84,7 +84,14 @@ loader's guard. PE gets its page count free from `SizeOfImage`; ELF has
 no equivalent header field, so `ElfLoad` does one counting pre-walk over
 the PT_LOAD extents (applying the same 256 MiB per-segment span bound, so
 a hostile `p_memsz` can't inflate the allocation) and `Init()`s the
-tracker to that count plus slack, under a hard 262144-page ceiling.
+tracker to that count plus slack, under a hard 262144-page ceiling. A page
+that several segments share counts once. `ElfAdmit` refuses
+an image as `TooLarge` when that count plus the stack is above
+`ElfLoadOptions::frame_budget` (not set: `kFrameBudgetTrusted`, the most any
+address space may own), or when the segments add up to more than 262144 pages
+with shared pages counted each time, because every segment is walked page by
+page. Both `execve` paths pass `AddressSpaceNewImageBudget` and ask before they
+give up the old image, so the caller gets an error and goes on running.
 `Track()` fails closed (`if (count >= cap) return;`) so a softened assert
 can never turn into an out-of-bounds write. The previous fixed
 `u64 vas[1024]` made **4 MiB the hard image-size limit**: the always-on

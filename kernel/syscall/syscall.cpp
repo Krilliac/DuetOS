@@ -3027,11 +3027,12 @@ void SyscallDispatch(arch::TrapFrame* frame)
             return;
         }
 
-        // Format, W^X, layout and the security guard, asked while the caller
-        // still has its old image: a refusal is -1 to a caller that goes on
-        // running.
+        // Format, W^X, layout, size and the security guard, asked while the
+        // caller still has its old image: a refusal is -1 to a caller that
+        // goes on running.
         core::ElfLoadOptions exec_opts{};
         exec_opts.image_name = kpath;
+        exec_opts.frame_budget = mm::AddressSpaceNewImageBudget(caller->as);
         if (core::ElfAdmit(buf, e.size_bytes, exec_opts) != core::ElfAdmitStatus::Ok)
         {
             mm::KFree(buf);

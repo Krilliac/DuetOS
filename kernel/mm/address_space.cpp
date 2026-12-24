@@ -2133,6 +2133,14 @@ u64 AddressSpaceFrameBudgetFree(const AddressSpace* as)
     return used < as->frame_budget ? as->frame_budget - used : 0;
 }
 
+u64 AddressSpaceNewImageBudget(const AddressSpace* as)
+{
+    if (as == nullptr)
+        return 0;
+    sync::SpinLockGuard guard(as->regions_lock);
+    return as->kernel_pages < as->frame_budget ? as->frame_budget - as->kernel_pages : 0;
+}
+
 UserPageFutexInfo AddressSpaceLookupUserFutexPage(const AddressSpace* as, u64 user_va)
 {
     UserPageFutexInfo out{};

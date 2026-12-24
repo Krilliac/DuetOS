@@ -21061,7 +21061,8 @@ Ruled out:
   `CLONE_PIDFD` and `CLONE_CLEAR_SIGHAND`, which the audit item did not name:
   a dropped flag is a promise the caller believes. `CLONE_PARENT` and
   `CLONE_PTRACE` too. `CLONE_IO`, `CLONE_UNTRACED` and `CLONE_DETACHED` are
-  accepted without effect: the caller loses nothing by it.
+  accepted without effect: the caller loses nothing by it. `clone3` refuses
+  `CLONE_DETACHED`, as Linux does.
 - **`ElfAdmit` is the one place that refuses an ELF for its content**, and
   both `execve` paths call it before their point of no return. Ruled out:
   a W+X value in `ElfStatus` (validation would then depend on policy) and
@@ -21069,6 +21070,10 @@ Ruled out:
   span, stack, entry points, linker over the program) is part of it since
   2026-12-24: `PlanElfLayout` decides it once, for `ElfAdmit` and `ElfLoadEx`.
   Its price: the caller must fix `stack_pages` and the bases before it asks.
+  The frame budget is part of it too (`TooLarge`, `-ENOMEM`). Shared pages are
+  counted once in one pass over the segments, which is exact in the ascending
+  order that ELF demands; out of order it can only count too many. Ruled out:
+  sorting the headers first, which needs a heap block for up to 65535 of them.
 - **The fs write-rate guard is about destroyed files, not about speed.** It
   killed every copy, unpack or download above 16 MiB in a second. A window now
   trips on overwritten bytes above its cap (as before), or on all bytes above

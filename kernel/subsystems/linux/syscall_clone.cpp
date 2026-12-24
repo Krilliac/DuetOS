@@ -705,7 +705,7 @@ i64 DoClone(u64 flags, u64 child_stack, u64 ptid_user, u64 ctid_user, u64 tls)
     // unshare() and setns() answer -EINVAL for the same reason. Accepted
     // without effect, because nothing is lost: CLONE_IO (an I/O scheduler
     // hint), CLONE_UNTRACED (no child is ever traced by itself) and
-    // CLONE_DETACHED (Linux ignores it as well).
+    // CLONE_DETACHED (Linux ignores it as well; DoClone3 refuses it).
     // CLONE_NEWTIME (0x80) is clone3-only: here the low byte is the exit
     // signal, so DoClone3 tests it.
     // GAP: a child's end always raises SIGCHLD; another exit signal in the low
@@ -935,6 +935,10 @@ i64 DoClone3(u64 user_args, u64 size)
     // CLONE_CLEAR_SIGHAND and CLONE_INTO_CGROUP. None of them is implemented.
     constexpr u64 kClone3LegacyFlags = 0xFFFFFF00ull;
     if ((args.flags & ~kClone3LegacyFlags) != 0)
+        return kEINVAL;
+    // clone3 has no CLONE_DETACHED: Linux keeps the bit free for a new meaning.
+    constexpr u64 kCloneDetached = 0x00400000ull;
+    if ((args.flags & kCloneDetached) != 0)
         return kEINVAL;
     if (args.set_tid != 0 || args.set_tid_size != 0)
         return kEINVAL;

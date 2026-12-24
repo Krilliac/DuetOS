@@ -111,12 +111,13 @@ via `NtProtectVirtualMemory`. Both are now closed:
   (`kernel/loader/elf_loader.cpp`): format, then W+X for the image and its
   `PT_INTERP` linker, then the layout (`PlanElfLayout`: segment span up to
   256 MiB, nothing over the stack or its guard page, entry points in user
-  space, linker not over the program), then the security guard, asked under
+  space, linker not over the program), then the size against the frame budget
+  ([Loader](../kernel/Loader.md)), then the security guard, asked under
   the program's path instead of `(elf)`. `ElfLoadEx` runs it unless the caller did
   (`ElfLoadOptions::admitted`). Linux `execve` and native `SYS_EXECVE` do,
   before the VM transaction and the point of no return: a W+X image or one
-  without a layout is `-ENOEXEC`, a guard refusal `-EACCES` (native: `-1`), and the caller keeps
-  running. Before, both tore the old image down first and the caller was
+  without a layout is `-ENOEXEC`, one above the frame budget `-ENOMEM`, a guard
+  refusal `-EACCES` (native: `-1`), and the caller keeps running. Before, both tore the old image down first and the caller was
   terminated; the guard's prompt was held inside the VM transaction. The
   segment mapper keeps its own W+X check. Running out of memory during the load still ends
   the caller. Host tests: `test_elf_admission` (the answers) and

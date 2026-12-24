@@ -766,6 +766,12 @@ u64 AddressSpaceNextPresentPage(const AddressSpace* as, u64 va, u64 hi);
 /// Pages the address space may still take before its frame budget is used up.
 u64 AddressSpaceFrameBudgetFree(const AddressSpace* as);
 
+/// [any thread, bounded/IRQ-safe] Pages that a new image may own once
+/// AddressSpaceClearUserMappings has emptied `as`: the frame budget less the
+/// pages the kernel holds for the process, which the clear leaves charged.
+/// 0 for a null `as`.
+u64 AddressSpaceNewImageBudget(const AddressSpace* as);
+
 /// Duplicate `parent`'s user mappings into a fresh AS. Allocates
 /// a new AS via AddressSpaceCreate(parent->frame_budget) and walks
 /// parent's regions ledger. Copy-on-write: each private page's frame is

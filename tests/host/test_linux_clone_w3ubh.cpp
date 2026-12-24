@@ -449,6 +449,18 @@ void TestClone3RefusesWhatItDoesNotImplement()
         EXPECT_EQ(g_fork_calls, 0);
     }
 
+    // CLONE_DETACHED: ignored by clone, refused by clone3 (clone3_args_valid).
+    Reset();
+    Clone3Args detached{};
+    detached.exit_signal = 17;
+    detached.flags = 0x00400000ull;
+    EXPECT_EQ(Clone3(detached, 64), kEINVAL);
+    EXPECT_EQ(Clone3(detached, 88), kEINVAL);
+    EXPECT_EQ(g_fork_calls, 0);
+    detached.flags = 0x00800000ull | 0x80000000ull; // CLONE_UNTRACED, CLONE_IO
+    EXPECT_EQ(Clone3(detached, 88), 101);
+    EXPECT_EQ(g_fork_calls, 1);
+
     // exit_signal: a signal number, and none for a thread (Linux
     // copy_clone_args_from_user, clone3_args_valid).
     for (const u64 signal : {u64(65), u64(0xFF), u64(0x100), u64(17) | (1ull << 32), ~u64(0)})

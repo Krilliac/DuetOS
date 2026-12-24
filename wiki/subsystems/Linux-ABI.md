@@ -574,7 +574,8 @@ kernel honours `PT_INTERP` and maps the interpreter (see
   behind a success code, no pidfd nobody wrote, no child where a sibling was
   asked for), as `unshare` / `setns` do. `CLONE_IO`, `CLONE_UNTRACED` and
   `CLONE_DETACHED` are accepted without effect. `clone3` also refuses
-  `CLONE_INTO_CGROUP`, `CLONE_CLEAR_SIGHAND`, `CLONE_NEWTIME`, an exit signal
+  `CLONE_INTO_CGROUP`, `CLONE_CLEAR_SIGHAND`, `CLONE_NEWTIME`,
+  `CLONE_DETACHED` (Linux does too), an exit signal
   in `flags`, an `exit_signal` above 64 or with `CLONE_THREAD`, undefined bits
   and `set_tid`. GAP: a child's end always raises `SIGCHLD`, whatever exit
   signal was asked for; `size` above 4096 or a non-zero

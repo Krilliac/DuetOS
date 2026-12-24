@@ -9,17 +9,23 @@
 //   - the PT_INTERP image is checked with the main image, before any prompt,
 //   - so is where the segments, the stack and the entry points go: a segment
 //     span above 256 MiB, one over the stack or its guard page, an entry
-//     outside user space, a dynamic linker over the program.
+//     outside user space, a dynamic linker over the program,
+//   - so is the size: more pages, stack included, than the address space may
+//     own, where a page that two segments share counts once.
 // The ELF parser and the guard are stand-ins that record what they are asked.
 
 #include "host_test_helper.h"
 
 #include "loader/elf_loader.h"
+#include "mm/address_space.h"
 #include "mm/frame_allocator.h"
 #include "mm/uaccess_bounds.h"
 #include "security/guard.h"
 
+#include <algorithm>
 #include <map>
+#include <random>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -269,13 +275,15 @@ core::ElfSegment Load(u64 vaddr, u64 memsz)
     return seg;
 }
 
-ElfAdmitStatus AdmitSegments(const std::vector<core::ElfSegment>& segments, u64 stack_pages = 1, u64 entry = 0x400000)
+ElfAdmitStatus AdmitSegments(const std::vector<core::ElfSegment>& segments, u64 stack_pages = 1, u64 entry = 0x400000,
+                             u64 frame_budget = ElfLoadOptions{}.frame_budget)
 {
     Reset();
     g_images[g_main_bytes].segments = segments;
     g_images[g_main_bytes].entry = entry;
     ElfLoadOptions opts = Named("/bin/layout");
     opts.stack_pages = stack_pages;
+    opts.frame_budget = frame_budget;
     const ElfAdmitStatus status = HostAdmit(g_main_bytes, 64, opts);
     // The guard is asked about an image that has a place, and about no other.
     EXPECT_EQ(g_gate_names.size(), status == ElfAdmitStatus::Ok ? 1u : 0u);
@@ -287,11 +295,13 @@ constexpr u64 kMiB = 1024 * 1024;
 constexpr u64 kUserTop = ::duetos::mm::kUserVaTopExclusive;
 constexpr ElfAdmitStatus kOk = ElfAdmitStatus::Ok;
 constexpr ElfAdmitStatus kLayout = ElfAdmitStatus::LayoutRefused;
+constexpr ElfAdmitStatus kTooLarge = ElfAdmitStatus::TooLarge;
 
 void TestSegmentsWithoutAPlaceAreRefused()
 {
-    // The span of one segment: 256 MiB, and one byte more.
-    EXPECT_TRUE(AdmitSegments({Load(0x400000, 256 * kMiB)}) == kOk);
+    // The span of one segment: 256 MiB, and one byte more. 256 MiB has a
+    // place, but is two pages more than any address space may own.
+    EXPECT_TRUE(AdmitSegments({Load(0x400000, 256 * kMiB)}) == kTooLarge);
     EXPECT_TRUE(AdmitSegments({Load(0x400000, 256 * kMiB + 1)}) == kLayout);
     EXPECT_TRUE(AdmitSegments({Load(0x400001, 256 * kMiB)}) == kLayout); // one more page
     EXPECT_TRUE(AdmitSegments({Load(0x400000, 300 * kMiB)}) == kLayout); // the review's static ELF
@@ -390,6 +400,92 @@ void TestInterpreterNeedsItsOwnPlace()
     EXPECT_TRUE(HostAdmit(g_main_bytes, 64, opts) == kLayout);
 }
 
+ElfAdmitStatus AdmitWithin(u64 frame_budget, const std::vector<core::ElfSegment>& segments, u64 stack_pages = 1)
+{
+    return AdmitSegments(segments, stack_pages, 0x400000, frame_budget);
+}
+
+void TestImageAboveTheFrameBudgetIsRefused()
+{
+    // Nobody said how much the address space may own: the most that any may.
+    constexpr u64 kMost = ::duetos::mm::kFrameBudgetTrusted;
+    EXPECT_TRUE(AdmitSegments({Load(0x400000, (kMost - 1) * kPage)}) == kOk);
+    EXPECT_TRUE(AdmitSegments({Load(0x400000, (kMost - 1) * kPage + 1)}) == kTooLarge);
+    EXPECT_TRUE(AdmitSegments({Load(0x400000, (kMost - 128) * kPage)}, 128) == kOk);
+    EXPECT_TRUE(AdmitSegments({Load(0x400000, (kMost - 127) * kPage)}, 128) == kTooLarge);
+    EXPECT_TRUE(AdmitWithin(kMost + 100, {Load(0x400000, kMost * kPage)}) == kTooLarge);
+    // The review's second image: two .bss of 130 MiB.
+    EXPECT_TRUE(AdmitSegments({Load(0x400000, 130 * kMiB), Load(0x10000000, 130 * kMiB)}) == kTooLarge);
+
+    // A smaller budget, down to nothing; the stack is part of the bill.
+    EXPECT_TRUE(AdmitWithin(8, {Load(0x400000, 7 * kPage)}) == kOk);
+    EXPECT_TRUE(AdmitWithin(8, {Load(0x400000, 7 * kPage + 1)}) == kTooLarge);
+    EXPECT_TRUE(AdmitWithin(8, {Load(0x400001, 7 * kPage)}) == kTooLarge); // misaligned: an eighth page
+    EXPECT_TRUE(AdmitWithin(8, {Load(0x400000, 4 * kPage)}, 4) == kOk);
+    EXPECT_TRUE(AdmitWithin(8, {Load(0x400000, 5 * kPage)}, 4) == kTooLarge);
+    EXPECT_TRUE(AdmitWithin(1, {}) == kOk);
+    EXPECT_TRUE(AdmitWithin(1, {Load(0x400000, 1)}) == kTooLarge);
+    EXPECT_TRUE(AdmitWithin(0, {}) == kTooLarge);
+    EXPECT_TRUE(AdmitWithin(3, {}, 4) == kTooLarge);
+
+    // The dynamic linker's pages come on top of the program's.
+    for (const u64 budget : {u64(7), u64(6)})
+    {
+        Reset();
+        g_images[g_main_bytes].segments = {Load(0x400000, 4 * kPage)};
+        g_images[g_interp_bytes].segments = {Load(0x500000, 2 * kPage)};
+        ElfLoadOptions opts = Named("/bin/tool", "/lib/ld.so", true);
+        opts.frame_budget = budget;
+        EXPECT_TRUE(HostAdmit(g_main_bytes, 64, opts) == (budget == 7 ? kOk : kTooLarge));
+        EXPECT_EQ(g_gate_names.size(), budget == 7 ? 2u : 0u);
+    }
+}
+
+void TestASharedPageCountsOnce()
+{
+    // Text ends and data begins in the page 0x401000: three pages, not four.
+    const std::vector<core::ElfSegment> shared = {Load(0x400000, 0x1800), Load(0x401800, 0x1000)};
+    EXPECT_TRUE(AdmitWithin(4, shared) == kOk);
+    EXPECT_TRUE(AdmitWithin(3, shared) == kTooLarge);
+    // One inside another, then one that starts inside the first.
+    const std::vector<core::ElfSegment> nested = {Load(0x400000, 6 * kPage), Load(0x401000, kPage),
+                                                  Load(0x402000, 5 * kPage)};
+    EXPECT_TRUE(AdmitWithin(8, nested) == kOk);
+    EXPECT_TRUE(AdmitWithin(7, nested) == kTooLarge);
+
+    // Each segment is still walked page by page, so what they add up to has a
+    // limit too, however few pages they share: 262144.
+    constexpr u64 kSpan = 210 * kMiB;
+    EXPECT_TRUE(AdmitSegments(std::vector<core::ElfSegment>(4, Load(0x400000, kSpan))) == kOk);
+    EXPECT_TRUE(AdmitSegments(std::vector<core::ElfSegment>(5, Load(0x400000, kSpan))) == kTooLarge);
+    std::vector<core::ElfSegment> brim(4, Load(0x400000, 65533 * kPage));
+    brim.push_back(Load(0x400000, 12 * kPage));
+    EXPECT_TRUE(AdmitSegments(brim) == kOk);
+    brim.push_back(Load(0x400000, 1));
+    EXPECT_TRUE(AdmitSegments(brim) == kTooLarge);
+
+    // Against a plain set of pages. In ascending order, as the ELF format
+    // demands, the count is exact; in any order it is never too low.
+    std::mt19937 rng(4);
+    const auto pick = [&rng](u64 below) { return static_cast<u64>(rng()) % below; };
+    for (int round = 0; round < 4000; ++round)
+    {
+        std::vector<core::ElfSegment> segments;
+        for (u64 n = pick(6); n > 0; --n)
+            segments.push_back(Load(0x400000 + pick(24 * kPage), pick(6 * kPage)));
+        const bool ascending = round % 2 == 0;
+        if (ascending)
+            std::sort(segments.begin(), segments.end(), [](const auto& a, const auto& b) { return a.vaddr < b.vaddr; });
+        std::set<u64> pages;
+        for (const core::ElfSegment& seg : segments)
+            for (u64 at = seg.vaddr / kPage; seg.memsz != 0 && at <= (seg.vaddr + seg.memsz - 1) / kPage; ++at)
+                pages.insert(at);
+        EXPECT_TRUE(AdmitWithin(pages.size(), segments) == kTooLarge); // no page left for the stack
+        if (ascending)
+            EXPECT_TRUE(AdmitWithin(pages.size() + 1, segments) == kOk);
+    }
+}
+
 } // namespace
 
 int main()
@@ -401,5 +497,7 @@ int main()
     TestSegmentsWithoutAPlaceAreRefused();
     TestEntryOutsideUserSpaceIsRefused();
     TestInterpreterNeedsItsOwnPlace();
+    TestImageAboveTheFrameBudgetIsRefused();
+    TestASharedPageCountsOnce();
     return duetos_host_test::finish_main("elf_admission");
 }
