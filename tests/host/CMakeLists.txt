@@ -3141,7 +3141,7 @@ set(_dlc_proc_funcs
     "u64 AssignNextBatchIdLocked:dlc_assign_next_batch_id"
     "u64 FindImageIndexByBaseLocked:dlc_find_idx_by_base"
     "u64 FindImageIndexByIdLocked:dlc_find_idx_by_id"
-    "bool AddDepEdgeLocked:dlc_add_dep_edge"
+    "void AddDependencyLocked:dlc_add_dependency"
     "void RemoveEdgesForModuleLocked:dlc_remove_edges"
     "void RemoveImageByIndexLocked:dlc_remove_img_by_idx"
     "DllLifecycleEntry BuildLifecycleEntryLocked:dlc_build_entry"
@@ -14594,7 +14594,8 @@ host_kernel_function(shell_child_wait shell/shell_dispatch.cpp "i32 ShellDrainAn
 # d-d3d: the shipping DirectX / OpenGL DLL sources compiled as C against dx_host_env.h, which replaces only their int-0x80 wrappers. Off MSVC because the sources use GNU attributes.
 if(NOT MSVC)
     foreach(_dd3d d3d11_vk_tape gl_pixel_formats32 gl_pixel_formats64 d3d11_texture_storage d3d11_rendered_copy dx_present_crop d3d11_hidden_depth dxbc_opcodes
-                   dxbc_signature_link d3d11_vertex_input dxbc_predecode d3d9_depth_texture vk_clear_colour)
+                   dxbc_signature_link d3d11_vertex_input dxbc_predecode d3d9_depth_texture vk_clear_colour
+                   d3d_odd_colours dxbc_random_programs)
         add_executable(test_${_dd3d} test_${_dd3d}.c)
         target_compile_options(
             test_${_dd3d}
@@ -14602,6 +14603,11 @@ if(NOT MSVC)
                     -Wno-unused-function -Wno-unused-variable -Wno-pointer-to-int-cast -Wno-int-to-pointer-cast
                     -Wno-unused-parameter -Wno-missing-field-initializers
         )
+        if(DUETOS_HOST_TESTS_SANITIZERS) # a colour, depth or LOD off its range is a program's to give; not in `undefined`
+            target_compile_options(test_${_dd3d} PRIVATE -fsanitize=float-cast-overflow
+                                                         -fno-sanitize-recover=float-cast-overflow)
+            target_link_options(test_${_dd3d} PRIVATE -fsanitize=float-cast-overflow)
+        endif()
         add_test(NAME ${_dd3d} COMMAND test_${_dd3d})
     endforeach()
 endif()
@@ -15478,6 +15484,13 @@ host_kernel_function(elf_admission loader/elf_loader.cpp "ElfAdmitStatus AdmitIm
 host_kernel_function(elf_admission loader/elf_loader.cpp "ElfAdmitStatus ElfAdmit" ead_elf_admit)
 # Both execve paths ask ElfAdmit before they tear the caller's image down.
 add_test(NAME execve_admission_order_contract COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/../../tools/test/test-execve-admission-order-contract.py")
+
+# tidy-3: a program's or a DLL's name cannot forge a field or a line of the launch log.
+add_host_test(launch_log_names)
+fuvm_extract_span(launch_log_names proc/spawn.cpp "struct PendingLaunch" "\n};" lln_pending_launch)
+fuvm_extract_span(launch_log_names proc/spawn.cpp "struct LaunchLine" "\n};" lln_launch_line)
+host_kernel_function(launch_log_names proc/spawn.cpp "void ReportFirstRing3Entry" lln_first_entry)
+host_kernel_function(launch_log_names proc/spawn.cpp "void ReportLaunchSlots" lln_slots)
 
 # Lane b1-power-audio: power snapshot cache, power events, chipset watchdog.
 add_host_test(power_snapshot_cache)

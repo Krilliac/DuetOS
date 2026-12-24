@@ -363,8 +363,9 @@ counted all-pass path.
 image instead of embedded: `SXSTEST.EXE` + `SXSLIB.DLL` (load-time import) and
 `SXSHOST.EXE` + `SXSPLUG.DLL` (`LoadLibrary` of a plugin that needs a built-in
 DLL the launch left out). Their rows are `ring3-sxs` and `ring3-sxs-plugin`.
-`run.sh` also stages 49 copies of the plugin in `SXSMANY`, which `SXSHOST.EXE`
-loads and frees in turn: one more than the kernel's file cache has slots.
+`run.sh` also stages copies of the plugin in `SXSMANY`, which `SXSHOST.EXE`
+loads and frees in turn: one more than the kernel's file cache has slots
+(the script reads `kCacheSlots` from `kernel/loader/sxs_dll.cpp`).
 Both DLLs import the built-in `oleaut32`, and a decoy `OLEAUT32.DLL` lies in the
 same folder: the rows fail when it is bound.
 

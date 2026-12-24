@@ -27,6 +27,8 @@
 #   DOS 8.3 short names the FAT32 image builder writes, so the import
 #   name recorded in the .exe ("sxslib.dll") matches the on-disk entry
 #   case-insensitively with no short-name mangling involved.
+#   <dir>/many-files holds how many copies of SXSPLUG.DLL SXSHOST.EXE
+#   expects in SXSMANY: one more than the kernel's DLL file cache has slots.
 #
 # ENV:
 #   CC   mingw cross compiler (default x86_64-w64-mingw32-gcc)
@@ -100,7 +102,14 @@ mv -f "${OUT_DIR}/sxslib.dll.tmp" "${DLL_OUT}"
     -Wl,--entry,DllMainCRTStartup \
     -Wl,--image-base,0x10440000 \
     -o "${OUT_DIR}/SXSPLUG.DLL" "${REPO_ROOT}/userland/libs/sxsplug/sxsplug.c" -loleaut32 -lkernel32
-"${CC}" "${COMMON[@]}" \
+CACHE_SLOTS="$(sed -n 's/^constexpr u32 kCacheSlots = \([0-9]\{1,3\}\);$/\1/p' "${REPO_ROOT}/kernel/loader/sxs_dll.cpp")"
+if [[ -z "${CACHE_SLOTS}" ]]; then
+    echo "[sxs-fixture] kCacheSlots not found in kernel/loader/sxs_dll.cpp" >&2
+    exit 1
+fi
+readonly MANY_FILES=$((CACHE_SLOTS + 1))
+echo "${MANY_FILES}" > "${OUT_DIR}/many-files"
+"${CC}" "${COMMON[@]}" -DSXS_MANY_FILES="${MANY_FILES}" \
     -e mainCRTStartup \
     -Wl,--subsystem,console \
     -Wl,--entry,mainCRTStartup \

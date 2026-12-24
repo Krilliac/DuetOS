@@ -352,6 +352,35 @@ static void check_reset(void)
     }
 }
 
+/* Reset gets its back buffer but no room for the depth buffer: the call fails,
+ * and the swap chain describes the back buffer that is there. */
+static void check_reset_without_depth_memory(void)
+{
+    enum
+    {
+        kNewSide = 32
+    };
+    D9DeviceImpl* dev = device(1);
+    SdkD3DPresentParameters pp, now;
+    memset(&pp, 0, sizeof(pp));
+    pp.BackBufferWidth = pp.BackBufferHeight = kNewSide;
+    pp.EnableAutoDepthStencil = 1;
+    g_host_heap_total = g_host_heap_taken + sizeof(DxBackBuffer) + kNewSide * kNewSide * 4u;
+    W2A_EXPECT(d9d_Reset(dev, &pp) == DX_E_OUTOFMEMORY);
+    g_host_heap_total = ~(SIZE_T)0;
+    W2A_EXPECT(dev->bb && dev->bb->width == kNewSide && !dev->bb->depth);
+
+    D9ImplicitObject* chain = NULL;
+    W2A_EXPECT(d9d_GetSwapChain(dev, 0, (void**)&chain) == DX_S_OK && chain);
+    W2A_EXPECT(d9swap_GetPresentParameters(chain, &now) == DX_S_OK);
+    printf("after a Reset without room for depth: %u x %u, the back buffer is %u wide\n", now.BackBufferWidth,
+           now.BackBufferHeight, dev->bb->width);
+    W2A_EXPECT(now.BackBufferWidth == kNewSide && now.BackBufferHeight == kNewSide);
+    W2A_EXPECT(d9d_Reset(dev, &pp) == DX_S_OK && dev->bb->depth);
+    W2A_EXPECT(d9obj_Release(chain) == 0);
+    W2A_EXPECT(d9d_Release(dev) == 0);
+}
+
 /* A clockwise quad over the viewport in clip space at depth z (FVF XYZ | DIFFUSE). */
 static void clip_quad(D9DeviceImpl* dev, float z, DWORD argb)
 {
@@ -742,6 +771,7 @@ int main(void)
     check_texture();
     check_odd_input();
     check_reset();
+    check_reset_without_depth_memory();
     check_viewport_depth();
     check_mag_filter();
     check_blend_weights(); /* last: it was a read past the array */

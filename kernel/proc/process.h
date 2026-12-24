@@ -860,7 +860,8 @@ struct Process
 
     // Inter-module dependency edges (`parent -> child` import references) and
     // active ring-3 LoadLibrary attach batches. Bounded fixed tables avoid
-    // allocation under `dll_image_lock`.
+    // allocation under `dll_image_lock`. No edge leads to a DLL that was pinned
+    // when it was imported; with the edge table full, the child is pinned.
     struct DllDepEdge
     {
         u32 parent_id;

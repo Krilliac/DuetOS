@@ -382,9 +382,10 @@ static DXBC_MAYBE_UNUSED inline float dxbc_finite_or_zero(float x)
     return dxbc_isfinite(x) ? x : 0.0f;
 }
 
+/* As the saturate modifier: a NaN gives 0, infinity gives 1. */
 static DXBC_MAYBE_UNUSED inline float dxbc_clamp01(float x)
 {
-    if (!dxbc_isfinite(x) || x < 0.0f)
+    if (!(x > 0.0f))
         return 0.0f;
     if (x > 1.0f)
         return 1.0f;
@@ -681,13 +682,9 @@ static DXBC_HOT DXBC_MAYBE_UNUSED DxbcVec4 dxbc_sample_2d_lod(const DxbcTexture2
         u = 0.0f;
     if (!dxbc_isfinite(v))
         v = 0.0f;
-    if (!dxbc_isfinite(lod) || lod < 1.0f || (tex->width <= 1u && tex->height <= 1u))
+    if (!(lod >= 1.0f) || (tex->width <= 1u && tex->height <= 1u)) /* a NaN is level 0 */
         return dxbc_sample_2d(tex, samp, u, v);
-    int mip = (int)dxbc_floorf(lod);
-    if (mip < 1)
-        mip = 1;
-    else if (mip > 3)
-        mip = 3;
+    const int mip = lod < 3.0f ? (int)lod : 3; /* clamped before the cast: the level can be any float */
     float scale = (float)(1u << (UINT)(mip - 1));
     float du = 0.5f * scale / (float)tex->width;
     float dv = 0.5f * scale / (float)tex->height;

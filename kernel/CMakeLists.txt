@@ -864,6 +864,7 @@ add_custom_command(
             "${CMAKE_SOURCE_DIR}/userland/libs/sxsplug/sxsplug.c"
             "${CMAKE_SOURCE_DIR}/userland/libs/sxsplug/oleaut32_decoy.c"
             "${CMAKE_SOURCE_DIR}/userland/apps/sxs_plugin/sxs_plugin.c"
+            "${CMAKE_SOURCE_DIR}/kernel/loader/sxs_dll.cpp" # kCacheSlots
             ${DUETOS_DLL_HEADERS}
     COMMENT "Compiling side-by-side DLL fixtures (SXSTEST.EXE + SXSLIB.DLL, SXSHOST.EXE + SXSPLUG.DLL)"
     VERBATIM)

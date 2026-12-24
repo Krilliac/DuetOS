@@ -4310,20 +4310,27 @@ u64 FindImageIndexByIdLocked(const Process* proc, u32 module_id)
     return proc->dll_image_count;
 }
 
-bool AddDepEdgeLocked(Process* proc, u32 parent_id, u32 child_id)
+// Count `parent_id`'s import of `child`: one table row and one reference per
+// pair. A pinned child never unloads, so it needs neither. A child that the
+// full table has no row for is pinned: staying mapped too long is harmless,
+// being unmapped under an importer is not.
+void AddDependencyLocked(Process* proc, u32 parent_id, DllImage& child)
 {
-    if (parent_id == 0 || child_id == 0 || parent_id == child_id)
-        return false;
+    if (parent_id == 0 || child.module_id == 0 || parent_id == child.module_id || child.pinned)
+        return;
     for (u64 i = 0; i < proc->dll_dep_edge_count; ++i)
     {
         const auto& e = proc->dll_dep_edges[i];
-        if (e.parent_id == parent_id && e.child_id == child_id)
-            return false;
+        if (e.parent_id == parent_id && e.child_id == child.module_id)
+            return;
     }
     if (proc->dll_dep_edge_count >= Process::kDllDepEdgeCap)
-        return false;
-    proc->dll_dep_edges[proc->dll_dep_edge_count++] = Process::DllDepEdge{parent_id, child_id};
-    return true;
+    {
+        child.pinned = true;
+        return;
+    }
+    proc->dll_dep_edges[proc->dll_dep_edge_count++] = Process::DllDepEdge{parent_id, child.module_id};
+    ++child.ref_count;
 }
 
 void RemoveEdgesForModuleLocked(Process* proc, u32 module_id)
@@ -4754,11 +4761,7 @@ bool ProcessRecordDllDependencies(Process* proc, u64 parent_base_va)
                 child_idx = FindMatchingDllIndexByNameLocked(c->proc, host, c->owner_tid);
             if (child_idx < c->proc->dll_image_count)
             {
-                DllImage& child = c->proc->dll_images[child_idx];
-                if (AddDepEdgeLocked(c->proc, c->parent_id, child.module_id) && !child.pinned)
-                {
-                    ++child.ref_count;
-                }
+                AddDependencyLocked(c->proc, c->parent_id, c->proc->dll_images[child_idx]);
             }
             return true;
         },

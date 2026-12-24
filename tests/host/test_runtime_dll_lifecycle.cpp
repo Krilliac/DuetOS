@@ -780,7 +780,7 @@ void PatchModuleTlsIndex(duetos::mm::AddressSpace*, u64, u64, u64, u32) {}
 #include "dlc_assign_next_batch_id.inc"
 #include "dlc_find_idx_by_base.inc"
 #include "dlc_find_idx_by_id.inc"
-#include "dlc_add_dep_edge.inc"
+#include "dlc_add_dependency.inc"
 #include "dlc_remove_edges.inc"
 #include "dlc_remove_img_by_idx.inc"
 #include "dlc_build_entry.inc"
@@ -1077,6 +1077,111 @@ void TestApiSetImportKeepsItsHostMapped()
     EXPECT_TRUE(ProcessCompleteDllUnload(proc.get(), plugin.base_va, 101));
     EXPECT_EQ(proc->dll_image_count, 0u);
     EXPECT_EQ(g_vm.LiveFrameCount(), 0u);
+}
+
+// Load `pe` in a batch of its own, record what it imports and publish it, as a
+// LoadLibrary of a DLL whose dependencies are already mapped does.
+DllImage LoadPlugin(Process& proc, const std::vector<u8>& pe)
+{
+    const u64 batch = ProcessBeginDllLoadBatch(&proc, 101);
+    const DllImage image = LoadPendingIntoProc(proc, pe, 0, batch, 101, 0u);
+    EXPECT_TRUE(ProcessRecordDllDependencies(&proc, image.base_va));
+    ProcessFinalizeBatchDependencyRefcounts(&proc, batch, image.base_va);
+    EXPECT_TRUE(ProcessCommitDllBatch(&proc, batch, 101));
+    return image;
+}
+
+u64 UnloadCount(Process& proc, u64 base_va)
+{
+    DllLifecycleEntry entries[8]{};
+    u64 count = 0;
+    EXPECT_TRUE(ProcessBeginDllUnload(&proc, base_va, 101, entries, 8, &count));
+    if (count != 0)
+        EXPECT_TRUE(ProcessCompleteDllUnload(&proc, base_va, 101));
+    return count;
+}
+
+// Fill the dependency table up to `edges` with references between other modules.
+void FillDepEdges(Process& proc, u64 edges)
+{
+    while (proc.dll_dep_edge_count < edges)
+    {
+        const u32 other = 1000u + static_cast<u32>(proc.dll_dep_edge_count);
+        proc.dll_dep_edges[proc.dll_dep_edge_count++] = Process::DllDepEdge{other, 2000u};
+    }
+}
+
+// A DLL that never unloads needs no reference, so it must not use up the table.
+void TestPinnedDependencyTakesNoTableRow()
+{
+    g_vm.Reset();
+    mm::AddressSpace as{};
+    auto proc = MakeTestProcess(&as);
+
+    const auto kernel_pe = BuildSyntheticDll("kernel32.dll", 0x10060000ULL, 0u, {});
+    const auto plugin_pe = BuildSyntheticDll("plugin.dll", 0x10070000ULL, 0x1020u, {"kernel32.dll"});
+    DllLoadResult kernel = DllLoad(kernel_pe.data(), kernel_pe.size(), &as, 0ULL);
+    EXPECT_EQ(kernel.status, DllLoadStatus::Ok);
+    EXPECT_TRUE(ProcessRegisterDllImage(proc.get(), kernel.image)); // from the launch: pinned
+
+    const DllImage plugin = LoadPlugin(*proc, plugin_pe);
+    EXPECT_EQ(proc->dll_dep_edge_count, 0u);
+    EXPECT_EQ(UnloadCount(*proc, plugin.base_va), 1u);
+    EXPECT_EQ(ProcessFindDllBaseByNameForTid(proc.get(), "kernel32.dll", 101), kernel.image.base_va);
+}
+
+// Two plugins share a DLL that was mapped at run time, and the second one is
+// loaded when the table has `free_rows` rows left. Freeing the first must leave
+// the shared DLL mapped either way.
+void TestSharedDependencyOutlivesOneUser(u64 free_rows)
+{
+    g_vm.Reset();
+    mm::AddressSpace as{};
+    auto proc = MakeTestProcess(&as);
+
+    const auto shared_pe = BuildSyntheticDll("opengl32.dll", 0x10060000ULL, 0x1010u, {});
+    const auto a_pe = BuildSyntheticDll("pluga.dll", 0x10070000ULL, 0x1020u, {"opengl32.dll"});
+    const auto b_pe = BuildSyntheticDll("plugb.dll", 0x10080000ULL, 0x1020u, {"opengl32.dll", "opengl32.dll"});
+
+    const u64 batch = ProcessBeginDllLoadBatch(proc.get(), 101);
+    const DllImage a = LoadPendingIntoProc(*proc, a_pe, 0, batch, 101, 0u);
+    const DllImage shared = LoadPendingIntoProc(*proc, shared_pe, 0, batch, 101, 0u);
+    EXPECT_TRUE(ProcessRecordDllDependencies(proc.get(), a.base_va));
+    EXPECT_TRUE(ProcessRecordDllDependencies(proc.get(), shared.base_va));
+    ProcessFinalizeBatchDependencyRefcounts(proc.get(), batch, a.base_va);
+    EXPECT_TRUE(ProcessCommitDllBatch(proc.get(), batch, 101));
+
+    FillDepEdges(*proc, Process::kDllDepEdgeCap - free_rows);
+    const DllImage b = LoadPlugin(*proc, b_pe);
+    EXPECT_EQ(proc->dll_dep_edge_count, Process::kDllDepEdgeCap);
+
+    EXPECT_EQ(UnloadCount(*proc, a.base_va), 1u);
+    EXPECT_TRUE(g_vm.IsMapped(&as, shared.base_va));
+    // Counted, it goes with its last user. Not counted, it stays for good.
+    EXPECT_EQ(UnloadCount(*proc, b.base_va), free_rows != 0 ? 2u : 1u);
+    EXPECT_EQ(g_vm.IsMapped(&as, shared.base_va), free_rows == 0);
+}
+
+// A name imported twice, or a DLL's import of itself, is no lost reference: a
+// full table must not keep that DLL mapped for good.
+void TestFullTablePinsOnlyWhatItCannotCount()
+{
+    g_vm.Reset();
+    mm::AddressSpace as{};
+    auto proc = MakeTestProcess(&as);
+
+    const auto leaf_pe = BuildSyntheticDll("leaf.dll", 0x10060000ULL, 0x1010u, {});
+    const auto top_pe = BuildSyntheticDll("top.dll", 0x10070000ULL, 0x1020u, {"leaf.dll", "top.dll", "LEAF.dll"});
+    const u64 batch = ProcessBeginDllLoadBatch(proc.get(), 101);
+    const DllImage top = LoadPendingIntoProc(*proc, top_pe, 0, batch, 101, 0u);
+    (void)LoadPendingIntoProc(*proc, leaf_pe, 0, batch, 101, 0u);
+    FillDepEdges(*proc, Process::kDllDepEdgeCap - 1);
+    EXPECT_TRUE(ProcessRecordDllDependencies(proc.get(), top.base_va));
+    ProcessFinalizeBatchDependencyRefcounts(proc.get(), batch, top.base_va);
+    EXPECT_TRUE(ProcessCommitDllBatch(proc.get(), batch, 101));
+    EXPECT_FALSE(proc->dll_images[0].pinned);
+    EXPECT_FALSE(proc->dll_images[1].pinned);
+    EXPECT_EQ(UnloadCount(*proc, top.base_va), 2u);
 }
 
 void TestNestedBatchesAndNestedUnload()
@@ -1919,6 +2024,10 @@ int main()
     TestCascadeUnloadAndKeepaliveOrder();
     TestLongNamesAreCompared();
     TestApiSetImportKeepsItsHostMapped();
+    TestPinnedDependencyTakesNoTableRow();
+    TestSharedDependencyOutlivesOneUser(/*free_rows=*/1);
+    TestSharedDependencyOutlivesOneUser(/*free_rows=*/0);
+    TestFullTablePinsOnlyWhatItCannotCount();
     TestNestedBatchesAndNestedUnload();
     TestStaticTlsRollbackAndPinning();
     TestRuntimeTlsLiveThreadBackfillFailureRollsBack();

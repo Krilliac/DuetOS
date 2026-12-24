@@ -174,6 +174,9 @@ it before assuming a named export is real. Page-level limits:
 - An export forwarder does not count as a use. If a program loads a DLL, loads
   a second one that forwards to it, and frees the first, the forwarded calls
   dangle.
+- A process counts 128 uses of one run-time DLL by another (uses of DLLs that
+  never unload are not counted). A DLL whose use no longer fits stays mapped
+  until the process ends.
 - No full writable TEB yet; `GetLastError` uses a scheduler slot.
 - Win32 privilege APIs are facades (see above); they do not gate.
 - Wave 22 wired ring-3 syscalls across `user32`/`comctl32`

@@ -507,19 +507,19 @@ static inline void dx_bb_clear_rgba(DxBackBuffer* bb, float r, float g, float b,
     if (!bb || !bb->pixels)
         return;
     /* clamp + 0..255 quantize */
-    if (r < 0.f)
+    if (!(r > 0.f)) /* NaN too */
         r = 0.f;
     else if (r > 1.f)
         r = 1.f;
-    if (g < 0.f)
+    if (!(g > 0.f))
         g = 0.f;
     else if (g > 1.f)
         g = 1.f;
-    if (b < 0.f)
+    if (!(b > 0.f))
         b = 0.f;
     else if (b > 1.f)
         b = 1.f;
-    if (a < 0.f)
+    if (!(a > 0.f))
         a = 0.f;
     else if (a > 1.f)
         a = 1.f;

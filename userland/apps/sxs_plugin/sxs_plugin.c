@@ -10,8 +10,9 @@
  *   unload    LoadLibrary of the plugin while it is being unloaded must not
  *             return its base, which is about to be unmapped. It maps a fresh
  *             copy, and with it a fresh oleaut32, which is unloading as well.
- *   many      49 DLL files, loaded and freed one after the other. The kernel's
- *             file cache has 48 slots, so a file must give its slot back.
+ *   many      SXS_MANY_FILES DLL files, loaded and freed one after the other:
+ *             one more than the kernel's file cache has slots, so a file must
+ *             give its slot back. build-sxs-fixture.sh sets the number.
  *
  * Staged on the FAT32 volume by tools/qemu/run.sh. Prints one verdict line:
  *     [ring3-sxs-plugin] PASS
@@ -43,17 +44,18 @@ static int LoadsWithExport(const char* dll, const char* symbol)
     return module != NULL && GetProcAddress(module, symbol) != NULL;
 }
 
-/* How many of SXSMANY\D00.DLL .. D48.DLL load and unload. */
+/* How many of the files SXSMANY\D000.DLL and up load and unload. */
 static int LoadManyInTurn(void)
 {
-    char path[] = "SXSMANY/D00.DLL";
+    char path[] = "SXSMANY/D000.DLL";
     int loaded = 0;
     int i;
-    for (i = 0; i < 49; ++i)
+    for (i = 0; i < SXS_MANY_FILES; ++i)
     {
         HMODULE module;
-        path[9] = (char)('0' + i / 10);
-        path[10] = (char)('0' + i % 10);
+        path[9] = (char)('0' + i / 100);
+        path[10] = (char)('0' + i / 10 % 10);
+        path[11] = (char)('0' + i % 10);
         module = LoadLibraryA(path);
         if (module != NULL && FreeLibrary(module))
             ++loaded;
@@ -98,8 +100,8 @@ void __cdecl mainCRTStartup(void)
           "[sxs_plugin] reloaded plugin reaches oleaut32: FAIL\r\n");
     if (reloaded != never && reloaded != plugin && reloaded != NULL)
         FreeLibrary(reloaded); /* or its name would answer for the copies below */
-    Check(LoadManyInTurn() == 49, "[sxs_plugin] 49 DLL files in turn: PASS\r\n",
-          "[sxs_plugin] 49 DLL files in turn: FAIL (files keep their cache slot)\r\n");
+    Check(LoadManyInTurn() == SXS_MANY_FILES, "[sxs_plugin] more DLL files in turn than cache slots: PASS\r\n",
+          "[sxs_plugin] more DLL files in turn than cache slots: FAIL (files keep their slot)\r\n");
 
     if (g_failures == 0)
     {

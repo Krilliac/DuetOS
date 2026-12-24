@@ -124,6 +124,10 @@ struct PreloadRows
     bool settled[kPreloadRowCap]; // mapped, already present, or declined
 };
 
+/// How many times the module name may change from one forwarder to the next.
+/// Each new name is compared with every table row. Far above any real DLL.
+inline constexpr u32 kMaxForwarderNames = 4096;
+
 /// Mark the rows `image` needs: its imports (delay-load ones included) and the
 /// modules its export forwarders name.
 inline void MarkPreloadRowsForImage(const PreloadEntry* table, u64 count, const DllImage& image, PreloadRows& rows)
@@ -154,15 +158,25 @@ inline void MarkPreloadRowsForImage(const PreloadEntry* table, u64 count, const 
     u64 exports = image.has_exports ? image.exports.num_funcs : 0;
     if (exports * image.exports.section_count > kMaxSectionReads)
         exports = kMaxSectionReads / image.exports.section_count;
+    char last[64] = {};
+    u32 names = 0;
     for (u32 f = 0; f < exports; ++f)
     {
         PeExport entry{};
-        char module[64];
-        if (PeExportLookupOrdinal(image.exports, image.exports.base_ordinal + f, entry) && entry.is_forwarder &&
-            ForwarderModule(entry.forwarder, module, sizeof(module)))
+        char module[sizeof(last)];
+        if (!PeExportLookupOrdinal(image.exports, image.exports.base_ordinal + f, entry) || !entry.is_forwarder ||
+            !ForwarderModule(entry.forwarder, module, sizeof(module)) || detail::DllNameStemEqCi(module, last))
         {
-            (void)MarkPreloadRowsForImport(table, count, module, rows.wanted);
+            continue;
         }
+        if (++names > kMaxForwarderNames)
+            break;
+        (void)MarkPreloadRowsForImport(table, count, module, rows.wanted);
+        u32 i = 0;
+        do
+        {
+            last[i] = module[i];
+        } while (module[i++] != '\0');
     }
 }
 

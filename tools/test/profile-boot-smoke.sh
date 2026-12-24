@@ -415,7 +415,7 @@ case "${PROFILE}" in
             "[sxs_plugin] plugin reaches oleaut32: PASS"
             "[sxs_plugin] no handle to an unloading DLL: PASS"
             "[sxs_plugin] reloaded plugin reaches oleaut32: PASS"
-            "[sxs_plugin] 49 DLL files in turn: PASS"
+            "[sxs_plugin] more DLL files in turn than cache slots: PASS"
             "[ring3-sxs-plugin] PASS"
         )
         ;;

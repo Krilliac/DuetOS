@@ -24,10 +24,11 @@ static long long vk_syscall5(long long op, long long a1, long long a2, long long
 
 /* A heap that is nearly full: blocks above the limit are refused. */
 static SIZE_T g_host_heap_limit = ~(SIZE_T)0;
-static SIZE_T g_host_heap_taken = 0; /* bytes handed out so far */
+static SIZE_T g_host_heap_taken = 0;          /* bytes handed out so far */
+static SIZE_T g_host_heap_total = ~(SIZE_T)0; /* a block that would take it past this is refused */
 static void* dx_heap_alloc(SIZE_T n)
 {
-    if (n > g_host_heap_limit)
+    if (n > g_host_heap_limit || n > g_host_heap_total - g_host_heap_taken)
         return NULL;
     g_host_heap_taken += n;
     return malloc(n ? (size_t)n : 1u);

@@ -248,6 +248,12 @@ struct LaunchLine
         while (*value != '\0' && used + 1 < sizeof(text))
             text[used++] = *value++;
     }
+    // A name off a disk: any bytes, so none may end the field or the line.
+    void Untrusted(const char* value)
+    {
+        while (*value != '\0' && used + 1 < sizeof(text))
+            text[used++] = arch::SerialUntrustedChar(*value++);
+    }
     void Number(const char* key, u64 value)
     {
         char digits[20];
@@ -277,7 +283,7 @@ void ReportFirstRing3Entry(u64 pid)
     const u64 serial_bytes = arch::SerialBytesWritten() - launch.serial_start;
     LaunchLine line;
     line.Text("[launch] name=\"");
-    line.Text(launch.name);
+    line.Untrusted(launch.name);
     line.Text("\"");
     line.Number("pid", pid);
     line.Number("total_us", launch.timing.TotalNs() / 1000);
@@ -297,6 +303,21 @@ void ReportFirstRing3Entry(u64 pid)
     line.text[line.used] = '\0';
     arch::SerialLineGuard guard;
     arch::SerialWrite(line.text);
+}
+
+// The bound import slots of one image of a launch (launch-slots=).
+void ReportLaunchSlots(const char* program, const char* image, u32 slots, u64 digest)
+{
+    arch::SerialLineGuard guard;
+    arch::SerialWrite("[launch-slots] name=\"");
+    arch::SerialWriteUntrusted(program);
+    arch::SerialWrite("\" image=\"");
+    arch::SerialWriteUntrusted(image);
+    arch::SerialWrite("\" slots=");
+    arch::SerialWriteHex(slots);
+    arch::SerialWrite(" digest=");
+    arch::SerialWriteHex(digest);
+    arch::SerialWrite("\n");
 }
 
 } // namespace
@@ -2353,16 +2374,7 @@ u64 SpawnPeCommon(const char* name, const u8* pe_bytes, u64 pe_len, const PeByte
             u64 digest = 0;
             const u32 slots = PeDigestImportSlots(file, file_len, as, base, dll_array, preloaded_count,
                                                   g_launch_slot_dump == 2, &digest);
-            arch::SerialLineGuard guard;
-            SerialWrite("[launch-slots] name=\"");
-            SerialWrite(name);
-            SerialWrite("\" image=");
-            SerialWrite(image);
-            SerialWrite(" slots=");
-            SerialWriteHex(slots);
-            SerialWrite(" digest=");
-            SerialWriteHex(digest);
-            SerialWrite("\n");
+            ReportLaunchSlots(name, image, slots, digest);
         };
         for (u64 i = 0; i < preloaded_count; ++i)
         {

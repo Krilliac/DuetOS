@@ -314,6 +314,33 @@ void TestForwarderWalkIsBounded()
     EXPECT_TRUE(g_export_lookups != 0 && g_export_lookups <= 256U);
 }
 
+// Each name is compared with every row, so a file cannot ask for that once per
+// export. Runs of one name cost one comparison and are followed to their end.
+void TestForwarderNamesAreBounded()
+{
+    const auto dnsapi_wanted = [](const FakeDll& dll)
+    {
+        FakeProcess process;
+        process.Add(dll);
+        PreloadRows rows{};
+        MarkPreloadRowsForImage(kTable, kCount, process.images[0], rows);
+        return rows.wanted[2];
+    };
+    std::vector<const char*> same(duetos::core::kPeExportsMax, "NTDLL.RtlFoo");
+    same.back() = "dnsapi.DnsQuery_A";
+    EXPECT_TRUE(dnsapi_wanted({"same.dll", {}, same}));
+
+    std::vector<const char*> alternating;
+    while (alternating.size() < duetos::core::kPeExportsMax)
+        alternating.push_back(alternating.size() % 2 == 0 ? "NTDLL.RtlFoo" : "USER32.Bar");
+    // The last name within the bound counts, the first one past it does not.
+    alternating[duetos::core::kMaxForwarderNames - 1] = "dnsapi.DnsQuery_A";
+    EXPECT_TRUE(dnsapi_wanted({"proxy.dll", {}, alternating}));
+    alternating[duetos::core::kMaxForwarderNames - 1] = "KERNEL32.Baz";
+    alternating[duetos::core::kMaxForwarderNames] = "dnsapi.DnsQuery_A";
+    EXPECT_FALSE(dnsapi_wanted({"slow.dll", {}, alternating}));
+}
+
 } // namespace
 
 int main()
@@ -325,6 +352,7 @@ int main()
     TestFindBuiltinDll();
     TestBuiltinDllComesFirst();
     TestForwarderWalkIsBounded();
+    TestForwarderNamesAreBounded();
     TestRuntimeLoadMapsWhatThePluginNeeds();
     TestAnUnloadingDllIsNotPresent();
     return ::duetos_host_test::finish_main("dll_preload_policy");

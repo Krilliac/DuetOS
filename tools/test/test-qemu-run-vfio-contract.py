@@ -453,6 +453,7 @@ class HwPassthroughProfileRuns(unittest.TestCase):
         shutil.copy2(PROFILE_SH, root / "tools/test/profile-boot-smoke.sh")
         shutil.copy2(ROOT / "tools/test/verify-boot-verdict.py", root / "tools/test/verify-boot-verdict.py")
         shutil.copy2(ROOT / "tools/test/lockdep-pairs.sh", root / "tools/test/lockdep-pairs.sh")
+        shutil.copy2(ROOT / "tools/test/boot-flavor.sh", root / "tools/test/boot-flavor.sh")
         shutil.copy2(ROOT / "tools/test/lockdep-allowlist.txt", root / "tools/test/lockdep-allowlist.txt")
         if HELPER.is_file():
             shutil.copy2(HELPER, root / "tools/qemu/vfio-args.sh")

@@ -1,6 +1,7 @@
 #include "proc/lat_bench.h"
 
 #include "arch/x86_64/serial.h"
+#include "arch/x86_64/timer.h"
 #include "fs/ramfs.h"
 #include "generated_dll_trim_smoke_pe.h"
 #include "generated_lat_bench_linux_elf.h"
@@ -18,7 +19,8 @@ namespace duetos::core
 namespace
 {
 
-constexpr u64 kSettleTicks = 1500;   // let the desktop and the background services come up first
+constexpr u64 kBringupPollTicks = 50;
+constexpr u64 kSettleTicks = 1500;   // after bring-up: let the desktop and the background services settle
 constexpr u64 kExitWaitTicks = 6000; // bound for one benchmark process
 constexpr u64 kGuiRunTicks = 100;    // a launched window lives this long
 constexpr u64 kExitReportTicks = 50; // an exited window's own report must not count for the next launch
@@ -96,6 +98,10 @@ void RunDllTrimSmoke()
 void LatBenchTask(void*)
 {
     using arch::SerialWrite;
+    // The task is created in the middle of bring-up, whose self-tests take
+    // minutes on a slow host, and one of them uses up the whole kernel heap.
+    while (!arch::InitIsComplete())
+        sched::SchedSleepTicks(kBringupPollTicks);
     sched::SchedSleepTicks(kSettleTicks);
     SerialWrite("[lat-bench] begin\n");
     const u64 native =

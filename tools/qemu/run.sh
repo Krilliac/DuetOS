@@ -376,8 +376,8 @@ if [[ -z "${DUETOS_NO_SXS_FIXTURE:-}" \
     SXS_SPEC+=";SXSHOST.EXE=${SXS_FIXTURE_DIR}/SXSHOST.EXE;SXSPLUG.DLL=${SXS_FIXTURE_DIR}/SXSPLUG.DLL"
     # A file with a built-in DLL's name in the same folder: never to be bound.
     SXS_SPEC+=";OLEAUT32.DLL=${SXS_FIXTURE_DIR}/oleaut32.dll"
-    # Copies under 49 names, one more than the kernel's DLL file cache has slots.
-    for i in $(seq -w 0 48); do
+    # Copies under one name more than the kernel's DLL file cache has slots.
+    for i in $(seq -f '%03g' 0 $(($(cat "${SXS_FIXTURE_DIR}/many-files") - 1))); do
         SXS_SPEC+=";SXSMANY/D${i}.DLL=${SXS_FIXTURE_DIR}/SXSPLUG.DLL"
     done
     if [[ -n "${DUETOS_STAGE_FILES:-}" ]]; then

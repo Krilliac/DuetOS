@@ -1490,11 +1490,11 @@ static HRESULT d9d_Reset(D9DeviceImpl* self, void* params)
     self->bb = dx_bb_create(self->hwnd, w, h);
     if (!self->bb)
         return DX_E_OUTOFMEMORY;
+    d9d_note_present(self, params, w, h); /* the new buffer stays, also when the depth buffer below fails */
     const BOOL auto_depth = p->EnableAutoDepthStencil != 0;
     d9d_default_state(self, auto_depth, w, h);
     if (auto_depth && !dx_bb_ensure_depth(self->bb))
         return DX_E_OUTOFMEMORY;
-    d9d_note_present(self, params, w, h);
     return DX_S_OK;
 }
 

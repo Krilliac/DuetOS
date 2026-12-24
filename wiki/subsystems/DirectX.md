@@ -388,8 +388,9 @@ instructions with their operands and jump targets (`dxbc_precompile`); a
 draw reads no bytecode. An instruction takes 14 bytes and each operand 24,
 from the program's own heap: 86 bytes for `add r0, r0, r1`. When the heap
 has no room for the array, the shader is decoded while it runs, slower but
-with the same result, registers and step count (6,000 random programs in
-the test). A D3D11 draw shades a
+with the same result, registers and step count (6,000 random programs with
+blocks and loops in the test, and 40,000 over all other opcodes in
+`test_dxbc_random_programs`). A D3D11 draw shades a
 vertex that several triangles name once, through a 64-entry cache keyed by
 the vertex index. The interpreter loop, the operand readers, the sampler,
 the blender and the triangle loop are compiled for speed, not size: the
