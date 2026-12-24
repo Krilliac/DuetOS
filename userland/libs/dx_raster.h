@@ -56,6 +56,7 @@
 #define DXR_COLD inline
 #define DXR_MAYBE_UNUSED
 #endif
+#define DXR_HOT DXBC_HOT /* runs for every vertex or pixel: compiled for speed */
 
 /* ---------------------------------------------------------------- *
  * Pixel write helpers                                              *
@@ -71,6 +72,16 @@ static DX_NO_BUILTIN inline void dxr_plot(DxBackBuffer* bb, int x, int y, DWORD 
 }
 
 /* Pack a normalised (0..1) RGBA quad into BGRA8 for the back buffer. */
+/* A colour component in 0..1 as one of 256 steps. Direct3D rounds to the
+ * nearest and allows 0.6 of a step: the half is taken at 0.51, so that a value
+ * which is a step, or half way between two, comes out the same whichever side
+ * of it interpolation left the last bit on. Cutting instead made a flat 255
+ * come out as 254 in some pixels. dx_bb_clear_rgba rounds the same way. */
+static DX_NO_BUILTIN inline BYTE dxr_unorm8(float v)
+{
+    return (BYTE)(v * 255.f + 0.49f);
+}
+
 static DX_NO_BUILTIN inline DWORD dxr_pack_rgba(float r, float g, float b, float a)
 {
     if (r < 0.f)
@@ -89,10 +100,10 @@ static DX_NO_BUILTIN inline DWORD dxr_pack_rgba(float r, float g, float b, float
         a = 0.f;
     else if (a > 1.f)
         a = 1.f;
-    BYTE br = (BYTE)(r * 255.f);
-    BYTE bg = (BYTE)(g * 255.f);
-    BYTE bb_ = (BYTE)(b * 255.f);
-    BYTE ba = (BYTE)(a * 255.f);
+    BYTE br = dxr_unorm8(r);
+    BYTE bg = dxr_unorm8(g);
+    BYTE bb_ = dxr_unorm8(b);
+    BYTE ba = dxr_unorm8(a);
     return ((DWORD)ba << 24) | ((DWORD)br << 16) | ((DWORD)bg << 8) | (DWORD)bb_;
 }
 
@@ -683,6 +694,9 @@ typedef struct DxrPipelineState
     int vp_y;
     int vp_w;
     int vp_h;
+    BOOL vp_z_range; /* depth 0..1 is mapped to vp_min_z..vp_max_z, both in 0..1; off = left alone */
+    float vp_min_z;
+    float vp_max_z;
     int cull_mode; /* 0 = none, 1 = back, 2 = front */
     DxrStencilState stencil;
     BYTE* stencil_buf;
@@ -695,11 +709,15 @@ typedef struct DxrPipelineState
     int scissor_bottom;
 } DxrPipelineState;
 
+/* One shaded vertex. The attributes are the output registers in order without
+ * the position's own: a vertex shader may write SV_Position to any register, and
+ * a pixel shader reads the register that the vertex shader wrote. */
 typedef struct DxrShaderVert
 {
-    DxbcVec4 pos; /* clip-space SV_Position (o0) */
+    DxbcVec4 pos; /* clip-space SV_Position */
     DxbcVec4 attr[DXR_MAX_ATTRS];
     UINT attr_count;
+    UINT pos_reg; /* the register `pos` came from */
 } DxrShaderVert;
 
 static DXR_MAYBE_UNUSED inline int dxr_depth_compare(float z, float ref, UINT func)
@@ -797,7 +815,7 @@ static DXR_MAYBE_UNUSED inline DxbcVec4 dxr_sample_2d(const DxbcTexture2D* tex, 
     return dxbc_sample_2d(tex, samp, u, v);
 }
 
-static DXR_COLD DXR_MAYBE_UNUSED float dxr_blend_factor(UINT factor, float sc, float sa, float dc, float da, float bfc)
+static DXR_HOT DXR_MAYBE_UNUSED float dxr_blend_factor(UINT factor, float sc, float sa, float dc, float da, float bfc)
 {
     switch (factor)
     {
@@ -835,7 +853,7 @@ static DXR_COLD DXR_MAYBE_UNUSED float dxr_blend_factor(UINT factor, float sc, f
     }
 }
 
-static DXR_COLD DXR_MAYBE_UNUSED float dxr_blend_combine(UINT op, float a, float b)
+static DXR_HOT DXR_MAYBE_UNUSED float dxr_blend_combine(UINT op, float a, float b)
 {
     switch (op)
     {
@@ -853,7 +871,7 @@ static DXR_COLD DXR_MAYBE_UNUSED float dxr_blend_combine(UINT op, float a, float
     }
 }
 
-static DXR_COLD DXR_MAYBE_UNUSED DWORD dxr_blend_rgba(const DxbcVec4* src, DWORD dst_bgra, const DxrBlendState* bs)
+static DXR_HOT DXR_MAYBE_UNUSED DWORD dxr_blend_rgba(const DxbcVec4* src, DWORD dst_bgra, const DxrBlendState* bs)
 {
     float sr = dxbc_clamp01(src->c[0]);
     float sg = dxbc_clamp01(src->c[1]);
@@ -927,8 +945,8 @@ static DXR_COLD DXR_MAYBE_UNUSED DWORD dxr_blend_rgba(const DxbcVec4* src, DWORD
     return out_px;
 }
 
-static DXR_COLD DXR_MAYBE_UNUSED int dxr_run_vs(const DxrPipelineState* pipe, const DxbcVec4* inputs, UINT input_count,
-                                                DxrShaderVert* out_v)
+static DXR_HOT DXR_MAYBE_UNUSED int dxr_run_vs(const DxrPipelineState* pipe, const DxbcVec4* inputs, UINT input_count,
+                                               DxrShaderVert* out_v)
 {
     if (!pipe || !out_v)
         return 0;
@@ -942,15 +960,20 @@ static DXR_COLD DXR_MAYBE_UNUSED int dxr_run_vs(const DxrPipelineState* pipe, co
             st.v[i] = inputs[i];
         for (UINT i = 0u; i < DXBC_MAX_CB_SLOTS; ++i)
             st.cb[i] = pipe->vs_cb[i];
+        DXBC_COUNT(g_dxbc_vs_runs);
         if (dxbc_exec(pipe->vs, &st) != DXBC_EXEC_OK)
             return 0;
-        out_v->pos = st.o[0];
-        UINT ac = pipe->vs->output_count > 1u ? (pipe->vs->output_count - 1u) : 2u;
+        const UINT pos_reg = pipe->vs->position_out;
+        if (pos_reg >= DXBC_MAX_OUTPUTS)
+            return 0; // GAP: a position past output register 7 draws nothing — revisit with a larger register file.
+        out_v->pos = st.o[pos_reg];
+        out_v->pos_reg = pos_reg;
+        UINT ac = pipe->vs->output_regs > 1u ? (pipe->vs->output_regs - 1u) : 2u;
         if (ac > DXR_MAX_ATTRS)
             ac = DXR_MAX_ATTRS;
         out_v->attr_count = ac;
         for (UINT i = 0u; i < ac; ++i)
-            out_v->attr[i] = st.o[i + 1u];
+            out_v->attr[i] = st.o[i < pos_reg ? i : i + 1u];
         return 1;
     }
     /* Pass-through when no VS bytecode is bound */
@@ -1008,6 +1031,7 @@ static DXR_COLD DXR_MAYBE_UNUSED int dxr_clip_shader_poly(const DxrShaderVert* i
             float t = (dxbc_fabsf(denom) > 1e-8f) ? dxbc_clamp01(prev_d / denom) : 0.0f;
             DxrShaderVert* iv = &out_v[out_n++];
             iv->attr_count = prev->attr_count;
+            iv->pos_reg = prev->pos_reg;
             for (int k = 0; k < 4; ++k)
                 iv->pos.c[k] = prev->pos.c[k] + t * (cur->pos.c[k] - prev->pos.c[k]);
             for (UINT a = 0u; a < prev->attr_count && a < DXR_MAX_ATTRS; ++a)
@@ -1022,9 +1046,9 @@ static DXR_COLD DXR_MAYBE_UNUSED int dxr_clip_shader_poly(const DxrShaderVert* i
     return out_n;
 }
 
-static DXR_COLD DXR_MAYBE_UNUSED void dxr_raster_clipped_shader_tri(DxBackBuffer* bb, const DxrPipelineState* pipe,
-                                                                    const DxrShaderVert* v0, const DxrShaderVert* v1,
-                                                                    const DxrShaderVert* v2)
+static DXR_HOT DXR_MAYBE_UNUSED void dxr_raster_clipped_shader_tri(DxBackBuffer* bb, const DxrPipelineState* pipe,
+                                                                   const DxrShaderVert* v0, const DxrShaderVert* v1,
+                                                                   const DxrShaderVert* v2)
 {
     if (!bb || !bb->pixels || !pipe)
         return;
@@ -1046,6 +1070,13 @@ static DXR_COLD DXR_MAYBE_UNUSED void dxr_raster_clipped_shader_tri(DxBackBuffer
     float sx2 = (float)pipe->vp_x + (v2->pos.c[0] * iw2 * 0.5f + 0.5f) * (float)pipe->vp_w;
     float sy2 = (float)pipe->vp_y + (1.0f - (v2->pos.c[1] * iw2 * 0.5f + 0.5f)) * (float)pipe->vp_h;
     float sz2 = dxbc_clamp01(v2->pos.c[2] * iw2);
+    if (pipe->vp_z_range)
+    {
+        const float span = pipe->vp_max_z - pipe->vp_min_z; /* negative turns the order round */
+        sz0 = pipe->vp_min_z + sz0 * span;
+        sz1 = pipe->vp_min_z + sz1 * span;
+        sz2 = pipe->vp_min_z + sz2 * span;
+    }
 
     const DxrShaderVert* pv0 = v0;
     const DxrShaderVert* pv1 = v1;
@@ -1121,6 +1152,11 @@ static DXR_COLD DXR_MAYBE_UNUSED void dxr_raster_clipped_shader_tri(DxBackBuffer
 
     DxbcState ps_st;
     int has_ps = (pipe->ps && pipe->ps->valid) ? 1 : 0;
+    /* Inputs are linked by register. The pixel's position goes where the pixel
+     * shader's signature has it, else into the register the vertex shader used
+     * for it, which nothing else fills. */
+    const UINT pos_reg = pv0->pos_reg;
+    const UINT ps_pos_reg = (has_ps && pipe->ps->position_in != DXBC_NO_REG) ? pipe->ps->position_in : pos_reg;
     if (has_ps)
     {
         dx_memzero(&ps_st, sizeof(ps_st));
@@ -1189,16 +1225,17 @@ static DXR_COLD DXR_MAYBE_UNUSED void dxr_raster_clipped_shader_tri(DxBackBuffer
             DxbcVec4 out_col = {{1.0f, 1.0f, 1.0f, 1.0f}};
             if (has_ps)
             {
-                ps_st.v[0].c[0] = px_f;
-                ps_st.v[0].c[1] = py;
-                ps_st.v[0].c[2] = z;
-                ps_st.v[0].c[3] = pw_sum;
-                for (UINT a = 0u; a < ac && a + 1u < DXBC_MAX_INPUTS; ++a)
+                for (UINT a = 0u; a < ac; ++a)
                 {
+                    DxbcVec4* in = &ps_st.v[a < pos_reg ? a : a + 1u];
                     for (int k = 0; k < 4; ++k)
-                        ps_st.v[a + 1u].c[k] =
+                        in->c[k] =
                             (pw0 * pv0->attr[a].c[k] + pw1 * pv1->attr[a].c[k] + pw2 * pv2->attr[a].c[k]) * inv_pw;
                 }
+                ps_st.v[ps_pos_reg].c[0] = px_f;
+                ps_st.v[ps_pos_reg].c[1] = py;
+                ps_st.v[ps_pos_reg].c[2] = z;
+                ps_st.v[ps_pos_reg].c[3] = pw_sum;
                 if (dxbc_exec(pipe->ps, &ps_st) != DXBC_EXEC_OK || ps_st.discarded)
                     continue;
                 out_col = ps_st.o[0];
@@ -1238,6 +1275,13 @@ static DXR_COLD DXR_MAYBE_UNUSED void dxr_raster_shader_tri(DxBackBuffer* bb, co
 {
     if (!bb || !bb->pixels || !pipe || !a || !b || !c)
         return;
+    /* A position that is no number has no place on the target, and the
+     * conversions to pixel rows below are not defined for one. */
+    for (int k = 0; k < 4; ++k)
+    {
+        if (!dxbc_isfinite(a->pos.c[k]) || !dxbc_isfinite(b->pos.c[k]) || !dxbc_isfinite(c->pos.c[k]))
+            return;
+    }
     /* Trivial frustum reject */
     if ((a->pos.c[3] <= 0.001f && b->pos.c[3] <= 0.001f && c->pos.c[3] <= 0.001f) ||
         (a->pos.c[2] < 0.0f && b->pos.c[2] < 0.0f && c->pos.c[2] < 0.0f) ||

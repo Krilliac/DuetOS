@@ -1960,7 +1960,8 @@ macro(duetos_stub_dll name base_va exports)
             "${CMAKE_SOURCE_DIR}/userland/libs/dx_sdk_layout.h"
             "${CMAKE_SOURCE_DIR}/userland/libs/dx_raster.h"
             "${CMAKE_SOURCE_DIR}/userland/libs/dx_dxbc_vm.h"
-            "${CMAKE_SOURCE_DIR}/userland/libs/dx_vk.h") # d3d11 only; harmless for the rest
+            "${CMAKE_SOURCE_DIR}/userland/libs/dx_vertex_input.h" # d3d11 only, like the next; harmless for the rest
+            "${CMAKE_SOURCE_DIR}/userland/libs/dx_vk.h")
     elseif("${name}" STREQUAL "d3dcompiler")
         list(APPEND _extra_stub_deps
             "${CMAKE_SOURCE_DIR}/userland/libs/dx_shared.h"

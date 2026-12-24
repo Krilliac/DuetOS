@@ -505,8 +505,8 @@ call sites remain in `kernel/`).
 
 - **Still gated:** HLSL bytecode already runs on the userland DXBC SM4/SM5
   register-machine VM (`userland/libs/dx_dxbc_vm.h`, used by d3d11/d3d12/
-  `dx_raster`; on the D3D11 and D3D12 VM paths texture sampling and the
-  Z-buffer are live, D3D9 has neither and runs no app shaders); remaining is a
+  `dx_raster`; texture sampling and the Z-buffer are live for D3D9, D3D11
+  and D3D12, and D3D9 runs no app shaders); remaining is a
   DXBC->SPIR-V transpiler so
   draws use the now-live in-kernel SPIR-V interpreter (see
   [Vulkan ICD](../subsystems/Vulkan-ICD.md)) plus coverage of unsupported
@@ -528,6 +528,47 @@ call sites remain in `kernel/`).
   follow-on. D3D9/11/12 COM vtables + shared software rasterizer
   + DXGI swap-chain present into compositor windows landed; the
   software back end remains for WARP/SOFTWARE + fallback.)
+
+### DXGI swap chain — size 0 takes the window's
+
+- **Problem:** `Width` or `Height` 0 in a swap chain description means "the
+  size of the window". `swap_chain_alloc` (`dxgi.c`) and `d3d11_swap_alloc`
+  (`d3d11.c`) make it 640x480, so the program draws into a corner. DXGI also
+  writes the size it took into the description, and the output rectangle and
+  mode list are fixed at 1280x720.
+- **Approach:** one helper in `dx_shared.h` that asks `dx_win_get_rect`, as
+  `d3d11sc_ResizeBuffers` does, with 640x480 only without a window; the output
+  description and mode list from the real screen size.
+- **Test first:** `dx_win_get_rect` returns 1280x800; a 0x0 swap chain through
+  each DLL reports 1280x800. The wave 16, 24 and 25 host tests replace
+  `dx_shared.h` with their own copy, which needs the helper too.
+
+### D3D11 / DXGI atomic reference counts
+
+- **Problem:** `AddRef` and `Release` are plain `++` and `--` in `d3d11.c`,
+  `dxgi.c`, `d2d1.c` and `dwrite.c`, and the method tables are filled behind a
+  plain flag. `ID3D11Device` is free-threaded: two threads that create and
+  release views of one texture can lose a count, and its pixels are freed
+  under a live view. Found by reading, not reproduced.
+- **Approach:** move `d12ref_inc` / `d12ref_dec` and `d12once_enter` /
+  `d12once_leave` from `d3d12.c` to `dx_shared.h` and use them in every COM
+  object of these DLLs.
+- **Test first:** as `test_d3d12_refcount_threads`, under the thread
+  sanitizer: two threads create and release views of one texture; its count
+  is 1 at the end.
+
+### Software rasterizer — one core, whole bounding boxes
+
+- **Problem:** `dxr_raster_clipped_shader_tri` (`dx_raster.h`) visits every
+  pixel of a triangle's bounding box, computes three edge values from the
+  vertices each time, and runs on the thread that called Draw.
+- **Approach:** first the start and end of each row with edge values stepped by
+  addition, same top-left rule; then bands of rows for helper threads with
+  their own shader state, one thread when the draw is small or a thread cannot
+  be created.
+- **Test first:** a counter: a 512x512 triangle that covers half its box looks
+  at no more than 1.1 times the pixels it covers (about 2.0 today). 2,000
+  random triangles give the same buffer with 1 and 4 workers.
 
 ### Windowing — modal dialogs, common controls
 

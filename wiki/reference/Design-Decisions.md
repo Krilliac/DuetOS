@@ -21036,6 +21036,33 @@ Ruled out:
   so the command's result would be lost. Only a reset or a connection closed in
   both directions stops it (`SocketConnectionGone`).
 
+## 2026-12-24: Direct3D colours round at 0.49, D3D9 draws on the shared rasterizer (w-d3d)
+
+`dxr_pack_rgba` and `dx_bb_clear_rgba` cut a colour to its byte. A flat
+255 came out as 254 wherever interpolation landed a hair below 1 (599 of
+4,096 pixels in the host test), and a clear of 32/255 gave 31. Both now add
+0.49 before the cut (`dxr_unorm8`). Direct3D 9 draws went through integer
+rasterizers of their own, without depth, clipping or textures; they now go
+through `dxr_raster_shader_tri`, moved half a pixel, because Direct3D 9
+puts pixel centres at whole numbers.
+
+Ruled out:
+
+- Rounding at 0.5. A colour half way between two steps (0.5 is 127.5) would
+  then flicker between them from pixel to pixel. 0.49 stays inside the 0.6
+  of a step that Direct3D allows, and gives a step and a half-step the same
+  byte whichever side of it the last bit fell on.
+- Different rounding for clears and draws: a clear and a quad of one colour
+  would show a seam. That holds for clears on the Vulkan tape too
+  (`ctx_ClearRenderTargetView`, `vkCmdClearColorImage`).
+- A second D3D9 rasterizer with depth and textures: one triangle loop has
+  one fill rule and one set of bugs.
+- Drawing D3D9 without the half-pixel offset: pretransformed (`XYZRHW`)
+  rectangles would lose their first row and column or gain one.
+- Dropping a shader whose decoded form does not fit the heap, with creation
+  reported as a success: the draw then shows something else. It runs from
+  its bytecode, or creation returns `E_OUTOFMEMORY`.
+
 ## 2026-12-23: an NTFS file is a record plus its sequence, checked where it is used (v-cve-fs)
 
 Record numbers and clusters are reused first-fit. A handle to a deleted file

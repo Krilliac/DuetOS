@@ -1077,22 +1077,23 @@ static int pso_name_eq(const char* a, const char* b)
     return *a == *b;
 }
 
-static D12_COLD void pso_attach_shader(const void* code, SIZE_T len, BYTE** out_buf, SIZE_T* out_len,
-                                       DxbcProgram** out_prog)
+/* 0 when there is no memory for the shader. Bytecode that is no shader leaves
+ * the stage without a program. */
+static D12_COLD int pso_attach_shader(const void* code, SIZE_T len, BYTE** out_buf, SIZE_T* out_len,
+                                      DxbcProgram** out_prog)
 {
     if (!code || len < 32u || len > 262144u)
-        return;
+        return 1;
     BYTE* copy = (BYTE*)dx_heap_alloc(len);
     if (!copy)
-        return;
+        return 0;
     dx_memcpy(copy, code, len);
-    DxbcProgram* prog = (DxbcProgram*)dx_heap_alloc(sizeof(*prog));
-    if (!prog || !dxbc_decode(copy, len, prog))
+    int no_memory;
+    DxbcProgram* prog = dxbc_program_new(copy, len, &no_memory);
+    if (!prog)
     {
-        if (prog)
-            dx_heap_free(prog);
         dx_heap_free(copy);
-        return;
+        return !no_memory;
     }
     char note[DXBC_UNSUPPORTED_TEXT_BYTES];
     if (dxbc_unsupported_text(prog, note))
@@ -1100,6 +1101,7 @@ static D12_COLD void pso_attach_shader(const void* code, SIZE_T len, BYTE** out_
     *out_buf = copy;
     *out_len = len;
     *out_prog = prog;
+    return 1;
 }
 
 /* GAP: D3D12_APPEND_ALIGNED_ELEMENT is not resolved; such an element is out
@@ -1383,6 +1385,7 @@ static void list_IASetPrimitiveTopology(D12ListImpl* self, UINT topology)
 /* RSSetViewports(num, viewports) — slot 21. D3D12_VIEWPORT (24 B):
  * TopLeftX(0,f32), TopLeftY(4,f32), Width(8,f32), Height(12,f32),
  * MinDepth(16,f32), MaxDepth(20,f32). */
+// GAP: MinDepth and MaxDepth are not read — revisit with vp_z_range in dx_raster.h, as d3d9.c uses it.
 static void list_RSSetViewports(D12ListImpl* self, UINT n, const void* vp)
 {
     if (!self || n == 0 || !vp)
@@ -1793,12 +1796,10 @@ static D12_COLD int list_read_vm_vertex(D12ListImpl* self, UINT idx, const DxrPi
     UINT in_count = 4u;
     if (pipe->vs && pipe->vs->input_count > 0u)
     {
-        in_count = pipe->vs->input_count;
+        in_count = DXBC_MAX_INPUTS; /* by register, and the entries need not be the first ones */
         for (UINT k = 0u; k < pipe->vs->input_count; ++k)
         {
             UINT r = pipe->vs->inputs[k].reg_index;
-            if (r >= DXBC_MAX_INPUTS)
-                continue;
             UINT sem = pipe->vs->inputs[k].semantic_kind;
             if (sem == DXBC_SEM_POSITION || sem == DXBC_SEM_SV_POSITION)
                 inputs[r] = pos_v;
@@ -2459,8 +2460,13 @@ static HRESULT d12dev_CreateGraphicsPipelineState(D12DeviceImpl* self, const voi
         pso_alloc_from_desc(d->InputLayout.pInputElementDescs, d->InputLayout.NumElements, d->PrimitiveTopologyType);
     if (!p)
         return DX_E_OUTOFMEMORY;
-    pso_attach_shader(d->VS.pShaderBytecode, d->VS.BytecodeLength, &p->vs_bytecode, &p->vs_len, &p->vs_prog);
-    pso_attach_shader(d->PS.pShaderBytecode, d->PS.BytecodeLength, &p->ps_bytecode, &p->ps_len, &p->ps_prog);
+    d12child_attach(p, self);
+    if (!pso_attach_shader(d->VS.pShaderBytecode, d->VS.BytecodeLength, &p->vs_bytecode, &p->vs_len, &p->vs_prog) ||
+        !pso_attach_shader(d->PS.pShaderBytecode, d->PS.BytecodeLength, &p->ps_bytecode, &p->ps_len, &p->ps_prog))
+    {
+        (void)pso_Release(p);
+        return DX_E_OUTOFMEMORY;
+    }
     const SdkD3D12RenderTargetBlend* rt = &d->BlendState.RenderTarget[0];
     p->blend.enable = rt->BlendEnable ? 1 : 0;
     /* Zero is not a D3D12_BLEND value: keep the default of an unset field. */
@@ -2492,7 +2498,7 @@ static HRESULT d12dev_CreateGraphicsPipelineState(D12DeviceImpl* self, const voi
     p->depth.write_enable = ds->DepthWriteMask ? 1 : 0;
     if (ds->DepthFunc >= DXR_CMP_NEVER && ds->DepthFunc <= DXR_CMP_ALWAYS)
         p->depth.func = ds->DepthFunc;
-    *out = d12child_attach(p, self);
+    *out = p;
     return DX_S_OK;
 }
 

@@ -54,7 +54,9 @@
 
 /* Out-of-line wrappers keep clang -O2 from unrolling/vectorizing small struct
  * clears/copies/GUID compares across dx_raster.h, dx_dxbc_vm.h, dx_vk.h, and
- * d3d11.c, keeping SizeOfImage safely inside the 64 KiB VA slot. */
+ * d3d11.c. They date from the time the image had to fit one 64 KiB VA slot;
+ * it loads at a free base now, and what runs per pixel is compiled for speed
+ * (DXBC_HOT, DXR_HOT). */
 static D11_COLD DX_NO_BUILTIN void d11_memzero(void* p, SIZE_T n)
 {
     volatile BYTE* d = (volatile BYTE*)p;
@@ -85,6 +87,7 @@ static D11_COLD DX_NO_BUILTIN int d11_guid_eq(const DxGuid* a, const DxGuid* b)
 #endif
 
 #include "../dx_raster.h"
+#include "../dx_vertex_input.h"
 #ifndef DUETOS_D3D11_HOST_SHIM
 #include "../dx_vk.h"
 #else
@@ -1462,16 +1465,10 @@ static ID3D11BufferImpl* buf_alloc(UINT bytes, UINT bind_flags, UINT cpu_access,
 }
 
 /* ---------------------------------------------------------------- *
- * ID3D11InputLayout — element descriptor table. Each element is    *
- * (semanticName, semanticIndex, format, inputSlot, alignedByteOff, *
- * inputSlotClass, instanceDataStepRate). v0 keeps just the offsets *
- * + format kind we need to decode positions and colours from a     *
- * vertex buffer:                                                   *
- *   - position_offset (0xFFFF = none) + position_slot              *
- *   - color_offset    (0xFFFF = none) + color_slot                 *
- *   - color_kind      (0 = R32G32B32A32_FLOAT, 1 = B8G8R8A8_UNORM, *
- *                      2 = R8G8B8A8_UNORM)                         *
- * Stride is stored on the buffer side via IASetVertexBuffers.      *
+ * ID3D11InputLayout — the element table of CreateInputLayout, with  *
+ * append-aligned offsets resolved. Draws match an element to a     *
+ * vertex shader input by semantic name and index. The strides are  *
+ * the buffers' (IASetVertexBuffers).                               *
  * ---------------------------------------------------------------- */
 
 #define IL_VTBL_SLOTS 7
@@ -1479,20 +1476,33 @@ static ID3D11BufferImpl* buf_alloc(UINT bytes, UINT bind_flags, UINT cpu_access,
 static const DxGuid kIID_ID3D11InputLayout = {
     0xe4819ddc, 0x4cf0, 0x4025, {0xbd, 0x26, 0x5d, 0xe8, 0x2a, 0x3e, 0x07, 0xb7}};
 
+#define D11_IA_SLOTS 32u    /* D3D11_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT */
+#define D11_IA_ELEMENTS 32u /* D3D11_IA_VERTEX_INPUT_STRUCTURE_ELEMENT_COUNT */
+#define D11_APPEND_ALIGNED 0xFFFFFFFFu
+#define D11_VERTEX_CACHE 64u /* entries, direct mapped */
+
+typedef struct D11InputElement
+{
+    const char* name; /* in the layout's own allocation */
+    UINT index;
+    const DxviFormat* format;
+    UINT slot;
+    UINT offset;
+    UINT per_instance;
+    UINT step_rate; /* instances per record; 0 = the first record for all */
+} D11InputElement;
+
 typedef struct ID3D11InputLayoutImpl
 {
     void* const* lpVtbl;
     ULONG refcount;
-    UINT position_offset;
-    UINT position_slot;
-    UINT position_comps; /* 2 for R32G32_FLOAT (ImGui), 3 otherwise */
-    UINT color_offset;
-    UINT color_slot;
-    UINT color_kind;
-    UINT normal_offset;
-    UINT normal_slot;
-    UINT uv_offset;
-    UINT uv_slot;
+    /* The elements that draws without a vertex shader understand, or NULL. */
+    const D11InputElement* position;
+    const D11InputElement* color;
+    const D11InputElement* normal;
+    const D11InputElement* uv;
+    UINT count;
+    D11InputElement elements[D11_IA_ELEMENTS];
 } ID3D11InputLayoutImpl;
 
 static void* g_il_vtbl[IL_VTBL_SLOTS];
@@ -1563,74 +1573,69 @@ static int il_name_eq(const char* a, const char* b)
  *   UINT AlignedByteOffset          (4)
  *   D3D11_INPUT_CLASSIFICATION Cls  (4)
  *   UINT InstanceDataStepRate       (4) — pads to 32 with align(8). */
-static D11_COLD ID3D11InputLayoutImpl* il_alloc_from_desc(const void* descs, UINT n)
+static D11_COLD HRESULT il_create(const void* descs, UINT n, ID3D11InputLayoutImpl** out)
 {
     il_init_vtbl_once();
-    ID3D11InputLayoutImpl* il = (ID3D11InputLayoutImpl*)dx_heap_alloc(sizeof(*il));
+    if (n > D11_IA_ELEMENTS || (n != 0u && !descs))
+        return DX_E_INVALIDARG;
+    SIZE_T name_bytes = 0;
+    for (UINT i = 0; i < n; ++i)
+    {
+        const BYTE* e = (const BYTE*)descs + (SIZE_T)i * 32;
+        const char* name = *(const char* const*)(e + 0);
+        if (!name || !dxvi_format(*(const UINT*)(e + 12)) || *(const UINT*)(e + 16) >= D11_IA_SLOTS)
+            return DX_E_INVALIDARG;
+        while (*name++)
+            ++name_bytes;
+        ++name_bytes;
+    }
+    ID3D11InputLayoutImpl* il = (ID3D11InputLayoutImpl*)dx_heap_alloc(sizeof(*il) + name_bytes);
     if (!il)
-        return NULL;
+        return DX_E_OUTOFMEMORY;
     dx_memzero(il, sizeof(*il));
     il->lpVtbl = g_il_vtbl;
     il->refcount = 1;
-    il->position_offset = 0xFFFF;
-    il->position_slot = 0;
-    il->position_comps = 3;
-    il->color_offset = 0xFFFF;
-    il->color_slot = 0;
-    il->color_kind = 0;
-    il->normal_offset = 0xFFFF;
-    il->normal_slot = 0;
-    il->uv_offset = 0xFFFF;
-    il->uv_slot = 0;
-    if (descs)
+    il->count = n;
+    char* names = (char*)(il + 1);
+    UINT slot_end[D11_IA_SLOTS];
+    dx_memzero(slot_end, sizeof(slot_end));
+    for (UINT i = 0; i < n; ++i)
     {
-        const BYTE* p = (const BYTE*)descs;
-        for (UINT i = 0; i < n; ++i)
+        const BYTE* e = (const BYTE*)descs + (SIZE_T)i * 32;
+        D11InputElement* el = &il->elements[i];
+        el->name = names;
+        const char* name = *(const char* const*)(e + 0);
+        do
+            *names++ = *name;
+        while (*name++);
+        el->index = *(const UINT*)(e + 8);
+        el->format = dxvi_format(*(const UINT*)(e + 12));
+        el->slot = *(const UINT*)(e + 16);
+        el->offset = *(const UINT*)(e + 20);
+        el->per_instance = *(const UINT*)(e + 24);
+        el->step_rate = *(const UINT*)(e + 28);
+        const UINT size = dxvi_format_bytes(el->format);
+        if (el->offset == D11_APPEND_ALIGNED)
         {
-            const BYTE* e = p + (SIZE_T)i * 32;
-            const char* name = *(const char* const*)(e + 0);
-            UINT format = *(const UINT*)(e + 12);
-            UINT input_slot = *(const UINT*)(e + 16);
-            UINT offset = *(const UINT*)(e + 20);
-            if (il_name_eq(name, "POSITION") || il_name_eq(name, "SV_POSITION"))
-            {
-                il->position_offset = offset;
-                il->position_slot = input_slot;
-                if (format == 16u) /* DXGI_FORMAT_R32G32_FLOAT */
-                    il->position_comps = 2u;
-                else if (format == 2u) /* DXGI_FORMAT_R32G32B32A32_FLOAT */
-                    il->position_comps = 4u;
-                else
-                    il->position_comps = 3u;
-            }
-            else if (il_name_eq(name, "COLOR") || il_name_eq(name, "COLOUR"))
-            {
-                il->color_offset = offset;
-                il->color_slot = input_slot;
-                /* DXGI_FORMAT: 2 = R32G32B32A32_FLOAT, 6 = R32G32B32_FLOAT,
-                 * 28 = R8G8B8A8_UNORM, 87 = B8G8R8A8_UNORM. */
-                if (format == 2u)
-                    il->color_kind = 0u;
-                else if (format == 87u)
-                    il->color_kind = 1u;
-                else if (format == 6u)
-                    il->color_kind = 3u;
-                else
-                    il->color_kind = 2u;
-            }
-            else if (il_name_eq(name, "NORMAL"))
-            {
-                il->normal_offset = offset;
-                il->normal_slot = input_slot;
-            }
-            else if (il_name_eq(name, "TEXCOORD") && il->uv_offset == 0xFFFF)
-            {
-                il->uv_offset = offset;
-                il->uv_slot = input_slot;
-            }
+            const UINT align = size < 4u ? size : 4u;
+            el->offset = (slot_end[el->slot] + align - 1u) / align * align;
         }
+        slot_end[el->slot] = el->offset + size;
+
+        const D11InputElement** fixed = NULL;
+        if (il_name_eq(el->name, "POSITION") || il_name_eq(el->name, "SV_POSITION"))
+            fixed = &il->position;
+        else if (il_name_eq(el->name, "COLOR") || il_name_eq(el->name, "COLOUR"))
+            fixed = &il->color;
+        else if (il_name_eq(el->name, "NORMAL"))
+            fixed = &il->normal;
+        else if (il_name_eq(el->name, "TEXCOORD"))
+            fixed = &il->uv;
+        if (fixed && (!*fixed || el->index < (*fixed)->index))
+            *fixed = el;
     }
-    return il;
+    *out = il;
+    return DX_S_OK;
 }
 
 /* ---------------------------------------------------------------- *
@@ -1722,25 +1727,23 @@ static D11_COLD ID3D11ShaderImpl* shader_alloc(UINT kind, const void* code, SIZE
     s->kind = kind;
     if (code && code_len >= 32u && code_len <= 262144u)
     {
+        int no_memory = 1;
         s->bytecode = (BYTE*)dx_heap_alloc(code_len);
         if (s->bytecode)
         {
             dx_memcpy(s->bytecode, code, code_len);
             s->bytecode_len = code_len;
-            DxbcProgram* prog = (DxbcProgram*)dx_heap_alloc(sizeof(*prog));
-            if (prog)
-            {
-                char note[DXBC_UNSUPPORTED_TEXT_BYTES];
-                if (dxbc_decode(s->bytecode, s->bytecode_len, prog))
-                {
-                    s->prog = prog;
-                    if (dxbc_unsupported_text(prog, note))
-                        dx_dbg(note);
-                }
-                else
-                    dx_heap_free(prog);
-            }
+            s->prog = dxbc_program_new(s->bytecode, code_len, &no_memory);
         }
+        /* A shader object without its shader would draw something else. */
+        if (no_memory)
+        {
+            (void)shader_Release(s);
+            return NULL;
+        }
+        char note[DXBC_UNSUPPORTED_TEXT_BYTES];
+        if (s->prog && dxbc_unsupported_text(s->prog, note))
+            dx_dbg(note);
     }
     return s;
 }
@@ -1972,6 +1975,16 @@ struct ID3D11ContextImpl
     UINT current_ib_format; /* DXGI_FORMAT_R16_UINT = 57, R32_UINT = 42 */
     UINT current_topology;  /* D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST = 4, STRIP = 5 */
 
+    /* The draw call in progress, for the input assembler. */
+    UINT draw_instance;       /* SV_InstanceID */
+    UINT draw_first_instance; /* StartInstanceLocation: offsets per-instance data only */
+    UINT draw_first_vertex;   /* buffer index minus SV_VertexID */
+    const D11InputElement* draw_elements[DXBC_MAX_INPUT_ELEMS]; /* by the vertex shader's input entry */
+    /* Shaded vertices of the draw, by buffer index: a vertex that several
+     * triangles share runs the vertex shader once. */
+    UINT draw_cache_index[D11_VERTEX_CACHE]; /* index + 1; 0 = empty */
+    DxrShaderVert draw_cache[D11_VERTEX_CACHE];
+
     /* Viewport from RSSetViewports and scissor rect from RSSetScissorRects. */
     int viewport_x, viewport_y, viewport_w, viewport_h;
     LONG scissor_rect[4];
@@ -2046,23 +2059,10 @@ static D11_COLD void ctx_ClearRenderTargetView(ID3D11ContextImpl* self, ID3D11RT
     {
         /* Vulkan path: record CmdClearColorImage into the frame's
          * command buffer (opened lazily here — one cb per frame,
-         * submitted at Present). Pack the float color exactly like
-         * vulkan-1.dll's vkCmdClearColorImage thunk: clamp, scale
-         * to 0..255, R<<16 G<<8 B A<<24. */
-        DWORD argb = 0;
-        for (int i = 0; i < 4; ++i)
-        {
-            float c = color[i];
-            if (c < 0.f)
-                c = 0.f;
-            else if (c > 1.f)
-                c = 1.f;
-            DWORD q = (DWORD)(c * 255.f);
-            if (q > 255)
-                q = 255;
-            const int sh = (i == 0) ? 16 : (i == 1) ? 8 : (i == 2) ? 0 : 24;
-            argb |= (q << sh);
-        }
+         * submitted at Present). The colour is rounded as in a draw, or a
+         * clear and a quad of one colour would show a seam;
+         * vkCmdClearColorImage in vulkan-1.dll does the same. */
+        const DWORD argb = dxr_pack_rgba(color[0], color[1], color[2], color[3]);
         if (dx_vk_record_clear(&g_d3d11_vk, argb))
             return;
         /* Record failed (kernel resource pressure):
@@ -2567,6 +2567,7 @@ static void ctx_OMSetRenderTargets(ID3D11ContextImpl* self, UINT n, ID3D11RTVImp
 /* RSSetViewports(num, viewports) — slot 44. D3D11_VIEWPORT layout
  * (24 B): TopLeftX(0,f32), TopLeftY(4,f32), Width(8,f32), Height
  * (12,f32), MinDepth(16,f32), MaxDepth(20,f32). */
+// GAP: MinDepth and MaxDepth are not read — revisit with vp_z_range in dx_raster.h, as d3d9.c uses it.
 static void ctx_RSSetViewports(ID3D11ContextImpl* self, UINT n, const void* vp)
 {
     if (!self || n == 0 || !vp)
@@ -3033,7 +3034,7 @@ static D11_COLD void ctx_prepare_3d(ID3D11ContextImpl* self, ID3D11BufferImpl* v
                 st->obj_color[3] *= ta;
             }
         }
-        else if (self->current_il && self->current_il->uv_offset != 0xFFFF)
+        else if (self->current_il && self->current_il->uv)
         {
             st->tex = srv0->tex;
         }
@@ -3047,71 +3048,29 @@ typedef struct D11ClipVert
     float u, v;
 } D11ClipVert;
 
-static D11_COLD int d11_read_vb_color(ID3D11ContextImpl* self, UINT idx, float out_rgba[4])
+/* Fetch one element for a vertex of the draw in progress. Returns 0, and gives
+ * the zeros D3D defines, when the slot is empty or the read leaves the buffer. */
+static D11_COLD int ctx_fetch(const ID3D11ContextImpl* self, const D11InputElement* el, UINT vertex, DxbcVec4* out)
 {
-    const ID3D11InputLayoutImpl* il = self->current_il;
-    if (!il || il->color_offset == 0xFFFFu || il->color_slot >= 32u)
-        return 0;
-    ID3D11BufferImpl* vb = self->current_vb[il->color_slot];
-    UINT stride = self->current_vb_stride[il->color_slot];
-    SIZE_T off = (SIZE_T)self->current_vb_offset[il->color_slot] + (SIZE_T)idx * stride + il->color_offset;
-    if (!vb || stride == 0u)
-        return 0;
-    if (il->color_kind == 0u && off + 16u <= vb->bytes)
-    {
-        dx_memcpy(out_rgba, vb->storage + off, 16u);
-        return 1;
-    }
-    if (il->color_kind == 3u && off + 12u <= vb->bytes)
-    {
-        dx_memcpy(out_rgba, vb->storage + off, 12u);
-        out_rgba[3] = 1.0f;
-        return 1;
-    }
-    if (off + 4u <= vb->bytes)
-    {
-        DWORD c = 0u;
-        dx_memcpy(&c, vb->storage + off, 4u);
-        const float inv255 = 1.0f / 255.0f;
-        if (il->color_kind == 1u)
-        {
-            out_rgba[2] = (float)(c & 0xFFu) * inv255;
-            out_rgba[1] = (float)((c >> 8) & 0xFFu) * inv255;
-            out_rgba[0] = (float)((c >> 16) & 0xFFu) * inv255;
-            out_rgba[3] = (float)((c >> 24) & 0xFFu) * inv255;
-        }
-        else
-        {
-            out_rgba[0] = (float)(c & 0xFFu) * inv255;
-            out_rgba[1] = (float)((c >> 8) & 0xFFu) * inv255;
-            out_rgba[2] = (float)((c >> 16) & 0xFFu) * inv255;
-            out_rgba[3] = (float)((c >> 24) & 0xFFu) * inv255;
-        }
-        return 1;
-    }
-    return 0;
+    const ID3D11BufferImpl* vb = self->current_vb[el->slot];
+    UINT record = vertex;
+    if (el->per_instance)
+        record = self->draw_first_instance + (el->step_rate ? self->draw_instance / el->step_rate : 0u);
+    const SIZE_T at =
+        (SIZE_T)self->current_vb_offset[el->slot] + (SIZE_T)record * self->current_vb_stride[el->slot] + el->offset;
+    const int ok = vb && at < vb->bytes && vb->bytes - at >= dxvi_format_bytes(el->format);
+    dxvi_read(el->format, ok ? vb->storage + at : NULL, out);
+    return ok;
 }
 
 /* Read and transform a 3D vertex into clip space with lit RGBA + UV. */
 static D11_COLD int ctx_read_vertex_3d(ID3D11ContextImpl* self, UINT idx, const D11Draw3DState* st, D11ClipVert* out)
 {
-    if (!self || !self->current_il || self->current_il->position_offset == 0xFFFF)
+    const ID3D11InputLayoutImpl* il = self->current_il;
+    DxbcVec4 in;
+    if (!il || !il->position || !ctx_fetch(self, il->position, idx, &in))
         return 0;
-    UINT pos_slot = self->current_il->position_slot;
-    if (pos_slot >= 32)
-        return 0;
-    ID3D11BufferImpl* pos_vb = self->current_vb[pos_slot];
-    UINT pos_stride = self->current_vb_stride[pos_slot];
-    UINT pos_base_off = self->current_vb_offset[pos_slot];
-    if (!pos_vb || pos_stride == 0)
-        return 0;
-    SIZE_T pos_off = (SIZE_T)pos_base_off + (SIZE_T)idx * pos_stride + self->current_il->position_offset;
-    UINT pos_bytes = (self->current_il->position_comps == 2u) ? 8u : 12u;
-    if (pos_off + pos_bytes > pos_vb->bytes)
-        return 0;
-    float xyz[3] = {0.0f, 0.0f, 0.0f};
-    dx_memcpy(xyz, pos_vb->storage + pos_off, pos_bytes);
-    DxVec4 p0 = {xyz[0], xyz[1], xyz[2], 1.0f};
+    DxVec4 p0 = {in.c[0], in.c[1], in.c[2], 1.0f};
     DxVec4 world_pos = p0;
     DxVec4 clip;
 
@@ -3139,20 +3098,10 @@ static D11_COLD int ctx_read_vertex_3d(ID3D11ContextImpl* self, UINT idx, const 
     out->u = 0.0f;
     out->v = 0.0f;
 
-    if (self->current_il->uv_offset != 0xFFFF)
+    if (il->uv && ctx_fetch(self, il->uv, idx, &in))
     {
-        UINT uv_slot = self->current_il->uv_slot;
-        ID3D11BufferImpl* uv_vb = (uv_slot < 32) ? self->current_vb[uv_slot] : NULL;
-        UINT uv_stride = (uv_slot < 32) ? self->current_vb_stride[uv_slot] : 0;
-        UINT uv_base_off = (uv_slot < 32) ? self->current_vb_offset[uv_slot] : 0;
-        SIZE_T uv_off = (SIZE_T)uv_base_off + (SIZE_T)idx * uv_stride + self->current_il->uv_offset;
-        if (uv_vb && uv_stride != 0 && uv_off + 8 <= uv_vb->bytes)
-        {
-            float uv[2];
-            dx_memcpy(uv, uv_vb->storage + uv_off, 8);
-            out->u = uv[0] * st->uv_tiling[0] + st->uv_tiling[2];
-            out->v = uv[1] * st->uv_tiling[1] + st->uv_tiling[3];
-        }
+        out->u = in.c[0] * st->uv_tiling[0] + st->uv_tiling[2];
+        out->v = in.c[1] * st->uv_tiling[1] + st->uv_tiling[3];
     }
 
     float r = st->obj_color[0];
@@ -3160,29 +3109,21 @@ static D11_COLD int ctx_read_vertex_3d(ID3D11ContextImpl* self, UINT idx, const 
     float b = st->obj_color[2];
     float a = st->obj_color[3];
 
-    if (self->current_il->color_offset != 0xFFFF)
+    if (il->color)
     {
-        float vc[4] = {1.0f, 1.0f, 1.0f, 1.0f};
-        if (d11_read_vb_color(self, idx, vc))
+        if (ctx_fetch(self, il->color, idx, &in))
         {
-            r *= d11_clamp01(vc[0]);
-            g *= d11_clamp01(vc[1]);
-            b *= d11_clamp01(vc[2]);
-            a *= d11_clamp01(vc[3]);
+            r *= d11_clamp01(in.c[0]);
+            g *= d11_clamp01(in.c[1]);
+            b *= d11_clamp01(in.c[2]);
+            a *= d11_clamp01(in.c[3]);
         }
     }
-    else if (self->current_il->normal_offset != 0xFFFF)
+    else if (il->normal)
     {
-        UINT n_slot = self->current_il->normal_slot;
-        ID3D11BufferImpl* n_vb = (n_slot < 32) ? self->current_vb[n_slot] : NULL;
-        UINT n_stride = (n_slot < 32) ? self->current_vb_stride[n_slot] : 0;
-        UINT n_base_off = (n_slot < 32) ? self->current_vb_offset[n_slot] : 0;
-        SIZE_T n_off = (SIZE_T)n_base_off + (SIZE_T)idx * n_stride + self->current_il->normal_offset;
-        if (n_vb && n_stride != 0 && n_off + 12 <= n_vb->bytes)
+        if (ctx_fetch(self, il->normal, idx, &in))
         {
-            float nv[3];
-            dx_memcpy(nv, n_vb->storage + n_off, 12);
-            DxVec4 n4 = {nv[0], nv[1], nv[2], 0.0f};
+            DxVec4 n4 = {in.c[0], in.c[1], in.c[2], 0.0f};
             if (st->has_norm_mat)
                 n4 = st->t_norm ? dxr_vec_mul_mat_col(&n4, &st->norm_m) : dxr_vec_mul_mat(&n4, &st->norm_m);
             else if (st->has_world)
@@ -3320,119 +3261,68 @@ static D11_COLD void ctx_fill_stencil_and_rs(ID3D11ContextImpl* self, DxrPipelin
     }
 }
 
-static D11_COLD void ctx_emit_tri_3d(ID3D11ContextImpl* self, const D11Draw3DState* st, UINT i0, UINT i1, UINT i2)
+/* The rasterizer state of a draw without shaders but with a transform. */
+static D11_COLD void ctx_fill_3d_pipe(ID3D11ContextImpl* self, const D11Draw3DState* st, const DxBackBuffer* draw_bb,
+                                      DxrPipelineState* pipe)
 {
-    DxBackBuffer draw_bb;
-    if (!ctx_bind_draw_bb(self, &draw_bb, st->depth_enable))
-        return;
-    D11ClipVert a, b, c;
-    if (!ctx_read_vertex_3d(self, i0, st, &a) || !ctx_read_vertex_3d(self, i1, st, &b) ||
-        !ctx_read_vertex_3d(self, i2, st, &c))
-        return;
-
-    DxrPipelineState pipe;
-    dx_memzero(&pipe, sizeof(pipe));
-    pipe.vp_x = st->vp_x;
-    pipe.vp_y = st->vp_y;
-    pipe.vp_w = st->vp_w;
-    pipe.vp_h = st->vp_h;
-    pipe.depth.enable = st->depth_enable && draw_bb.depth != NULL;
-    pipe.depth.write_enable = st->depth_write;
-    pipe.depth.func = self->current_dss ? self->current_dss->depth_func : DXR_CMP_LESS_EQUAL;
-    pipe.blend.enable = st->blend_enable;
-    pipe.cull_mode = self->current_rs ? (int)self->current_rs->cull_mode : 0;
+    dx_memzero(pipe, sizeof(*pipe));
+    pipe->vp_x = st->vp_x;
+    pipe->vp_y = st->vp_y;
+    pipe->vp_w = st->vp_w;
+    pipe->vp_h = st->vp_h;
+    pipe->depth.enable = st->depth_enable && draw_bb->depth != NULL;
+    pipe->depth.write_enable = st->depth_write;
+    pipe->depth.func = self->current_dss ? self->current_dss->depth_func : DXR_CMP_LESS_EQUAL;
+    pipe->blend.enable = st->blend_enable;
+    pipe->cull_mode = self->current_rs ? (int)self->current_rs->cull_mode : 0;
     if (self->current_bs)
     {
-        pipe.blend.src_blend = self->current_bs->src_blend;
-        pipe.blend.dst_blend = self->current_bs->dst_blend;
-        pipe.blend.blend_op = self->current_bs->blend_op;
-        pipe.blend.src_blend_alpha = self->current_bs->src_blend_alpha;
-        pipe.blend.dst_blend_alpha = self->current_bs->dst_blend_alpha;
-        pipe.blend.blend_op_alpha = self->current_bs->blend_op_alpha;
+        pipe->blend.src_blend = self->current_bs->src_blend;
+        pipe->blend.dst_blend = self->current_bs->dst_blend;
+        pipe->blend.blend_op = self->current_bs->blend_op;
+        pipe->blend.src_blend_alpha = self->current_bs->src_blend_alpha;
+        pipe->blend.dst_blend_alpha = self->current_bs->dst_blend_alpha;
+        pipe->blend.blend_op_alpha = self->current_bs->blend_op_alpha;
     }
-    ctx_fill_stencil_and_rs(self, &pipe, &draw_bb);
+    ctx_fill_stencil_and_rs(self, pipe, draw_bb);
     if (st->tex && st->tex->bb && st->tex->bb->pixels)
     {
-        pipe.ps_tex[0].pixels = st->tex->bb->pixels;
-        pipe.ps_tex[0].width = st->tex->bb->width;
-        pipe.ps_tex[0].height = st->tex->bb->height;
-        pipe.ps_tex[0].pitch_bytes = st->tex->bb->pitch_bytes;
-        pipe.ps_tex[0].format = d11_tex_sample_format(st->tex);
+        pipe->ps_tex[0].pixels = st->tex->bb->pixels;
+        pipe->ps_tex[0].width = st->tex->bb->width;
+        pipe->ps_tex[0].height = st->tex->bb->height;
+        pipe->ps_tex[0].pitch_bytes = st->tex->bb->pitch_bytes;
+        pipe->ps_tex[0].format = d11_tex_sample_format(st->tex);
         ID3D11StateImpl* sp0 = self->ps_samplers[0];
-        pipe.ps_samp[0].filter = sp0 ? sp0->samp_filter : DXBC_FILTER_NEAREST;
-        pipe.ps_samp[0].addr_u = sp0 ? sp0->samp_addr_u : DXBC_ADDR_WRAP;
-        pipe.ps_samp[0].addr_v = sp0 ? sp0->samp_addr_v : DXBC_ADDR_WRAP;
+        pipe->ps_samp[0].filter = sp0 ? sp0->samp_filter : DXBC_FILTER_NEAREST;
+        pipe->ps_samp[0].addr_u = sp0 ? sp0->samp_addr_u : DXBC_ADDR_WRAP;
+        pipe->ps_samp[0].addr_v = sp0 ? sp0->samp_addr_v : DXBC_ADDR_WRAP;
     }
+}
 
-    DxrShaderVert va, vb, vc;
-    dx_memzero(&va, sizeof(va));
-    dx_memzero(&vb, sizeof(vb));
-    dx_memzero(&vc, sizeof(vc));
-    va.pos.c[0] = a.x;
-    va.pos.c[1] = a.y;
-    va.pos.c[2] = a.z;
-    va.pos.c[3] = a.w;
-    va.attr[0].c[0] = a.r;
-    va.attr[0].c[1] = a.g;
-    va.attr[0].c[2] = a.b;
-    va.attr[0].c[3] = a.a;
-    va.attr[1].c[0] = a.u;
-    va.attr[1].c[1] = a.v;
-    va.attr_count = 2u;
-
-    vb.pos.c[0] = b.x;
-    vb.pos.c[1] = b.y;
-    vb.pos.c[2] = b.z;
-    vb.pos.c[3] = b.w;
-    vb.attr[0].c[0] = b.r;
-    vb.attr[0].c[1] = b.g;
-    vb.attr[0].c[2] = b.b;
-    vb.attr[0].c[3] = b.a;
-    vb.attr[1].c[0] = b.u;
-    vb.attr[1].c[1] = b.v;
-    vb.attr_count = 2u;
-
-    vc.pos.c[0] = c.x;
-    vc.pos.c[1] = c.y;
-    vc.pos.c[2] = c.z;
-    vc.pos.c[3] = c.w;
-    vc.attr[0].c[0] = c.r;
-    vc.attr[0].c[1] = c.g;
-    vc.attr[0].c[2] = c.b;
-    vc.attr[0].c[3] = c.a;
-    vc.attr[1].c[0] = c.u;
-    vc.attr[1].c[1] = c.v;
-    vc.attr_count = 2u;
-
-    dxr_raster_shader_tri(&draw_bb, &pipe, &va, &vb, &vc);
+static D11_COLD void d11_shader_vert(const D11ClipVert* in, DxrShaderVert* out)
+{
+    dx_memzero(out, sizeof(*out));
+    out->pos.c[0] = in->x;
+    out->pos.c[1] = in->y;
+    out->pos.c[2] = in->z;
+    out->pos.c[3] = in->w;
+    out->attr[0].c[0] = in->r;
+    out->attr[0].c[1] = in->g;
+    out->attr[0].c[2] = in->b;
+    out->attr[0].c[3] = in->a;
+    out->attr[1].c[0] = in->u;
+    out->attr[1].c[1] = in->v;
+    out->attr_count = 2u;
 }
 
 /* Pull (x, y) screen-space + colour from a 2D pass-through vertex (no VS cbuffer). */
 static D11_COLD int ctx_read_vertex_2d(ID3D11ContextImpl* self, UINT idx, int* out_x, int* out_y, DWORD* out_color)
 {
-    if (!self || !self->current_il)
+    const ID3D11InputLayoutImpl* il = self->current_il;
+    DxbcVec4 in;
+    if (!il || !il->position || !ctx_fetch(self, il->position, idx, &in))
         return 0;
-    if (self->current_il->position_offset == 0xFFFF)
-        return 0;
-    UINT pos_slot = self->current_il->position_slot;
-    if (pos_slot >= 32)
-        return 0;
-    ID3D11BufferImpl* pos_vb = self->current_vb[pos_slot];
-    UINT pos_stride = self->current_vb_stride[pos_slot];
-    UINT pos_base_off = self->current_vb_offset[pos_slot];
-    if (!pos_vb || pos_stride == 0)
-        return 0;
-    SIZE_T pos_off = (SIZE_T)pos_base_off + (SIZE_T)idx * pos_stride + self->current_il->position_offset;
-    UINT pos_bytes = (self->current_il->position_comps == 2u) ? 8u : 12u;
-    if (pos_off + pos_bytes > pos_vb->bytes)
-        return 0;
-    float xyz[3] = {0.0f, 0.0f, 0.0f};
-    dx_memcpy(xyz, pos_vb->storage + pos_off, pos_bytes);
-    DxVec4 clip;
-    clip.x = xyz[0];
-    clip.y = xyz[1];
-    clip.z = xyz[2];
-    clip.w = 1.0f;
+    DxVec4 clip = {in.c[0], in.c[1], in.c[2], 1.0f};
 
     int vp_x = self->viewport_x, vp_y = self->viewport_y;
     int vp_w = self->viewport_w, vp_h = self->viewport_h;
@@ -3450,9 +3340,8 @@ static D11_COLD int ctx_read_vertex_2d(ID3D11ContextImpl* self, UINT idx, int* o
         return 0;
     if (out_color)
     {
-        float vc[4] = {1.0f, 1.0f, 1.0f, 1.0f};
-        if (d11_read_vb_color(self, idx, vc))
-            *out_color = dxr_pack_rgba(vc[0], vc[1], vc[2], vc[3]);
+        if (il->color && ctx_fetch(self, il->color, idx, &in))
+            *out_color = dxr_pack_rgba(in.c[0], in.c[1], in.c[2], in.c[3]);
         else
             *out_color = 0xFFFFFFFFu;
     }
@@ -3503,7 +3392,6 @@ static int ctx_read_index(ID3D11ContextImpl* self, UINT idx, INT base_vertex, UI
  * NDC→pixel mapping for both back ends.                            *
  * ---------------------------------------------------------------- */
 
-static int g_d3d11_vk_batch_on = 0;
 static UINT g_d3d11_vk_batch_start = 0;
 
 /* Decide whether the current Draw call records through the vk
@@ -3565,7 +3453,6 @@ static int d3d11_vk_batch_begin(ID3D11ContextImpl* self, UINT vertex_records, ID
         d3d11_vk_flush_and_sync(g_d3d11_vk_bb);
         return 0;
     }
-    g_d3d11_vk_batch_on = 1;
     g_d3d11_vk_batch_start = g_d3d11_vk.vb_cursor;
     return 1;
 }
@@ -3592,9 +3479,6 @@ static void d3d11_vk_batch_vertex(int x, int y, DWORD argb)
 
 static D11_COLD void d3d11_vk_batch_commit(void)
 {
-    if (!g_d3d11_vk_batch_on)
-        return;
-    g_d3d11_vk_batch_on = 0;
     const UINT count = (g_d3d11_vk.vb_cursor - g_d3d11_vk_batch_start) / (UINT)sizeof(DxVkVertexV0);
     if (count < 3)
     {
@@ -3614,60 +3498,6 @@ static D11_COLD void d3d11_vk_batch_commit(void)
         }
         g_d3d11_vk.vb_cursor = g_d3d11_vk_batch_start;
     }
-}
-
-static D11_COLD int ctx_read_vm_vertex(ID3D11ContextImpl* self, UINT idx, const DxrPipelineState* pipe,
-                                       DxrShaderVert* out);
-static D11_COLD void ctx_fill_common_pipe(ID3D11ContextImpl* self, DxrPipelineState* pipe, const DxBackBuffer* bb);
-
-/* Rasterize a single 2D pass-through triangle (no VS constant buffer). */
-static D11_COLD void ctx_emit_tri_2d(ID3D11ContextImpl* self, UINT i0, UINT i1, UINT i2)
-{
-    if (!self || !self->current_rtv || !self->current_rtv->tex || !self->current_rtv->tex->bb)
-        return;
-    if (g_d3d11_vk_batch_on)
-    {
-        int x0, y0, x1, y1, x2, y2;
-        DWORD c0, c1, c2;
-        if (!ctx_read_vertex_2d(self, i0, &x0, &y0, &c0) || !ctx_read_vertex_2d(self, i1, &x1, &y1, &c1) ||
-            !ctx_read_vertex_2d(self, i2, &x2, &y2, &c2))
-            return;
-        /* Vulkan path: append the projected, colour-decoded
-         * vertices for the kernel rasterizer. dx_raster.h must NOT
-         * paint on this path. */
-        d3d11_vk_batch_vertex(x0, y0, c0);
-        d3d11_vk_batch_vertex(x1, y1, c1);
-        d3d11_vk_batch_vertex(x2, y2, c2);
-        return;
-    }
-    if (self->current_dsv || self->current_dss || (self->current_bs && self->current_bs->blend_enable) ||
-        self->ps_srv[0] || self->current_rs)
-    {
-        DxBackBuffer* bb = self->current_rtv->tex->bb;
-        DxrPipelineState pipe;
-        dx_memzero(&pipe, sizeof(pipe));
-        ctx_fill_common_pipe(self, &pipe, bb);
-        DxBackBuffer draw_bb;
-        if (!ctx_bind_draw_bb(self, &draw_bb, pipe.depth.enable))
-            return;
-        DxrShaderVert v0, v1, v2;
-        if (!ctx_read_vm_vertex(self, i0, &pipe, &v0) || !ctx_read_vm_vertex(self, i1, &pipe, &v1) ||
-            !ctx_read_vm_vertex(self, i2, &pipe, &v2))
-            return;
-        dxr_raster_shader_tri(&draw_bb, &pipe, &v0, &v1, &v2);
-        return;
-    }
-    int x0, y0, x1, y1, x2, y2;
-    DWORD c0, c1, c2;
-    if (!ctx_read_vertex_2d(self, i0, &x0, &y0, &c0))
-        return;
-    if (!ctx_read_vertex_2d(self, i1, &x1, &y1, &c1))
-        return;
-    if (!ctx_read_vertex_2d(self, i2, &x2, &y2, &c2))
-        return;
-    DxBackBuffer* bb = self->current_rtv->tex->bb;
-    d11_tex_begin_paint(self->current_rtv->tex);
-    dxr_shade_tri(bb, x0, y0, x1, y1, x2, y2, c0, c1, c2);
 }
 
 static D11_COLD void ctx_fill_common_pipe(ID3D11ContextImpl* self, DxrPipelineState* pipe, const DxBackBuffer* bb)
@@ -3766,336 +3596,252 @@ static D11_COLD void ctx_fill_common_pipe(ID3D11ContextImpl* self, DxrPipelineSt
     }
 }
 
-/* Prepare programmable shader pipeline state (VS/PS DXBC VM + Z-buffer +
- * SRV/Sampler + BlendState) when valid SM4/SM5 bytecode is bound. */
-static D11_COLD int ctx_prepare_vm_pipe(ID3D11ContextImpl* self, DxrPipelineState* pipe)
+/* The layout element for a vertex shader input, or NULL. */
+static D11_COLD const D11InputElement* il_find(const ID3D11InputLayoutImpl* il, const DxbcSigElem* input)
 {
-    dx_memzero(pipe, sizeof(*pipe));
-    if (!self || !self->current_rtv || !self->current_rtv->tex || !self->current_rtv->tex->bb)
-        return 0;
-    DxBackBuffer* bb = self->current_rtv->tex->bb;
-    pipe->vs =
-        (self->current_vs && self->current_vs->prog && self->current_vs->prog->valid) ? self->current_vs->prog : NULL;
-    pipe->ps =
-        (self->current_ps && self->current_ps->prog && self->current_ps->prog->valid) ? self->current_ps->prog : NULL;
-    if (!pipe->vs && !pipe->ps)
-        return 0;
-
-    ctx_fill_common_pipe(self, pipe, bb);
-    return 1;
+    for (UINT i = 0u; i < il->count; ++i)
+    {
+        if (il->elements[i].index == input->semantic_index && il_name_eq(il->elements[i].name, input->name))
+            return &il->elements[i];
+    }
+    return NULL;
 }
 
+/* Fetch and shade vertex `idx` (buffer index). 0 when the draw has no layout
+ * for the data it needs. */
 static D11_COLD int ctx_read_vm_vertex(ID3D11ContextImpl* self, UINT idx, const DxrPipelineState* pipe,
                                        DxrShaderVert* out)
 {
-    if (!self || !self->current_il || self->current_il->position_offset == 0xFFFF)
-        return 0;
     const ID3D11InputLayoutImpl* il = self->current_il;
-    UINT pos_slot = il->position_slot;
-    if (pos_slot >= 32)
-        return 0;
-    ID3D11BufferImpl* pos_vb = self->current_vb[pos_slot];
-    UINT pos_stride = self->current_vb_stride[pos_slot];
-    UINT pos_base = self->current_vb_offset[pos_slot];
-    if (!pos_vb || pos_stride == 0)
-        return 0;
-    SIZE_T pos_off = (SIZE_T)pos_base + (SIZE_T)idx * pos_stride + il->position_offset;
-    UINT pos_bytes = (il->position_comps == 2u) ? 8u : ((il->position_comps == 4u) ? 16u : 12u);
-    if (pos_off + pos_bytes > pos_vb->bytes)
-        return 0;
-
-    DxbcVec4 pos_v = {{0.0f, 0.0f, 0.0f, 1.0f}};
-    dx_memcpy(pos_v.c, pos_vb->storage + pos_off, pos_bytes);
-
-    DxbcVec4 col_v = {{1.0f, 1.0f, 1.0f, 1.0f}};
-    (void)d11_read_vb_color(self, idx, col_v.c);
-
-    DxbcVec4 uv_v = {{0.0f, 0.0f, 0.0f, 0.0f}};
-    if (il->uv_offset != 0xFFFFu && il->uv_slot < 32u)
-    {
-        ID3D11BufferImpl* uvb = self->current_vb[il->uv_slot];
-        UINT us = self->current_vb_stride[il->uv_slot];
-        SIZE_T uoff = (SIZE_T)self->current_vb_offset[il->uv_slot] + (SIZE_T)idx * us + il->uv_offset;
-        if (uvb && us != 0u && uoff + 8u <= uvb->bytes)
-            dx_memcpy(uv_v.c, uvb->storage + uoff, 8u);
-    }
-
-    DxbcVec4 nrm_v = {{0.0f, 0.0f, 1.0f, 0.0f}};
-    if (il->normal_offset != 0xFFFFu && il->normal_slot < 32u)
-    {
-        ID3D11BufferImpl* nvb = self->current_vb[il->normal_slot];
-        UINT ns = self->current_vb_stride[il->normal_slot];
-        SIZE_T noff = (SIZE_T)self->current_vb_offset[il->normal_slot] + (SIZE_T)idx * ns + il->normal_offset;
-        if (nvb && ns != 0u && noff + 12u <= nvb->bytes)
-            dx_memcpy(nrm_v.c, nvb->storage + noff, 12u);
-    }
-
     DxbcVec4 inputs[DXBC_MAX_INPUTS];
     dx_memzero(inputs, sizeof(inputs));
-    UINT in_count = 3u;
     if (pipe->vs && pipe->vs->input_count > 0u)
     {
-        in_count = 0u;
         for (UINT k = 0u; k < pipe->vs->input_count; ++k)
         {
-            UINT r = pipe->vs->inputs[k].reg_index;
-            if (r >= DXBC_MAX_INPUTS)
-                continue;
-            if (r + 1u > in_count)
-                in_count = r + 1u;
-            UINT sem = pipe->vs->inputs[k].semantic_kind;
-            if (sem == DXBC_SEM_POSITION || sem == DXBC_SEM_SV_POSITION)
-                inputs[r] = pos_v;
-            else if (sem == DXBC_SEM_COLOR)
-                inputs[r] = col_v;
-            else if (sem == DXBC_SEM_TEXCOORD)
-                inputs[r] = uv_v;
-            else if (sem == DXBC_SEM_NORMAL)
-                inputs[r] = nrm_v;
+            const DxbcSigElem* sig = &pipe->vs->inputs[k];
+            DxbcVec4* in = &inputs[sig->reg_index];
+            if (sig->semantic_kind == DXBC_SEM_VERTEX_ID)
+                in->c[0] = dxbc_u2f(idx - self->draw_first_vertex);
+            else if (sig->semantic_kind == DXBC_SEM_INSTANCE_ID)
+                in->c[0] = dxbc_u2f(self->draw_instance);
+            else if (!il)
+                return 0;
+            else if (self->draw_elements[k])
+                (void)ctx_fetch(self, self->draw_elements[k], idx, in);
         }
+        return dxr_run_vs(pipe, inputs, DXBC_MAX_INPUTS, out);
     }
-    else
+    /* No vertex shader, or one whose bytecode names no inputs. */
+    if (!pipe->vs && (!il || !il->position))
+        return 0;
+    const DxbcVec4 white = {{1.0f, 1.0f, 1.0f, 1.0f}};
+    const DxbcVec4 up = {{0.0f, 0.0f, 1.0f, 0.0f}};
+    inputs[0].c[3] = 1.0f;
+    inputs[1] = white;
+    inputs[3] = up;
+    if (il)
     {
-        inputs[0] = pos_v;
-        inputs[1] = col_v;
-        inputs[2] = uv_v;
-        inputs[3] = nrm_v;
-        in_count = 4u;
+        if (il->position && !ctx_fetch(self, il->position, idx, &inputs[0]))
+            return 0;
+        if (il->color)
+            (void)ctx_fetch(self, il->color, idx, &inputs[1]);
+        if (il->uv)
+            (void)ctx_fetch(self, il->uv, idx, &inputs[2]);
+        if (il->normal)
+            (void)ctx_fetch(self, il->normal, idx, &inputs[3]);
     }
-    return dxr_run_vs(pipe, inputs, in_count, out);
+    return dxr_run_vs(pipe, inputs, 4u, out);
 }
 
-static D11_COLD void ctx_emit_tri_vm(ID3D11ContextImpl* self, const DxrPipelineState* pipe, UINT i0, UINT i1, UINT i2)
+/* ctx_read_vm_vertex through the cache of the draw. */
+static D11_COLD int ctx_shaded_vertex(ID3D11ContextImpl* self, UINT idx, const DxrPipelineState* pipe,
+                                      DxrShaderVert* out)
 {
-    DxBackBuffer draw_bb;
-    if (!ctx_bind_draw_bb(self, &draw_bb, pipe->depth.enable))
-        return;
-    DxrShaderVert v0, v1, v2;
-    if (!ctx_read_vm_vertex(self, i0, pipe, &v0) || !ctx_read_vm_vertex(self, i1, pipe, &v1) ||
-        !ctx_read_vm_vertex(self, i2, pipe, &v2))
-        return;
-    dxr_raster_shader_tri(&draw_bb, pipe, &v0, &v1, &v2);
+    const UINT slot = idx % D11_VERTEX_CACHE;
+    if (self->draw_cache_index[slot] != idx + 1u || idx + 1u == 0u)
+    {
+        self->draw_cache_index[slot] = 0u;
+        if (!ctx_read_vm_vertex(self, idx, pipe, &self->draw_cache[slot]))
+            return 0;
+        self->draw_cache_index[slot] = idx + 1u;
+    }
+    dx_memcpy(out, &self->draw_cache[slot], sizeof(*out));
+    return 1;
 }
 
-/* Draw(VertexCount, StartVertexLocation) — slot 13. v0 supports
- * triangle list (topology 4) and triangle strip (topology 5). Other
- * topologies fall through to "draw nothing" — matches the contract
- * for "primitive class we haven't wired in." */
-static D11_COLD void ctx_Draw(ID3D11ContextImpl* self, UINT count, UINT start)
+/* How the triangles of one draw reach the target. */
+enum
 {
-    if (!self || count == 0)
-        return;
-    DxrPipelineState vm_pipe;
-    if (ctx_prepare_vm_pipe(self, &vm_pipe))
-    {
-        if (g_d3d11_vk.active && self->current_rtv && self->current_rtv->tex &&
-            self->current_rtv->tex->bb == g_d3d11_vk_bb)
-            d3d11_vk_flush_and_sync(g_d3d11_vk_bb);
-        if (self->current_topology == 4)
-        {
-            UINT triangles = count / 3;
-            for (UINT t = 0; t < triangles; ++t)
-                ctx_emit_tri_vm(self, &vm_pipe, start + t * 3, start + t * 3 + 1, start + t * 3 + 2);
-        }
-        else if (self->current_topology == 5 && count >= 3)
-        {
-            for (UINT t = 0; t + 2 < count; ++t)
-            {
-                UINT a = start + t, b = start + t + 1, c = start + t + 2;
-                if (t & 1)
-                {
-                    UINT tmp = b;
-                    b = c;
-                    c = tmp;
-                }
-                ctx_emit_tri_vm(self, &vm_pipe, a, b, c);
-            }
-        }
-        return;
-    }
-    UINT cb_slot = 0;
-    ID3D11BufferImpl* vs_cb = ctx_find_vs_cb(self, &cb_slot);
+    D11_DRAW_SHADED, /* vertex and/or pixel program, or a plain draw with depth, blend, texture or raster state */
+    D11_DRAW_3D,     /* no program, but a transform in a vertex shader constant buffer */
+    D11_DRAW_PLAIN,  /* no program: positions are clip space */
+    D11_DRAW_VULKAN, /* PLAIN, recorded on the kernel command tape */
+};
+
+typedef struct D11DrawCall
+{
+    int kind;
+    DxBackBuffer target; /* the render target's pixels with the depth view's depth */
+    DxrPipelineState pipe;
     D11Draw3DState st3d;
-    if (vs_cb)
-        ctx_prepare_3d(self, vs_cb, cb_slot, &st3d);
+} D11DrawCall;
+
+/* Decide the kind of the draw and fill in its state. 0 when nothing can be drawn. */
+static D11_COLD int ctx_begin_draw(ID3D11ContextImpl* self, UINT triangles, D11DrawCall* call)
+{
+    if (triangles == 0u || !self->current_rtv || !self->current_rtv->tex || !self->current_rtv->tex->bb)
+        return 0;
+    ID3D11Texture2DImpl* tex = self->current_rtv->tex;
+    const DxbcProgram* vs = self->current_vs ? self->current_vs->prog : NULL;
+    const DxbcProgram* ps = self->current_ps ? self->current_ps->prog : NULL;
+    UINT cb_slot = 0;
+    call->kind = D11_DRAW_SHADED;
+    if (vs || ps)
+        d3d11_vk_flush_and_sync(tex->bb);
     else
-        st3d.active = 0;
-    /* Vulkan path: the whole call batches into one kernel draw.
-     * Strips expand to a triangle list below (same winding fix),
-     * so both topologies ride the batch. */
-    UINT vk_tris = 0;
-    if (self->current_topology == 4)
-        vk_tris = count / 3;
-    else if (self->current_topology == 5 && count >= 3)
-        vk_tris = count - 2;
-    const int vk = d3d11_vk_batch_begin(self, vk_tris * 3, vs_cb);
-    if (self->current_topology == 4)
     {
-        UINT triangles = count / 3;
-        for (UINT t = 0; t < triangles; ++t)
+        ID3D11BufferImpl* vs_cb = ctx_find_vs_cb(self, &cb_slot);
+        call->st3d.active = 0;
+        if (vs_cb)
+            ctx_prepare_3d(self, vs_cb, cb_slot, &call->st3d);
+        if (d3d11_vk_batch_begin(self, triangles * 3u, vs_cb))
         {
-            if (st3d.active)
-                ctx_emit_tri_3d(self, &st3d, start + t * 3, start + t * 3 + 1, start + t * 3 + 2);
-            else
-                ctx_emit_tri_2d(self, start + t * 3, start + t * 3 + 1, start + t * 3 + 2);
+            call->kind = D11_DRAW_VULKAN;
+            return 1;
         }
+        if (call->st3d.active)
+            call->kind = D11_DRAW_3D;
+        else if (!self->current_dsv && !self->current_dss && !(self->current_bs && self->current_bs->blend_enable) &&
+                 !self->ps_srv[0] && !self->current_rs)
+            call->kind = D11_DRAW_PLAIN;
     }
-    else if (self->current_topology == 5)
+    if (call->kind == D11_DRAW_3D)
     {
-        /* triangle strip: alternating winding */
-        if (count < 3)
+        if (!ctx_bind_draw_bb(self, &call->target, call->st3d.depth_enable))
+            return 0;
+        ctx_fill_3d_pipe(self, &call->st3d, &call->target, &call->pipe);
+        return 1;
+    }
+    /* The target first: a texture that is drawn into changes its byte order. */
+    if (!ctx_bind_draw_bb(self, &call->target, 0))
+        return 0;
+    if (call->kind == D11_DRAW_PLAIN)
+        return 1;
+    dx_memzero(&call->pipe, sizeof(call->pipe));
+    call->pipe.vs = vs;
+    call->pipe.ps = ps;
+    ctx_fill_common_pipe(self, &call->pipe, tex->bb);
+    for (UINT k = 0u; vs && k < vs->input_count; ++k)
+        self->draw_elements[k] = self->current_il ? il_find(self->current_il, &vs->inputs[k]) : NULL;
+    dx_memzero(self->draw_cache_index, sizeof(self->draw_cache_index));
+    return ctx_bind_draw_bb(self, &call->target, call->pipe.depth.enable);
+}
+
+static D11_COLD void ctx_emit_tri(ID3D11ContextImpl* self, D11DrawCall* call, const UINT idx[3])
+{
+    if (call->kind == D11_DRAW_PLAIN || call->kind == D11_DRAW_VULKAN)
+    {
+        int x[3], y[3];
+        DWORD c[3];
+        for (int i = 0; i < 3; ++i)
         {
-            if (vk)
-                d3d11_vk_batch_commit();
+            if (!ctx_read_vertex_2d(self, idx[i], &x[i], &y[i], &c[i]))
+                return;
+        }
+        if (call->kind == D11_DRAW_PLAIN)
+        {
+            dxr_shade_tri(&call->target, x[0], y[0], x[1], y[1], x[2], y[2], c[0], c[1], c[2]);
             return;
         }
-        for (UINT t = 0; t + 2 < count; ++t)
-        {
-            UINT a = start + t, b = start + t + 1, c = start + t + 2;
-            if (t & 1)
-            {
-                UINT tmp = b;
-                b = c;
-                c = tmp;
-            }
-            if (st3d.active)
-                ctx_emit_tri_3d(self, &st3d, a, b, c);
-            else
-                ctx_emit_tri_2d(self, a, b, c);
-        }
+        for (int i = 0; i < 3; ++i)
+            d3d11_vk_batch_vertex(x[i], y[i], c[i]);
+        return;
     }
-    if (vk)
+    DxrShaderVert v[3];
+    for (int i = 0; i < 3; ++i)
+    {
+        D11ClipVert lit;
+        if (call->kind == D11_DRAW_SHADED)
+        {
+            if (!ctx_shaded_vertex(self, idx[i], &call->pipe, &v[i]))
+                return;
+        }
+        else if (ctx_read_vertex_3d(self, idx[i], &call->st3d, &lit))
+            d11_shader_vert(&lit, &v[i]);
+        else
+            return;
+    }
+    dxr_raster_shader_tri(&call->target, &call->pipe, &v[0], &v[1], &v[2]);
+}
+
+/* One instance of a triangle list (topology 4) or strip (5), with or without an
+ * index buffer. */
+// GAP: point, line and adjacency topologies draw nothing — revisit with a line rasterizer that takes shaded vertices.
+static D11_COLD void ctx_draw(ID3D11ContextImpl* self, UINT count, UINT start, int indexed, INT base_vertex)
+{
+    if (!self)
+        return;
+    UINT triangles = 0u;
+    if (self->current_topology == 4)
+        triangles = count / 3u;
+    else if (self->current_topology == 5 && count >= 3u)
+        triangles = count - 2u;
+    D11DrawCall call;
+    if (!ctx_begin_draw(self, triangles, &call))
+        return;
+    self->draw_first_vertex = indexed ? (UINT)base_vertex : start;
+    for (UINT t = 0; t < triangles; ++t)
+    {
+        const UINT first = start + (self->current_topology == 4 ? t * 3u : t);
+        /* Every other triangle of a strip runs the other way round. */
+        const UINT odd = self->current_topology == 5 ? (t & 1u) : 0u;
+        UINT idx[3] = {first, first + 1u + odd, first + 2u - odd};
+        int ok = 1;
+        for (int i = 0; indexed && ok && i < 3; ++i)
+            ok = ctx_read_index(self, idx[i], base_vertex, &idx[i]);
+        if (ok)
+            ctx_emit_tri(self, &call, idx);
+    }
+    if (call.kind == D11_DRAW_VULKAN)
         d3d11_vk_batch_commit();
+}
+
+/* Draw(VertexCount, StartVertexLocation) — slot 13. */
+static D11_COLD void ctx_Draw(ID3D11ContextImpl* self, UINT count, UINT start)
+{
+    ctx_draw(self, count, start, 0, 0);
 }
 
 /* DrawIndexed(IndexCount, StartIndexLocation, BaseVertexLocation) — slot 12. */
 static D11_COLD void ctx_DrawIndexed(ID3D11ContextImpl* self, UINT count, UINT start, INT base_vertex)
 {
-    if (!self || count == 0)
-        return;
-    DxrPipelineState vm_pipe;
-    if (ctx_prepare_vm_pipe(self, &vm_pipe))
-    {
-        if (g_d3d11_vk.active && self->current_rtv && self->current_rtv->tex &&
-            self->current_rtv->tex->bb == g_d3d11_vk_bb)
-            d3d11_vk_flush_and_sync(g_d3d11_vk_bb);
-        if (self->current_topology == 4)
-        {
-            UINT triangles = count / 3;
-            for (UINT t = 0; t < triangles; ++t)
-            {
-                UINT a, b, c;
-                if (!ctx_read_index(self, start + t * 3, base_vertex, &a) ||
-                    !ctx_read_index(self, start + t * 3 + 1, base_vertex, &b) ||
-                    !ctx_read_index(self, start + t * 3 + 2, base_vertex, &c))
-                    continue;
-                ctx_emit_tri_vm(self, &vm_pipe, a, b, c);
-            }
-        }
-        else if (self->current_topology == 5 && count >= 3)
-        {
-            for (UINT t = 0; t + 2 < count; ++t)
-            {
-                UINT a, b, c;
-                if (!ctx_read_index(self, start + t, base_vertex, &a) ||
-                    !ctx_read_index(self, start + t + 1, base_vertex, &b) ||
-                    !ctx_read_index(self, start + t + 2, base_vertex, &c))
-                    continue;
-                if (t & 1)
-                {
-                    UINT tmp = b;
-                    b = c;
-                    c = tmp;
-                }
-                ctx_emit_tri_vm(self, &vm_pipe, a, b, c);
-            }
-        }
-        return;
-    }
-    UINT cb_slot = 0;
-    ID3D11BufferImpl* vs_cb = ctx_find_vs_cb(self, &cb_slot);
-    D11Draw3DState st3d;
-    if (vs_cb)
-        ctx_prepare_3d(self, vs_cb, cb_slot, &st3d);
-    else
-        st3d.active = 0;
-    /* Vulkan path: indices are expanded in userland — each
-     * ctx_emit_tri_2d below resolves them through ctx_read_index /
-     * ctx_read_vertex_2d and appends linear v0 records, so the kernel
-     * sees one plain triangle-list draw. */
-    UINT vk_tris = 0;
-    if (self->current_topology == 4)
-        vk_tris = count / 3;
-    else if (self->current_topology == 5 && count >= 3)
-        vk_tris = count - 2;
-    const int vk = d3d11_vk_batch_begin(self, vk_tris * 3, vs_cb);
-    if (self->current_topology == 4)
-    {
-        UINT triangles = count / 3;
-        for (UINT t = 0; t < triangles; ++t)
-        {
-            UINT a, b, c;
-            if (!ctx_read_index(self, start + t * 3, base_vertex, &a))
-                continue;
-            if (!ctx_read_index(self, start + t * 3 + 1, base_vertex, &b))
-                continue;
-            if (!ctx_read_index(self, start + t * 3 + 2, base_vertex, &c))
-                continue;
-            if (st3d.active)
-                ctx_emit_tri_3d(self, &st3d, a, b, c);
-            else
-                ctx_emit_tri_2d(self, a, b, c);
-        }
-    }
-    else if (self->current_topology == 5)
-    {
-        if (count < 3)
-        {
-            if (vk)
-                d3d11_vk_batch_commit();
-            return;
-        }
-        for (UINT t = 0; t + 2 < count; ++t)
-        {
-            UINT a, b, c;
-            if (!ctx_read_index(self, start + t, base_vertex, &a))
-                continue;
-            if (!ctx_read_index(self, start + t + 1, base_vertex, &b))
-                continue;
-            if (!ctx_read_index(self, start + t + 2, base_vertex, &c))
-                continue;
-            if (t & 1)
-            {
-                UINT tmp = b;
-                b = c;
-                c = tmp;
-            }
-            if (st3d.active)
-                ctx_emit_tri_3d(self, &st3d, a, b, c);
-            else
-                ctx_emit_tri_2d(self, a, b, c);
-        }
-    }
-    if (vk)
-        d3d11_vk_batch_commit();
+    ctx_draw(self, count, start, 1, base_vertex);
 }
 
-/* DrawInstanced / DrawIndexedInstanced — slots 21 / 20. Per-instance
- * data isn't read from a stream-1 vertex buffer; we replay the same
- * draw N times so apps that do an instanced clear-test still see
- * something. */
+/* DrawInstanced / DrawIndexedInstanced — slots 21 / 20. */
+static void ctx_draw_instances(ID3D11ContextImpl* self, UINT count, UINT start, int indexed, INT base_vertex,
+                               UINT instances, UINT first_instance)
+{
+    if (!self)
+        return;
+    self->draw_first_instance = first_instance;
+    for (UINT i = 0; i < instances; ++i)
+    {
+        self->draw_instance = i;
+        ctx_draw(self, count, start, indexed, base_vertex);
+    }
+    self->draw_instance = 0;
+    self->draw_first_instance = 0;
+}
 static void ctx_DrawInstanced(ID3D11ContextImpl* self, UINT vcount, UINT icount, UINT vstart, UINT istart)
 {
-    (void)istart;
-    for (UINT i = 0; i < icount; ++i)
-        ctx_Draw(self, vcount, vstart);
+    ctx_draw_instances(self, vcount, vstart, 0, 0, icount, istart);
 }
 static void ctx_DrawIndexedInstanced(ID3D11ContextImpl* self, UINT icount, UINT instance_count, UINT istart,
                                      INT base_vertex, UINT inst_start)
 {
-    (void)inst_start;
-    for (UINT i = 0; i < instance_count; ++i)
-        ctx_DrawIndexed(self, icount, istart, base_vertex);
+    ctx_draw_instances(self, icount, istart, 1, base_vertex, instance_count, inst_start);
 }
 
 /* Map(resource, sub, mapType, flags, mapped) — slot 14.
@@ -5128,8 +4874,8 @@ static HRESULT dev_CreateBuffer(ID3D11DeviceImpl* self, const void* desc, const 
 }
 
 /* CreateInputLayout(descs, n, vsBytecode, vsBytecodeLen, ppLayout) — slot 11.
- * v0 ignores the VS bytecode and only inspects the element descs to
- * pull POSITION + (optional) COLOR offsets. */
+ * The bytecode is not checked against the elements: a draw looks up each input
+ * of the shader that is bound then, and one without an element reads as 0. */
 static HRESULT dev_CreateInputLayout(ID3D11DeviceImpl* self, const void* descs, UINT n, const void* vs, SIZE_T vs_len,
                                      void** out)
 {
@@ -5139,11 +4885,7 @@ static HRESULT dev_CreateInputLayout(ID3D11DeviceImpl* self, const void* descs, 
     if (!out)
         return DX_E_POINTER;
     *out = NULL;
-    ID3D11InputLayoutImpl* il = il_alloc_from_desc(descs, n);
-    if (!il)
-        return DX_E_OUTOFMEMORY;
-    *out = il;
-    return DX_S_OK;
+    return il_create(descs, n, (ID3D11InputLayoutImpl**)out);
 }
 
 /* CreateVertexShader(byteCode, byteCodeLen, classLinkage, ppVS) — slot 12. */

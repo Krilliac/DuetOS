@@ -19,8 +19,11 @@
 #undef dx_bb_create
 #undef dx_bb_destroy
 
+static SIZE_T g_heap_limit = ~(SIZE_T)0; /* larger blocks are refused */
 static void* dx_heap_alloc(SIZE_T n)
 {
+    if (n > g_heap_limit)
+        return NULL;
     return malloc(n ? n : 1);
 }
 static void dx_heap_free(void* p)
@@ -48,6 +51,8 @@ static void dx_bb_destroy(DxBackBuffer* bb)
 #include "../../userland/libs/d3d12/d3d12.c"
 #include "../../userland/libs/dx_sdk_layout.h"
 #undef __declspec
+
+#include "dxbc_build.h"
 
 #define GUARD 64
 
@@ -125,6 +130,67 @@ static void check_pipeline(void)
     free(d);
 }
 
+/* The programs of a pipeline: decoded when the heap has room, run from their
+ * bytecode when it has not, and an error when even that does not fit. The
+ * second input is in register 5, past the number of inputs. */
+static void check_pipeline_shaders(void)
+{
+    static const SdkD3D12InputElement layout[2] = {{"POSITION", 0, 6, 0, 0, 0, 0}, {"COLOR", 0, 2, 0, 12, 0, 0}};
+    static const SigEl kIn[2] = {{"POSITION", 0, 0, 3, 0, 15}, {"COLOR", 0, 0, 3, 5, 15}};
+    static const SigEl kOut[2] = {{"SV_Position", 0, 1, 3, 0, 15}, {"COLOR", 0, 0, 3, 1, 15}};
+    static const float kVertex[7] = {0.5f, -0.5f, 0.25f, 0.125f, 0.25f, 0.5f, 1.0f};
+    static BYTE vs[4096];
+    UINT body[100 * 7 + 16], n = 0;
+    const UINT add[] = {OP(0, 7), DST(0), SRC(0), SRC(1)}, end[] = {MOV(OUT(0), IN(0)), MOV(OUT(1), IN(5)), RET};
+    for (; n < 100u * 7u; n += 7u)
+        memcpy(body + n, add, sizeof(add));
+    memcpy(body + n, end, sizeof(end));
+    const UINT size = dxbc_build(vs, 1, kIn, 2, kOut, 2, body, n + sizeof(end) / 4u);
+
+    SdkD3D12GraphicsPipelineState* d = (SdkD3D12GraphicsPipelineState*)calloc(1, sizeof(*d));
+    D12DeviceImpl* dev = d12dev_alloc();
+    d->InputLayout.pInputElementDescs = layout;
+    d->InputLayout.NumElements = 2;
+    d->PrimitiveTopologyType = 3;
+    d->VS.pShaderBytecode = vs;
+    d->VS.BytecodeLength = size;
+    for (int full = 0; full < 2; ++full)
+    {
+        void* out = NULL;
+        g_heap_limit = full ? size : ~(SIZE_T)0;
+        W2A_EXPECT(d12dev_CreateGraphicsPipelineState(dev, d, NULL, &out) == DX_S_OK && out);
+        g_heap_limit = ~(SIZE_T)0;
+        D12PsoImpl* p = (D12PsoImpl*)out;
+        W2A_EXPECT(p && p->vs_prog);
+        if (p && p->vs_prog)
+        {
+            D12ListImpl* list = (D12ListImpl*)calloc(1, sizeof(*list));
+            DxrPipelineState pipe;
+            DxrShaderVert v;
+            memset(&pipe, 0, sizeof(pipe));
+            memset(&v, 0, sizeof(v));
+            W2A_EXPECT((p->vs_prog->code == NULL) == (full != 0));
+            pipe.vs = p->vs_prog;
+            list->current_pso = p;
+            list->current_vb_address[0] = (UINT64)(size_t)kVertex;
+            list->current_vb_size[0] = sizeof(kVertex);
+            list->current_vb_stride[0] = sizeof(kVertex);
+            W2A_EXPECT(list_read_vm_vertex(list, 0, &pipe, &v) == 1);
+            W2A_EXPECT(memcmp(v.pos.c, kVertex, 12) == 0 && v.pos.c[3] == 1.0f);
+            W2A_EXPECT(v.attr_count >= 1u && memcmp(v.attr[0].c, kVertex + 3, 16) == 0);
+            free(list);
+        }
+        if (p)
+            pso_Release(p);
+    }
+    void* out = (void*)(size_t)1;
+    g_heap_limit = size - 1u;
+    W2A_EXPECT(d12dev_CreateGraphicsPipelineState(dev, d, NULL, &out) == DX_E_OUTOFMEMORY && out == NULL);
+    g_heap_limit = ~(SIZE_T)0;
+    W2A_EXPECT(d12dev_Release(dev) == 0); /* the failed one gave its reference back */
+    free(d);
+}
+
 typedef HRESULT (*PfnGetDevice)(void*, const DxGuid*, void**);
 typedef ULONG (*PfnRelease)(void*);
 
@@ -194,7 +260,8 @@ static void check_parent_device(void)
 
 int main(void)
 {
-    D12DeviceImpl* dev = NULL; /* CreateCommittedResource ignores self */
+    setvbuf(stdout, NULL, _IOLBF, 0); /* what failed is on record when a sanitizer stops the run */
+    D12DeviceImpl* dev = NULL;        /* CreateCommittedResource ignores self */
 
     /* Buffer: Width=4096 at +16 (Alignment at +8 left at 0, as callers do). */
     unsigned char desc[56];
@@ -267,6 +334,7 @@ int main(void)
         res_Release(r);
     }
     check_pipeline();
+    check_pipeline_shaders();
     check_parent_device();
     return w2a_finish("w2n_d3d12");
 }

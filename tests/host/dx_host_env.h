@@ -22,8 +22,14 @@ static long long vk_syscall4(long long op, long long a1, long long a2, long long
 static long long vk_syscall5(long long op, long long a1, long long a2, long long a3, long long a4, long long a5);
 #include "../../userland/libs/dx_vk.h" /* and dx_shared.h; before any pragma d3d11.c pushes */
 
+/* A heap that is nearly full: blocks above the limit are refused. */
+static SIZE_T g_host_heap_limit = ~(SIZE_T)0;
+static SIZE_T g_host_heap_taken = 0; /* bytes handed out so far */
 static void* dx_heap_alloc(SIZE_T n)
 {
+    if (n > g_host_heap_limit)
+        return NULL;
+    g_host_heap_taken += n;
     return malloc(n ? (size_t)n : 1u);
 }
 static void dx_heap_free(void* p)

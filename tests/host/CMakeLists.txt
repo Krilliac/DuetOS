@@ -14582,7 +14582,8 @@ host_kernel_function(shell_child_wait shell/shell_dispatch.cpp "void WaitForPipe
 host_kernel_function(shell_child_wait shell/shell_dispatch.cpp "i32 ShellDrainAndWaitChild" shell_drain_and_wait)
 # d-d3d: the shipping DirectX / OpenGL DLL sources compiled as C against dx_host_env.h, which replaces only their int-0x80 wrappers. Off MSVC because the sources use GNU attributes.
 if(NOT MSVC)
-    foreach(_dd3d d3d11_vk_tape gl_pixel_formats32 gl_pixel_formats64 d3d11_texture_storage d3d11_rendered_copy dx_present_crop d3d11_hidden_depth dxbc_opcodes)
+    foreach(_dd3d d3d11_vk_tape gl_pixel_formats32 gl_pixel_formats64 d3d11_texture_storage d3d11_rendered_copy dx_present_crop d3d11_hidden_depth dxbc_opcodes
+                   dxbc_signature_link d3d11_vertex_input dxbc_predecode d3d9_depth_texture vk_clear_colour)
         add_executable(test_${_dd3d} test_${_dd3d}.c)
         target_compile_options(
             test_${_dd3d}

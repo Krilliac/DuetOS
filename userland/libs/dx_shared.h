@@ -523,10 +523,12 @@ static inline void dx_bb_clear_rgba(DxBackBuffer* bb, float r, float g, float b,
         a = 0.f;
     else if (a > 1.f)
         a = 1.f;
-    BYTE br = (BYTE)(r * 255.f);
-    BYTE bg = (BYTE)(g * 255.f);
-    BYTE bb_ = (BYTE)(b * 255.f);
-    BYTE ba = (BYTE)(a * 255.f);
+    /* The rounding of dxr_unorm8 in dx_raster.h, so that a clear and a draw of
+     * one colour agree. */
+    BYTE br = (BYTE)(r * 255.f + 0.49f);
+    BYTE bg = (BYTE)(g * 255.f + 0.49f);
+    BYTE bb_ = (BYTE)(b * 255.f + 0.49f);
+    BYTE ba = (BYTE)(a * 255.f + 0.49f);
     DWORD packed = ((DWORD)ba << 24) | ((DWORD)br << 16) | ((DWORD)bg << 8) | (DWORD)bb_;
     DWORD* p = (DWORD*)bb->pixels;
     UINT count = bb->width * bb->height;

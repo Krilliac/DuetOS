@@ -839,13 +839,11 @@ static UINT32 dv_pack_clear_argb(const float* color)
     for (int i = 0; i < 4; ++i)
     {
         float c = color[i];
-        if (c < 0.f)
+        if (!(c > 0.f)) /* NaN too */
             c = 0.f;
         else if (c > 1.f)
             c = 1.f;
-        UINT32 q = (UINT32)(c * 255.f);
-        if (q > 255u)
-            q = 255u;
+        const UINT32 q = (UINT32)(c * 255.f + 0.49f); /* as dxr_unorm8 in dx_raster.h */
         const int sh = (i == 0) ? 16 : (i == 1) ? 8 : (i == 2) ? 0 : 24;
         argb |= (q << sh);
     }
