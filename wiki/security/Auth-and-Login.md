@@ -806,7 +806,7 @@ console (`ShellLineIsAdmin` / `RequireAdmin`).
 | `roles` | list role bundles | open |
 | `roleadd <user> <role>`, `roledel <user> <role>` | assign or remove a role | admin line |
 | `secevents [COUNT] [kind=NAME]` | print the newest security events, all or one kind | admin line |
-| `caplog [count]` | print recent cap denials of every process | open (no check) |
+| `caplog [count]` | print recent cap denials of every process | admin line |
 | `idlelock [show]` | show the idle-lock threshold | open |
 | `idlelock set <seconds>`, `idlelock off` | change the threshold | admin line |
 

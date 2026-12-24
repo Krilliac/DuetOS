@@ -107,7 +107,20 @@ via `NtProtectVirtualMemory`. Both are now closed:
   is rejected as a load error *before* any page reaches the map-time
   gate, so a hostile image fails gracefully instead of tripping the
   panic (DoS). (SEC-006, CWE-272. The PE/DLL loaders already funnel
-  through the map-time gate.)
+  through the map-time gate.) The refusal is `ElfAdmit`
+  (`kernel/loader/elf_loader.cpp`): format, then W+X for the image and its
+  `PT_INTERP` linker, then the layout (`PlanElfLayout`: segment span up to
+  256 MiB, nothing over the stack or its guard page, entry points in user
+  space, linker not over the program), then the security guard, asked under
+  the program's path instead of `(elf)`. `ElfLoadEx` runs it unless the caller did
+  (`ElfLoadOptions::admitted`). Linux `execve` and native `SYS_EXECVE` do,
+  before the VM transaction and the point of no return: a W+X image or one
+  without a layout is `-ENOEXEC`, a guard refusal `-EACCES` (native: `-1`), and the caller keeps
+  running. Before, both tore the old image down first and the caller was
+  terminated; the guard's prompt was held inside the VM transaction. The
+  segment mapper keeps its own W+X check. Running out of memory during the load still ends
+  the caller. Host tests: `test_elf_admission` (the answers) and
+  `execve_admission_order_contract` (both paths ask before the teardown).
 
 ## kPageGlobal Refused on User Pages
 

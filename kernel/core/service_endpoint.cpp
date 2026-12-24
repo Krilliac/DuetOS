@@ -266,7 +266,7 @@ bool OwnerBodyIsCanonicalZero(const ServiceEndpointOwner& owner)
     if (owner.lock.next_ticket != 0 || owner.lock.now_serving != 0)
         return false;
 #else
-    if (owner.lock.next_ticket != 0 || owner.lock.now_serving != 0 || owner.lock.owner_cpu != 0 ||
+    if (owner.lock.next_ticket != 0 || owner.lock.now_serving != 0 || owner.lock.owner_cpu != sync::kSpinLockNoOwner ||
         owner.lock.class_id != 0)
     {
         return false;

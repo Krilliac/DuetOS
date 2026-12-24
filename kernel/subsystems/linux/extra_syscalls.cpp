@@ -2222,7 +2222,8 @@ i64 DoCopyFileRange(u64 fd_in, u64 user_off_in, u64 fd_out, u64 user_off_out, u6
         src_off = src_base + advanced;
         dst_off = dst_base + advanced;
         mm::KFree(stage);
-        ::duetos::core::RecordFsWrite(p, total);
+        const bool fresh_output = (output_snapshot.flags & core::Process::kLinuxFdFlagFreshFile) != 0;
+        core::RecordFsChange(p, fresh_output ? core::FsChange::NewData : core::FsChange::Overwrite, total);
         destination_modified = total > 0;
         // GAP: no mtime stamp -- this copy path is FAT32-only and the output fd carries a volume-relative path,
         // not the canonical Linux path the timestamp overlay is keyed by (revisit with canonical paths on FAT32 fds).
@@ -3119,6 +3120,7 @@ i64 DoOpenByHandleAt(u64 mount_fd, u64 user_handle, u64 flags)
 
                 if (::duetos::security::CanaryMatchesPath(full))
                     payload.flags |= core::Process::kLinuxFdFlagCanary;
+                core::LinuxFdNoteOpenForGuard(p, &payload, (flags & 0x3u) != 0 /* O_ACCMODE */);
 
                 core::LinuxFdPrepared prepared{};
                 if (!core::LinuxFdPrepare(&prepared, payload, nullptr, static_cast<u32>(flags)))

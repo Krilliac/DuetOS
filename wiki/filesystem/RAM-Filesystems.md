@@ -95,6 +95,15 @@ length. `RamfsTeardown` resets these (cursor and size both to
 zero) so a `cat` between Teardown and the next Snapshot reads
 empty. The constinit subtrees are not touched.
 
+`/proc/boottrace`, `/proc/dumps`, `/proc/fixjournal` and `/proc/kstat`
+(`RamfsNodeRequiresDiagCap`) hold kernel log text, function offsets and
+trap-frame registers. Every reader asks for `kCapDiag`: the handle path
+(`file_route.cpp`), the Linux `open` / `read` / `stat` paths, and the native
+path syscalls `SYS_READ` and `SYS_STAT`, which also refuse to tell the size.
+`SYS_READ` copies ramfs bytes out through `RamfsCopyFileBytes` (the node's
+lock, one 64 KiB bounce buffer), not through the node's pointer
+(`test_native_fs_path_syscalls`).
+
 ### Dentry cache
 
 Lookups go through a 128-slot direct-mapped dentry cache keyed on

@@ -708,6 +708,11 @@ struct Process
     // description but resets FD_CLOEXEC on the new fd, which is why
     // this flag lives inline here, not in the OFD.
     static constexpr u8 kLinuxFdFlagCloexec = 0x04;
+    // The file was empty when this descriptor was opened (created, cut by
+    // O_TRUNC, or empty already), so nothing written through it destroys old
+    // content: the mass-overwrite guard counts it as FsChange::NewData. Set
+    // at open and never changed; copied by dup / fork / SCM_RIGHTS.
+    static constexpr u8 kLinuxFdFlagFreshFile = 0x08;
     // Serializes fd-slot transitions and snapshots. KObject/OFD cleanup must
     // run only after this lock and every handle-table lock are gone.
     sync::SpinLock linux_fd_lock;
@@ -1020,6 +1025,19 @@ struct Process
         // the write call) still trips the wall. Stamped once at
         // open; never cleared (handles are short-lived).
         bool is_canary;
+        // What the mass-overwrite guard knows of the file behind this handle
+        // (RecordFsChange). A file that was created or empty at open, or that
+        // this handle cut to nothing, is Fresh: its bytes are new data. Any
+        // other file counts as one destroyed file at the handle's first write
+        // or cut, and not again. Copied with the row; set at open, and by the
+        // write and truncate paths under the slot mutex.
+        enum class GuardState : u8
+        {
+            Existing = 0,
+            ExistingCounted,
+            Fresh,
+        };
+        GuardState guard_state;
         // Granted-access mask (fs/win32_file_access.h): normalized FILE_*
         // rights with kWin32FileAccessTracked, stamped by SYS_FILE_OPEN
         // before the row is published and checked on every read / write /
@@ -2337,16 +2355,13 @@ inline constexpr u64 kSandboxDenialKillThreshold = kAuthorizationDenialThreshold
 
 // FS write-rate windows (multi-tier). One row per window level; indexes match
 // the corresponding arrays in AuthorizationContextSnapshot. All three checks
-// run on every successful write; first cap-cross kills the caller.
+// run on every reported change; first cap-cross kills the caller.
 //
-// Tick rate is 100 Hz (kernel/time/tick.h kTickHz). Tuning
-// principle: each row's byte_cap / window_ticks is the
-// MAXIMUM legitimate sustained throughput tolerated. The burst
-// row is generous (16 MiB/s — a typical installer's peak
-// extraction rate); sustained narrows that to ~850 KiB/s; long
-// to ~580 KiB/s. Legitimate userland workloads (text editing,
-// cache writes, compile output) sit at ~10s of KiB/s averaged
-// across a session.
+// Tick rate is 100 Hz (kernel/time/tick.h kTickHz). The byte caps bound
+// throughput only for a process that destroys old content: bytes written over
+// it, or any bytes once more than kAuthorizationFsExistingFileCap existing
+// files went in the window. Editing, cache writes and compile output overwrite
+// tens of KiB/s averaged over a session; copies and unpacks write new files.
 inline constexpr const auto& kFsWriteWindowTicksByLevel = kAuthorizationFsWriteWindowTicks;
 inline constexpr const auto& kFsWriteWindowByteCapByLevel = kAuthorizationFsWriteWindowByteCaps;
 inline constexpr const char* kFsWriteWindowLabels[kAuthorizationFsWriteWindowCount] = {
@@ -2955,42 +2970,42 @@ const char* CapName(Cap c);
 /// argument is just for the log line; no functional effect.
 u64 RecordSandboxDenial(Cap cap);
 
-/// FS write rate-limit hook. Call from every successful
-/// file-write syscall site (Win32 SYS_FILE_WRITE, Linux
-/// sys_write to a regular file) AFTER the bytes have actually
-/// landed on backing storage. Bumps per-process counters,
-/// rolls the rate-limit window, and on threshold crossing:
-///   1) bumps the global `MassFsWriteRate` health counter,
+/// Mass-overwrite guard hook. Every path that changes a file for a process
+/// calls it AFTER the change landed on the backing store: a write with its
+/// bytes (Overwrite or NewData, by what the handle knows of its file), and an
+/// unlink, a rename over a file, a truncate that cuts, or an open that cuts or
+/// that will write in place with ExistingFile, once per handle: a Win32 handle
+/// at its first write or cut, a Linux descriptor when it is opened for writing
+/// (LinuxFdNoteOpenForGuard). It charges the process's windows and, on a
+/// crossing (kAuthorizationFsExistingFileCap has the rule):
+///   1) bumps the global `MassFsWriteRate*` health counter,
 ///   2) flags the calling task for kill via FlagCurrentForKill
 ///      with `KillReason::FsWriteRateExceeded`.
 ///
-/// Idempotent past the threshold — repeated calls keep
-/// counting and re-flagging, but the kill flag is itself
-/// idempotent so the cost is just one extra log line per
-/// over-cap call (which is desirable: the operator wants to
-/// see how badly the rogue process pushed past the cap).
+/// Idempotent past the threshold: repeated calls keep counting and
+/// re-flagging, and cost one log line each, which shows the operator how far
+/// the process went past the cap.
 ///
-/// `bytes == 0` is a no-op (matches `write(2)` semantics where
-/// a zero-length write is a query, not a transfer). `p ==
-/// nullptr` is a no-op for kernel-only paths that don't have a
-/// Process attached.
-void RecordFsWrite(Process* p, u64 bytes);
+/// `amount == 0` is a no-op, and so is `p == nullptr` (kernel-only paths).
+void RecordFsChange(Process* p, FsChange kind, u64 amount);
 
-/// Pure-bookkeeping variant of RecordFsWrite. Updates every
-/// per-process window's running counter + rolls each one's
-/// timestamp, and returns true if any window crossed its cap.
-/// Does NOT bump global counters and does NOT flag the current
-/// task for kill — useful for the attacker-simulation suite
-/// where we want to verify the threshold logic without killing
-/// the kernel main task that's running the test.
-bool RecordFsWriteCheck(Process* p, u64 bytes);
+/// The accounting half of RecordFsChange: charges the windows and returns the
+/// INDEX of the first one that tripped (0..kAuthorizationFsWriteWindowCount-1)
+/// or -1. Bumps no global counter and flags no task.
+i32 RecordFsChangeCheckLevel(Process* p, FsChange kind, u64 amount);
 
-/// Same as RecordFsWriteCheck but returns the INDEX of the
-/// first window level that tripped (0..kFsWriteWindowCount-1)
-/// or -1 if every window is still under cap. Lets test paths
-/// distinguish which timescale fired without re-deriving from
-/// raw bytes.
-i32 RecordFsWriteCheckLevel(Process* p, u64 bytes);
+/// Finish the payload of a regular-file descriptor before it is bound: an
+/// empty file has nothing to lose (kLinuxFdFlagFreshFile); any other one that
+/// is opened for writing counts as an existing file about to be changed. Here
+/// and not at the first write, because a descriptor's flags never change, and
+/// a few bytes are enough to ruin a file.
+inline void LinuxFdNoteOpenForGuard(Process* p, Process::LinuxFd* payload, bool writable)
+{
+    if (payload->size == 0)
+        payload->flags = static_cast<u8>(payload->flags | Process::kLinuxFdFlagFreshFile);
+    else if (writable)
+        RecordFsChange(p, FsChange::ExistingFile, 1);
+}
 
 /// Rate-limit predicate for denial log output. Call sites check
 /// this after incrementing the counter (see

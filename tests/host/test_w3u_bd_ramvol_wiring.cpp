@@ -210,7 +210,20 @@ u64 RecordSandboxDenial(Cap)
 {
     return 0;
 }
-void RecordFsWrite(Process*, u64) {}
+// What the mass-overwrite guard was told (proc/authorization_context.h FsChange).
+struct FsChanges
+{
+    u64 overwritten = 0;
+    u64 fresh = 0;
+    u64 files = 0;
+};
+FsChanges g_changes;
+void RecordFsChange(Process*, FsChange kind, u64 amount)
+{
+    (kind == FsChange::ExistingFile ? g_changes.files
+     : kind == FsChange::NewData    ? g_changes.fresh
+                                    : g_changes.overwritten) += amount;
+}
 bool ProcessHasCustomVfsRoot(const Process*)
 {
     return false;
@@ -1676,6 +1689,83 @@ void TestMapPathFromNodeVolumeReplaced()
     EXPECT_EQ(g_volume_mount, 6u);
 }
 
+namespace
+{
+void ExpectChanges(const char* what, u64 overwritten, u64 fresh, u64 files)
+{
+    const core::FsChanges c = core::g_changes;
+    core::g_changes = {};
+    if (c.overwritten != overwritten || c.fresh != fresh || c.files != files)
+        std::printf("%s: overwritten %llu, new %llu, files %llu\n", what,
+                    static_cast<unsigned long long>(c.overwritten), static_cast<unsigned long long>(c.fresh),
+                    static_cast<unsigned long long>(c.files));
+    EXPECT_EQ(c.overwritten, overwritten);
+    EXPECT_EQ(c.fresh, fresh);
+    EXPECT_EQ(c.files, files);
+}
+
+// Every open(2) of a regular file says once whether old content is at stake.
+void TestGuardSeesOpens()
+{
+    using duetos::subsystems::linux::internal::OpenCanonicalPath;
+    using P = core::Process;
+    core::Process proc{};
+    constexpr u64 kRd = 0;
+    constexpr u64 kWr = 1;
+    constexpr u64 kRw = 2;
+    constexpr u64 kCreat = 0x40;
+    constexpr u64 kTrunc = 0x200;
+    const struct
+    {
+        const char* what;
+        const char* path;
+        bool exists;
+        u64 size;
+        u64 flags;
+        bool fresh;
+        u64 files;
+    } cases[] = {
+        {"RamVol create", "/tmp/n", false, 0, kCreat | kWr, true, 0},
+        {"RamVol read", "/tmp/f", true, 9, kRd, false, 0},
+        {"RamVol write", "/tmp/f", true, 9, kWr, false, 1},
+        {"RamVol O_CREAT of an existing file", "/tmp/f", true, 9, kCreat | kRw, false, 1},
+        {"RamVol O_TRUNC", "/tmp/f", true, 9, kTrunc | kWr, true, 1},
+        {"RamVol O_TRUNC of one byte", "/tmp/f", true, 1, kTrunc | kWr, true, 1},
+        {"RamVol O_TRUNC of an empty file", "/tmp/f", true, 0, kTrunc | kWr, true, 0},
+        {"RamVol write to an empty file", "/tmp/f", true, 0, kWr, true, 0},
+        {"DuetFS read", "/duet/f", true, 0, kRd, false, 0},
+        {"DuetFS write", "/duet/f", true, 0, kRw, false, 1},
+        {"DuetFS O_TRUNC", "/duet/f", true, 0, kTrunc | kWr, true, 1},
+        {"FAT32 read", "/mnt/fat/F", true, 0, kRd, false, 0},
+        {"FAT32 write", "/mnt/fat/F", true, 0, kWr, false, 1},
+        {"FAT32 O_TRUNC", "/mnt/fat/F", true, 0, kTrunc | kRd, true, 1},
+        {"FAT32 create", "/mnt/fat/NEW", true, 0, kCreat | kWr, true, 0},
+    };
+    for (const auto& c : cases)
+    {
+        ResetFakes();
+        g_volume_mount = 5;
+        g_replace_fat_after_next_call = false;
+        g_ramvol_exists = c.exists;
+        g_ramvol_size = c.size;
+        core::g_changes = {};
+        core::g_bound_fd = {};
+        EXPECT_EQ(OpenCanonicalPath(&proc, c.path, c.flags, true, 0644), 7);
+        const bool fresh = (core::g_bound_fd.flags & P::kLinuxFdFlagFreshFile) != 0;
+        if (fresh != c.fresh)
+            std::printf("%s: fresh %d\n", c.what, fresh);
+        EXPECT_EQ(fresh, c.fresh);
+        EXPECT_EQ(core::g_bound_fd.flags & P::kLinuxFdFlagCanary, 0);
+        ExpectChanges(c.what, 0, 0, c.files);
+    }
+
+    // Win32 create: the bytes that come with the call are new data.
+    ResetFakes();
+    EXPECT_EQ(fs::routing::CreateForProcess(&proc, "/run/fresh.txt", "hello", 5), 11u);
+    ExpectChanges("SYS_FILE_CREATE", 0, 5, 0);
+}
+} // namespace
+
 int main()
 {
     TestLinuxNetworkMounts();
@@ -1688,6 +1778,7 @@ int main()
     TestLinuxOpenVolumeReplaced();
     TestLinuxOpenDirVolumeReplaced();
     TestMapPathFromNodeVolumeReplaced();
+    TestGuardSeesOpens();
     EXPECT_EQ(g_unexpected_duetfs_calls, 0);
     EXPECT_EQ(g_ramvol_node_refs, 0);
     return duetos_host_test::finish_main("w3u_bd_ramvol_wiring");

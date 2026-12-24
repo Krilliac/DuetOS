@@ -1,5 +1,5 @@
 // Regression test for B5 and B27 (LG-proc-authz-time):
-//   - B5:  RecordFsWriteCheckLevel must sample time::TickCount() inside
+//   - B5:  RecordFsChangeCheckLevel must sample time::TickCount() inside
 //          g_authorization_lock so a preempted writer cannot deliver a stale
 //          tick after a faster writer and latch FsWriteRateExceeded.
 //   - B27: ProcessCapsSnapshot, ProcessInspectAuthorization,
@@ -182,11 +182,11 @@ void TestFsWriteTickSampledUnderLock()
     auto preempt_writer = [](void* raw)
     {
         auto* p = static_cast<Process*>(raw);
-        EXPECT_EQ(RecordFsWriteCheckLevel(p, 1), -1);
+        EXPECT_EQ(RecordFsChangeCheckLevel(p, FsChange::Overwrite, 1), -1);
     };
 
     g_tick_hook.Reset(/*stale=*/100, /*newer=*/101, preempt_writer, proc.get());
-    const i32 level = RecordFsWriteCheckLevel(proc.get(), 1);
+    const i32 level = RecordFsChangeCheckLevel(proc.get(), FsChange::Overwrite, 1);
 
     EXPECT_TRUE(g_tick_hook.saw_lock_held.load(std::memory_order_acquire));
     EXPECT_FALSE(g_tick_hook.preemptor_ran.load(std::memory_order_acquire));
@@ -205,7 +205,7 @@ void TestFsWriteTickSampledUnderLock()
 
     // Genuine clock regression sampled inside the lock still fails closed.
     g_tick_hook.Reset(/*stale=*/90, /*newer=*/102, nullptr, nullptr);
-    EXPECT_EQ(RecordFsWriteCheckLevel(proc.get(), 1), 0);
+    EXPECT_EQ(RecordFsChangeCheckLevel(proc.get(), FsChange::Overwrite, 1), 0);
     EXPECT_TRUE(g_tick_hook.saw_lock_held.load(std::memory_order_acquire));
     EXPECT_TRUE(AuthorizationTrySnapshotNoExpire(proc->authorization, &snap));
     EXPECT_TRUE(snap.fs_write_time_regressed);

@@ -20,7 +20,8 @@ bool LockIsCanonicalZero(const ExecAdmission& admission)
 #if defined(DUETOS_HOST_TEST)
     return admission.lock.next_ticket == 0 && admission.lock.now_serving == 0;
 #else
-    return admission.lock.next_ticket == 0 && admission.lock.now_serving == 0 && admission.lock.owner_cpu == 0 &&
+    return admission.lock.next_ticket == 0 && admission.lock.now_serving == 0 &&
+           admission.lock.owner_cpu == sync::kSpinLockNoOwner &&
            admission.lock.class_id == sync::kLockClassUnclassified;
 #endif
 }
@@ -39,7 +40,7 @@ void ResetLockCanonicalZero(ExecAdmission* admission)
     admission->lock.next_ticket = 0;
     admission->lock.now_serving = 0;
 #if !defined(DUETOS_HOST_TEST)
-    admission->lock.owner_cpu = 0;
+    admission->lock.owner_cpu = sync::kSpinLockNoOwner;
     admission->lock.class_id = sync::kLockClassUnclassified;
 #endif
 }

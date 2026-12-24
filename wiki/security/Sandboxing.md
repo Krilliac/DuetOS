@@ -50,7 +50,7 @@ messages and play audio, because those syscalls carry no capability.
 
 Denials log in one of two shapes. The central gate logs
 `SyscallDispatch: capability gate denied` with the syscall number and the
-pid; the shell command `caplog` shows the missing cap. Some handlers with
+pid; the shell command `caplog` (admin line) shows the missing cap. Some handlers with
 their own check, such as `SYS_WRITE`, print
 `[sys] denied syscall=<NAME> pid=<P> cap=<NAME>`; others, such as
 `SYS_FILE_WRITE`, only count the denial.

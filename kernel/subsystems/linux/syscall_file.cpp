@@ -797,6 +797,8 @@ i64 OpenOnFat32VolumeOnce(core::Process* p, u8 vol_idx, u64 expected_mount, cons
         fs::quota::QuotaHookRelease({fs::quota::QuotaHookBackend::Fat32, vol_idx, nullptr}, fs::quota::kQuotaCallerUid,
                                     0u, entry.size_bytes, 0u);
         fs::PageCacheNoteBackingTruncate(fs::BackingIdentityFat32(vol_idx, entry), leaf, 0);
+        if (entry.size_bytes != 0)
+            core::RecordFsChange(p, core::FsChange::ExistingFile, 1);
         entry = truncated;
     }
 
@@ -814,6 +816,7 @@ i64 OpenOnFat32VolumeOnce(core::Process* p, u8 vol_idx, u64 expected_mount, cons
     payload.vfs_generation = entry.slot_gen;
     CopyCStringBounded(payload.path, sizeof(payload.path), leaf);
     CopyCStringBounded(payload.times_path, sizeof(payload.times_path), canon);
+    core::LinuxFdNoteOpenForGuard(p, &payload, (flags & kO_ACCMODE) != 0);
     return claim.Bind(p, payload, LinuxOpenStatusFlags(flags), (flags & kO_CLOEXEC) != 0);
 }
 
@@ -1892,6 +1895,8 @@ i64 OpenCanonicalPath(core::Process* p, const char* canon, u64 flags, bool follo
                 fs::PageCacheNoteBackingTruncate(
                     fs::BackingIdentityOf(core::Process::kLinuxFdBackingRamVol, 0, ram_node_id, 0), mapped.backend_path,
                     0);
+                if (sz != 0)
+                    core::RecordFsChange(p, core::FsChange::ExistingFile, 1);
                 sz = 0;
                 LinuxFileTimesNoteWrite(p, canon, LinuxNowFiletime());
             }
@@ -1905,6 +1910,7 @@ i64 OpenCanonicalPath(core::Process* p, const char* canon, u64 flags, bool follo
             payload.size = static_cast<u32>(sz);
             CopyCStringBounded(payload.path, sizeof(payload.path), mapped.backend_path);
             CopyCStringBounded(payload.times_path, sizeof(payload.times_path), canon);
+            core::LinuxFdNoteOpenForGuard(p, &payload, (flags & kO_ACCMODE) != 0);
             return claim.Bind(p, payload, LinuxOpenStatusFlags(flags), (flags & kO_CLOEXEC) != 0);
         }
 
@@ -2017,6 +2023,8 @@ i64 OpenCanonicalPath(core::Process* p, const char* canon, u64 flags, bool follo
                             fs::duetfs::DuetFsNodeGeneration(vnode.duetfs_block_handle, vnode.duetfs_node_id),
                             vnode.expected_block_generation),
                         canon, 0);
+                    if (vnode.duetfs_size_bytes != 0)
+                        core::RecordFsChange(p, core::FsChange::ExistingFile, 1);
                     vnode.duetfs_size_bytes = 0;
                     LinuxFileTimesNoteWrite(p, canon, LinuxNowFiletime());
                 }
@@ -2036,6 +2044,7 @@ i64 OpenCanonicalPath(core::Process* p, const char* canon, u64 flags, bool follo
                     fs::duetfs::DuetFsNodeGeneration(vnode.duetfs_block_handle, vnode.duetfs_node_id);
                 payload.size = static_cast<u32>(vnode.duetfs_size_bytes);
                 CopyCStringBounded(payload.path, sizeof(payload.path), canon);
+                core::LinuxFdNoteOpenForGuard(p, &payload, (flags & kO_ACCMODE) != 0);
                 return claim.Bind(p, payload, LinuxOpenStatusFlags(flags), (flags & kO_CLOEXEC) != 0);
             }
         }

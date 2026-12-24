@@ -246,6 +246,12 @@ struct LinuxCgroupIoRule
 /// tables. Intended for isolated host tests.
 void LinuxCgroupResetExtendedStateForTest();
 
+#if defined(DUETOS_HOSTED_TEST) || defined(DUETOS_HOST_TEST)
+/// Host tests only: `hook` runs inside LinuxCgroupRmdir after the directory is
+/// gone and before its sidecar state is cleared, where another CPU could run.
+void LinuxCgroupSetRmdirMidpointHookForTest(void (*hook)());
+#endif
+
 /// Charge `bytes` against `cgroup_id` in the unified global cgroup table and
 /// update hierarchical `memory.events` counters (`high` on admitted charges
 /// while any ancestor is above `memory.high`; `max` + `oom` on `memory.max`

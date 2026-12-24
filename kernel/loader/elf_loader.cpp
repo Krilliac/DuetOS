@@ -508,7 +508,7 @@ bool ComputeImageLoadBias(const u8* img, u64 img_len, u64 requested_base, u64* b
 // mapping walk. Overlapping PT_LOADs are double-counted here, which
 // only over-allocates the tracker (safe). Applying kMaxSegmentSpanBytes
 // here too keeps a hostile p_memsz from inflating the count into a
-// multi-megabyte KMalloc; `over` makes ElfLoadEx reject before allocating.
+// multi-megabyte KMalloc; `over` makes PlanElfLayout refuse the image.
 struct PageCountCtx
 {
     u64 load_bias;
@@ -568,7 +568,149 @@ void CountSegmentPages(PageCountCtx& ctx, const ElfSegment& seg)
     ctx.pages += (end - start) / duetos::mm::kPageSize;
 }
 
+// Where an image, its dynamic linker and the stack go.
+struct ElfLayoutPlan
+{
+    u64 main_load_bias;
+    u64 interp_load_bias; // 0 without a PT_INTERP image
+    u64 main_entry_va;
+    u64 initial_entry_va; // the dynamic linker's, if there is one
+    u64 stack_va;
+    u64 stack_guard_va;
+    u64 segment_pages; // both images; a page two segments share counts twice
+    u64 main_max_vaddr_end;
+};
+
+// Decides the layout from the file bytes and the options alone, and refuses an
+// image that has none: a segment outside user space, longer than
+// kMaxSegmentSpanBytes or over the stack or its guard page, an entry point
+// outside user space, a dynamic linker over the program. Both images have
+// passed ElfValidate. ElfAdmit asks this while a refusal costs nothing;
+// ElfLoadEx loads by the same answer.
+bool PlanElfLayout(const u8* file, u64 file_len, const ElfLoadOptions& opts, ElfLayoutPlan* out)
+{
+    *out = ElfLayoutPlan{};
+    const bool has_interp = opts.interp_bytes != nullptr;
+    if (opts.stack_pages == 0 || opts.stack_pages > kMaxStackPages)
+    {
+        KLOG_WARN_AV(LogArea::Loader, "elf-loader", "invalid stack_pages option", opts.stack_pages);
+        return false;
+    }
+    static_assert((kMaxStackPages + 1) * duetos::mm::kPageSize < kElfStackTopVa, "the stack must fit below its top");
+    out->stack_va = kElfStackTopVa - opts.stack_pages * duetos::mm::kPageSize;
+    out->stack_guard_va = out->stack_va - duetos::mm::kPageSize;
+
+    if (!ComputeImageLoadBias(file, file_len, opts.pie_base, &out->main_load_bias))
+    {
+        KLOG_WARN("elf-loader", "unable to compute main ELF load bias");
+        return false;
+    }
+    if (has_interp &&
+        !ComputeImageLoadBias(opts.interp_bytes, opts.interp_len, opts.interp_base, &out->interp_load_bias))
+    {
+        KLOG_WARN("elf-loader", "unable to compute PT_INTERP load bias");
+        return false;
+    }
+
+    const u64 raw_main_entry = ElfEntry(file);
+    if (out->main_load_bias >= kUserTopExclusive || raw_main_entry >= kUserTopExclusive - out->main_load_bias)
+    {
+        KLOG_WARN("elf-loader", "main ELF entry VA out of user range");
+        return false;
+    }
+    out->main_entry_va = raw_main_entry + out->main_load_bias;
+    out->initial_entry_va = out->main_entry_va;
+    if (has_interp)
+    {
+        const u64 raw_interp_entry = ElfEntry(opts.interp_bytes);
+        if (out->interp_load_bias >= kUserTopExclusive || raw_interp_entry >= kUserTopExclusive - out->interp_load_bias)
+        {
+            KLOG_WARN("elf-loader", "PT_INTERP entry VA out of user range");
+            return false;
+        }
+        out->initial_entry_va = raw_interp_entry + out->interp_load_bias;
+    }
+
+    const auto count_pages = [](const ElfSegment& seg, void* cookie)
+    { CountSegmentPages(*static_cast<PageCountCtx*>(cookie), seg); };
+    PageCountCtx main_pc{out->main_load_bias, out->stack_guard_va, kElfStackTopVa, 0, 0, 0, false, false};
+    ElfForEachPtLoad(file, file_len, count_pages, &main_pc);
+    if (main_pc.over)
+    {
+        KLOG_WARN_AV(LogArea::Loader, "elf-loader", "main ELF segment bounds rejected in pre-walk", main_pc.pages);
+        KBP_PROBE_V(::duetos::debug::ProbeId::kElfLoaderOom, main_pc.pages);
+        return false;
+    }
+    PageCountCtx interp_pc{out->interp_load_bias, out->stack_guard_va, kElfStackTopVa, 0, 0, 0, false, false};
+    if (has_interp)
+    {
+        ElfForEachPtLoad(opts.interp_bytes, opts.interp_len, count_pages, &interp_pc);
+        if (interp_pc.over)
+        {
+            KLOG_WARN_AV(LogArea::Loader, "elf-loader", "PT_INTERP segment bounds rejected in pre-walk",
+                         interp_pc.pages);
+            return false;
+        }
+        if (main_pc.has_range && interp_pc.has_range && main_pc.min_vaddr_start < interp_pc.max_vaddr_end &&
+            interp_pc.min_vaddr_start < main_pc.max_vaddr_end)
+        {
+            KLOG_WARN("elf-loader", "PT_INTERP virtual range overlaps main ELF image");
+            return false;
+        }
+    }
+    out->segment_pages = main_pc.pages + interp_pc.pages;
+    out->main_max_vaddr_end = main_pc.max_vaddr_end;
+    return true;
+}
+
+// Format and W^X for one image; the guard is not asked here.
+ElfAdmitStatus AdmitImageFormat(const u8* bytes, u64 len)
+{
+    if (bytes == nullptr || len == 0 || ElfValidate(bytes, len) != ElfStatus::Ok)
+        return ElfAdmitStatus::InvalidImage;
+    bool writable_executable = false;
+    ElfForEachPtLoad(
+        bytes, len,
+        [](const ElfSegment& seg, void* cookie)
+        {
+            if ((seg.flags & kElfPfW) != 0 && (seg.flags & kElfPfX) != 0)
+                *static_cast<bool*>(cookie) = true;
+        },
+        &writable_executable);
+    return writable_executable ? ElfAdmitStatus::WritableExecutable : ElfAdmitStatus::Ok;
+}
+
 } // namespace
+
+ElfAdmitStatus ElfAdmit(const u8* file, u64 file_len, const ElfLoadOptions& opts)
+{
+    const bool has_interp = opts.interp_bytes != nullptr;
+    ElfAdmitStatus status = AdmitImageFormat(file, file_len);
+    if (status == ElfAdmitStatus::Ok && has_interp)
+        status = AdmitImageFormat(opts.interp_bytes, opts.interp_len);
+    if (status != ElfAdmitStatus::Ok)
+        return status;
+    ElfLayoutPlan plan{};
+    if (!PlanElfLayout(file, file_len, opts, &plan))
+        return ElfAdmitStatus::LayoutRefused;
+
+    // Only now the guard, which may put a prompt on the screen: never for an
+    // image the loader would refuse anyway. Under the program's own name, so
+    // the prompt, the event and the name deny list mean something.
+    const duetos::security::ImageDescriptor image{
+        duetos::security::ImageKind::NativeElf, opts.image_name != nullptr ? opts.image_name : "(elf)", file, file_len};
+    if (!duetos::security::Gate(image))
+        return ElfAdmitStatus::GuardRefused;
+    if (has_interp)
+    {
+        const duetos::security::ImageDescriptor interp{duetos::security::ImageKind::NativeElf,
+                                                       opts.interp_name != nullptr ? opts.interp_name : "(elf-interp)",
+                                                       opts.interp_bytes, opts.interp_len};
+        if (!duetos::security::Gate(interp))
+            return ElfAdmitStatus::GuardRefused;
+    }
+    return ElfAdmitStatus::Ok;
+}
 
 ElfLoadResult ElfLoadEx(const u8* file, u64 file_len, duetos::mm::AddressSpace* as, const ElfLoadOptions& opts)
 {
@@ -579,26 +721,20 @@ ElfLoadResult ElfLoadEx(const u8* file, u64 file_len, duetos::mm::AddressSpace* 
         KLOG_WARN("elf-loader", "ElfLoadEx called with null AddressSpace");
         return r;
     }
-    if (opts.stack_pages == 0 || opts.stack_pages > kMaxStackPages)
+    // Every image passes ElfAdmit (format, W^X, layout, the security guard)
+    // before a single page is mapped: here, or in a caller that had to know the answer
+    // before it tore anything down and says so with opts.admitted.
+    if (!opts.admitted)
     {
-        KLOG_WARN_AV(LogArea::Loader, "elf-loader", "invalid stack_pages option", opts.stack_pages);
-        return r;
+        const ElfAdmitStatus admitted = ElfAdmit(file, file_len, opts);
+        if (admitted != ElfAdmitStatus::Ok)
+        {
+            KLOG_WARN_V("elf-loader", "ELF load refused at admission, ElfAdmitStatus", static_cast<u64>(admitted));
+            return r;
+        }
     }
-    if (opts.interp_bytes != nullptr && opts.interp_len == 0)
-    {
-        KLOG_WARN("elf-loader", "ElfLoadEx called with empty PT_INTERP buffer");
-        return r;
-    }
-    // Security guard. Every image goes through the guard before
-    // mapping a single page. In Advisory mode (the default) the
-    // gate always returns true but the scan + log lines run so
-    // operators can spot heuristic fires before flipping Enforce.
-    duetos::security::ImageDescriptor gd{duetos::security::ImageKind::NativeElf, "(elf)", file, file_len};
-    if (!duetos::security::Gate(gd))
-    {
-        KLOG_WARN("elf-loader", "security guard blocked ELF load");
-        return r;
-    }
+    // Validated again even when admitted: everything below indexes the
+    // headers, and that must not rest on a caller's flag.
     const ElfStatus vs = ElfValidate(file, file_len);
     if (vs != ElfStatus::Ok)
     {
@@ -607,13 +743,6 @@ ElfLoadResult ElfLoadEx(const u8* file, u64 file_len, duetos::mm::AddressSpace* 
     }
     if (opts.interp_bytes != nullptr)
     {
-        duetos::security::ImageDescriptor igd{duetos::security::ImageKind::NativeElf, "(elf-interp)", opts.interp_bytes,
-                                              opts.interp_len};
-        if (!duetos::security::Gate(igd))
-        {
-            KLOG_WARN("elf-loader", "security guard blocked PT_INTERP ELF load");
-            return r;
-        }
         const ElfStatus ivs = ElfValidate(opts.interp_bytes, opts.interp_len);
         if (ivs != ElfStatus::Ok)
         {
@@ -622,82 +751,22 @@ ElfLoadResult ElfLoadEx(const u8* file, u64 file_len, duetos::mm::AddressSpace* 
         }
     }
 
-    u64 main_load_bias = 0;
-    if (!ComputeImageLoadBias(file, file_len, opts.pie_base, &main_load_bias))
-    {
-        KLOG_WARN("elf-loader", "unable to compute main ELF load bias");
+    // Where everything goes: worked out again too, from the same inputs.
+    ElfLayoutPlan plan{};
+    if (!PlanElfLayout(file, file_len, opts, &plan))
         return r;
-    }
-    u64 interp_load_bias = 0;
-    if (opts.interp_bytes != nullptr &&
-        !ComputeImageLoadBias(opts.interp_bytes, opts.interp_len, opts.interp_base, &interp_load_bias))
-    {
-        KLOG_WARN("elf-loader", "unable to compute PT_INTERP load bias");
-        return r;
-    }
-
-    // Validate entry VAs before mapping anything.
-    const u64 raw_main_entry = ElfEntry(file);
-    if (main_load_bias >= kUserTopExclusive || raw_main_entry >= kUserTopExclusive - main_load_bias)
-    {
-        KLOG_WARN("elf-loader", "main ELF entry VA out of user range");
-        return r;
-    }
-    const u64 main_entry_va = raw_main_entry + main_load_bias;
-    u64 initial_entry_va = main_entry_va;
-    if (opts.interp_bytes != nullptr)
-    {
-        const u64 raw_interp_entry = ElfEntry(opts.interp_bytes);
-        if (interp_load_bias >= kUserTopExclusive || raw_interp_entry >= kUserTopExclusive - interp_load_bias)
-        {
-            KLOG_WARN("elf-loader", "PT_INTERP entry VA out of user range");
-            return r;
-        }
-        initial_entry_va = raw_interp_entry + interp_load_bias;
-    }
+    const u64 main_load_bias = plan.main_load_bias;
+    const u64 interp_load_bias = plan.interp_load_bias;
+    const u64 stack_va = plan.stack_va;
+    const u64 stack_guard_va = plan.stack_guard_va; // intentionally unmapped guard page
 
     using namespace duetos::mm;
-    const u64 stack_bytes = opts.stack_pages * kPageSize;
-    if (stack_bytes + kPageSize >= kElfStackTopVa)
-        return r;
-    const u64 stack_va = kElfStackTopVa - stack_bytes;
-    const u64 stack_guard_va = stack_va - kPageSize; // intentionally unmapped guard page
-
     LoaderUnwindGuard guard;
     guard.as = as;
     // Size the unwind tracker to THIS image (+ optional interpreter + stack)
     // before mapping anything. Heap-backed, so multi-MiB binaries never hit
     // a fixed tracker ceiling.
-    PageCountCtx main_pc{main_load_bias, stack_guard_va, kElfStackTopVa, 0, 0, 0, false, false};
-    ElfForEachPtLoad(
-        file, file_len, [](const ElfSegment& seg, void* cookie)
-        { CountSegmentPages(*static_cast<PageCountCtx*>(cookie), seg); }, &main_pc);
-    if (main_pc.over)
-    {
-        KLOG_WARN_AV(LogArea::Loader, "elf-loader", "main ELF segment bounds rejected in pre-walk", main_pc.pages);
-        KBP_PROBE_V(::duetos::debug::ProbeId::kElfLoaderOom, main_pc.pages);
-        return r;
-    }
-    PageCountCtx interp_pc{interp_load_bias, stack_guard_va, kElfStackTopVa, 0, 0, 0, false, false};
-    if (opts.interp_bytes != nullptr)
-    {
-        ElfForEachPtLoad(
-            opts.interp_bytes, opts.interp_len, [](const ElfSegment& seg, void* cookie)
-            { CountSegmentPages(*static_cast<PageCountCtx*>(cookie), seg); }, &interp_pc);
-        if (interp_pc.over)
-        {
-            KLOG_WARN_AV(LogArea::Loader, "elf-loader", "PT_INTERP segment bounds rejected in pre-walk",
-                         interp_pc.pages);
-            return r;
-        }
-        if (main_pc.has_range && interp_pc.has_range && main_pc.min_vaddr_start < interp_pc.max_vaddr_end &&
-            interp_pc.min_vaddr_start < main_pc.max_vaddr_end)
-        {
-            KLOG_WARN("elf-loader", "PT_INTERP virtual range overlaps main ELF image");
-            return r;
-        }
-    }
-    const u64 total_track = main_pc.pages + interp_pc.pages + opts.stack_pages + 8;
+    const u64 total_track = plan.segment_pages + opts.stack_pages + 8;
     if (!guard.Init(total_track))
     {
         KLOG_WARN_AV(LogArea::Loader, "elf-loader", "unwind-guard alloc failed (image too large or OOM)", total_track);
@@ -768,16 +837,16 @@ ElfLoadResult ElfLoadEx(const u8* file, u64 file_len, duetos::mm::AddressSpace* 
     (void)phoff;
 
     r.ok = true;
-    r.entry_va = initial_entry_va;
+    r.entry_va = plan.initial_entry_va;
     r.stack_va = stack_va;
     r.stack_top = kElfStackTopVa;
     r.load_bias = main_load_bias;
     r.phdr_va = ElfComputePhdrVa(file, file_len, main_load_bias);
     r.phentsize = phentsize;
     r.phnum = phnum;
-    r.max_vaddr_end = main_pc.max_vaddr_end;
+    r.max_vaddr_end = plan.main_max_vaddr_end;
     r.interp_base = (opts.interp_bytes != nullptr) ? interp_load_bias : 0;
-    r.main_entry_va = main_entry_va;
+    r.main_entry_va = plan.main_entry_va;
     // Image now owned by the AddressSpace; suppress the unwind so
     // the destructor doesn't roll back what's now legitimately mapped.
     guard.Disarm();

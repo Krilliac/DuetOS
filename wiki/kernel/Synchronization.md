@@ -57,6 +57,12 @@ Properties:
 - **Assertion API**: `SpinLockAssertHeld(lock)` for "this code path must run
   under `lock`" — paired with lockdep this catches subsystem invariants at the
   call site that wrote the bug, not the one that tripped over it.
+- **A zeroed lock is unowned**: `owner_cpu` is stored as CPU number + 1
+  (`SpinLockOwner`), so `SpinLock x{}`, a memset object and `.bss` all read
+  `kSpinLockNoOwner`, the same as `.owner_cpu = 0xFFFFFFFFu`. The owner decides
+  `Deadlock`/panic, and a ticket is taken before the owner is written: with a
+  plain number, CPU 0 took another CPU's first acquisition of a fresh lock for
+  its own (`tests/host/test_spinlock_unowned_init.cpp`).
 
 `SpinLock` is the workhorse — every allocator, runqueue, handle table, and
 driver IRQ tail uses it.

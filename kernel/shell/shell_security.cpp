@@ -1517,6 +1517,10 @@ void CmdPurple()
 // ---------------------------------------------------------------
 void CmdCaplog(u32 argc, char** argv)
 {
+    // Which process was refused which capability in which syscall, for every
+    // process: an admin's view, like `cap-audit` and `secevents`.
+    if (!RequireAdmin("CAPLOG"))
+        return;
     u64 want = 32;
     if (argc >= 2)
     {

@@ -185,7 +185,9 @@ inline bool LockIsHeld(const SpinLock& lock)
 // True iff the lock is held AND the current CPU is its holder — i.e.
 // a blocking acquire from here would claim a fresh ticket and spin on
 // now_serving forever (we'd never advance it; with IF off, fatally).
-// owner_cpu is only meaningful while held, and while WE hold it no
+// owner_cpu names a CPU only while that CPU holds the lock: a fresh or
+// zeroed lock and a lock whose next holder has its ticket but has not
+// written its number yet read as kSpinLockNoOwner. While WE hold it no
 // other CPU can change it, so this read is race-free for the case it
 // reports true on (a stale read from a just-released foreign lock
 // names that CPU's id, never ours — no false positive). Shared by
@@ -277,7 +279,7 @@ void SpinLockRelease(SpinLock& lock, IrqFlags flags)
     // held.
     LockdepBeforeRelease(lock.class_id);
     HeldLocksPop(lock);
-    lock.owner_cpu = 0xFFFFFFFFu;
+    lock.owner_cpu = kSpinLockNoOwner;
 
     // Hand the lock to the next ticket. Release ordering: every
     // memory write inside the critical section happens-before the
@@ -348,7 +350,10 @@ core::Result<IrqFlags> TryAcquireImpl(SpinLock& lock, u32 attempts, core::ErrorC
 
     for (u32 i = 0; i < attempts; ++i)
     {
-        u32 expected = __atomic_load_n(&lock.now_serving, __ATOMIC_RELAXED);
+        // Acquire: pairs with the release-increment in SpinLockRelease.
+        // The ticket CAS below cannot, the last holder never writes
+        // next_ticket with release ordering.
+        u32 expected = __atomic_load_n(&lock.now_serving, __ATOMIC_ACQUIRE);
         if (__atomic_load_n(&lock.next_ticket, __ATOMIC_RELAXED) == expected &&
             __atomic_compare_exchange_n(&lock.next_ticket, &expected, expected + 1, false, __ATOMIC_ACQUIRE,
                                         __ATOMIC_RELAXED))

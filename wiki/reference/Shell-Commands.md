@@ -373,7 +373,7 @@ All write-side FAT operations are admin-gated.
 | `install [DISK] [INSTALL] [flags]` | Install DuetOS on a disk. Without `INSTALL` it lists the disks, asks for a name and for `ERASE <name>`; with it, no questions. GPT (ESP / system / crash-dump) + FAT32 ESP format + system format (FAT32 default, DuetFS with `--duetfs`) + GRUB + kernel in both boot slots + auto-mount /esp + /system. `--replace` erases a disk whose volumes are in use, `--replace-media` the DuetOS install stick itself, `--layout-only` lays out partitions in a build without a kernel to copy; a disk DuetOS may be running from is always refused (DESTRUCTIVE, admin, 551 MiB minimum disk) |
 | `lastdump` | Last in-RAM minidump readout (signature + size). Copies under the minidump emit claim: while a dump is being built or persisted it prints `a minidump is being written right now; try again`, and a crash dump on another CPU during the short copy is skipped (see [Logging-And-Tracing](../kernel/Logging-And-Tracing.md), Design-Decisions DP-12) |
 | `pe-triage [pid]` | Win32 PE first-run import report — unresolved IAT entries per process (no args = every process with misses) |
-| `caplog [count]` | Newest-first dump of the cap-gate denial ring (sequence, tick, pid, syscall #, missing cap). Counts of total calls / denies / dropped-from-ring print as a header. |
+| `caplog [count]` | Newest-first dump of the cap-gate denial ring (sequence, tick, pid, syscall #, missing cap). Counts of total calls / denies / dropped-from-ring print as a header. Admin: it covers every process. |
 
 ## Environment & shell state
 

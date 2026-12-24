@@ -53,7 +53,7 @@ constexpr IrRunbookEntry kEntries[] = {
     },
     {
         EventKind::FsWriteRateBurst,
-        "FsWriteRateBurst — process wrote >16 MiB in 1 second",
+        "FsWriteRateBurst — process wrote >16 MiB in 1 second, destroying existing files",
         "A 16-MiB-in-one-second write burst is the signature shape of mass-encryption "
         "ransomware. Process is already flagged for kill.",
         {
@@ -68,7 +68,7 @@ constexpr IrRunbookEntry kEntries[] = {
     },
     {
         EventKind::FsWriteRateSustained,
-        "FsWriteRateSustained — process wrote >256 MiB in 5 minutes (low-and-slow)",
+        "FsWriteRateSustained — process wrote >256 MiB in 5 minutes, destroying existing files (low-and-slow)",
         "Burst-rate evasion: attacker pacing writes under the 16-MiB/s gate, but the "
         "5-minute aggregate reveals them. Process is flagged for kill.",
         {
@@ -83,7 +83,7 @@ constexpr IrRunbookEntry kEntries[] = {
     },
     {
         EventKind::FsWriteRateLong,
-        "FsWriteRateLong — process wrote >2 GiB in 1 hour (persistent attacker)",
+        "FsWriteRateLong — process wrote >2 GiB in 1 hour, destroying existing files (persistent attacker)",
         "A determined attacker pacing under the 5-minute gate, but the hour-long "
         "aggregate caught them. Process is flagged for kill.",
         {

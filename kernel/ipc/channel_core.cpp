@@ -266,7 +266,8 @@ bool CoreBodyIsCanonicalUninitialized(const ChannelCore& core)
     if (core.lock.next_ticket != 0 || core.lock.now_serving != 0)
         return false;
 #else
-    if (core.lock.next_ticket != 0 || core.lock.now_serving != 0 || core.lock.owner_cpu != 0 || core.lock.class_id != 0)
+    if (core.lock.next_ticket != 0 || core.lock.now_serving != 0 || core.lock.owner_cpu != sync::kSpinLockNoOwner ||
+        core.lock.class_id != 0)
         return false;
 #endif
     for (u32 index = 0; index < kChannelCoreDirectionCount; ++index)

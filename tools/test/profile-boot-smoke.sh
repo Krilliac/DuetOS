@@ -333,6 +333,9 @@ forbidden=(
     "[synfs] flock FAIL"
     "VFORK-FAIL"
     "MEMBAR-FAIL"
+    # The mass-overwrite guard ended a program (RecordFsChange). Nothing in
+    # a boot destroys files at that rate, so a trip is a false alarm.
+    "[fsguard] pid="
 )
 
 # `scenario` = the per-profile scenario output (NOT covered by the

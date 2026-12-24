@@ -327,6 +327,7 @@ i64 UnlinkCanonical(core::Process* p, const char* canon)
             return kEACCES;
         if (!fs::RamVolUnlink(rv_abs))
             return kENOENT;
+        core::RecordFsChange(p, core::FsChange::ExistingFile, 1);
         PublishRamVolEvent(rv_abs, fs::FsWatchMask::kDelete);
         return 0;
     }
@@ -352,6 +353,7 @@ i64 UnlinkCanonical(core::Process* p, const char* canon)
             return kENOENT;
         if (st != fs::duetfs::kStatusOk)
             return kEIO;
+        core::RecordFsChange(p, core::FsChange::ExistingFile, 1);
         PublishDuetFsEvent(duet_handle, duet_sub, fs::FsWatchMask::kDelete);
         return 0;
     }
@@ -375,6 +377,7 @@ i64 UnlinkCanonical(core::Process* p, const char* canon)
         fs::fat32::DirEntry e{};
         return (fs::fat32::Fat32LookupPath(v, leaf, &e) && (e.attributes & 0x10) != 0) ? kEISDIR : kENOENT;
     }
+    core::RecordFsChange(p, core::FsChange::ExistingFile, 1);
     PublishFat32Event(v, leaf, fs::FsWatchMask::kDelete);
     return 0;
 }
@@ -598,6 +601,9 @@ i64 RenameCanonical(core::Process* p, const char* old_canon, const char* new_can
         const fs::RamVolRenameMode mode = (flags & kRenameExchange) != 0    ? fs::RamVolRenameMode::Exchange
                                           : (flags & kRenameNoreplace) != 0 ? fs::RamVolRenameMode::NoReplace
                                                                             : fs::RamVolRenameMode::Replace;
+        // For the mass-overwrite guard; the backends do not say what they replaced.
+        const bool replaces =
+            mode == fs::RamVolRenameMode::Replace && fs::RamVolStat(new_rv_abs, nullptr, nullptr, nullptr);
         switch (fs::RamVolRenameEx(old_rv_abs, new_rv_abs, mode))
         {
         case fs::RamVolRenameStatus::Ok:
@@ -622,6 +628,8 @@ i64 RenameCanonical(core::Process* p, const char* old_canon, const char* new_can
         default:
             return kENOENT;
         }
+        if (replaces)
+            core::RecordFsChange(p, core::FsChange::ExistingFile, 1);
         const u32 ram_cookie = fs::FsWatchNewCookie();
         PublishRamVolEvent(old_rv_abs, fs::FsWatchMask::kMovedFrom, ram_cookie);
         PublishRamVolEvent(new_rv_abs, fs::FsWatchMask::kMovedTo, ram_cookie);
@@ -680,6 +688,9 @@ i64 RenameCanonical(core::Process* p, const char* old_canon, const char* new_can
             // EINVAL (as Linux on a filesystem without it) until ops.rs grows one.
             return kEINVAL;
         }
+        fs::duetfs::LookupResult replaced{};
+        const bool replaces = (flags & kRenameNoreplace) == 0 &&
+                              fs::duetfs::duetfs_lookup(&dev, new_path, new_max, &replaced) == fs::duetfs::kStatusOk;
         // NOREPLACE checks and moves in one FFI call (one metadata-lock
         // hold). It replaces nothing, so no node needs the tracked retire.
         const u32 st = (flags & kRenameNoreplace) != 0
@@ -691,6 +702,8 @@ i64 RenameCanonical(core::Process* p, const char* old_canon, const char* new_can
             return kENOENT;
         if (st != fs::duetfs::kStatusOk)
             return kEIO;
+        if (replaces)
+            core::RecordFsChange(p, core::FsChange::ExistingFile, 1);
         const u32 duet_cookie = fs::FsWatchNewCookie();
         PublishDuetFsEvent(old_duet_h, old_duet_sub, fs::FsWatchMask::kMovedFrom, duet_cookie);
         PublishDuetFsEvent(old_duet_h, new_duet_sub, fs::FsWatchMask::kMovedTo, duet_cookie);
@@ -735,6 +748,8 @@ i64 RenameCanonical(core::Process* p, const char* old_canon, const char* new_can
         // GAP: FAT32 has no atomic two-name swap -- RENAME_EXCHANGE is EINVAL.
         return kEINVAL;
     }
+    fs::fat32::DirEntry replaced{};
+    const bool replaces = (flags & kRenameNoreplace) == 0 && fs::fat32::Fat32LookupPath(old_v, new_leaf, &replaced);
     if ((flags & kRenameNoreplace) != 0)
     {
         // The pre-check reports any existing target (directories included);
@@ -767,6 +782,8 @@ i64 RenameCanonical(core::Process* p, const char* old_canon, const char* new_can
     {
         return kEIO;
     }
+    if (replaces)
+        core::RecordFsChange(p, core::FsChange::ExistingFile, 1);
     const u32 fat_cookie = fs::FsWatchNewCookie();
     PublishFat32Event(old_v, old_leaf, fs::FsWatchMask::kMovedFrom, fat_cookie);
     PublishFat32Event(old_v, new_leaf, fs::FsWatchMask::kMovedTo, fat_cookie);
@@ -1646,6 +1663,8 @@ i64 DoTruncate(u64 user_path, u64 length)
         (void)q_guard.Commit(length, rv_old_sz);
         fs::PageCacheNoteBackingTruncate(fs::BackingIdentityOf(core::Process::kLinuxFdBackingRamVol, 0, ram_node, 0),
                                          rv_abs, length);
+        if (length < rv_old_sz)
+            core::RecordFsChange(p, core::FsChange::ExistingFile, 1);
         PublishRamVolEvent(rv_abs, fs::FsWatchMask::kModify);
         LinuxFileTimesNoteWrite(p, canon, LinuxNowFiletime());
         return 0;
@@ -1679,6 +1698,8 @@ i64 DoTruncate(u64 user_path, u64 length)
             fs::BackingIdentityOf(core::Process::kLinuxFdBackingDuetFs, duet_handle, probe.node_id,
                                   fs::duetfs::DuetFsNodeGeneration(duet_handle, probe.node_id), duet_block_gen),
             duet_sub, length);
+        if (length < probe.size_bytes)
+            core::RecordFsChange(p, core::FsChange::ExistingFile, 1);
         PublishDuetFsEvent(duet_handle, duet_sub, fs::FsWatchMask::kModify);
         LinuxFileTimesNoteWrite(p, canon, LinuxNowFiletime());
         return 0;
@@ -1723,6 +1744,8 @@ i64 DoTruncate(u64 user_path, u64 length)
     growth.Keep();
     quota_file.ShrunkTo(length);
     fs::PageCacheNoteBackingTruncate(fs::BackingIdentityFat32(Fat32VolumeIndexOf(v), before), leaf, length);
+    if (length < before.size_bytes)
+        core::RecordFsChange(p, core::FsChange::ExistingFile, 1);
     PublishFat32Event(v, leaf, fs::FsWatchMask::kModify);
     LinuxFileTimesNoteWrite(p, canon, LinuxNowFiletime());
     return 0;
@@ -1956,6 +1979,11 @@ i64 DoFtruncate(u64 fd, u64 length)
     }
     // Mappings of the file see the new size (and zeros past it) at once.
     LinuxPageCacheNoteTruncate(fresh, length);
+    // Nothing for the mass-overwrite guard: a descriptor that may cut was
+    // opened for writing, and LinuxFdNoteOpenForGuard counted its file then
+    // unless it was empty. Counting here too made one file two, or ten. The
+    // price is on the Roadmap: a descriptor from an earlier window is not
+    // counted again.
     // Commit the shared OFD size; the exact live slot mirror is refreshed only
     // if close/reuse has not replaced this descriptor generation.
     core::LinuxFdRegularMetadataCommit commit = identity_commit;

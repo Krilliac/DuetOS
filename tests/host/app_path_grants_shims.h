@@ -225,7 +225,7 @@ u64 RecordSandboxDenial(Cap)
 {
     return 0;
 }
-void RecordFsWrite(Process*, u64) {}
+void RecordFsChange(Process*, FsChange, u64) {}
 void Log(LogLevel, const char*, const char*, const char*, u32) {}
 void LogWithString(LogLevel, const char*, const char*, const char*, const char*, const char*, u32) {}
 [[noreturn]] void Panic(const char*, const char*)

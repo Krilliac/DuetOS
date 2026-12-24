@@ -504,8 +504,8 @@ bool DirectoryBodyIsCanonicalZero(const ServiceDirectory& directory)
     if (directory.lock.next_ticket != 0 || directory.lock.now_serving != 0)
         return false;
 #else
-    if (directory.lock.next_ticket != 0 || directory.lock.now_serving != 0 || directory.lock.owner_cpu != 0 ||
-        directory.lock.class_id != 0)
+    if (directory.lock.next_ticket != 0 || directory.lock.now_serving != 0 ||
+        directory.lock.owner_cpu != sync::kSpinLockNoOwner || directory.lock.class_id != 0)
     {
         return false;
     }

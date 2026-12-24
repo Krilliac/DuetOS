@@ -4113,15 +4113,15 @@ bool ShouldLogDenial(u64 denial_index)
     return denial_index == 1 || (denial_index & 31) == 0;
 }
 
-i32 RecordFsWriteCheckLevel(Process* p, u64 bytes)
+i32 RecordFsChangeCheckLevel(Process* p, FsChange kind, u64 amount)
 {
-    if (p == nullptr || bytes == 0)
+    if (p == nullptr || amount == 0)
         return -1;
     const AuthorizationActionResult result =
-        AuthorizationRecordFsWriteWithClock(p->authorization, &::duetos::time::TickCount, bytes);
+        AuthorizationRecordFsWriteWithClock(p->authorization, &::duetos::time::TickCount, amount, kind);
     if (!result.resolved)
     {
-        KLOG_ONCE_WARN("proc", "RecordFsWrite: stale authorization owner; terminating fail-closed");
+        KLOG_ONCE_WARN("proc", "RecordFsChange: stale authorization owner; terminating fail-closed");
         return 0;
     }
     if (result.fs_write_window != kAuthorizationNoFsWriteWindow)
@@ -4131,21 +4131,19 @@ i32 RecordFsWriteCheckLevel(Process* p, u64 bytes)
     return result.action == AuthorizationAction::FsWriteRateExceeded ? 0 : -1;
 }
 
-bool RecordFsWriteCheck(Process* p, u64 bytes)
+void RecordFsChange(Process* p, FsChange kind, u64 amount)
 {
-    return RecordFsWriteCheckLevel(p, bytes) >= 0;
-}
-
-void RecordFsWrite(Process* p, u64 bytes)
-{
-    const i32 lvl = RecordFsWriteCheckLevel(p, bytes);
+    const i32 lvl = RecordFsChangeCheckLevel(p, kind, amount);
     if (lvl < 0)
         return;
     AuthorizationContextSnapshot authorization{};
     const bool have_snapshot = ProcessInspectAuthorization(p, &authorization);
-    const u64 window_bytes = have_snapshot && static_cast<u32>(lvl) < kAuthorizationFsWriteWindowCount
-                                 ? authorization.fs_write_window_bytes[static_cast<u32>(lvl)]
-                                 : ~u64{0};
+    const bool have_window = have_snapshot && static_cast<u32>(lvl) < kAuthorizationFsWriteWindowCount;
+    // Both kinds of bytes: the crossing may have been on their sum.
+    const u64 window_bytes = have_window ? authorization.fs_write_window_bytes[static_cast<u32>(lvl)] +
+                                               authorization.fs_write_window_new_bytes[static_cast<u32>(lvl)]
+                                         : ~u64{0};
+    const u64 window_files = have_window ? authorization.fs_write_window_files[static_cast<u32>(lvl)] : ~u64{0};
     // Threshold crossed. Log every over-cap call so the operator
     // sees how badly the rogue process pushed past the limit;
     // FlagCurrentForKill is itself idempotent so repeated calls
@@ -4158,26 +4156,28 @@ void RecordFsWrite(Process* p, u64 bytes)
     arch::SerialWrite(kFsWriteWindowLabels[lvl]);
     arch::SerialWrite(" cap (window_bytes=");
     arch::SerialWriteHex(window_bytes);
+    arch::SerialWrite(" existing_files=");
+    arch::SerialWriteHex(window_files);
     arch::SerialWrite(") — terminating (suspected ransomware)\n");
     RuntimeCheckerNoteFsWriteRateExceeded(static_cast<u32>(lvl));
     {
         const u32 pid = static_cast<u32>(p->pid);
-        ::duetos::security::EventKind kind;
+        ::duetos::security::EventKind event;
         switch (lvl)
         {
         case 0:
-            kind = ::duetos::security::EventKind::FsWriteRateBurst;
+            event = ::duetos::security::EventKind::FsWriteRateBurst;
             break;
         case 1:
-            kind = ::duetos::security::EventKind::FsWriteRateSustained;
+            event = ::duetos::security::EventKind::FsWriteRateSustained;
             break;
         default:
-            kind = ::duetos::security::EventKind::FsWriteRateLong;
+            event = ::duetos::security::EventKind::FsWriteRateLong;
             break;
         }
-        ::duetos::security::EventRingPublishKind(kind, pid, window_bytes, static_cast<u64>(lvl),
+        ::duetos::security::EventRingPublishKind(event, pid, window_bytes, static_cast<u64>(lvl),
                                                  p->name != nullptr ? p->name : "?");
-        ::duetos::security::IrRunbookEmit(kind, pid);
+        ::duetos::security::IrRunbookEmit(event, pid);
     }
     sched::FlagCurrentForKill(sched::KillReason::FsWriteRateExceeded);
 }

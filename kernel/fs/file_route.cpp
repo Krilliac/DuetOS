@@ -53,6 +53,7 @@
 #include "mm/kheap.h"
 #include "mm/paging.h"
 #include "proc/process.h"
+#include "proc/selftest_authorization.h"
 #include "security/canary.h"
 #include "util/nospec.h"
 
@@ -690,6 +691,7 @@ class HandleOperation final
         {
             if (!m_keep_cursor)
                 row.cursor = updated.cursor;
+            row.guard_state = updated.guard_state;
             if (row.kind == Process::FsBackingKind::DuetFs)
                 row.duetfs_size_bytes = updated.duetfs_size_bytes;
             else if (row.kind == Process::FsBackingKind::Ntfs)
@@ -935,6 +937,14 @@ u64 OpenForProcess(::duetos::core::Process* proc, const char* path, u32 granted_
     h.named_pipe_registry_slot = -1;
     h.granted_access = granted_access; // published with the row: never unchecked
     h.share_mode = share_mode;         // FAT32 rows register it with their file at publish
+    // Mass-overwrite guard: a file that is empty when it is opened has nothing
+    // to lose, whoever made it. CreateFileW makes a new file through one handle
+    // and gives the program a second one, from here.
+    const auto judge_for_guard = [&h](u64 size)
+    {
+        using GuardState = Process::Win32FileHandle::GuardState;
+        h.guard_state = size == 0 ? GuardState::Fresh : GuardState::Existing;
+    };
 
     if (duet_routed)
     {
@@ -964,6 +974,7 @@ u64 OpenForProcess(::duetos::core::Process* proc, const char* path, u32 granted_
             h.duetfs_node_id = resolved.duetfs_node_id;
             h.duetfs_generation = duetos::fs::duetfs::DuetFsNodeGeneration(duet_handle, resolved.duetfs_node_id);
             h.duetfs_size_bytes = static_cast<u64>(resolved.duetfs_size_bytes);
+            judge_for_guard(h.duetfs_size_bytes);
             h.cursor = 0;
             h.is_canary = CheckOrNoteCanaryDuetNode(duet_handle, resolved.duetfs_node_id, h.duetfs_generation,
                                                     ::duetos::security::CanaryMatchesPath(duet_sub));
@@ -1031,6 +1042,7 @@ u64 OpenForProcess(::duetos::core::Process* proc, const char* path, u32 granted_
         h.ntfs_mft_ref = entry.mft_reference;
         h.ntfs_sequence = entry.sequence;
         h.ntfs_size_bytes = file_size;
+        judge_for_guard(file_size);
         h.cursor = 0;
         h.is_canary = ::duetos::security::CanaryMatchesPath(ntfs_sub);
         (void)CopyPathInto(h.fat32_path, nullptr);
@@ -1102,6 +1114,7 @@ u64 OpenForProcess(::duetos::core::Process* proc, const char* path, u32 granted_
         h.expected_mount_incarnation =
             (disk_pin.expected_incarnation != 0u) ? disk_pin.expected_incarnation : entry.mount_incarnation;
         CopyDirEntry(h.fat32_entry, entry);
+        judge_for_guard(entry.size_bytes);
         h.cursor = 0;
         // Stamp the in-volume path for past-EOF growing writes.
         // `disk_rest` already starts with '/' and addresses the
@@ -1150,7 +1163,8 @@ u64 OpenForProcess(::duetos::core::Process* proc, const char* path, u32 granted_
                 return u64(-1);
         }
         bool rv_dir = false;
-        if (!duetos::fs::RamVolStat(rv_abs, nullptr, &rv_dir, nullptr))
+        u64 rv_size = 0;
+        if (!duetos::fs::RamVolStat(rv_abs, &rv_size, &rv_dir, nullptr))
         {
             SerialWrite("[fs/route] open: ramvol miss path=\"");
             SerialWrite(rv_abs);
@@ -1177,6 +1191,7 @@ u64 OpenForProcess(::duetos::core::Process* proc, const char* path, u32 granted_
         h.fat32_volume_idx = 0;
         for (u64 i = 0; i <= pl; ++i)
             h.ramvol_path[i] = rv_abs[i];
+        judge_for_guard(rv_size);
         h.cursor = 0;
         h.is_canary = ::duetos::security::CanaryMatchesPath(rv_abs);
         (void)CopyPathInto(h.fat32_path, nullptr);
@@ -1549,6 +1564,21 @@ static u64 WriteForProcessImpl(::duetos::core::Process* proc, u64 handle, const 
     if (h.kind == Process::FsBackingKind::Ramfs || h.kind == Process::FsBackingKind::Exfat)
         return u64(-1); // ramfs is .rodata, exFAT handles are read-only
 
+    // Mass-overwrite guard: the new state goes into the row with the commit
+    // of a write that landed, the counts after it.
+    using GuardState = Process::Win32FileHandle::GuardState;
+    const GuardState guard_before = h.guard_state;
+    if (guard_before == GuardState::Existing)
+        h.guard_state = GuardState::ExistingCounted;
+    const auto note_change = [proc, guard_before](u64 bytes)
+    {
+        using ::duetos::core::FsChange;
+        if (guard_before == GuardState::Existing)
+            ::duetos::core::RecordFsChange(proc, FsChange::ExistingFile, 1);
+        ::duetos::core::RecordFsChange(
+            proc, guard_before == GuardState::Fresh ? FsChange::NewData : FsChange::Overwrite, bytes);
+    };
+
     const ::duetos::fs::quota::QuotaHookResize quota_file(
         h.kind == Process::FsBackingKind::Fat32 || h.kind == Process::FsBackingKind::RamVol,
         {h.kind == Process::FsBackingKind::Fat32 ? ::duetos::fs::quota::QuotaHookBackend::Fat32
@@ -1582,6 +1612,7 @@ static u64 WriteForProcessImpl(::duetos::core::Process* proc, u64 handle, const 
         if (!operation.CommitMutable(h))
             return u64(-1);
         PublishHandleModify(h);
+        note_change(static_cast<u64>(wrote));
         return static_cast<u64>(wrote);
     }
 
@@ -1615,6 +1646,7 @@ static u64 WriteForProcessImpl(::duetos::core::Process* proc, u64 handle, const 
             h.duetfs_size_bytes = h.cursor;
         if (!operation.CommitMutable(h))
             return u64(-1);
+        note_change(static_cast<u64>(wrote));
         return static_cast<u64>(wrote);
     }
 
@@ -1661,7 +1693,7 @@ static u64 WriteForProcessImpl(::duetos::core::Process* proc, u64 handle, const 
         h.ntfs_size_bytes = (h.cursor > size_before) ? h.cursor : size_before;
         if (!operation.CommitMutable(h))
             return u64(-1);
-        ::duetos::core::RecordFsWrite(proc, wrote);
+        note_change(wrote);
         return wrote;
     }
 
@@ -1726,7 +1758,7 @@ static u64 WriteForProcessImpl(::duetos::core::Process* proc, u64 handle, const 
         if (!operation.CommitMutable(h))
             return u64(-1);
         PublishHandleModify(h);
-        ::duetos::core::RecordFsWrite(proc, u64(wrote));
+        note_change(u64(wrote));
         return u64(wrote);
     }
 
@@ -1795,7 +1827,7 @@ static u64 WriteForProcessImpl(::duetos::core::Process* proc, u64 handle, const 
         if (!operation.CommitMutable(h))
             return u64(-1);
         PublishHandleModify(h);
-        ::duetos::core::RecordFsWrite(proc, u64(wrote));
+        note_change(u64(wrote));
         return u64(wrote);
     }
     if (branch == LegacyWriteBranch::CappedInPlace)
@@ -1806,7 +1838,7 @@ static u64 WriteForProcessImpl(::duetos::core::Process* proc, u64 handle, const 
         if (!operation.CommitMutable(h))
             return u64(-1);
         PublishHandleModify(h);
-        ::duetos::core::RecordFsWrite(proc, u64(wrote));
+        note_change(u64(wrote));
         return u64(wrote);
     }
     // Identity is the directory slot + generation (unchanged by growth).
@@ -1816,7 +1848,7 @@ static u64 WriteForProcessImpl(::duetos::core::Process* proc, u64 handle, const 
     if (!operation.CommitMutable(h))
         return u64(-1);
     PublishHandleModify(h);
-    ::duetos::core::RecordFsWrite(proc, u64(wrote));
+    note_change(u64(wrote));
     return u64(wrote);
 }
 
@@ -1859,6 +1891,22 @@ u64 TruncateForProcess(::duetos::core::Process* proc, u64 handle, i64 new_size)
         return u64(-1);
     }
 
+    // Mass-overwrite guard: a cut costs the file, unless its content came from
+    // this handle or an earlier write or cut has counted it; cut to nothing,
+    // there is only new data to come.
+    const u64 size_before = HandleSize(h);
+    const auto note_cut = [proc, &h, size_before](u64 target)
+    {
+        using GuardState = Process::Win32FileHandle::GuardState;
+        if (h.guard_state == GuardState::Existing && target < size_before)
+        {
+            ::duetos::core::RecordFsChange(proc, ::duetos::core::FsChange::ExistingFile, 1);
+            h.guard_state = GuardState::ExistingCounted;
+        }
+        if (target == 0)
+            h.guard_state = GuardState::Fresh;
+    };
+
     if (h.kind == Process::FsBackingKind::Ntfs)
     {
         ntfs::Volume* vol = ntfs::NtfsVolumeByHandleMutable(h.ntfs_block_handle);
@@ -1869,6 +1917,7 @@ u64 TruncateForProcess(::duetos::core::Process* proc, u64 handle, i64 new_size)
             return u64(-1);
         PageCacheNoteBackingTruncate(HandleNtfsIdentity(h), nullptr, target_size);
         h.ntfs_size_bytes = target_size;
+        note_cut(target_size);
         if (!operation.CommitMutable(h))
             return u64(-1);
         return 0;
@@ -1896,6 +1945,9 @@ u64 TruncateForProcess(::duetos::core::Process* proc, u64 handle, i64 new_size)
         quota_file.ShrunkTo(target_size);
         PageCacheNoteBackingTruncate(BackingIdentityOf(Process::kLinuxFdBackingRamVol, 0, ram_node, 0), h.ramvol_path,
                                      target_size);
+        note_cut(target_size);
+        if (!operation.CommitMutable(h))
+            return u64(-1);
         PublishHandleModify(h);
         return 0;
     }
@@ -1914,6 +1966,7 @@ u64 TruncateForProcess(::duetos::core::Process* proc, u64 handle, i64 new_size)
             return u64(-1);
         PageCacheNoteBackingTruncate(HandleDuetFsIdentity(h), nullptr, target_size);
         h.duetfs_size_bytes = target_size;
+        note_cut(target_size);
         if (!operation.CommitMutable(h))
             return u64(-1);
         return 0;
@@ -1971,6 +2024,7 @@ u64 TruncateForProcess(::duetos::core::Process* proc, u64 handle, i64 new_size)
         CopyDirEntry(h.fat32_entry, refreshed);
     else
         h.fat32_entry.size_bytes = static_cast<u32>(target_size);
+    note_cut(target_size);
 
     if (!operation.CommitMutable(h))
         return u64(-1);
@@ -2047,6 +2101,7 @@ u64 CreateForProcess(::duetos::core::Process* proc, const char* path, const void
         dh.duetfs_generation = duetos::fs::duetfs::DuetFsNodeGeneration(duet_handle, new_id);
         dh.duetfs_size_bytes = init_len;
         dh.cursor = 0;
+        dh.guard_state = Process::Win32FileHandle::GuardState::Fresh;
         dh.is_canary = CheckOrNoteCanaryDuetNode(duet_handle, new_id, dh.duetfs_generation,
                                                  ::duetos::security::CanaryMatchesPath(duet_sub));
         (void)CopyPathInto(dh.fat32_path, nullptr);
@@ -2057,7 +2112,7 @@ u64 CreateForProcess(::duetos::core::Process* proc, const char* path, const void
             return u64(-1);
         }
         if (init_len > 0)
-            ::duetos::core::RecordFsWrite(proc, init_len);
+            ::duetos::core::RecordFsChange(proc, ::duetos::core::FsChange::NewData, init_len);
         return handle;
     }
     u32 ntfs_handle = 0;
@@ -2109,6 +2164,7 @@ u64 CreateForProcess(::duetos::core::Process* proc, const char* path, const void
         nh.ntfs_sequence = child_sequence;
         nh.ntfs_size_bytes = init_len;
         nh.cursor = 0;
+        nh.guard_state = Process::Win32FileHandle::GuardState::Fresh;
         nh.is_canary = ::duetos::security::CanaryMatchesPath(ntfs_sub);
         (void)CopyPathInto(nh.fat32_path, nullptr);
         const u64 handle = reservation.Publish(nh);
@@ -2118,7 +2174,7 @@ u64 CreateForProcess(::duetos::core::Process* proc, const char* path, const void
             return u64(-1);
         }
         if (init_len > 0)
-            ::duetos::core::RecordFsWrite(proc, init_len);
+            ::duetos::core::RecordFsChange(proc, ::duetos::core::FsChange::NewData, init_len);
         ::duetos::fs::FsWatchPublishOnVolume(WatchVolume(VfsBackend::Ntfs, ntfs_handle), ntfs_sub,
                                              ::duetos::fs::FsWatchMask::kCreate);
         return handle;
@@ -2182,6 +2238,7 @@ u64 CreateForProcess(::duetos::core::Process* proc, const char* path, const void
         for (u64 i = 0; i <= pl; ++i)
             rh.ramvol_path[i] = rv_abs[i];
         rh.cursor = 0;
+        rh.guard_state = Process::Win32FileHandle::GuardState::Fresh;
         rh.is_canary = ::duetos::security::CanaryMatchesPath(rv_abs);
         (void)CopyPathInto(rh.fat32_path, nullptr);
         const u64 handle = reservation.Publish(rh);
@@ -2191,7 +2248,7 @@ u64 CreateForProcess(::duetos::core::Process* proc, const char* path, const void
             return u64(-1);
         }
         if (init_len > 0)
-            ::duetos::core::RecordFsWrite(proc, init_len);
+            ::duetos::core::RecordFsChange(proc, ::duetos::core::FsChange::NewData, init_len);
         ::duetos::fs::FsWatchPublishOnVolume(WatchVolume(VfsBackend::RamVol, 0), rv_abs,
                                              ::duetos::fs::FsWatchMask::kCreate);
         return handle;
@@ -2309,16 +2366,17 @@ u64 CreateForProcess(::duetos::core::Process* proc, const char* path, const void
     // handle's is_canary is false. Stash it explicitly so the
     // write path doesn't read uninitialized state.
     h.is_canary = false;
+    h.guard_state = Process::Win32FileHandle::GuardState::Fresh;
     if (::duetos::core::ProcessWritesLimitedToGrants(proc))
         h.granted_access = ::duetos::core::kPathGrantWriteRow; // disk_read_only was false: inside the write grant
     (void)CopyPathInto(h.fat32_path, disk_rest);
-    // Ransomware-rate guard. Counts the create's init_bytes
-    // payload toward the calling process's window — a typical
+    // Mass-overwrite guard. Counts the create's init_bytes
+    // payload toward the calling process's window: a typical
     // encrypt-loop is "create new file with encrypted contents"
-    // followed by unlink-of-original, so the create surface
-    // matters as much as the in-place write surface.
+    // followed by unlink-of-original. As new data it only trips
+    // together with the unlinks.
     if (init_len > 0)
-        ::duetos::core::RecordFsWrite(proc, init_len);
+        ::duetos::core::RecordFsChange(proc, ::duetos::core::FsChange::NewData, init_len);
     ::duetos::fs::FsWatchPublishOnVolume(WatchVolume(VfsBackend::Fat32, disk_idx), disk_rest,
                                          ::duetos::fs::FsWatchMask::kCreate);
     const u64 handle = reservation.Publish(h);
@@ -2734,6 +2792,7 @@ bool UnlinkForProcess(::duetos::core::Process* proc, const char* path, bool* out
         {
             return false;
         }
+        ::duetos::core::RecordFsChange(proc, ::duetos::core::FsChange::ExistingFile, 1);
         ::duetos::fs::FsWatchPublishOnVolume(WatchVolume(VfsBackend::DuetFs, duet_handle), duet_sub,
                                              ::duetos::fs::FsWatchMask::kDelete);
         return true;
@@ -2757,6 +2816,7 @@ bool UnlinkForProcess(::duetos::core::Process* proc, const char* path, bool* out
             return false;
         if (!ntfs::NtfsDeleteFile(*vol, ntfs_sub))
             return false;
+        ::duetos::core::RecordFsChange(proc, ::duetos::core::FsChange::ExistingFile, 1);
         ::duetos::fs::FsWatchPublishOnVolume(WatchVolume(VfsBackend::Ntfs, ntfs_handle), ntfs_sub,
                                              ::duetos::fs::FsWatchMask::kDelete);
         return true;
@@ -2773,6 +2833,7 @@ bool UnlinkForProcess(::duetos::core::Process* proc, const char* path, bool* out
             return false;
         if (!duetos::fs::RamVolUnlink(rv_abs))
             return false;
+        ::duetos::core::RecordFsChange(proc, ::duetos::core::FsChange::ExistingFile, 1);
         ::duetos::fs::FsWatchPublishOnVolume(WatchVolume(VfsBackend::RamVol, 0), rv_abs,
                                              ::duetos::fs::FsWatchMask::kDelete);
         return true;
@@ -2815,6 +2876,7 @@ bool UnlinkForProcess(::duetos::core::Process* proc, const char* path, bool* out
             *out_sharing_violation = deleted == Win32Fat32MutateResult::SharingViolation;
         return false;
     }
+    ::duetos::core::RecordFsChange(proc, ::duetos::core::FsChange::ExistingFile, 1);
     ::duetos::fs::FsWatchPublishOnVolume(WatchVolume(VfsBackend::Fat32, idx), rest, ::duetos::fs::FsWatchMask::kDelete);
     return true;
 }
@@ -2903,6 +2965,8 @@ bool RenameForProcess(::duetos::core::Process* proc, const char* src, const char
         *out_sharing_violation = false;
     if (proc == nullptr || src == nullptr || dst == nullptr || src[0] == '\0' || dst[0] == '\0')
         return false;
+    // For the mass-overwrite guard; the backends do not say what they replaced.
+    const bool replaces = StatPathForProcess(proc, dst, nullptr, nullptr, nullptr);
     u32 duet_src_h = 0;
     u32 duet_dst_h = 0;
     u32 duet_src_gen = 0;
@@ -2936,6 +3000,8 @@ bool RenameForProcess(::duetos::core::Process* proc, const char* src, const char
                                                  reinterpret_cast<const u8*>(duet_dst_sub), d_len + 1);
         if (st != duetos::fs::duetfs::kStatusOk)
             return false;
+        if (replaces)
+            ::duetos::core::RecordFsChange(proc, ::duetos::core::FsChange::ExistingFile, 1);
         PublishRenameWatch(WatchVolume(VfsBackend::DuetFs, duet_src_h), duet_src_sub, duet_dst_sub);
         return true;
     }
@@ -2949,6 +3015,8 @@ bool RenameForProcess(::duetos::core::Process* proc, const char* src, const char
         if (rv_src_ro || rv_dst_ro || !AllowRenameEndpoints(rv_src, rv_dst) ||
             !duetos::fs::RamVolRename(rv_src, rv_dst))
             return false;
+        if (replaces)
+            ::duetos::core::RecordFsChange(proc, ::duetos::core::FsChange::ExistingFile, 1);
         PublishRenameWatch(WatchVolume(VfsBackend::RamVol, 0), rv_src, rv_dst);
         return true;
     }
@@ -2968,6 +3036,8 @@ bool RenameForProcess(::duetos::core::Process* proc, const char* src, const char
             return false;
         if (!ntfs::NtfsRename(*vol, ntfs_src_sub, ntfs_dst_sub))
             return false;
+        if (replaces)
+            ::duetos::core::RecordFsChange(proc, ::duetos::core::FsChange::ExistingFile, 1);
         PublishRenameWatch(WatchVolume(VfsBackend::Ntfs, ntfs_src_h), ntfs_src_sub, ntfs_dst_sub);
         return true;
     }
@@ -3004,6 +3074,8 @@ bool RenameForProcess(::duetos::core::Process* proc, const char* src, const char
             *out_sharing_violation = moved == Win32Fat32MutateResult::SharingViolation;
         return false;
     }
+    if (replaces)
+        ::duetos::core::RecordFsChange(proc, ::duetos::core::FsChange::ExistingFile, 1);
     PublishRenameWatch(WatchVolume(VfsBackend::Fat32, src_idx), src_rest, dst_rest);
     return true;
 }
@@ -3244,6 +3316,9 @@ bool TruncateForProcess(::duetos::core::Process* proc, const char* path, u64 new
 {
     if (proc == nullptr || path == nullptr || path[0] == '\0')
         return false;
+    // Mass-overwrite guard: a cut costs the file.
+    u64 size_before = 0;
+    const bool cuts = StatPathForProcess(proc, path, &size_before, nullptr, nullptr) && new_size < size_before;
     u32 duet_handle = 0;
     u32 duet_expected_gen = 0;
     char duet_sub[kPathMax];
@@ -3281,6 +3356,8 @@ bool TruncateForProcess(::duetos::core::Process* proc, const char* path, u64 new
         PageCacheNoteBackingTruncate(BackingIdentityOf(::duetos::core::Process::kLinuxFdBackingDuetFs, duet_handle,
                                                        resolved.duetfs_node_id, node_gen, duet_expected_gen),
                                      nullptr, new_size);
+        if (cuts)
+            ::duetos::core::RecordFsChange(proc, ::duetos::core::FsChange::ExistingFile, 1);
         ::duetos::fs::FsWatchPublishOnVolume(WatchVolume(VfsBackend::DuetFs, duet_handle), duet_sub,
                                              ::duetos::fs::FsWatchMask::kModify);
         return true;
@@ -3307,6 +3384,8 @@ bool TruncateForProcess(::duetos::core::Process* proc, const char* path, u64 new
         PageCacheNoteBackingTruncate(
             BackingIdentityNtfs(ntfs_handle, NtfsFullMftReference(entry.mft_reference, entry.sequence)), nullptr,
             new_size);
+        if (cuts)
+            ::duetos::core::RecordFsChange(proc, ::duetos::core::FsChange::ExistingFile, 1);
         ::duetos::fs::FsWatchPublishOnVolume(WatchVolume(VfsBackend::Ntfs, ntfs_handle), ntfs_sub,
                                              ::duetos::fs::FsWatchMask::kModify);
         return true;
@@ -3337,6 +3416,8 @@ bool TruncateForProcess(::duetos::core::Process* proc, const char* path, u64 new
         quota_file.ShrunkTo(new_size);
         PageCacheNoteBackingTruncate(BackingIdentityOf(::duetos::core::Process::kLinuxFdBackingRamVol, 0, ram_node, 0),
                                      rv_abs, new_size);
+        if (cuts)
+            ::duetos::core::RecordFsChange(proc, ::duetos::core::FsChange::ExistingFile, 1);
         ::duetos::fs::FsWatchPublishOnVolume(WatchVolume(VfsBackend::RamVol, 0), rv_abs,
                                              ::duetos::fs::FsWatchMask::kModify);
         return true;
@@ -3381,6 +3462,8 @@ bool TruncateForProcess(::duetos::core::Process* proc, const char* path, u64 new
     growth.Keep();
     quota_file.ShrunkTo(new_size);
     PageCacheNoteBackingTruncate(BackingIdentityFat32(disk_idx, before), disk_rest, new_size);
+    if (cuts)
+        ::duetos::core::RecordFsChange(proc, ::duetos::core::FsChange::ExistingFile, 1);
     ::duetos::fs::FsWatchPublishOnVolume(WatchVolume(VfsBackend::Fat32, disk_idx), disk_rest,
                                          ::duetos::fs::FsWatchMask::kModify);
     return true;
@@ -3656,6 +3739,7 @@ void SelfTest()
     // fields the routing layer reads are populated.
     static Process s_test_proc = {};
     s_test_proc.pid = 0xFEEDU;
+    const ::duetos::core::ScopedSelfTestAuthorization s_test_proc_authorization(s_test_proc);
     s_test_proc.root = RamfsTrustedRoot();
     for (u32 i = 0; i < Process::kWin32HandleCap; ++i)
     {
@@ -4192,6 +4276,7 @@ void RamVolFdSelfTest()
 
     static Process p = {};
     p.pid = 0xFEEEU;
+    const ::duetos::core::ScopedSelfTestAuthorization p_authorization(p);
     p.root = RamfsTrustedRoot();
     for (u32 i = 0; i < Process::kWin32HandleCap; ++i)
     {
@@ -4306,6 +4391,7 @@ void NtfsFdSelfTest()
 
     static Process p = {};
     p.pid = 0xFEEFU;
+    const ::duetos::core::ScopedSelfTestAuthorization p_authorization(p);
     p.root = RamfsTrustedRoot();
     for (u32 i = 0; i < Process::kWin32HandleCap; ++i)
     {

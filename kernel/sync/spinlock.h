@@ -32,9 +32,11 @@
  *     release) before grabbing a ticket.
  *   - Release increments `now_serving` with release ordering and
  *     restores RFLAGS.IF.
- *   - Owner-CPU tracking is debug-only; `owner_cpu` is written under
- *     the lock and read only for diagnostics. Do not rely on it for
- *     correctness.
+ *   - `owner_cpu` is written under the lock. It decides whether an
+ *     acquire is a self-deadlock (panic, or `Deadlock` on the try
+ *     path, which SpinLockRecursiveGuard takes for "already mine"),
+ *     so an unowned lock must never name a CPU. SpinLockOwner makes
+ *     all-zero bytes mean "no owner" for that reason.
  *   - `class_id` ties the lock into the lockdep-lite locking-order
  *     graph. Tagged locks get `LockdepBefore/AfterAcquire` and
  *     `LockdepBeforeRelease` calls in their acquire/release paths.
@@ -58,6 +60,39 @@
 namespace duetos::sync
 {
 
+/// What `owner_cpu` reads as while nobody owns the lock.
+inline constexpr u32 kSpinLockNoOwner = 0xFFFFFFFFu;
+
+/// CPU number of a lock's holder, stored as number + 1 so that zeroed memory
+/// (`SpinLock x{}`, memset, .bss) means "no owner" and not "CPU 0". A ticket is
+/// taken before the owner is written, so on a lock's first acquisition CPU 0
+/// would otherwise mistake another CPU's ticket for its own. Reads and writes
+/// use plain CPU numbers; kSpinLockNoOwner maps to the zero encoding.
+class SpinLockOwner
+{
+  public:
+    SpinLockOwner() = default;
+    constexpr SpinLockOwner(u32 cpu) : m_encoded(Encode(cpu)) {}
+
+    SpinLockOwner& operator=(u32 cpu)
+    {
+        __atomic_store_n(&m_encoded, Encode(cpu), __ATOMIC_RELAXED);
+        return *this;
+    }
+
+    operator u32() const
+    {
+        const u32 encoded = __atomic_load_n(&m_encoded, __ATOMIC_RELAXED);
+        return encoded == 0u ? kSpinLockNoOwner : encoded - 1u;
+    }
+
+  private:
+    static constexpr u32 Encode(u32 cpu) { return cpu == kSpinLockNoOwner ? 0u : cpu + 1u; }
+
+    u32 m_encoded;
+};
+static_assert(sizeof(SpinLockOwner) == sizeof(u32));
+
 struct SpinLock
 {
     // Ticket dispenser: each Acquire fetch-adds this and uses the
@@ -72,16 +107,16 @@ struct SpinLock
     // ticket equals this value; Release increments it.
     volatile u32 now_serving;
 
-    // Diagnostic only: CPU index of current holder (or 0xFFFFFFFF if
-    // unlocked). Never consulted for correctness.
-    volatile u32 owner_cpu;
+    // CPU index of the current holder, kSpinLockNoOwner while unlocked and
+    // between a ticket's claim and the holder's write.
+    SpinLockOwner owner_cpu;
 
     // Lockdep class. Default 0 = `kLockClassUnclassified` —
     // untagged locks skip the lockdep hooks entirely. Tag with a
     // canonical class ID from `lockdep.h` (kLockClass*) at the
     // lock's declaration site to opt into locking-order
     // validation. Keeping this u16 lets the struct stay packed
-    // alongside the diagnostic owner_cpu.
+    // alongside owner_cpu.
     LockClass class_id;
 };
 

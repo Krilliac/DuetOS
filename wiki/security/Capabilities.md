@@ -15,7 +15,7 @@ grant ceiling. Every privileged syscall checks an effective snapshot:
 
 A denial by the central gate logs `SyscallDispatch: capability gate denied`
 with the syscall number and the pid, and returns `-EACCES`; the shell
-command `caplog` shows the missing cap. Handlers with their own check
+command `caplog` (admin line) shows the missing cap. Handlers with their own check
 return their own failure value (`SYS_WRITE` returns `-EACCES`,
 `SYS_FILE_OPEN` `-1`, `SYS_PROCESS_OPEN` 0). Some of them, such as these
 three, print `[sys] denied syscall=<NAME> pid=<P> cap=<NAME>`; others,

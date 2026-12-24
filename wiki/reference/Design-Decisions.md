@@ -21036,6 +21036,59 @@ Ruled out:
   so the command's result would be lost. Only a reset or a connection closed in
   both directions stops it (`SocketConnectionGone`).
 
+## 2026-12-24: kernel core and Linux ABI hardening (lane v-cve-linux)
+
+- **A zeroed `SpinLock` is unowned.** `owner_cpu` is stored as CPU number + 1
+  (`SpinLockOwner`), because the owner decides `Deadlock` / panic and a ticket
+  is taken before the owner is written. Ruled out: a default member
+  initialiser `= 0xFFFFFFFF`. It does nothing for objects that are memset or
+  cast from zeroed storage (`Process`, `KEvent`), and every canonical-zero
+  check would have had to learn a second "empty" pattern.
+- **A spawned child joins its creator's cgroup in `kernel/proc/spawn.cpp`**
+  (`SpawnPublishPrimaryTask`), through `proc/cgroup` and not through the Linux
+  cgroup layer: `spawn.cpp` may not include a subsystem. The price is that a
+  refused native spawn is not counted in `pids.events`.
+- **`cgroup.procs` re-checks the target's lifecycle after the attach** instead
+  of holding the target's `vm_transaction_lock` across it
+  (`ScopedProcessRuntimeAccess`): same result, no sleeping mutex under the
+  write path, no self-deadlock question when a process attaches itself.
+- **One lock (`g_tree_lock`) ties a cgroup's table slot to its sidecar state.**
+  Ruled out for now: a creation generation on `CgroupNode` checked at every
+  use of `g_ext_states[]`; it needs the table lock inside `g_ext_lock` at about
+  fifteen sites. A removal count per slot, under `g_tree_lock`, is enough for
+  the one caller that drops the lock between check and store (`io.max`).
+- **`clone` / `clone3` refuse what they do not implement**, including
+  `CLONE_PIDFD` and `CLONE_CLEAR_SIGHAND`, which the audit item did not name:
+  a dropped flag is a promise the caller believes. `CLONE_PARENT` and
+  `CLONE_PTRACE` too. `CLONE_IO`, `CLONE_UNTRACED` and `CLONE_DETACHED` are
+  accepted without effect: the caller loses nothing by it.
+- **`ElfAdmit` is the one place that refuses an ELF for its content**, and
+  both `execve` paths call it before their point of no return. Ruled out:
+  a W+X value in `ElfStatus` (validation would then depend on policy) and
+  asking the guard twice (two prompts for one program). The layout (segment
+  span, stack, entry points, linker over the program) is part of it since
+  2026-12-24: `PlanElfLayout` decides it once, for `ElfAdmit` and `ElfLoadEx`.
+  Its price: the caller must fix `stack_pages` and the bases before it asks.
+- **The fs write-rate guard is about destroyed files, not about speed.** It
+  killed every copy, unpack or download above 16 MiB in a second. A window now
+  trips on overwritten bytes above its cap (as before), or on all bytes above
+  its cap once more than 8 existing files (`kAuthorizationFsExistingFileCap`)
+  were deleted, replaced, cut or opened for in-place writing in it. Where
+  writes were counted already, the byte totals that trip are the old ones, so
+  no program is killed for them that was not before; Win32 writes to DuetFS and
+  RamVol, which nobody counted, now are. Given up: the attack on 8 files or
+  fewer per window. The file is judged at open (`kLinuxFdFlagFreshFile`,
+  `GuardState`) by its size and not by who created it: `CreateFileW` closes the
+  handle that made the file and opens a second one, which the first version
+  took for an old file. So a program that sizes its new file first and then
+  fills it counts as new data. An existing file counts once per handle, not
+  once per cut: nine cuts of one log used up the limit. Ruled
+  out: exempting new files alone ("write an encrypted copy, unlink the
+  original" would pass); charging deletes by bytes (kills `rm`, and `mv` and
+  `gzip` of one large file); a file count without bytes (kills `rm -r`);
+  raising the caps (a fast disk meets any number); counting only deletes (a few
+  bytes written into each original ruin it as well).
+
 ## 2026-12-24: Direct3D colours round at 0.49, D3D9 draws on the shared rasterizer (w-d3d)
 
 `dxr_pack_rgba` and `dx_bb_clear_rgba` cut a colour to its byte. A flat

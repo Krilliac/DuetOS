@@ -99,8 +99,10 @@ cleaned (see [Logging and Tracing](../kernel/Logging-And-Tracing.md)).
 
 - **Residual:** direct `SerialWrite` lines elsewhere still print names and paths
   as they come, for example in `loader/pe_loader.cpp` (DLL and function names),
-  `syscall/syscall.cpp` and `fs/file_route.cpp` (paths) and the file systems'
-  directory listings. Move them to `SerialWriteUntrusted` and add a contract
+  `fs/file_route.cpp` (paths), `syscall/syscall.cpp` (the DLL name in the
+  `[dll-load]` lines and the undecoded import name; its 14 caller-path lines
+  are done, `test_native_fs_path_syscalls`) and the file systems' directory
+  listings. Move them to `SerialWriteUntrusted` and add a contract
   test that names the files it covers.
 
 ### Real KASAN
@@ -1509,6 +1511,13 @@ lock; batch those writes first.
 ### ResourceDomain frame + tick charging
 
 - Spawn budgets are clamped per process (`ProcessDeriveSpawnBudgets`), so a spawn tree's aggregate frames and ticks still grow with fan-out. Charge frames and ticks to the spawn-tree ResourceDomain (touches `AddressSpaceMapUserPage` and the scheduler tick charge). `// GAP:` in `kernel/proc/process.cpp` and `kernel/syscall/syscall.cpp`.
+
+### Mass-overwrite guard: ask before the kill, and count a process tree
+
+- New files no longer trip the guard ([Attack Simulation](../security/Attack-Simulation.md#mass-overwrite-guard--canary-wall)). It still kills ordinary work that looks the same as an attack: moving more than 8 files to another volume at over 16 MiB/s, and rewriting or appending to one existing large file that fast (a disk image, a database, a resumed download). Two more need no old content over the cap, only new bytes above it in the same window: copying or unpacking over more than 8 existing files (`O_TRUNC`, `CREATE_ALWAYS`), and deleting more than 8 of the program's own temporary files (an unlink counts whoever made the file). Pause the program and ask the signed-in admin; kill when nobody can answer.
+- The windows belong to one process. A program that writes the copies in one process and deletes the originals in another is not caught, and one that forks a child per 16 MiB never was. Charge the spawn tree's ResourceDomain.
+- A handle counts its file once. A cut through a Linux descriptor that was opened for writing in an earlier window, or inherited from the process that opened it, is not counted in the window (or process) where it happens; at most 16 descriptors per process. A count per distinct file and window would close that.
+- Bytes stored through a shared file mapping (`linux_file_mmap.cpp`) are not counted; opening the file for writing is.
 
 ### Cgroup tree mutation by kCapDebug holders
 

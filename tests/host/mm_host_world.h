@@ -375,7 +375,7 @@ inline u32 HostThreadTag()
 
 core::Result<IrqFlags> SpinLockTryAcquire(SpinLock& lock)
 {
-    if (__atomic_load_n(&lock.owner_cpu, __ATOMIC_ACQUIRE) == HostThreadTag())
+    if (lock.owner_cpu == HostThreadTag())
     {
         return core::Err{core::ErrorCode::Deadlock};
     }
@@ -383,7 +383,7 @@ core::Result<IrqFlags> SpinLockTryAcquire(SpinLock& lock)
     {
         return core::Err{core::ErrorCode::Busy};
     }
-    __atomic_store_n(&lock.owner_cpu, HostThreadTag(), __ATOMIC_RELEASE);
+    lock.owner_cpu = HostThreadTag();
     if (mm_world::t_on_acquire)
     {
         mm_world::t_on_acquire();
@@ -431,7 +431,7 @@ void SpinLockRelease(SpinLock& lock, IrqFlags)
     {
         mm_world::t_on_release();
     }
-    __atomic_store_n(&lock.owner_cpu, 0u, __ATOMIC_RELEASE);
+    lock.owner_cpu = kSpinLockNoOwner;
     __atomic_store_n(&lock.next_ticket, 0u, __ATOMIC_RELEASE);
     if (mm_world::t_once_released)
     {

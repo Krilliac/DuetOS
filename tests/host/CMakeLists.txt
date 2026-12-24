@@ -8479,6 +8479,7 @@ host_kernel_function(w3u_bd_ramvol_wiring fs/file_route.cpp "u64 CreateForProces
 add_host_test(linux_clone_w3ubh)
 target_compile_definitions(test_linux_clone_w3ubh PRIVATE DUETOS_HOST_TEST=1)
 host_kernel_function(linux_clone_w3ubh subsystems/linux/syscall_clone.cpp "i64 DoClone" bh_do_clone)
+host_kernel_function(linux_clone_w3ubh subsystems/linux/syscall_clone.cpp "i64 DoClone3" bh_do_clone3)
 # w3u-d5 held patch (BS41): shell_wget ParseUrl stops host at '?'/'#' and drops fragments.
 add_host_test(shell_wget_url_w3ud5)
 target_compile_definitions(test_shell_wget_url_w3ud5 PRIVATE DUETOS_HOST_TEST=1)
@@ -10869,7 +10870,7 @@ host_kernel_function(authz_time_sampling proc/process.cpp "bool ProcessInspectAu
 host_kernel_function(authz_time_sampling proc/process.cpp "bool ProcessCapsGrantLease" ats_process_grant_lease)
 host_kernel_function(authz_time_sampling proc/process.cpp "CapSet ProcessCapsDisableMask" ats_process_disable_mask)
 host_kernel_function(authz_time_sampling proc/process.cpp "CapSet ProcessCapsDropMask" ats_process_drop_mask)
-host_kernel_function(authz_time_sampling proc/process.cpp "i32 RecordFsWriteCheckLevel" ats_record_fs_write_level)
+host_kernel_function(authz_time_sampling proc/process.cpp "i32 RecordFsChangeCheckLevel" ats_record_fs_write_level)
 
 # LG-ramvol-vfs-quota: S12 (RamNode + symlink-target quota charging & caps),
 # S17/B21 (shrink zeroes partial last frame), B10 (node-id-pinned Linux RamVol
@@ -14082,6 +14083,7 @@ add_host_test(security_event_dump)
 target_compile_definitions(test_security_event_dump PRIVATE DUETOS_HOST_TEST=1)
 target_sources(test_security_event_dump PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/security/event_ring.cpp")
 host_kernel_function(security_event_dump shell/shell_security.cpp "void CmdSecEvents" sed_cmd_secevents)
+host_kernel_function(security_event_dump shell/shell_security.cpp "void CmdCaplog" sed_cmd_caplog)
 
 # fx-theme-restore: a theme read back from SESSION.CFG (or named again in the
 # shell) is published to every surface that keeps its own colours. Real
@@ -15444,6 +15446,38 @@ add_host_test(sxs_dll)
 target_sources(test_sxs_dll PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/loader/sxs_dll.cpp")
 host_kernel_function(sxs_dll syscall/syscall.cpp "void DiscardStagedDlls" sxs_dll_discard_staged)
 host_kernel_function(sxs_dll syscall/syscall.cpp "u64 StageBuiltinDll" sxs_dll_stage_builtin)
+
+# A zeroed spinlock has no owner: CPU 0 must not mistake another CPU's first acquisition for its own.
+add_host_test(spinlock_unowned_init)
+target_link_libraries(test_spinlock_unowned_init PRIVATE Threads::Threads)
+host_kernel_function(spinlock_unowned_init sync/spinlock.cpp "inline bool LockIsHeld" sui_held)
+host_kernel_function(spinlock_unowned_init sync/spinlock.cpp "inline bool HeldBySelf" sui_held_by_self)
+host_kernel_function(spinlock_unowned_init sync/spinlock.cpp "IrqFlags SpinLockAcquire" sui_acquire)
+host_kernel_function(spinlock_unowned_init sync/spinlock.cpp "void SpinLockRelease" sui_release)
+host_kernel_function(spinlock_unowned_init sync/spinlock.cpp "core::Result<IrqFlags> TryAcquireImpl" sui_try_impl)
+host_kernel_function(spinlock_unowned_init sync/spinlock.cpp "core::Result<IrqFlags> SpinLockTryAcquire" sui_try)
+
+# Its rmdir test runs a second CPU on a thread.
+target_link_libraries(test_linux_cgroup_rt_wave22 PRIVATE Threads::Threads)
+# A native or Win32 spawn keeps the child in its creator's cgroup (the shared last step of the spawn paths).
+host_kernel_function(linux_cgroup_rt_wave22 proc/spawn.cpp "bool SpawnCallerCgroupAllowsChild" lcr_spawn_allows)
+host_kernel_function(linux_cgroup_rt_wave22 proc/spawn.cpp "sched::TaskCreateResult SpawnPublishPrimaryTask" lcr_spawn_publish)
+
+# The SYS_READ and SYS_STAT cases, compiled verbatim: /proc diagnostic nodes need kCapDiag, paths are escaped in the log.
+add_host_test(native_fs_path_syscalls)
+target_compile_definitions(test_native_fs_path_syscalls PRIVATE DUETOS_HOST_TEST=1)
+fuvm_extract_case(native_fs_path_syscalls SYS_READ nfp_sys_read)
+fuvm_extract_case(native_fs_path_syscalls SYS_STAT nfp_sys_stat)
+
+# ElfAdmit, lifted: what can refuse an ELF before execve gives up the caller's image.
+add_host_test(elf_admission)
+target_compile_definitions(test_elf_admission PRIVATE DUETOS_HOST_TEST=1)
+fuvm_extract_span(elf_admission loader/elf_loader.cpp "constexpr u64 kMaxSegmentSpanBytes = " "constexpr u64 kMaxStackPages = 512;" ead_limits)
+fuvm_extract_span(elf_admission loader/elf_loader.cpp "struct MinVaddrCtx" "// Format and W^X for one image" ead_layout)
+host_kernel_function(elf_admission loader/elf_loader.cpp "ElfAdmitStatus AdmitImageFormat" ead_admit_image_format)
+host_kernel_function(elf_admission loader/elf_loader.cpp "ElfAdmitStatus ElfAdmit" ead_elf_admit)
+# Both execve paths ask ElfAdmit before they tear the caller's image down.
+add_test(NAME execve_admission_order_contract COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/../../tools/test/test-execve-admission-order-contract.py")
 
 # Lane b1-power-audio: power snapshot cache, power events, chipset watchdog.
 add_host_test(power_snapshot_cache)

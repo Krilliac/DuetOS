@@ -3027,6 +3027,19 @@ void SyscallDispatch(arch::TrapFrame* frame)
             return;
         }
 
+        // Format, W^X, layout and the security guard, asked while the caller
+        // still has its old image: a refusal is -1 to a caller that goes on
+        // running.
+        core::ElfLoadOptions exec_opts{};
+        exec_opts.image_name = kpath;
+        if (core::ElfAdmit(buf, e.size_bytes, exec_opts) != core::ElfAdmitStatus::Ok)
+        {
+            mm::KFree(buf);
+            frame->rax = static_cast<u64>(-1);
+            return;
+        }
+        exec_opts.admitted = true;
+
         // Exclude every VM/Section transaction targeting this Process from
         // the single-task check through new-image publication. A foreign
         // kCapDebug caller can retain the Process while exec runs; without
@@ -3113,7 +3126,7 @@ void SyscallDispatch(arch::TrapFrame* frame)
         // same AS. Past this point any failure is fatal — the caller's
         // old address space and stack authority are already gone.
         mm::AddressSpaceClearUserMappings(caller->as);
-        const core::ElfLoadResult r = core::ElfLoad(buf, e.size_bytes, caller->as);
+        const core::ElfLoadResult r = core::ElfLoadEx(buf, e.size_bytes, caller->as, exec_opts);
         mm::KFree(buf);
         if (!r.ok)
         {
@@ -3172,7 +3185,7 @@ void SyscallDispatch(arch::TrapFrame* frame)
         arch::SerialWrite("[execve] task pid=");
         arch::SerialWriteHex(caller->pid);
         arch::SerialWrite(" -> ");
-        arch::SerialWrite(kpath);
+        arch::SerialWriteUntrusted(kpath);
         arch::SerialWrite(" entry=");
         arch::SerialWriteHex(r.entry_va);
         arch::SerialWrite(" rsp=");
@@ -4992,7 +5005,7 @@ void SyscallDispatch(arch::TrapFrame* frame)
             arch::SerialWrite("[fs] read miss pid=");
             arch::SerialWriteHex(proc->pid);
             arch::SerialWrite(" path=\"");
-            arch::SerialWrite(kpath);
+            arch::SerialWriteUntrusted(kpath);
             arch::SerialWrite("\"\n");
             frame->rax = static_cast<u64>(-1);
             return;
@@ -5002,8 +5015,18 @@ void SyscallDispatch(arch::TrapFrame* frame)
             arch::SerialWrite("[fs] read not-file pid=");
             arch::SerialWriteHex(proc->pid);
             arch::SerialWrite(" path=\"");
-            arch::SerialWrite(kpath);
+            arch::SerialWriteUntrusted(kpath);
             arch::SerialWrite("\"\n");
+            frame->rax = static_cast<u64>(-1);
+            return;
+        }
+        // The /proc nodes with kernel log text and trap frames need kCapDiag
+        // here as on the open path (file_route) and the Linux paths; before
+        // the size is looked at, so the answer says nothing about content.
+        if (vnode.backend == fs::VfsBackend::Ramfs && fs::RamfsNodeRequiresDiagCap(vnode.ramfs) &&
+            !ProcessHasCap(proc, kCapDiag))
+        {
+            RecordSandboxDenial(kCapDiag);
             frame->rax = static_cast<u64>(-1);
             return;
         }
@@ -5014,7 +5037,7 @@ void SyscallDispatch(arch::TrapFrame* frame)
         // rax and handles partial reads.
         const u64 file_sz = fs::VfsNodeSize(vnode);
         const u64 cap_bytes = frame->rdx;
-        const u64 to_copy = (file_sz < cap_bytes) ? file_sz : cap_bytes;
+        u64 to_copy = (file_sz < cap_bytes) ? file_sz : cap_bytes;
         if (to_copy == 0)
         {
             frame->rax = 0;
@@ -5023,12 +5046,40 @@ void SyscallDispatch(arch::TrapFrame* frame)
 
         if (vnode.backend == fs::VfsBackend::Ramfs)
         {
-            if (vnode.ramfs == nullptr || vnode.ramfs->file_bytes == nullptr ||
-                !mm::CopyToUser(reinterpret_cast<void*>(frame->rsi), vnode.ramfs->file_bytes, to_copy))
+            // Through RamfsCopyFileBytes, which holds the node's lock: a
+            // writable or snapshot node's bytes can be replaced while this
+            // runs, so its pointer is not ours to hand to CopyToUser. One
+            // bounded kernel buffer, whatever the file size.
+            constexpr u64 kRamfsBounceBytes = 64ull * 1024ull;
+            const u64 bounce_bytes = (to_copy < kRamfsBounceBytes) ? to_copy : kRamfsBounceBytes;
+            u8* bounce = static_cast<u8*>(mm::KMalloc(bounce_bytes));
+            if (bounce == nullptr)
             {
                 frame->rax = static_cast<u64>(-1);
                 return;
             }
+            u64 done = 0;
+            bool fault = false;
+            while (done < to_copy)
+            {
+                const u64 want = (to_copy - done < bounce_bytes) ? to_copy - done : bounce_bytes;
+                const u64 got = fs::RamfsCopyFileBytes(vnode.ramfs, done, bounce, want);
+                if (got == 0)
+                    break; // the file shrank since its size was read: a short read
+                if (!mm::CopyToUser(reinterpret_cast<void*>(frame->rsi + done), bounce, got))
+                {
+                    fault = true;
+                    break;
+                }
+                done += got;
+            }
+            mm::KFree(bounce);
+            if (fault)
+            {
+                frame->rax = static_cast<u64>(-1);
+                return;
+            }
+            to_copy = done;
         }
         else
         {
@@ -5083,7 +5134,7 @@ void SyscallDispatch(arch::TrapFrame* frame)
         arch::SerialWrite("[fs] read ok pid=");
         arch::SerialWriteHex(proc->pid);
         arch::SerialWrite(" path=\"");
-        arch::SerialWrite(kpath);
+        arch::SerialWriteUntrusted(kpath);
         arch::SerialWrite("\" bytes=");
         arch::SerialWriteHex(to_copy);
         arch::SerialWrite("\n");
@@ -5129,8 +5180,17 @@ void SyscallDispatch(arch::TrapFrame* frame)
             arch::SerialWrite("[fs] stat miss pid=");
             arch::SerialWriteHex(proc->pid);
             arch::SerialWrite(" path=\"");
-            arch::SerialWrite(kpath);
+            arch::SerialWriteUntrusted(kpath);
             arch::SerialWrite("\"\n");
+            frame->rax = static_cast<u64>(-1);
+            return;
+        }
+
+        // The size of a kCapDiag-only /proc node is withheld with its bytes.
+        if (vnode.backend == fs::VfsBackend::Ramfs && fs::RamfsNodeRequiresDiagCap(vnode.ramfs) &&
+            !ProcessHasCap(proc, kCapDiag))
+        {
+            RecordSandboxDenial(kCapDiag);
             frame->rax = static_cast<u64>(-1);
             return;
         }
@@ -5148,7 +5208,7 @@ void SyscallDispatch(arch::TrapFrame* frame)
         arch::SerialWrite("[fs] stat ok pid=");
         arch::SerialWriteHex(proc->pid);
         arch::SerialWrite(" path=\"");
-        arch::SerialWrite(kpath);
+        arch::SerialWriteUntrusted(kpath);
         arch::SerialWrite("\" size=");
         arch::SerialWriteHex(size);
         arch::SerialWrite("\n");
@@ -5213,7 +5273,7 @@ void SyscallDispatch(arch::TrapFrame* frame)
             arch::SerialWrite("[sys] spawn miss pid=");
             arch::SerialWriteHex(proc->pid);
             arch::SerialWrite(" path=\"");
-            arch::SerialWrite(kpath);
+            arch::SerialWriteUntrusted(kpath);
             arch::SerialWrite("\"\n");
             frame->rax = static_cast<u64>(-1);
             return;
@@ -5278,7 +5338,7 @@ void SyscallDispatch(arch::TrapFrame* frame)
             arch::SerialWrite("[sys] spawn fail pid=");
             arch::SerialWriteHex(proc->pid);
             arch::SerialWrite(" path=\"");
-            arch::SerialWrite(kpath);
+            arch::SerialWriteUntrusted(kpath);
             arch::SerialWrite("\"\n");
             frame->rax = static_cast<u64>(-1);
             return;
@@ -5288,7 +5348,7 @@ void SyscallDispatch(arch::TrapFrame* frame)
         arch::SerialWrite(" child=");
         arch::SerialWriteHex(child_pid);
         arch::SerialWrite(" path=\"");
-        arch::SerialWrite(kpath);
+        arch::SerialWriteUntrusted(kpath);
         arch::SerialWrite("\"\n");
         frame->rax = child_pid;
         return;
@@ -5834,7 +5894,7 @@ void SyscallDispatch(arch::TrapFrame* frame)
                 const bool no_base = failure == ::duetos::loader::SxsLoadFailure::NoBase;
                 arch::SerialWrite(no_base ? "[dll-load] no room in the address space (side-by-side) name=\""
                                           : "[dll-load] DllLoad FAIL (side-by-side) name=\"");
-                arch::SerialWrite(has_subdir ? raw_path : kname);
+                arch::SerialWriteUntrusted(has_subdir ? raw_path : kname);
                 arch::SerialWrite("\"\n");
                 (void)sched::SetCurrentTaskWin32LastError(::duetos::loader::SxsLoadError(failure));
                 frame->rax = 0;
@@ -5881,13 +5941,13 @@ void SyscallDispatch(arch::TrapFrame* frame)
                 // PE is observed to REQUIRE a contract's functions
                 // rather than probe for them.
                 arch::SerialWrite("[dll-load] api-set contract has no host (returning NULL, as Windows does) name=\"");
-                arch::SerialWrite(kname);
+                arch::SerialWriteUntrusted(kname);
                 arch::SerialWrite("\"\n");
             }
             else
             {
                 arch::SerialWrite("[dll-load] miss path=\"");
-                arch::SerialWrite(has_subdir ? raw_path : kname);
+                arch::SerialWriteUntrusted(has_subdir ? raw_path : kname);
                 arch::SerialWrite("\"\n");
             }
             // LoadLibrary's documented failure contract is NULL with the
@@ -5928,7 +5988,7 @@ void SyscallDispatch(arch::TrapFrame* frame)
             DiscardStagedDlls(proc, staged, first_new_image, staged_count);
             arch::SerialLineGuard guard;
             arch::SerialWrite("[dll-load] import bind FAIL name=\"");
-            arch::SerialWrite(has_subdir ? raw_path : kname);
+            arch::SerialWriteUntrusted(has_subdir ? raw_path : kname);
             arch::SerialWrite("\"\n");
             frame->rax = 0;
             return;
@@ -5987,7 +6047,7 @@ void SyscallDispatch(arch::TrapFrame* frame)
             arch::SerialWrite("[dll-load] runtime-map PASS\n");
         }
         arch::SerialWrite(side_by_side ? "[dll-load] OK (side-by-side) name=\"" : "[dll-load] OK name=\"");
-        arch::SerialWrite(has_subdir ? raw_path : kname);
+        arch::SerialWriteUntrusted(has_subdir ? raw_path : kname);
         arch::SerialWrite("\" base=");
         arch::SerialWriteHex(base);
         arch::SerialWrite("\n");

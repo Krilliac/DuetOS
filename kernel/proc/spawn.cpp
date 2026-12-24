@@ -52,6 +52,7 @@
 #include "mm/reclaim.h"
 #include "mm/uaccess_bounds.h"
 #include "mm/vdso_vvar.h"
+#include "proc/cgroup.h"
 #include "proc/dll_preload_policy.h"
 #include "proc/launch_timing.h"
 #include "proc/process.h"
@@ -423,6 +424,47 @@ void PreparePrimaryUserStackTask(sched::Task* task, void* raw_context)
     if (context->start_suspended)
         sched::SchedPrepareInitialSuspend(task);
     context->primary_tid = sched::TaskId(task);
+}
+
+// A process started with SYS_SPAWN / SYS_PROCESS_SPAWN* stays in the cgroup of
+// the process that asked for it, as a fork child does. Otherwise one spawn
+// leaves pids.max, cpu.max, memory.max and io.max behind. Boot, the shell and
+// the service manager spawn from kernel threads: no creator, nothing placed.
+// Checked before the image is loaded so a full cgroup costs no load.
+bool SpawnCallerCgroupAllowsChild()
+{
+    const Process* creator = CurrentProcess();
+    return creator == nullptr || ::duetos::proc::cgroup::CgroupCanForkPid(static_cast<u32>(creator->pid));
+}
+
+// Last step of every spawn path: the child joins its creator's cgroup while
+// it is still private, then its first task is published. A refusal consumes
+// the caller's Process reference, as a failed task creation does.
+sched::TaskCreateResult SpawnPublishPrimaryTask(Process* proc, sched::TaskPrepareFn prepare, void* prepare_context)
+{
+    using ::duetos::proc::cgroup::CgroupStatus;
+    const Process* creator = CurrentProcess();
+    const u32 child_pid = static_cast<u32>(proc->pid);
+    // NotFound: the creator is in no cgroup, so the child is in none.
+    const CgroupStatus joined = creator == nullptr
+                                    ? CgroupStatus::NotFound
+                                    : ::duetos::proc::cgroup::CgroupForkPid(static_cast<u32>(creator->pid), child_pid);
+    if (joined != CgroupStatus::Ok && joined != CgroupStatus::NotFound)
+    {
+        // GAP: a refusal here is counted in the cgroup table's pids_limit_rejects but not in
+        // pids.events "max", which the Linux cgroup layer keeps - revisit when the event
+        // counters move into proc/cgroup. No log line: a program can repeat this at will.
+        ProcessRelease(proc);
+        return sched::TaskCreateResult{false, 0};
+    }
+    const sched::TaskCreateResult result =
+        prepare != nullptr
+            ? sched::SchedCreateUserPrepared(&Ring3UserEntry, nullptr, proc->name, proc, prepare, prepare_context)
+            : sched::SchedCreateUser(&Ring3UserEntry, nullptr, proc->name, proc);
+    // A Private teardown skips the exit hooks, so take the row back here.
+    if (!result.created && joined == CgroupStatus::Ok)
+        (void)::duetos::proc::cgroup::CgroupDetachPid(child_pid);
+    return result;
 }
 
 bool WriteUserRangeToAddressSpace(mm::AddressSpace* as, u64 user_va, const u8* src, u64 len)
@@ -872,7 +914,7 @@ u64 SpawnElfFile(const char* name, const u8* elf_bytes, u64 elf_len, CapSet caps
     using arch::SerialWriteHex;
     using namespace duetos::mm;
 
-    if (elf_bytes == nullptr || elf_len == 0 || root == nullptr)
+    if (elf_bytes == nullptr || elf_len == 0 || root == nullptr || !SpawnCallerCgroupAllowsChild())
     {
         return 0;
     }
@@ -896,6 +938,7 @@ u64 SpawnElfFile(const char* name, const u8* elf_bytes, u64 elf_len, CapSet caps
     }
     ElfLoadOptions load_opts{};
     load_opts.stack_pages = ComputeNativeStackPagesForBudget(frame_budget);
+    load_opts.image_name = name;
     const ElfLoadResult r = ElfLoadEx(elf_bytes, elf_len, as, load_opts);
     if (!r.ok)
     {
@@ -947,7 +990,7 @@ u64 SpawnElfFile(const char* name, const u8* elf_bytes, u64 elf_len, CapSet caps
         SerialWrite("\n");
     }
     const u64 pid = proc->pid;
-    if (sched::SchedCreateUser(&Ring3UserEntry, nullptr, proc->name, proc) == nullptr)
+    if (SpawnPublishPrimaryTask(proc, nullptr, nullptr) == nullptr)
         return 0;
     return pid;
 }
@@ -975,7 +1018,7 @@ u64 SpawnElfLinux(const char* name, const u8* elf_bytes, u64 elf_len, CapSet cap
     using arch::SerialWriteHex;
     using namespace duetos::mm;
 
-    if (elf_bytes == nullptr || elf_len == 0 || root == nullptr)
+    if (elf_bytes == nullptr || elf_len == 0 || root == nullptr || !SpawnCallerCgroupAllowsChild())
     {
         return 0;
     }
@@ -1011,6 +1054,8 @@ u64 SpawnElfLinux(const char* name, const u8* elf_bytes, u64 elf_len, CapSet cap
     load_opts.interp_bytes = interp_buf;
     load_opts.interp_len = interp_len;
     load_opts.interp_base = kElfInterpDefaultBase;
+    load_opts.image_name = name;
+    load_opts.interp_name = interp_path;
 
     const ElfLoadResult r = ElfLoadEx(elf_bytes, elf_len, as, load_opts);
     if (interp_buf != nullptr)
@@ -1116,7 +1161,7 @@ u64 SpawnElfLinux(const char* name, const u8* elf_bytes, u64 elf_len, CapSet cap
         SerialWrite("\n");
     }
     const u64 pid = proc->pid;
-    if (sched::SchedCreateUser(&Ring3UserEntry, nullptr, proc->name, proc) == nullptr)
+    if (SpawnPublishPrimaryTask(proc, nullptr, nullptr) == nullptr)
         return 0;
     return pid;
 }
@@ -1441,7 +1486,8 @@ u64 SpawnPeCommon(const char* name, const u8* pe_bytes, u64 pe_len, const PeByte
 
     const bool streaming = (stream_src != nullptr);
     const u64 total_file_len = streaming ? stream_src->file_len : pe_len;
-    if (pe_bytes == nullptr || pe_len == 0 || root == nullptr || total_file_len < pe_len)
+    if (pe_bytes == nullptr || pe_len == 0 || root == nullptr || total_file_len < pe_len ||
+        !SpawnCallerCgroupAllowsChild())
     {
         return 0;
     }
@@ -2344,8 +2390,7 @@ u64 SpawnPeCommon(const char* name, const u8* pe_bytes, u64 pe_len, const PeByte
         PublishPendingLaunch(launch);
     }
     PrimaryUserStackPrepareContext stack_context{r.stack, r.stack_reservation, proc->spawn_suspended, 0};
-    if (sched::SchedCreateUserPrepared(&Ring3UserEntry, nullptr, proc->name, proc, &PreparePrimaryUserStackTask,
-                                       &stack_context) == nullptr)
+    if (SpawnPublishPrimaryTask(proc, &PreparePrimaryUserStackTask, &stack_context) == nullptr)
         return 0;
     if (out_primary_tid != nullptr)
         *out_primary_tid = stack_context.primary_tid;

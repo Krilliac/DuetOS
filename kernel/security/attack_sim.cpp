@@ -639,6 +639,23 @@ void AttackRansomwareWriteRate()
             break;
     }
     (void)::duetos::core::AuthorizationRelease(&authorization);
+
+    // The other shape: encrypted copies as new files, then the originals are
+    // deleted. The copies alone look like any large copy and must pass; the
+    // deletes must trip the same tier.
+    if (!CreateRansomAuthorization(&authorization))
+        return;
+    using ::duetos::core::FsChange;
+    const auto copies = ::duetos::core::AuthorizationRecordFsWrite(
+        authorization, 1, kFsWriteWindowByteCapByLevel[0] + 1, FsChange::NewData);
+    const auto deletes = ::duetos::core::AuthorizationRecordFsWrite(
+        authorization, 1, ::duetos::core::kAuthorizationFsExistingFileCap + 1, FsChange::ExistingFile);
+    (void)::duetos::core::AuthorizationRelease(&authorization);
+    if (copies.action != ::duetos::core::AuthorizationAction::None || deletes.fs_write_window != 0)
+    {
+        arch::SerialWrite("[attacksim]   ransom-burst: copy-and-delete not told from a copy\n");
+        return;
+    }
     if (lvl != 0)
     {
         arch::SerialWrite("[attacksim]   ransom-burst: tier mismatch (got lvl=");

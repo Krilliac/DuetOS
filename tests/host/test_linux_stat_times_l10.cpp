@@ -104,6 +104,7 @@ bool ProcessHasCap(const Process*, Cap)
 {
     return true;
 }
+void RecordFsChange(Process*, FsChange, u64) {}
 u64 RecordSandboxDenial(Cap)
 {
     return 0;

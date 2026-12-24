@@ -695,6 +695,35 @@ i64 DoClone(u64 flags, u64 child_stack, u64 ptid_user, u64 ctid_user, u64 tls)
         return kEPERM;
     }
 
+    // A flag that changes what the caller gets and that this kernel does not
+    // implement is refused, never dropped. The caller of CLONE_NEWUSER |
+    // CLONE_NEWNET sandboxes a helper with it and would get an ordinary child
+    // in its own network and file view plus a success code; the caller of
+    // CLONE_PIDFD would read a pidfd nobody wrote. CLONE_PARENT makes a sibling
+    // that the caller's parent waits for, CLONE_PTRACE a child that the
+    // caller's tracer controls; the child here is always the caller's own.
+    // unshare() and setns() answer -EINVAL for the same reason. Accepted
+    // without effect, because nothing is lost: CLONE_IO (an I/O scheduler
+    // hint), CLONE_UNTRACED (no child is ever traced by itself) and
+    // CLONE_DETACHED (Linux ignores it as well).
+    // CLONE_NEWTIME (0x80) is clone3-only: here the low byte is the exit
+    // signal, so DoClone3 tests it.
+    // GAP: a child's end always raises SIGCHLD; another exit signal in the low
+    // byte, or none, is not kept -- revisit with a per-child exit signal in
+    // Process::LinuxChildRelation.
+    constexpr u64 kCloneNotImplemented = 0x00001000ull    // CLONE_PIDFD
+                                         | 0x00002000ull  // CLONE_PTRACE
+                                         | 0x00008000ull  // CLONE_PARENT
+                                         | 0x00020000ull  // CLONE_NEWNS
+                                         | 0x02000000ull  // CLONE_NEWCGROUP
+                                         | 0x04000000ull  // CLONE_NEWUTS
+                                         | 0x08000000ull  // CLONE_NEWIPC
+                                         | 0x10000000ull  // CLONE_NEWUSER
+                                         | 0x20000000ull  // CLONE_NEWPID
+                                         | 0x40000000ull; // CLONE_NEWNET
+    if ((flags & kCloneNotImplemented) != 0)
+        return kEINVAL;
+
     // POSIX/Linux invariants on flag combinations. Real Linux returns
     // -EINVAL when any of these "must-pair" flags appears without
     // CLONE_VM (because they only make sense for an in-process
@@ -838,25 +867,33 @@ i64 DoClone(u64 flags, u64 child_stack, u64 ptid_user, u64 ctid_user, u64 tls)
 // `clone_args`. Translate the new shape into the classic
 // 5-arg clone() and let DoClone do the work.
 //
-// struct clone_args (Linux 5.3+, first 8 fields = 64 bytes):
+// struct clone_args: 64 bytes in Linux 5.3, 80 with set_tid / set_tid_size
+// (5.5), 88 with cgroup (5.7):
 //   u64 flags
-//   u64 pidfd               (out, ignored in v0)
+//   u64 pidfd               (CLONE_PIDFD: refused by DoClone)
 //   u64 child_tid           (CLONE_CHILD_SETTID)
 //   u64 parent_tid          (CLONE_PARENT_SETTID)
-//   u64 exit_signal
+//   u64 exit_signal         (checked; the child raises SIGCHLD: GAP in DoClone)
 //   u64 stack
 //   u64 stack_size
 //   u64 tls
+//   u64 set_tid             (refused: the child's pid cannot be chosen)
+//   u64 set_tid_size
+//   u64 cgroup              (CLONE_INTO_CGROUP: refused)
 //
-// Newer fields (set_tid, set_tid_size, cgroup) are advisory
-// extensions ignored here.
+// What is asked for and not implemented is an error, with the exceptions
+// that DoClone names.
 // =============================================================
 
 i64 DoClone3(u64 user_args, u64 size)
 {
     constexpr u64 kMinSize = 64;
+    constexpr u64 kMaxSize = 4096; // PAGE_SIZE: Linux answers E2BIG above it
+    constexpr i64 kE2Big = -7;
     if (user_args == 0 || size < kMinSize)
         return kEINVAL;
+    if (size > kMaxSize)
+        return kE2Big;
 
     struct CloneArgs
     {
@@ -868,11 +905,43 @@ i64 DoClone3(u64 user_args, u64 size)
         u64 stack;
         u64 stack_size;
         u64 tls;
+        u64 set_tid;
+        u64 set_tid_size;
+        u64 cgroup;
     } args = {};
 
     const u64 to_copy = size < sizeof(args) ? size : sizeof(args);
     if (!mm::CopyFromUser(&args, reinterpret_cast<const void*>(user_args), to_copy))
         return kEFAULT;
+
+    // A newer struct is accepted while the part this kernel does not know
+    // is zero (copy_struct_from_user): a field set there is a request.
+    for (u64 offset = sizeof(args); offset < size;)
+    {
+        u8 tail[64];
+        const u64 chunk = size - offset < sizeof(tail) ? size - offset : sizeof(tail);
+        if (!mm::CopyFromUser(tail, reinterpret_cast<const void*>(user_args + offset), chunk))
+            return kEFAULT;
+        for (u64 i = 0; i < chunk; ++i)
+        {
+            if (tail[i] != 0)
+                return kE2Big;
+        }
+        offset += chunk;
+    }
+
+    // clone3 carries the exit signal in its own field, so the low byte of
+    // flags holds only CLONE_NEWTIME; above the legacy 32 bits Linux defines
+    // CLONE_CLEAR_SIGHAND and CLONE_INTO_CGROUP. None of them is implemented.
+    constexpr u64 kClone3LegacyFlags = 0xFFFFFF00ull;
+    if ((args.flags & ~kClone3LegacyFlags) != 0)
+        return kEINVAL;
+    if (args.set_tid != 0 || args.set_tid_size != 0)
+        return kEINVAL;
+    // A signal number, and none for a thread, whose end signals nobody.
+    constexpr u64 kMaxSignal = 64;
+    if (args.exit_signal > kMaxSignal || ((args.flags & kCloneThread) != 0 && args.exit_signal != 0))
+        return kEINVAL;
 
     // Classic clone wants child_stack as the TOP of the new
     // stack region. clone3 gives stack base + stack_size; compute

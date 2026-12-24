@@ -159,6 +159,7 @@ bool ProcessHasCap(const Process*, Cap cap)
 {
     return cap != kCapFsWrite || g_can_write;
 }
+void RecordFsChange(Process*, FsChange, u64) {}
 u64 RecordSandboxDenial(Cap)
 {
     return 0;
@@ -455,7 +456,8 @@ void ExpectBoundTo(const char* path)
     EXPECT_TRUE(e.slot_pos != 0);
     EXPECT_EQ(g_bound.vfs_object, e.slot_pos);
     EXPECT_EQ(g_bound.vfs_generation, e.slot_gen);
-    EXPECT_EQ(g_bound.flags, 0);
+    // No canary, and marked as having no old content exactly while it is empty.
+    EXPECT_EQ(g_bound.flags, e.size_bytes == 0 ? core::Process::kLinuxFdFlagFreshFile : 0);
 }
 
 void TestCreateExistsAtOnce()

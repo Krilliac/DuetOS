@@ -283,7 +283,7 @@ u64 RecordSandboxDenial(Cap)
 {
     return 0;
 }
-void RecordFsWrite(Process*, u64) {}
+void RecordFsChange(Process*, FsChange, u64) {}
 void RandomFillBytes(void* dst, u64 len)
 {
     std::memset(dst, 0, static_cast<std::size_t>(len));
