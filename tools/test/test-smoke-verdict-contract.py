@@ -41,12 +41,15 @@ NON_BATTERY = {
                   "profile-boot-smoke.sh must require '[sync_smoke] RESULT PASS' (checked below)",
     "psapi_smoke": "GAP: built by build-smokes.sh but never spawned from kernel/, so no gate runs it; "
                    "recorded as a GAP in Smoke-Test-Suite.md (checked below)",
+    "gui_basics": "GAP: interactive (runs until its window is closed), so the boot battery cannot run it and "
+                  "no gate does; opened by hand from Files, recorded in Smoke-Test-Suite.md",
 }
 
 RING3_LITERAL = re.compile(r'"\[ring3-')
 OUT_CALL = re.compile(r"\b(?:Smoke)?Out\(")
 TRIVIAL_EXPECT = re.compile(r"SmokeExpect\(\s*(?:1|TRUE)\s*,")
 FINISH = re.compile(r'Smoke(?:Finish|Verdict)\("([^"]+)"\)')
+SKIP = re.compile(r'SmokeSkip\("([^"]+)"')
 
 
 def out_fail_literals(body):
@@ -148,6 +151,9 @@ def main():
                 errors.append(f"{rel}: no SmokeFinish()/SmokeVerdict() call; the row never reports a verdict")
             if len(set(finishes)) > 1:
                 errors.append(f"{rel}: SmokeFinish()/SmokeVerdict() labels differ: {sorted(set(finishes))}")
+            for label in SKIP.findall(body):
+                if label not in finishes:
+                    errors.append(f"{rel}: SmokeSkip label {label!r} differs from the SmokeFinish label")
             for label in finishes:
                 if label not in labels and app not in NON_BATTERY:
                     errors.append(f"{rel}: SmokeFinish label {label!r} is not a PE_COMPAT row in ring3_smoke.cpp")

@@ -47,6 +47,7 @@ static D12_COLD DX_NO_BUILTIN void d12_memcpy(void* dst, const void* src, SIZE_T
 #define dx_memcpy d12_memcpy
 
 #include "../dx_raster.h"
+#include "../dx_sdk_layout.h"
 
 /* ---------------------------------------------------------------- *
  * IIDs                                                             *
@@ -87,7 +88,50 @@ static HRESULT d12obj_GetPrivateData(void* self, const void* guid, UINT* size, v
 static HRESULT d12obj_SetPrivateData(void* self, const void* guid, UINT size, const void* data);
 static HRESULT d12obj_SetPrivateDataInterface(void* self, const void* guid, const void* iface);
 static HRESULT d12obj_SetName(void* self, const void* name);
-static HRESULT d12obj_GetDevice(void* self, const void* riid, void** out);
+static HRESULT d12obj_GetDevice(void* self, REFIID riid, void** out);
+
+/* D3D12 is free-threaded: any thread may create, reference and release. Take
+ * the "reached zero" decision from the returned count, never from a re-read. */
+static ULONG d12ref_inc(ULONG* refs)
+{
+    return __atomic_add_fetch(refs, 1, __ATOMIC_ACQ_REL);
+}
+static ULONG d12ref_dec(ULONG* refs)
+{
+    return __atomic_sub_fetch(refs, 1, __ATOMIC_ACQ_REL);
+}
+
+/* Fill a method table once (0 = untouched, 1 = being filled, 2 = ready). A
+ * second thread waits, so no object ever carries a half-filled table. */
+static BOOL d12once_enter(int* once)
+{
+    int expected = 0;
+    if (__atomic_load_n(once, __ATOMIC_ACQUIRE) == 2)
+        return 0;
+    if (__atomic_compare_exchange_n(once, &expected, 1, 0, __ATOMIC_ACQUIRE, __ATOMIC_ACQUIRE))
+        return 1;
+    while (__atomic_load_n(once, __ATOMIC_ACQUIRE) != 2)
+        __builtin_ia32_pause();
+    return 0;
+}
+static void d12once_leave(int* once)
+{
+    __atomic_store_n(once, 2, __ATOMIC_RELEASE);
+}
+
+/* Every object a device creates starts like this and holds a reference on the
+ * device, so GetDevice can hand it out for as long as the child lives. */
+static HRESULT d12dev_QueryInterface(D12DeviceImpl* self, REFIID riid, void** out);
+typedef struct D12ChildHead
+{
+    void* const* lpVtbl;
+    ULONG refcount;
+    D12DeviceImpl* device;
+} D12ChildHead;
+#define D12_CHILD_HEAD_CHECK(type)                                                                                     \
+    _Static_assert(__builtin_offsetof(type, device) == __builtin_offsetof(D12ChildHead, device), #type " head")
+static void* d12child_attach(void* child, D12DeviceImpl* device);
+static void d12child_detach(void* child);
 
 /* ---------------------------------------------------------------- *
  * ID3D12Resource — committed BGRA8 texture OR linear buffer.       *
@@ -109,6 +153,7 @@ struct D12ResImpl
 {
     void* const* lpVtbl;
     ULONG refcount;
+    D12DeviceImpl* device;
     UINT kind;          /* 0 = texture (BGRA8 2D), 1 = buffer (linear bytes) */
     UINT current_state; /* D3D12_RESOURCE_STATES bitmask, updated by ResourceBarrier */
     DxBackBuffer* bb;
@@ -119,6 +164,7 @@ struct D12ResImpl
     BYTE* linear;      /* used when kind == 1 */
     UINT linear_bytes; /* used when kind == 1 */
 };
+D12_CHILD_HEAD_CHECK(D12ResImpl);
 
 static HRESULT res_QueryInterface(D12ResImpl* self, REFIID riid, void** out)
 {
@@ -126,7 +172,7 @@ static HRESULT res_QueryInterface(D12ResImpl* self, REFIID riid, void** out)
         return DX_E_POINTER;
     if (dx_guid_eq(riid, &kIID_IUnknown) || dx_guid_eq(riid, &kIID_ID3D12Resource))
     {
-        self->refcount++;
+        d12ref_inc(&self->refcount);
         *out = self;
         return DX_S_OK;
     }
@@ -135,20 +181,21 @@ static HRESULT res_QueryInterface(D12ResImpl* self, REFIID riid, void** out)
 }
 static ULONG res_AddRef(D12ResImpl* self)
 {
-    return ++self->refcount;
+    return d12ref_inc(&self->refcount);
 }
 static ULONG res_Release(D12ResImpl* self)
 {
-    if (--self->refcount == 0)
+    const ULONG left = d12ref_dec(&self->refcount);
+    if (left == 0)
     {
         if (self->owns_bb && self->bb)
             dx_bb_destroy(self->bb);
         if (self->linear)
             dx_heap_free(self->linear);
+        d12child_detach(self);
         dx_heap_free(self);
-        return 0;
     }
-    return self->refcount;
+    return left;
 }
 
 /* D3D12_RESOURCE_DESC per the Win SDK (d3d12.h), x64: Dimension@0 (4-byte
@@ -252,10 +299,9 @@ static UINT64 res_GetGPUVirtualAddress(D12ResImpl* self)
 static void* g_res_vtbl[RES_VTBL_SLOTS];
 static void res_init_vtbl_once(void)
 {
-    static int g_inited = 0;
-    if (g_inited)
+    static int g_once = 0;
+    if (!d12once_enter(&g_once))
         return;
-    g_inited = 1;
     for (int i = 0; i < RES_VTBL_SLOTS; ++i)
         g_res_vtbl[i] = DX_HSTUB;
     g_res_vtbl[0] = (void*)res_QueryInterface;
@@ -270,6 +316,7 @@ static void res_init_vtbl_once(void)
     g_res_vtbl[9] = (void*)res_Unmap;
     g_res_vtbl[10] = (void*)res_GetDesc;
     g_res_vtbl[11] = (void*)res_GetGPUVirtualAddress;
+    d12once_leave(&g_once);
 }
 
 static D12ResImpl* res_alloc_tex2d(UINT w, UINT h, UINT format, UINT initial_state)
@@ -335,11 +382,13 @@ struct D12HeapImpl
 {
     void* const* lpVtbl;
     ULONG refcount;
+    D12DeviceImpl* device;
     UINT type; /* 0=CBV/SRV/UAV, 1=Sampler, 2=RTV, 3=DSV */
     UINT num_descriptors;
     UINT inc_size; /* descriptor slot stride */
     BYTE* base;    /* num_descriptors * inc_size bytes */
 };
+D12_CHILD_HEAD_CHECK(D12HeapImpl);
 
 static HRESULT heap_QueryInterface(D12HeapImpl* self, REFIID riid, void** out)
 {
@@ -347,7 +396,7 @@ static HRESULT heap_QueryInterface(D12HeapImpl* self, REFIID riid, void** out)
         return DX_E_POINTER;
     if (dx_guid_eq(riid, &kIID_IUnknown) || dx_guid_eq(riid, &kIID_ID3D12DescriptorHeap))
     {
-        self->refcount++;
+        d12ref_inc(&self->refcount);
         *out = self;
         return DX_S_OK;
     }
@@ -356,18 +405,19 @@ static HRESULT heap_QueryInterface(D12HeapImpl* self, REFIID riid, void** out)
 }
 static ULONG heap_AddRef(D12HeapImpl* self)
 {
-    return ++self->refcount;
+    return d12ref_inc(&self->refcount);
 }
 static ULONG heap_Release(D12HeapImpl* self)
 {
-    if (--self->refcount == 0)
+    const ULONG left = d12ref_dec(&self->refcount);
+    if (left == 0)
     {
         if (self->base)
             dx_heap_free(self->base);
+        d12child_detach(self);
         dx_heap_free(self);
-        return 0;
     }
-    return self->refcount;
+    return left;
 }
 
 /* GetCPUDescriptorHandleForHeapStart — slot 9. Returns a struct
@@ -387,10 +437,9 @@ static UINT64 heap_GetGPUStart(D12HeapImpl* self)
 static void* g_heap_vtbl[HEAP_VTBL_SLOTS];
 static void heap_init_vtbl_once(void)
 {
-    static int g_inited = 0;
-    if (g_inited)
+    static int g_once = 0;
+    if (!d12once_enter(&g_once))
         return;
-    g_inited = 1;
     for (int i = 0; i < HEAP_VTBL_SLOTS; ++i)
         g_heap_vtbl[i] = DX_HSTUB;
     g_heap_vtbl[0] = (void*)heap_QueryInterface;
@@ -403,6 +452,7 @@ static void heap_init_vtbl_once(void)
     g_heap_vtbl[7] = (void*)d12obj_GetDevice;
     g_heap_vtbl[9] = (void*)heap_GetCPUStart;
     g_heap_vtbl[10] = (void*)heap_GetGPUStart;
+    d12once_leave(&g_once);
 }
 
 /* Each descriptor slot is sizeof(void*) — we store a D12ResImpl*
@@ -459,11 +509,13 @@ struct D12FenceImpl
 {
     void* const* lpVtbl;
     ULONG refcount;
+    D12DeviceImpl* device;
     UINT64 value;
     int lock;
     UINT waiter_count;
     D12FenceWaiter waiters[D12_FENCE_MAX_WAITERS];
 };
+D12_CHILD_HEAD_CHECK(D12FenceImpl);
 
 static void fence_lock(D12FenceImpl* f)
 {
@@ -508,7 +560,7 @@ static HRESULT fence_QueryInterface(D12FenceImpl* self, REFIID riid, void** out)
         return DX_E_POINTER;
     if (dx_guid_eq(riid, &kIID_IUnknown) || dx_guid_eq(riid, &kIID_ID3D12Fence))
     {
-        self->refcount++;
+        d12ref_inc(&self->refcount);
         *out = self;
         return DX_S_OK;
     }
@@ -517,17 +569,18 @@ static HRESULT fence_QueryInterface(D12FenceImpl* self, REFIID riid, void** out)
 }
 static ULONG fence_AddRef(D12FenceImpl* self)
 {
-    return ++self->refcount;
+    return d12ref_inc(&self->refcount);
 }
 static ULONG fence_Release(D12FenceImpl* self)
 {
-    if (--self->refcount == 0)
+    const ULONG left = d12ref_dec(&self->refcount);
+    if (left == 0)
     {
         /* Armed events are dropped unsignalled, as when a real fence dies. */
+        d12child_detach(self);
         dx_heap_free(self);
-        return 0;
     }
-    return self->refcount;
+    return left;
 }
 static UINT64 fence_GetCompletedValue(D12FenceImpl* self)
 {
@@ -578,10 +631,9 @@ static HRESULT fence_Signal(D12FenceImpl* self, UINT64 v)
 static void* g_fence_vtbl[FENCE_VTBL_SLOTS];
 static void fence_init_vtbl_once(void)
 {
-    static int g_inited = 0;
-    if (g_inited)
+    static int g_once = 0;
+    if (!d12once_enter(&g_once))
         return;
-    g_inited = 1;
     for (int i = 0; i < FENCE_VTBL_SLOTS; ++i)
         g_fence_vtbl[i] = DX_HSTUB;
     g_fence_vtbl[0] = (void*)fence_QueryInterface;
@@ -595,6 +647,7 @@ static void fence_init_vtbl_once(void)
     g_fence_vtbl[8] = (void*)fence_GetCompletedValue;
     g_fence_vtbl[9] = (void*)fence_SetEventOnCompletion;
     g_fence_vtbl[10] = (void*)fence_Signal;
+    d12once_leave(&g_once);
 }
 
 static D12FenceImpl* fence_alloc(UINT64 initial)
@@ -621,8 +674,10 @@ struct D12AllocImpl
 {
     void* const* lpVtbl;
     ULONG refcount;
+    D12DeviceImpl* device;
     UINT type;
 };
+D12_CHILD_HEAD_CHECK(D12AllocImpl);
 
 static HRESULT alloc_QueryInterface(D12AllocImpl* self, REFIID riid, void** out)
 {
@@ -630,7 +685,7 @@ static HRESULT alloc_QueryInterface(D12AllocImpl* self, REFIID riid, void** out)
         return DX_E_POINTER;
     if (dx_guid_eq(riid, &kIID_IUnknown) || dx_guid_eq(riid, &kIID_ID3D12CommandAllocator))
     {
-        self->refcount++;
+        d12ref_inc(&self->refcount);
         *out = self;
         return DX_S_OK;
     }
@@ -639,16 +694,17 @@ static HRESULT alloc_QueryInterface(D12AllocImpl* self, REFIID riid, void** out)
 }
 static ULONG alloc_AddRef(D12AllocImpl* self)
 {
-    return ++self->refcount;
+    return d12ref_inc(&self->refcount);
 }
 static ULONG alloc_Release(D12AllocImpl* self)
 {
-    if (--self->refcount == 0)
+    const ULONG left = d12ref_dec(&self->refcount);
+    if (left == 0)
     {
+        d12child_detach(self);
         dx_heap_free(self);
-        return 0;
     }
-    return self->refcount;
+    return left;
 }
 static HRESULT alloc_Reset(D12AllocImpl* self)
 {
@@ -659,10 +715,9 @@ static HRESULT alloc_Reset(D12AllocImpl* self)
 static void* g_alloc_vtbl[ALLOC_VTBL_SLOTS];
 static void alloc_init_vtbl_once(void)
 {
-    static int g_inited = 0;
-    if (g_inited)
+    static int g_once = 0;
+    if (!d12once_enter(&g_once))
         return;
-    g_inited = 1;
     for (int i = 0; i < ALLOC_VTBL_SLOTS; ++i)
         g_alloc_vtbl[i] = DX_HSTUB;
     g_alloc_vtbl[0] = (void*)alloc_QueryInterface;
@@ -674,6 +729,7 @@ static void alloc_init_vtbl_once(void)
     g_alloc_vtbl[6] = (void*)d12obj_SetName;
     g_alloc_vtbl[7] = (void*)d12obj_GetDevice;
     g_alloc_vtbl[8] = (void*)alloc_Reset;
+    d12once_leave(&g_once);
 }
 
 static D12AllocImpl* allocator_alloc(UINT type)
@@ -708,7 +764,9 @@ typedef struct D12RootSigImpl
 {
     void* const* lpVtbl;
     ULONG refcount;
+    D12DeviceImpl* device;
 } D12RootSigImpl;
+D12_CHILD_HEAD_CHECK(D12RootSigImpl);
 
 static void* g_rootsig_vtbl[ROOTSIG_VTBL_SLOTS];
 
@@ -718,7 +776,7 @@ static HRESULT rs_QueryInterface(D12RootSigImpl* self, REFIID riid, void** out)
         return DX_E_POINTER;
     if (dx_guid_eq(riid, &kIID_IUnknown) || dx_guid_eq(riid, &kIID_ID3D12RootSignature))
     {
-        self->refcount++;
+        d12ref_inc(&self->refcount);
         *out = self;
         return DX_S_OK;
     }
@@ -727,16 +785,17 @@ static HRESULT rs_QueryInterface(D12RootSigImpl* self, REFIID riid, void** out)
 }
 static ULONG rs_AddRef(D12RootSigImpl* self)
 {
-    return ++self->refcount;
+    return d12ref_inc(&self->refcount);
 }
 static ULONG rs_Release(D12RootSigImpl* self)
 {
-    if (--self->refcount == 0)
+    const ULONG left = d12ref_dec(&self->refcount);
+    if (left == 0)
     {
+        d12child_detach(self);
         dx_heap_free(self);
-        return 0;
     }
-    return self->refcount;
+    return left;
 }
 
 /* ID3D12Object methods (slots 3..6) — pure metadata. v0 doesn't
@@ -779,29 +838,24 @@ static HRESULT d12obj_SetName(void* self, const void* name)
     return DX_S_OK;
 }
 
-/* ID3D12DeviceChild::GetDevice (slot 7 on every device-child
- * object). v0 doesn't track the parent device on each object
- * (would mean an extra back-pointer + AddRef on every Create*);
- * we return E_NOINTERFACE only if `out` is NULL — otherwise
- * zero the out and report S_OK. Most callers GetDevice() to
- * issue another Create* call; if `out` is NULL the result is
- * unrecoverable anyway. */
-static HRESULT d12obj_GetDevice(void* self, const void* riid, void** out)
+/* ID3D12DeviceChild::GetDevice (slot 7 on every device-child object): the
+ * parent device with a new reference, or an error and a null pointer. */
+static HRESULT d12obj_GetDevice(void* self, REFIID riid, void** out)
 {
-    (void)self;
-    (void)riid;
     if (!out)
         return DX_E_POINTER;
     *out = NULL;
-    return DX_S_OK;
+    D12DeviceImpl* device = ((D12ChildHead*)self)->device;
+    if (!device)
+        return DX_E_INVALIDARG;
+    return d12dev_QueryInterface(device, riid, out);
 }
 
 static void rs_init_vtbl_once(void)
 {
-    static int g_inited = 0;
-    if (g_inited)
+    static int g_once = 0;
+    if (!d12once_enter(&g_once))
         return;
-    g_inited = 1;
     for (int i = 0; i < ROOTSIG_VTBL_SLOTS; ++i)
         g_rootsig_vtbl[i] = DX_HSTUB;
     g_rootsig_vtbl[0] = (void*)rs_QueryInterface;
@@ -812,6 +866,7 @@ static void rs_init_vtbl_once(void)
     g_rootsig_vtbl[5] = (void*)d12obj_SetPrivateDataInterface;
     g_rootsig_vtbl[6] = (void*)d12obj_SetName;
     g_rootsig_vtbl[7] = (void*)d12obj_GetDevice;
+    d12once_leave(&g_once);
 }
 
 static D12RootSigImpl* rootsig_alloc(void)
@@ -845,6 +900,7 @@ typedef struct D12PsoImpl
 {
     void* const* lpVtbl;
     ULONG refcount;
+    D12DeviceImpl* device;
     UINT position_offset; /* 0xFFFF if no POSITION element */
     UINT position_slot;   /* InputSlot of the POSITION element (default 0) */
     UINT color_offset;    /* 0xFFFF if no COLOR element */
@@ -865,6 +921,7 @@ typedef struct D12PsoImpl
     DxrBlendState blend;
     int cull_mode;
 } D12PsoImpl;
+D12_CHILD_HEAD_CHECK(D12PsoImpl);
 
 static void* g_pso_vtbl[PSO_VTBL_SLOTS];
 
@@ -887,17 +944,17 @@ static HRESULT psoblob_QueryInterface(PsoBlob* self, REFIID riid, void** out)
     (void)riid;
     if (!out)
         return DX_E_POINTER;
-    ++self->refcount;
+    d12ref_inc(&self->refcount);
     *out = self;
     return DX_S_OK;
 }
 static ULONG psoblob_AddRef(PsoBlob* self)
 {
-    return ++self->refcount;
+    return d12ref_inc(&self->refcount);
 }
 static ULONG psoblob_Release(PsoBlob* self)
 {
-    ULONG r = --self->refcount;
+    const ULONG r = d12ref_dec(&self->refcount);
     if (r == 0)
         dx_heap_free(self);
     return r;
@@ -913,15 +970,15 @@ static UINT64 psoblob_GetBufferSize(PsoBlob* self)
 static void* g_pso_blob_vtbl[5];
 static void psoblob_init_vtbl_once(void)
 {
-    static int g_inited = 0;
-    if (g_inited)
+    static int g_once = 0;
+    if (!d12once_enter(&g_once))
         return;
-    g_inited = 1;
     g_pso_blob_vtbl[0] = (void*)psoblob_QueryInterface;
     g_pso_blob_vtbl[1] = (void*)psoblob_AddRef;
     g_pso_blob_vtbl[2] = (void*)psoblob_Release;
     g_pso_blob_vtbl[3] = (void*)psoblob_GetBufferPointer;
     g_pso_blob_vtbl[4] = (void*)psoblob_GetBufferSize;
+    d12once_leave(&g_once);
 }
 
 /* GetCachedBlob — PSO slot 8. Allocates a 5-slot ID3DBlob with a
@@ -954,7 +1011,7 @@ static HRESULT pso_QueryInterface(D12PsoImpl* self, REFIID riid, void** out)
         return DX_E_POINTER;
     if (dx_guid_eq(riid, &kIID_IUnknown) || dx_guid_eq(riid, &kIID_ID3D12PipelineState))
     {
-        self->refcount++;
+        d12ref_inc(&self->refcount);
         *out = self;
         return DX_S_OK;
     }
@@ -963,11 +1020,12 @@ static HRESULT pso_QueryInterface(D12PsoImpl* self, REFIID riid, void** out)
 }
 static ULONG pso_AddRef(D12PsoImpl* self)
 {
-    return ++self->refcount;
+    return d12ref_inc(&self->refcount);
 }
 static ULONG pso_Release(D12PsoImpl* self)
 {
-    if (--self->refcount == 0)
+    const ULONG left = d12ref_dec(&self->refcount);
+    if (left == 0)
     {
         if (self->vs_prog)
             dx_heap_free(self->vs_prog);
@@ -977,17 +1035,16 @@ static ULONG pso_Release(D12PsoImpl* self)
             dx_heap_free(self->ps_prog);
         if (self->ps_bytecode)
             dx_heap_free(self->ps_bytecode);
+        d12child_detach(self);
         dx_heap_free(self);
-        return 0;
     }
-    return self->refcount;
+    return left;
 }
 static void pso_init_vtbl_once(void)
 {
-    static int g_inited = 0;
-    if (g_inited)
+    static int g_once = 0;
+    if (!d12once_enter(&g_once))
         return;
-    g_inited = 1;
     for (int i = 0; i < PSO_VTBL_SLOTS; ++i)
         g_pso_vtbl[i] = DX_HSTUB;
     g_pso_vtbl[0] = (void*)pso_QueryInterface;
@@ -999,6 +1056,7 @@ static void pso_init_vtbl_once(void)
     g_pso_vtbl[6] = (void*)d12obj_SetName;
     g_pso_vtbl[7] = (void*)d12obj_GetDevice;
     g_pso_vtbl[8] = (void*)pso_GetCachedBlob;
+    d12once_leave(&g_once);
 }
 
 /* Case-insensitive ASCIIZ compare without pulling in <string.h>. */
@@ -1019,14 +1077,6 @@ static int pso_name_eq(const char* a, const char* b)
     return *a == *b;
 }
 
-/* D3D12_INPUT_ELEMENT_DESC (32 bytes on x86_64):
- *   const char* SemanticName       (8)
- *   UINT SemanticIndex             (4)
- *   DXGI_FORMAT Format             (4)
- *   UINT InputSlot                 (4)
- *   UINT AlignedByteOffset         (4)
- *   D3D12_INPUT_CLASSIFICATION Cls (4)
- *   UINT InstanceDataStepRate      (4) — pads to 32 with align(8). */
 static D12_COLD void pso_attach_shader(const void* code, SIZE_T len, BYTE** out_buf, SIZE_T* out_len,
                                        DxbcProgram** out_prog)
 {
@@ -1052,7 +1102,10 @@ static D12_COLD void pso_attach_shader(const void* code, SIZE_T len, BYTE** out_
     *out_prog = prog;
 }
 
-static D12PsoImpl* pso_alloc_from_desc(const void* il_descs, UINT il_count, UINT topology_type)
+/* GAP: D3D12_APPEND_ALIGNED_ELEMENT is not resolved; such an element is out
+ * of range of its vertex buffer and nothing is drawn - revisit with a DXGI
+ * format size table. */
+static D12PsoImpl* pso_alloc_from_desc(const SdkD3D12InputElement* il_descs, UINT il_count, UINT topology_type)
 {
     pso_init_vtbl_once();
     D12PsoImpl* p = (D12PsoImpl*)dx_heap_alloc(sizeof(*p));
@@ -1080,14 +1133,12 @@ static D12PsoImpl* pso_alloc_from_desc(const void* il_descs, UINT il_count, UINT
     p->blend.blend_op_alpha = DXR_BLEND_OP_ADD;
     if (il_descs)
     {
-        const BYTE* q = (const BYTE*)il_descs;
         for (UINT i = 0; i < il_count; ++i)
         {
-            const BYTE* e = q + (SIZE_T)i * 32;
-            const char* name = *(const char* const*)(e + 0);
-            UINT format = *(const UINT*)(e + 12);
-            UINT input_slot = *(const UINT*)(e + 16);
-            UINT offset = *(const UINT*)(e + 20);
+            const char* name = il_descs[i].SemanticName;
+            UINT format = il_descs[i].Format;
+            UINT input_slot = il_descs[i].InputSlot;
+            UINT offset = il_descs[i].AlignedByteOffset;
             if (pso_name_eq(name, "POSITION") || pso_name_eq(name, "SV_POSITION"))
             {
                 p->position_offset = offset;
@@ -1155,6 +1206,7 @@ struct D12ListImpl
 {
     void* const* lpVtbl;
     ULONG refcount;
+    D12DeviceImpl* device;
     UINT type;
     BOOL closed;
 
@@ -1191,6 +1243,7 @@ struct D12ListImpl
      * on a clean transition. */
     UINT barrier_mismatch_count;
 };
+D12_CHILD_HEAD_CHECK(D12ListImpl);
 
 static HRESULT list_QueryInterface(D12ListImpl* self, REFIID riid, void** out)
 {
@@ -1199,7 +1252,7 @@ static HRESULT list_QueryInterface(D12ListImpl* self, REFIID riid, void** out)
     if (dx_guid_eq(riid, &kIID_IUnknown) || dx_guid_eq(riid, &kIID_ID3D12CommandList) ||
         dx_guid_eq(riid, &kIID_ID3D12GraphicsCommandList))
     {
-        self->refcount++;
+        d12ref_inc(&self->refcount);
         *out = self;
         return DX_S_OK;
     }
@@ -1208,16 +1261,17 @@ static HRESULT list_QueryInterface(D12ListImpl* self, REFIID riid, void** out)
 }
 static ULONG list_AddRef(D12ListImpl* self)
 {
-    return ++self->refcount;
+    return d12ref_inc(&self->refcount);
 }
 static ULONG list_Release(D12ListImpl* self)
 {
-    if (--self->refcount == 0)
+    const ULONG left = d12ref_dec(&self->refcount);
+    if (left == 0)
     {
+        d12child_detach(self);
         dx_heap_free(self);
-        return 0;
     }
-    return self->refcount;
+    return left;
 }
 
 static UINT list_GetType(D12ListImpl* self)
@@ -1960,10 +2014,9 @@ static void list_ClearRenderTargetView(D12ListImpl* self, SIZE_T cpu_handle, con
 static void* g_list_vtbl[LIST_VTBL_SLOTS];
 static void list_init_vtbl_once(void)
 {
-    static int g_inited = 0;
-    if (g_inited)
+    static int g_once = 0;
+    if (!d12once_enter(&g_once))
         return;
-    g_inited = 1;
     for (int i = 0; i < LIST_VTBL_SLOTS; ++i)
         g_list_vtbl[i] = DX_HSTUB;
     g_list_vtbl[0] = (void*)list_QueryInterface;
@@ -1998,6 +2051,7 @@ static void list_init_vtbl_once(void)
     g_list_vtbl[46] = (void*)list_OMSetRenderTargets;                /* */
     g_list_vtbl[47] = (void*)list_ClearDepthStencilView;             /* */
     g_list_vtbl[48] = (void*)list_ClearRenderTargetView;             /* */
+    d12once_leave(&g_once);
 }
 
 static D12ListImpl* list_alloc(UINT type)
@@ -2031,8 +2085,10 @@ struct D12QueueImpl
 {
     void* const* lpVtbl;
     ULONG refcount;
+    D12DeviceImpl* device;
     UINT type;
 };
+D12_CHILD_HEAD_CHECK(D12QueueImpl);
 
 static HRESULT q_QueryInterface(D12QueueImpl* self, REFIID riid, void** out)
 {
@@ -2040,7 +2096,7 @@ static HRESULT q_QueryInterface(D12QueueImpl* self, REFIID riid, void** out)
         return DX_E_POINTER;
     if (dx_guid_eq(riid, &kIID_IUnknown) || dx_guid_eq(riid, &kIID_ID3D12CommandQueue))
     {
-        self->refcount++;
+        d12ref_inc(&self->refcount);
         *out = self;
         return DX_S_OK;
     }
@@ -2049,16 +2105,17 @@ static HRESULT q_QueryInterface(D12QueueImpl* self, REFIID riid, void** out)
 }
 static ULONG q_AddRef(D12QueueImpl* self)
 {
-    return ++self->refcount;
+    return d12ref_inc(&self->refcount);
 }
 static ULONG q_Release(D12QueueImpl* self)
 {
-    if (--self->refcount == 0)
+    const ULONG left = d12ref_dec(&self->refcount);
+    if (left == 0)
     {
+        d12child_detach(self);
         dx_heap_free(self);
-        return 0;
     }
-    return self->refcount;
+    return left;
 }
 static void q_ExecuteCommandLists(D12QueueImpl* self, UINT n, void* const* lists)
 {
@@ -2090,15 +2147,19 @@ static UINT64 q_GetTimestampFrequency(D12QueueImpl* self)
 static void* g_q_vtbl[QUEUE_VTBL_SLOTS];
 static void q_init_vtbl_once(void)
 {
-    static int g_inited = 0;
-    if (g_inited)
+    static int g_once = 0;
+    if (!d12once_enter(&g_once))
         return;
-    g_inited = 1;
     for (int i = 0; i < QUEUE_VTBL_SLOTS; ++i)
         g_q_vtbl[i] = DX_HSTUB;
     g_q_vtbl[0] = (void*)q_QueryInterface;
     g_q_vtbl[1] = (void*)q_AddRef;
     g_q_vtbl[2] = (void*)q_Release;
+    g_q_vtbl[3] = (void*)d12obj_GetPrivateData;
+    g_q_vtbl[4] = (void*)d12obj_SetPrivateData;
+    g_q_vtbl[5] = (void*)d12obj_SetPrivateDataInterface;
+    g_q_vtbl[6] = (void*)d12obj_SetName;
+    g_q_vtbl[7] = (void*)d12obj_GetDevice;
     /* Canonical ID3D12CommandQueue vtable: 8 UpdateTileMappings,
      * 9 CopyTileMappings, 10 ExecuteCommandLists, 11 SetMarker,
      * 12 BeginEvent, 13 EndEvent, 14 Signal, 15 Wait,
@@ -2107,6 +2168,7 @@ static void q_init_vtbl_once(void)
     g_q_vtbl[14] = (void*)q_Signal;
     g_q_vtbl[15] = (void*)q_Wait;
     g_q_vtbl[16] = (void*)q_GetTimestampFrequency;
+    d12once_leave(&g_once);
 }
 
 static D12QueueImpl* queue_alloc(UINT type)
@@ -2157,7 +2219,7 @@ static HRESULT d12dev_QueryInterface(D12DeviceImpl* self, REFIID riid, void** ou
         return DX_E_POINTER;
     if (dx_guid_eq(riid, &kIID_IUnknown) || dx_guid_eq(riid, &kIID_ID3D12Device))
     {
-        self->refcount++;
+        d12ref_inc(&self->refcount);
         *out = self;
         return DX_S_OK;
     }
@@ -2166,16 +2228,30 @@ static HRESULT d12dev_QueryInterface(D12DeviceImpl* self, REFIID riid, void** ou
 }
 static ULONG d12dev_AddRef(D12DeviceImpl* self)
 {
-    return ++self->refcount;
+    return d12ref_inc(&self->refcount);
 }
 static ULONG d12dev_Release(D12DeviceImpl* self)
 {
-    if (--self->refcount == 0)
+    const ULONG left = d12ref_dec(&self->refcount);
+    if (left == 0)
     {
         dx_heap_free(self);
-        return 0;
     }
-    return self->refcount;
+    return left;
+}
+
+static void* d12child_attach(void* child, D12DeviceImpl* device)
+{
+    ((D12ChildHead*)child)->device = device;
+    if (device)
+        d12dev_AddRef(device);
+    return child;
+}
+static void d12child_detach(void* child)
+{
+    D12DeviceImpl* device = ((D12ChildHead*)child)->device;
+    if (device)
+        d12dev_Release(device);
 }
 
 static UINT d12dev_GetNodeCount(D12DeviceImpl* self)
@@ -2186,7 +2262,6 @@ static UINT d12dev_GetNodeCount(D12DeviceImpl* self)
 
 static HRESULT d12dev_CreateCommandQueue(D12DeviceImpl* self, const void* desc, REFIID riid, void** out)
 {
-    (void)self;
     (void)riid;
     if (!out)
         return DX_E_POINTER;
@@ -2195,13 +2270,12 @@ static HRESULT d12dev_CreateCommandQueue(D12DeviceImpl* self, const void* desc, 
     D12QueueImpl* q = queue_alloc(type);
     if (!q)
         return DX_E_OUTOFMEMORY;
-    *out = q;
+    *out = d12child_attach(q, self);
     return DX_S_OK;
 }
 
 static HRESULT d12dev_CreateCommandAllocator(D12DeviceImpl* self, UINT type, REFIID riid, void** out)
 {
-    (void)self;
     (void)riid;
     if (!out)
         return DX_E_POINTER;
@@ -2209,14 +2283,13 @@ static HRESULT d12dev_CreateCommandAllocator(D12DeviceImpl* self, UINT type, REF
     D12AllocImpl* a = allocator_alloc(type);
     if (!a)
         return DX_E_OUTOFMEMORY;
-    *out = a;
+    *out = d12child_attach(a, self);
     return DX_S_OK;
 }
 
 static HRESULT d12dev_CreateCommandList(D12DeviceImpl* self, UINT mask, UINT type, void* alloc, void* pso, REFIID riid,
                                         void** out)
 {
-    (void)self;
     (void)mask;
     (void)alloc;
     (void)pso;
@@ -2227,7 +2300,7 @@ static HRESULT d12dev_CreateCommandList(D12DeviceImpl* self, UINT mask, UINT typ
     D12ListImpl* l = list_alloc(type);
     if (!l)
         return DX_E_OUTOFMEMORY;
-    *out = l;
+    *out = d12child_attach(l, self);
     return DX_S_OK;
 }
 
@@ -2243,7 +2316,6 @@ static HRESULT d12dev_CheckFeatureSupport(D12DeviceImpl* self, UINT feat, void* 
 /* D3D12_DESCRIPTOR_HEAP_DESC: Type(0), NumDescriptors(4), Flags(8), NodeMask(12). */
 static HRESULT d12dev_CreateDescriptorHeap(D12DeviceImpl* self, const void* desc, REFIID riid, void** out)
 {
-    (void)self;
     (void)riid;
     if (!out)
         return DX_E_POINTER;
@@ -2255,7 +2327,7 @@ static HRESULT d12dev_CreateDescriptorHeap(D12DeviceImpl* self, const void* desc
     D12HeapImpl* h = heap_alloc(type, num);
     if (!h)
         return DX_E_OUTOFMEMORY;
-    *out = h;
+    *out = d12child_attach(h, self);
     return DX_S_OK;
 }
 
@@ -2268,7 +2340,6 @@ static UINT d12dev_GetDescriptorHandleIncrementSize(D12DeviceImpl* self, UINT ty
 
 static HRESULT d12dev_CreateFence(D12DeviceImpl* self, UINT64 initial, UINT flags, REFIID riid, void** out)
 {
-    (void)self;
     (void)flags;
     (void)riid;
     if (!out)
@@ -2277,7 +2348,7 @@ static HRESULT d12dev_CreateFence(D12DeviceImpl* self, UINT64 initial, UINT flag
     D12FenceImpl* f = fence_alloc(initial);
     if (!f)
         return DX_E_OUTOFMEMORY;
-    *out = f;
+    *out = d12child_attach(f, self);
     return DX_S_OK;
 }
 
@@ -2299,7 +2370,6 @@ static HRESULT d12dev_CreateCommittedResource(D12DeviceImpl* self, const void* h
                                               const void* desc, UINT initial_state, const void* opt_clear, REFIID riid,
                                               void** out)
 {
-    (void)self;
     (void)heap_props;
     (void)heap_flags;
     (void)opt_clear;
@@ -2327,7 +2397,7 @@ static HRESULT d12dev_CreateCommittedResource(D12DeviceImpl* self, const void* h
         D12ResImpl* r = res_alloc_buffer(w, initial_state);
         if (!r)
             return DX_E_OUTOFMEMORY;
-        *out = r;
+        *out = d12child_attach(r, self);
         return DX_S_OK;
     }
     if (w == 0)
@@ -2337,7 +2407,7 @@ static HRESULT d12dev_CreateCommittedResource(D12DeviceImpl* self, const void* h
     D12ResImpl* r = res_alloc_tex2d(w, h, fmt, initial_state);
     if (!r)
         return DX_E_OUTOFMEMORY;
-    *out = r;
+    *out = d12child_attach(r, self);
     return DX_S_OK;
 }
 
@@ -2359,7 +2429,6 @@ static void d12dev_CreateRenderTargetView(D12DeviceImpl* self, void* resource, c
 static HRESULT d12dev_CreateRootSignature(D12DeviceImpl* self, UINT node_mask, const void* blob, SIZE_T blob_size,
                                           REFIID riid, void** out)
 {
-    (void)self;
     (void)node_mask;
     (void)blob;
     (void)blob_size;
@@ -2370,86 +2439,65 @@ static HRESULT d12dev_CreateRootSignature(D12DeviceImpl* self, UINT node_mask, c
     D12RootSigImpl* r = rootsig_alloc();
     if (!r)
         return DX_E_OUTOFMEMORY;
-    *out = r;
+    *out = d12child_attach(r, self);
     return DX_S_OK;
 }
 
-/* CreateGraphicsPipelineState(desc, riid, ppPSO) — slot 10.
- * D3D12_GRAPHICS_PIPELINE_STATE_DESC layout (the ABI is huge — we
- * only read what we need to honour the input-layout extraction):
- *   +0   ID3D12RootSignature* pRootSignature        (8)
- *   +8   D3D12_SHADER_BYTECODE VS                   (16: pCode + len)
- *   +24  D3D12_SHADER_BYTECODE PS                   (16)
- *   +40  D3D12_SHADER_BYTECODE DS                   (16)
- *   +56  D3D12_SHADER_BYTECODE HS                   (16)
- *   +72  D3D12_SHADER_BYTECODE GS                   (16)
- *   +88  D3D12_STREAM_OUTPUT_DESC StreamOutput      (40)
- *   +128 D3D12_BLEND_DESC BlendState                (132)
- *   +260 UINT SampleMask                             (4)
- *   +264 D3D12_RASTERIZER_DESC RasterizerState      (40)
- *   +304 D3D12_DEPTH_STENCIL_DESC DepthStencilState (44)
- *   +348 D3D12_INPUT_LAYOUT_DESC InputLayout        (16: pDescs + numElems)
- *   +364 D3D12_INDEX_BUFFER_STRIP_CUT_VALUE          (4)
- *   +368 D3D12_PRIMITIVE_TOPOLOGY_TYPE              (4)
- *   ... (RTV formats, DSV format, sample desc, node mask, cached PSO, flags)
- *
- * Many SDK versions tweak field padding; the offsets above match
- * the canonical Win SDK layout for the v1 desc shape. */
+/* CreateGraphicsPipelineState(desc, riid, ppPSO) - slot 10.
+ * GAP: stencil, sample mask, strip cut and render targets 1..7 are not
+ * read - revisit with multiple render targets in dx_raster.h. */
 static HRESULT d12dev_CreateGraphicsPipelineState(D12DeviceImpl* self, const void* desc, REFIID riid, void** out)
 {
-    (void)self;
     (void)riid;
     if (!out)
         return DX_E_POINTER;
     *out = NULL;
     if (!desc)
         return DX_E_INVALIDARG;
-    const BYTE* d = (const BYTE*)desc;
-    const void* vs_code = *(const void* const*)(d + 8);
-    SIZE_T vs_len = *(const SIZE_T*)(d + 16);
-    const void* ps_code = *(const void* const*)(d + 24);
-    SIZE_T ps_len = *(const SIZE_T*)(d + 32);
-    const void* il_descs = *(const void* const*)(d + 348);
-    UINT il_count = *(const UINT*)(d + 356);
-    UINT topology_type = *(const UINT*)(d + 368);
-    D12PsoImpl* p = pso_alloc_from_desc(il_descs, il_count, topology_type);
+    const SdkD3D12GraphicsPipelineState* d = (const SdkD3D12GraphicsPipelineState*)desc;
+    D12PsoImpl* p =
+        pso_alloc_from_desc(d->InputLayout.pInputElementDescs, d->InputLayout.NumElements, d->PrimitiveTopologyType);
     if (!p)
         return DX_E_OUTOFMEMORY;
-    pso_attach_shader(vs_code, vs_len, &p->vs_bytecode, &p->vs_len, &p->vs_prog);
-    pso_attach_shader(ps_code, ps_len, &p->ps_bytecode, &p->ps_len, &p->ps_prog);
-    /* BlendState.RenderTarget[0] at +136 */
-    p->blend.enable = (*(const BOOL*)(d + 136)) ? 1 : 0;
-    if (*(const UINT*)(d + 144))
-        p->blend.src_blend = *(const UINT*)(d + 144);
-    if (*(const UINT*)(d + 148))
-        p->blend.dst_blend = *(const UINT*)(d + 148);
-    if (*(const UINT*)(d + 152))
-        p->blend.blend_op = *(const UINT*)(d + 152);
-    if (*(const UINT*)(d + 156))
-        p->blend.src_blend_alpha = *(const UINT*)(d + 156);
-    if (*(const UINT*)(d + 160))
-        p->blend.dst_blend_alpha = *(const UINT*)(d + 160);
-    if (*(const UINT*)(d + 164))
-        p->blend.blend_op_alpha = *(const UINT*)(d + 164);
-    /* RasterizerState.CullMode at +268 (1=NONE, 2=FRONT, 3=BACK) */
-    UINT cm = *(const UINT*)(d + 268);
-    if (cm == 3u)
-        p->cull_mode = 1;
-    else if (cm == 2u)
-        p->cull_mode = 2;
-    /* DepthStencilState at +304 */
-    p->depth.enable = (*(const BOOL*)(d + 304)) ? 1 : 0;
-    p->depth.write_enable = (*(const UINT*)(d + 308)) ? 1 : 0;
-    UINT df = *(const UINT*)(d + 312);
-    if (df >= DXR_CMP_NEVER && df <= DXR_CMP_ALWAYS)
-        p->depth.func = df;
-    *out = p;
+    pso_attach_shader(d->VS.pShaderBytecode, d->VS.BytecodeLength, &p->vs_bytecode, &p->vs_len, &p->vs_prog);
+    pso_attach_shader(d->PS.pShaderBytecode, d->PS.BytecodeLength, &p->ps_bytecode, &p->ps_len, &p->ps_prog);
+    const SdkD3D12RenderTargetBlend* rt = &d->BlendState.RenderTarget[0];
+    p->blend.enable = rt->BlendEnable ? 1 : 0;
+    /* Zero is not a D3D12_BLEND value: keep the default of an unset field. */
+    if (rt->SrcBlend)
+        p->blend.src_blend = rt->SrcBlend;
+    if (rt->DestBlend)
+        p->blend.dst_blend = rt->DestBlend;
+    if (rt->BlendOp)
+        p->blend.blend_op = rt->BlendOp;
+    if (rt->SrcBlendAlpha)
+        p->blend.src_blend_alpha = rt->SrcBlendAlpha;
+    if (rt->DestBlendAlpha)
+        p->blend.dst_blend_alpha = rt->DestBlendAlpha;
+    if (rt->BlendOpAlpha)
+        p->blend.blend_op_alpha = rt->BlendOpAlpha;
+    /* 0 is a real mask here: a depth-only pass writes no colour. */
+    p->blend.write_mask = rt->RenderTargetWriteMask;
+    p->blend.write_mask_explicit = 1;
+    /* The rasteriser takes clockwise triangles for front faces: with
+     * counter-clockwise fronts, culling "back" removes the clockwise ones. */
+    const UINT cull = d->RasterizerState.CullMode;
+    const int ccw = d->RasterizerState.FrontCounterClockwise != 0;
+    if (cull == 3u)
+        p->cull_mode = ccw ? 2 : 1;
+    else if (cull == 2u)
+        p->cull_mode = ccw ? 1 : 2;
+    const SdkD3D12DepthStencil* ds = &d->DepthStencilState;
+    p->depth.enable = ds->DepthEnable ? 1 : 0;
+    p->depth.write_enable = ds->DepthWriteMask ? 1 : 0;
+    if (ds->DepthFunc >= DXR_CMP_NEVER && ds->DepthFunc <= DXR_CMP_ALWAYS)
+        p->depth.func = ds->DepthFunc;
+    *out = d12child_attach(p, self);
     return DX_S_OK;
 }
 
 static HRESULT d12dev_CreateComputePipelineState(D12DeviceImpl* self, const void* desc, REFIID riid, void** out)
 {
-    (void)self;
     (void)desc;
     (void)riid;
     if (!out)
@@ -2462,17 +2510,16 @@ static HRESULT d12dev_CreateComputePipelineState(D12DeviceImpl* self, const void
         *out = NULL;
         return DX_E_OUTOFMEMORY;
     }
-    *out = p;
+    *out = d12child_attach(p, self);
     return DX_S_OK;
 }
 
 static void* g_d12dev_vtbl[DEV12_VTBL_SLOTS];
 static void d12dev_init_vtbl_once(void)
 {
-    static int g_inited = 0;
-    if (g_inited)
+    static int g_once = 0;
+    if (!d12once_enter(&g_once))
         return;
-    g_inited = 1;
     for (int i = 0; i < DEV12_VTBL_SLOTS; ++i)
         g_d12dev_vtbl[i] = DX_HSTUB;
     g_d12dev_vtbl[0] = (void*)d12dev_QueryInterface;
@@ -2525,6 +2572,7 @@ static void d12dev_init_vtbl_once(void)
     g_d12dev_vtbl[27] = (void*)d12dev_CreateCommittedResource;
     g_d12dev_vtbl[36] = (void*)d12dev_CreateFence;
     g_d12dev_vtbl[37] = (void*)d12dev_GetDeviceRemovedReason;
+    d12once_leave(&g_once);
 }
 
 static D12DeviceImpl* d12dev_alloc(void)
@@ -2556,7 +2604,7 @@ static HRESULT dbg_QueryInterface(D12DebugImpl* self, REFIID riid, void** out)
         return DX_E_POINTER;
     if (dx_guid_eq(riid, &kIID_IUnknown) || dx_guid_eq(riid, &kIID_ID3D12Debug))
     {
-        self->refcount++;
+        d12ref_inc(&self->refcount);
         *out = self;
         return DX_S_OK;
     }
@@ -2565,16 +2613,16 @@ static HRESULT dbg_QueryInterface(D12DebugImpl* self, REFIID riid, void** out)
 }
 static ULONG dbg_AddRef(D12DebugImpl* self)
 {
-    return ++self->refcount;
+    return d12ref_inc(&self->refcount);
 }
 static ULONG dbg_Release(D12DebugImpl* self)
 {
-    if (--self->refcount == 0)
+    const ULONG left = d12ref_dec(&self->refcount);
+    if (left == 0)
     {
         dx_heap_free(self);
-        return 0;
     }
-    return self->refcount;
+    return left;
 }
 static void dbg_EnableDebugLayer(D12DebugImpl* self)
 {
@@ -2584,14 +2632,14 @@ static void dbg_EnableDebugLayer(D12DebugImpl* self)
 static void* g_dbg_vtbl[DBG_VTBL_SLOTS];
 static void dbg_init_vtbl_once(void)
 {
-    static int g_inited = 0;
-    if (g_inited)
+    static int g_once = 0;
+    if (!d12once_enter(&g_once))
         return;
-    g_inited = 1;
     g_dbg_vtbl[0] = (void*)dbg_QueryInterface;
     g_dbg_vtbl[1] = (void*)dbg_AddRef;
     g_dbg_vtbl[2] = (void*)dbg_Release;
     g_dbg_vtbl[3] = (void*)dbg_EnableDebugLayer;
+    d12once_leave(&g_once);
 }
 
 /* ---------------------------------------------------------------- *
@@ -2651,22 +2699,22 @@ static HRESULT blob_QueryInterface(DxBlobImpl* self, REFIID riid, void** out)
     (void)riid;
     if (!out)
         return DX_E_POINTER;
-    self->refcount++;
+    d12ref_inc(&self->refcount);
     *out = self;
     return DX_S_OK;
 }
 static ULONG blob_AddRef(DxBlobImpl* self)
 {
-    return ++self->refcount;
+    return d12ref_inc(&self->refcount);
 }
 static ULONG blob_Release(DxBlobImpl* self)
 {
-    if (--self->refcount == 0)
+    const ULONG left = d12ref_dec(&self->refcount);
+    if (left == 0)
     {
         dx_heap_free(self);
-        return 0;
     }
-    return self->refcount;
+    return left;
 }
 static void* blob_GetBufferPointer(DxBlobImpl* self)
 {
@@ -2680,15 +2728,15 @@ static SIZE_T blob_GetBufferSize(DxBlobImpl* self)
 static void* g_blob_vtbl[5];
 static void blob_init_vtbl_once(void)
 {
-    static int g_inited = 0;
-    if (g_inited)
+    static int g_once = 0;
+    if (!d12once_enter(&g_once))
         return;
-    g_inited = 1;
     g_blob_vtbl[0] = (void*)blob_QueryInterface;
     g_blob_vtbl[1] = (void*)blob_AddRef;
     g_blob_vtbl[2] = (void*)blob_Release;
     g_blob_vtbl[3] = (void*)blob_GetBufferPointer;
     g_blob_vtbl[4] = (void*)blob_GetBufferSize;
+    d12once_leave(&g_once);
 }
 
 __declspec(dllexport) HRESULT D3D12SerializeRootSignature(const void* root_sig, UINT version, void** blob,

@@ -2959,12 +2959,10 @@
         }
       ],
       "authorization": {
-        "capabilities": [
-          "kCapInput"
-        ],
-        "mode": "static",
-        "owner": "kernel/syscall/cap_gate.cpp",
-        "rationale": "The generated pre-dispatch capability gate requires every listed capability."
+        "capabilities": [],
+        "mode": "dynamic",
+        "owner": "kernel/subsystems/win32/window_syscall.cpp",
+        "rationale": "The handler serves the process that owns the active window, or a kCapInput holder; it refuses everyone while the login gate or the secure screen is up."
       },
       "fuzz": {
         "enabled": true,
@@ -2978,9 +2976,9 @@
         "rationale": "No handle argument is declared by the migrated ABI documentation.",
         "rights": []
       },
-      "returns": "Legacy documentation does not state the return contract.",
+      "returns": "bit 15 set iff the key is down; 0 also when the caller is not in the foreground",
       "status": "implemented",
-      "summary": "SYS_WIN_GET_KEYSTATE — async keyboard state query. rdi = virtual-key / character code (low 8 bits used). rax = Win32-style short: high bit set iff currently held; low bit set iff toggled (v1: toggled bit not tracked — always 0). Backs Win32 GetKeyState + GetAsyncKeyState.",
+      "summary": "SYS_WIN_GET_KEYSTATE — async keyboard state query. rdi = virtual-key / character code (low 8 bits used). rax = Win32-style short: high bit set iff currently held; low bit set iff toggled (v1: toggled bit not tracked — always 0). Served to the owner of the active window or a kCapInput holder; anyone else, and everyone during login or the secure screen, reads 0. Backs Win32 GetKeyState + GetAsyncKeyState.",
       "trace": {
         "category": "graphics",
         "sensitive": false
@@ -3156,18 +3154,16 @@
     {
       "arguments": [
         {
-          "description": "user pointer to NUL-terminated ASCII (nullable)",
+          "description": "user pointer to NUL-terminated UTF-8, at most 32 KiB with the NUL (nullable: clears)",
           "kind": "user_pointer",
           "register": "rdi"
         }
       ],
       "authorization": {
-        "capabilities": [
-          "kCapInput"
-        ],
-        "mode": "static",
-        "owner": "kernel/syscall/cap_gate.cpp",
-        "rationale": "The generated pre-dispatch capability gate requires kCapInput for writing the global clipboard."
+        "capabilities": [],
+        "mode": "dynamic",
+        "owner": "kernel/subsystems/win32/window_syscall.cpp",
+        "rationale": "The handler serves the process that owns the active window, or a kCapInput holder; it refuses everyone while the login gate or the secure screen is up."
       },
       "fuzz": {
         "enabled": true,
@@ -3181,9 +3177,9 @@
         "rationale": "No handle argument is declared by the migrated ABI documentation.",
         "rights": []
       },
-      "returns": "Legacy documentation does not state the return contract.",
+      "returns": "1 when stored, 0 when refused, too long or a bad pointer",
       "status": "implemented",
-      "summary": "SYS_WIN_CLIP_SET_TEXT — replace clipboard text. rdi = user pointer to NUL-terminated ASCII (nullable). rax = 1 always. Backs Win32 SetClipboardData(CF_TEXT) via the user32 wrapper.",
+      "summary": "SYS_WIN_CLIP_SET_TEXT — replace clipboard text. rdi = user pointer to NUL-terminated UTF-8, at most 32 KiB with the NUL (null clears). rax = 1 when stored, 0 when the caller is neither the foreground program nor a kCapInput holder, or the text is too long or unreadable. Backs Win32 SetClipboardData(CF_TEXT / CF_UNICODETEXT) via the user32 wrapper.",
       "trace": {
         "category": "graphics",
         "sensitive": false
@@ -3192,7 +3188,7 @@
     {
       "arguments": [
         {
-          "description": "user buffer pointer",
+          "description": "user buffer pointer; 0 queries the length",
           "kind": "user_buffer",
           "register": "rdi"
         },
@@ -3203,12 +3199,10 @@
         }
       ],
       "authorization": {
-        "capabilities": [
-          "kCapInput"
-        ],
-        "mode": "static",
-        "owner": "kernel/syscall/cap_gate.cpp",
-        "rationale": "The generated pre-dispatch capability gate requires kCapInput for reading the global clipboard."
+        "capabilities": [],
+        "mode": "dynamic",
+        "owner": "kernel/subsystems/win32/window_syscall.cpp",
+        "rationale": "The handler serves the process that owns the active window, or a kCapInput holder; it refuses everyone while the login gate or the secure screen is up."
       },
       "fuzz": {
         "enabled": true,
@@ -3222,9 +3216,9 @@
         "rationale": "No handle argument is declared by the migrated ABI documentation.",
         "rights": []
       },
-      "returns": "Legacy documentation does not state the return contract.",
+      "returns": "bytes copied without the NUL (rdi = 0: the text length); 0 when empty or refused",
       "status": "implemented",
-      "summary": "SYS_WIN_CLIP_GET_TEXT — read clipboard text. rdi = user buffer pointer, rsi = buffer capacity. rax = stored length in bytes (0 if empty / bad pointer / zero cap). Backs Win32 GetClipboardData(CF_TEXT).",
+      "summary": "SYS_WIN_CLIP_GET_TEXT — read clipboard text. rdi = user buffer pointer (0 = return the length only), rsi = buffer capacity. The text is UTF-8, cut on a character boundary. rax = bytes copied without the NUL (0 if empty / bad pointer / zero cap / the caller is neither the foreground program nor a kCapInput holder). Backs Win32 GetClipboardData(CF_TEXT / CF_UNICODETEXT).",
       "trace": {
         "category": "graphics",
         "sensitive": false

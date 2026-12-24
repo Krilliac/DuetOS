@@ -428,7 +428,14 @@ mouse-reader in `kernel/core/boot_tasks.cpp` post `WM_KEYDOWN` /
 variants and sets lParam bit 29) plus `WM_MOUSEMOVE` (0x0200) /
 `WM_LBUTTONDOWN` (0x0201) / `WM_LBUTTONUP` (0x0202) /
 `WM_LBUTTONDBLCLK` (0x0203) / `WM_MOUSEWHEEL` (0x020A) to the
-focused PE, with client-coordinate lParam packing. The mouse
+focused PE, with client-coordinate lParam packing. A key release is
+posted only to the window that got the press (`WindowHeldKeys`; to no
+window once that one is closed), and no key press is posted while an
+overlay has the keyboard (`OverlayKeyboardOwner`). When an overlay opens
+or a sign-in, secure or prompt screen takes the keyboard, the window
+gets `WM_KEYUP` for every key it still holds. A click or Alt+Tab posts
+no `WM_KILLFOCUS` or `WM_ACTIVATE`; the old window still gets the
+release. The mouse
 route consults `WindowGetCapture()` first so a `SetCapture`d
 window keeps receiving events after the cursor leaves.
 `SetForegroundWindow` plumbs through `SetActiveWindow` →

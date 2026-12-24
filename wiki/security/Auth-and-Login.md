@@ -568,7 +568,13 @@ The Terminal PASTE menu item (`TerminalPasteClipboard`,
 `core/menu_dispatch.cpp`) feeds marked text on the Remote line, so the shell
 line gets the Remote mark above and a Local Enter runs it bound Remote; when
 the bind fails nothing is pasted. A paste never submits: only printable ASCII
-is fed, so a newline in the clipboard cannot run a command. Side effect: text
+is fed, so a newline in the clipboard cannot run a command. The ring-3
+terminal keeps the same rule by itself (`filter_paste`,
+`userland/native-apps/duet-term/duet-term.c`), because the read syscall hands
+out the bytes as the writer stored them: every paste drops control bytes, and
+line breaks and tabs become blanks unless the program in the terminal turned
+bracketed paste on. Any new clipboard reader that feeds a shell has to do
+this too. Side effect: text
 copied in a Win32 program and pasted into the kernel Terminal runs without the
 console's admin authority; type the command instead. The same holds for an
 address copied in the Browser.
@@ -578,8 +584,9 @@ Known limits (GAP):
 - The clipboard mark is used only by the Terminal PASTE item. Notes pastes
   the text as plain text, the Browser pastes it into its address bar or the
   Assistant's question line (printable ASCII only; a paste never submits,
-  Enter does), and the Win32 read syscall returns it to any process with the
-  input capability, whoever wrote it.
+  Enter does), and the Win32 read syscall returns it, whoever wrote it and
+  text copied in a kernel app included, to any process with the input
+  capability and to the program that owns the active window.
 - The Files copy / cut choice (which file a later PASTE moves) is not tracked
   per line; it is a selection, covered by the next item.
 

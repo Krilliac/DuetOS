@@ -15,31 +15,29 @@
  */
 #include "smoke_common.h"
 
-extern void* Direct3DCreate9(UINT sdk);
+#include <d3d9.h>
 
-/* D3DPRESENT_PARAMETERS — only the fields d3d9.c reads:
- *   +0  BackBufferWidth
- *   +4  BackBufferHeight
- *   +8  BackBufferFormat
- *   +12 BackBufferCount
- *   +16 MultiSampleType
- *   +20 MultiSampleQuality
- *   +24 SwapEffect
- *   +32 hDeviceWindow      (HWND, 8B aligned) */
-typedef struct
-{
-    UINT BackBufferWidth, BackBufferHeight;
-    UINT BackBufferFormat, BackBufferCount;
-    UINT MultiSampleType, MultiSampleQuality;
-    UINT SwapEffect, _pad;
-    HWND hDeviceWindow;
-    BOOL Windowed;
-    BOOL EnableAutoDepthStencil;
-    UINT AutoDepthStencilFormat;
-    UINT Flags;
-    UINT FullScreen_RefreshRateInHz;
-    UINT PresentationInterval;
-} PresentParams;
+#include "../../libs/dx_sdk_layout.h"
+
+/* The layouts d3d9.dll uses must be the SDK's. */
+#define SAME(ours, sdk, field)                                                                                         \
+    _Static_assert(__builtin_offsetof(ours, field) == __builtin_offsetof(sdk, field), #sdk "::" #field)
+_Static_assert(sizeof(SdkD3DPresentParameters) == sizeof(D3DPRESENT_PARAMETERS), "size");
+_Static_assert(sizeof(SdkD3DSurfaceDesc) == sizeof(D3DSURFACE_DESC), "size");
+_Static_assert(sizeof(SdkD3DLockedRect) == sizeof(D3DLOCKED_RECT), "size");
+SAME(SdkD3DPresentParameters, D3DPRESENT_PARAMETERS, BackBufferWidth);
+SAME(SdkD3DPresentParameters, D3DPRESENT_PARAMETERS, BackBufferFormat);
+SAME(SdkD3DPresentParameters, D3DPRESENT_PARAMETERS, BackBufferCount);
+SAME(SdkD3DPresentParameters, D3DPRESENT_PARAMETERS, SwapEffect);
+SAME(SdkD3DPresentParameters, D3DPRESENT_PARAMETERS, hDeviceWindow);
+SAME(SdkD3DPresentParameters, D3DPRESENT_PARAMETERS, Windowed);
+SAME(SdkD3DPresentParameters, D3DPRESENT_PARAMETERS, PresentationInterval);
+SAME(SdkD3DSurfaceDesc, D3DSURFACE_DESC, Type);
+SAME(SdkD3DSurfaceDesc, D3DSURFACE_DESC, Usage);
+SAME(SdkD3DSurfaceDesc, D3DSURFACE_DESC, Width);
+SAME(SdkD3DSurfaceDesc, D3DSURFACE_DESC, Height);
+SAME(SdkD3DLockedRect, D3DLOCKED_RECT, Pitch);
+SAME(SdkD3DLockedRect, D3DLOCKED_RECT, pBits);
 
 void __cdecl mainCRTStartup(void)
 {
@@ -61,7 +59,7 @@ void __cdecl mainCRTStartup(void)
     SmokeOut("[d3d9_smoke] IDirect3D9::AdapterCount = ");
     SmokeExpect((n == 1), "PASS\r\n", "FAIL\r\n");
 
-    PresentParams pp;
+    D3DPRESENT_PARAMETERS pp;
     BYTE* p = (BYTE*)&pp;
     for (UINT i = 0; i < sizeof(pp); ++i)
         p[i] = 0;
@@ -135,6 +133,40 @@ void __cdecl mainCRTStartup(void)
     hr = ((PFN_Present)dev_vt[17])(dev, NULL, NULL, NULL, NULL);
     SmokeOut("[d3d9_smoke] Device::Present          = ");
     SmokeExpect((hr == 0), "PASS\r\n", "FAIL\r\n");
+
+    /* The back buffer is a surface of its own. Clear painted it red and the
+     * triangle does not reach the corner. */
+    {
+        IDirect3DDevice9* device = (IDirect3DDevice9*)dev;
+        IDirect3DSwapChain9* swap = NULL;
+        IDirect3DSurface9* back = NULL;
+        IDirect3DSurface9* same = NULL;
+        D3DSURFACE_DESC sd;
+        D3DLOCKED_RECT lr;
+        lr.pBits = NULL;
+        sd.Width = 0;
+        hr = device->lpVtbl->GetSwapChain(device, 0, &swap);
+        SmokeOut("[d3d9_smoke] Device::GetSwapChain     = ");
+        SmokeExpect(hr == 0 && swap && (void*)swap != dev, "PASS\r\n", "FAIL\r\n");
+        hr = device->lpVtbl->GetBackBuffer(device, 0, 0, D3DBACKBUFFER_TYPE_MONO, &back);
+        SmokeOut("[d3d9_smoke] Device::GetBackBuffer    = ");
+        SmokeExpect(hr == 0 && back && (void*)back != dev, "PASS\r\n", "FAIL\r\n");
+        if (swap && back && (void*)swap != dev && (void*)back != dev)
+        {
+            swap->lpVtbl->GetBackBuffer(swap, 0, D3DBACKBUFFER_TYPE_MONO, &same);
+            back->lpVtbl->GetDesc(back, &sd);
+            hr = back->lpVtbl->LockRect(back, &lr, NULL, D3DLOCK_READONLY);
+            SmokeOut("[d3d9_smoke] Surface::LockRect        = ");
+            SmokeExpect(hr == 0 && same == back && sd.Width == 32 && sd.Height == 32 && lr.pBits &&
+                            (*(const DWORD*)lr.pBits & 0x00FFFFFFu) == 0x00FF0000u,
+                        "PASS\r\n", "FAIL\r\n");
+            back->lpVtbl->UnlockRect(back);
+            if (same)
+                same->lpVtbl->Release(same);
+            back->lpVtbl->Release(back);
+            swap->lpVtbl->Release(swap);
+        }
+    }
 
     /* Release */
     typedef unsigned long (*PFN_Rel)(void*);

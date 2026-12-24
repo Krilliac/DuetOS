@@ -51,6 +51,7 @@
 #include "drivers/video/bsp_tiling.h"
 #include "drivers/video/calendar.h"
 #include "drivers/video/chrome_text.h"
+#include "drivers/video/clipboard_utf8.h"
 #include "drivers/video/console.h"
 #include "drivers/video/contrast.h"
 #include "drivers/video/cursor.h"
@@ -1996,6 +1997,8 @@ void WindowRaise(WindowHandle h)
     // Activation tracks the raise even when the window is
     // already topmost — a click on the single-window desktop
     // still confirms focus.
+    // GAP: a click or Alt+Tab tells neither window (no WM_KILLFOCUS, WM_SETFOCUS or WM_ACTIVATE) -- revisit
+    // when a program needs to know; a held key's WM_KEYUP still goes to the window that got the press (WindowHeldKeys).
     g_active_window = h;
     // Find `h` in the z-order, shift everything above it down
     // by one, place `h` at the top. O(count) — fine for tiny
@@ -2800,6 +2803,15 @@ void WindowSnapToZone(WindowHandle h, SnapTargetZone zone)
 }
 
 } // namespace
+
+void WindowWorkArea(u32* left, u32* top, u32* right, u32* bottom)
+{
+    const SnapRect wa = CurrentWorkAreaRect();
+    *left = wa.x;
+    *top = wa.y;
+    *right = wa.x + wa.w;
+    *bottom = wa.y + wa.h;
+}
 
 void WindowMaximize(WindowHandle h)
 {
@@ -5508,6 +5520,12 @@ void WindowInputTrackKey(u16 code, bool down)
     }
 }
 
+void WindowInputReleaseAllKeys()
+{
+    for (u8& keys : g_vk_state)
+        keys = 0;
+}
+
 bool WindowKeyIsDown(u16 code)
 {
     const u32 idx = code & 0xFF;
@@ -5735,7 +5753,9 @@ void ClipboardStore(const char* text, bool remote)
     {
         ClipboardHistoryPushFront(prev, prev_len, prev_remote);
     }
+    ClipboardScrub(prev, prev_len); // may be a password; do not leave it on the stack
     g_clipboard_remote = remote;
+    g_clipboard_utf8.Wipe();
 }
 
 } // namespace
@@ -5768,6 +5788,7 @@ void WindowClipboardClear()
         clip[i] = '\0';
     g_clipboard_len = 0;
     g_clipboard_remote = false;
+    g_clipboard_utf8.Wipe();
     for (u32 s = 0; s < kWindowClipboardHistoryDepth; ++s)
     {
         volatile char* text = g_clipboard_hist[s].text;
@@ -5794,6 +5815,11 @@ u32 WindowClipboardGetText(char* dst, u32 cap)
     }
     dst[n] = '\0';
     return n;
+}
+
+u32 WindowClipboardLength()
+{
+    return g_clipboard_len;
 }
 
 u32 WindowClipboardHistoryCount()
@@ -5850,6 +5876,7 @@ bool WindowClipboardHistoryRotate()
         g_clipboard[i] = g_clipboard_hist[0].text[i];
     g_clipboard[nl] = '\0';
     g_clipboard_len = nl;
+    g_clipboard_utf8.Wipe();
 
     // Shift the rest of the ring down, freeing the tail slot.
     for (u32 i = 0; i + 1 < kWindowClipboardHistoryDepth; ++i)
@@ -5868,6 +5895,7 @@ bool WindowClipboardHistoryRotate()
     {
         ClipboardHistoryPushFront(old_active, old_active_len, old_active_remote);
     }
+    ClipboardScrub(old_active, old_active_len);
     return true;
 }
 

@@ -62,6 +62,7 @@ int g_secure_repaints = 0;  // SecureAttentionRepaint calls
 // repaint every pixel before it composes.
 int g_compose_depth = 0;
 int g_composed_paints = 0;
+int g_keys_forgotten = 0; // the polled key state was cleared
 int g_paint_outside_compose = 0;
 bool g_force_full_pending = false;
 int g_restore_without_force = 0;
@@ -104,6 +105,7 @@ void ResetDoubles()
     g_secure_repaints = 0;
     g_compose_depth = 0;
     g_composed_paints = 0;
+    g_keys_forgotten = 0;
     g_paint_outside_compose = 0;
     g_force_full_pending = false;
     g_restore_without_force = 0;
@@ -257,6 +259,10 @@ void CompositorUnlock()
 }
 void CursorHide() {}
 void CursorShow() {}
+void WindowInputReleaseAllKeys()
+{
+    ++g_keys_forgotten;
+}
 bool FramebufferScreenHeld()
 {
     return false; // test_broker_prompt_gate.cpp
@@ -783,6 +789,8 @@ void TestNoPromptUnderAGate()
         // True only for a prompt: the reader drops the event it has in hand then.
         EXPECT_EQ(BrokerKbdReaderPumpDeferred(), !gate);
         EXPECT_EQ(g_composed_paints == 0, gate);
+        // The prompt read the releases of the keys held when it came up.
+        EXPECT_EQ(g_keys_forgotten, gate ? 0 : 1);
         EXPECT_TRUE(g_deferred.completed && g_deferred_waiters.woken == 1);
         EXPECT_EQ(g_deferred.result_ok, !gate);
         EXPECT_EQ(g_deferred.password[0] == '\0', gate);

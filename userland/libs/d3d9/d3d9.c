@@ -10,6 +10,7 @@
 
 #include "../dx_shared.h"
 #include "../dx_raster.h"
+#include "../dx_sdk_layout.h"
 
 /* IIDs */
 static const DxGuid kIID_IDirect3D9 = {0x81bdcbca, 0x64d4, 0x426d, {0xae, 0x8d, 0xad, 0x01, 0x47, 0xf4, 0x27, 0x5c}};
@@ -21,6 +22,10 @@ static const DxGuid kIID_IDirect3DVertexBuffer9 = {
     0xb64bb1b5, 0xfd70, 0x4df6, {0xbf, 0x91, 0x19, 0xd0, 0xa1, 0x24, 0x55, 0xe3}};
 static const DxGuid kIID_IDirect3DIndexBuffer9 = {
     0x7c9dd65e, 0xd3f7, 0x4529, {0xac, 0xee, 0x78, 0x58, 0x30, 0xac, 0xde, 0x35}};
+static const DxGuid kIID_IDirect3DSwapChain9 = {
+    0x794950f2, 0xadfc, 0x458a, {0x90, 0x5e, 0x10, 0xa1, 0x0b, 0x0b, 0x50, 0x3b}};
+static const DxGuid kIID_IDirect3DSurface9 = {
+    0x0cfbaf3a, 0x9ff6, 0x429a, {0x99, 0xb3, 0xa2, 0x79, 0x6a, 0xf8, 0xb8, 0x9b}};
 static const DxGuid kIID_IDirect3DTexture9 = {
     0x85c31227, 0x3de5, 0x4f00, {0x9b, 0x3a, 0xf1, 0x1a, 0xc3, 0x8c, 0x18, 0xb5}};
 
@@ -239,10 +244,24 @@ static D9BufImpl* d9_buf_alloc(UINT kind, UINT bytes, UINT stride, UINT format_f
 #define D9_RENDERSTATE_MAX 256
 
 typedef struct D9DeviceImpl D9DeviceImpl;
+
+/* The implicit swap chain and its back buffer live inside the device, so they
+ * keep their identity across calls. Each reference on one also holds the
+ * device; the device frees all three with its last reference. */
+typedef struct D9ImplicitObject
+{
+    void* const* lpVtbl;
+    ULONG refcount;
+    D9DeviceImpl* device;
+} D9ImplicitObject;
+
 struct D9DeviceImpl
 {
     void* const* lpVtbl;
     ULONG refcount;
+    D9ImplicitObject swap_chain;
+    D9ImplicitObject back_buffer;
+    SdkD3DPresentParameters present; /* as created / reset, sizes and format filled in */
     HWND hwnd;
     DxBackBuffer* bb;
 
@@ -1025,22 +1044,198 @@ static HRESULT d9d_GetCreationParameters(D9DeviceImpl* self, void* params)
     return DX_S_OK;
 }
 
-/* GetSwapChain — slot 14. v0 has a single implicit swap chain
- * per device; we return the device itself as the "swap chain"
- * (the IDirect3DSwapChain9 vtable shares enough slot prefix with
- * IDirect3DDevice9 that AddRef / Release / Present all land on
- * working methods). Apps that QueryInterface for IDirect3DSwapChain9
- * also reach a working path. */
+/* ---- Implicit swap chain and back buffer ---- */
+
+static HRESULT d9d_GetRasterStatus(D9DeviceImpl* self, UINT swap_chain, void* status);
+
+static ULONG d9obj_AddRef(D9ImplicitObject* self)
+{
+    d9d_AddRef(self->device);
+    return ++self->refcount;
+}
+static ULONG d9obj_Release(D9ImplicitObject* self)
+{
+    if (self->refcount == 0)
+        return 0; /* over-released: the reference is not ours to drop */
+    const ULONG left = --self->refcount;
+    d9d_Release(self->device); /* may free `self` */
+    return left;
+}
+static HRESULT d9obj_GetDevice(D9ImplicitObject* self, void** out)
+{
+    if (!out)
+        return DX_E_POINTER;
+    d9d_AddRef(self->device);
+    *out = self->device;
+    return DX_S_OK;
+}
+static HRESULT d9obj_handout(D9ImplicitObject* obj, void** out)
+{
+    d9obj_AddRef(obj);
+    *out = obj;
+    return DX_S_OK;
+}
+
+static HRESULT d9swap_QueryInterface(D9ImplicitObject* self, REFIID riid, void** out)
+{
+    if (!out)
+        return DX_E_POINTER;
+    *out = NULL;
+    if (dx_guid_eq(riid, &kIID_IUnknown) || dx_guid_eq(riid, &kIID_IDirect3DSwapChain9))
+        return d9obj_handout(self, out);
+    return DX_E_NOINTERFACE;
+}
+static HRESULT d9swap_Present(D9ImplicitObject* self, const void* src, const void* dst, HWND hwnd_override,
+                              const void* dirty, DWORD flags)
+{
+    (void)flags;
+    return d9d_Present(self->device, src, dst, hwnd_override, dirty);
+}
+static HRESULT d9swap_GetBackBuffer(D9ImplicitObject* self, UINT idx, UINT type, void** surf)
+{
+    (void)type;
+    if (!surf)
+        return DX_E_POINTER;
+    *surf = NULL;
+    if (idx != 0)
+        return (HRESULT)D9_D3DERR_INVALIDCALL;
+    return d9obj_handout(&self->device->back_buffer, surf);
+}
+static HRESULT d9swap_GetRasterStatus(D9ImplicitObject* self, void* status)
+{
+    return d9d_GetRasterStatus(self->device, 0, status);
+}
+static HRESULT d9swap_GetDisplayMode(D9ImplicitObject* self, void* mode)
+{
+    return d9d_GetDisplayMode(self->device, 0, mode);
+}
+static HRESULT d9swap_GetPresentParameters(D9ImplicitObject* self, void* params)
+{
+    if (!params)
+        return DX_E_POINTER;
+    *(SdkD3DPresentParameters*)params = self->device->present;
+    return DX_S_OK;
+}
+
+static HRESULT d9surf_QueryInterface(D9ImplicitObject* self, REFIID riid, void** out)
+{
+    if (!out)
+        return DX_E_POINTER;
+    *out = NULL;
+    if (dx_guid_eq(riid, &kIID_IUnknown) || dx_guid_eq(riid, &kIID_IDirect3DResource9) ||
+        dx_guid_eq(riid, &kIID_IDirect3DSurface9))
+        return d9obj_handout(self, out);
+    return DX_E_NOINTERFACE;
+}
+static UINT d9surf_GetType(D9ImplicitObject* self)
+{
+    (void)self;
+    return 1; /* D3DRTYPE_SURFACE */
+}
+/* The back buffer's container is its swap chain. */
+static HRESULT d9surf_GetContainer(D9ImplicitObject* self, REFIID riid, void** out)
+{
+    return d9swap_QueryInterface(&self->device->swap_chain, riid, out);
+}
+static HRESULT d9surf_GetDesc(D9ImplicitObject* self, void* desc)
+{
+    if (!desc)
+        return DX_E_POINTER;
+    SdkD3DSurfaceDesc* d = (SdkD3DSurfaceDesc*)desc;
+    dx_memzero(d, sizeof(*d));
+    d->Format = self->device->present.BackBufferFormat;
+    d->Type = 1;  /* D3DRTYPE_SURFACE */
+    d->Usage = 1; /* D3DUSAGE_RENDERTARGET */
+    d->Width = self->device->present.BackBufferWidth;
+    d->Height = self->device->present.BackBufferHeight;
+    return DX_S_OK;
+}
+/* The pointer stays valid until the device is reset or destroyed. */
+static HRESULT d9surf_LockRect(D9ImplicitObject* self, void* locked, const void* rect, DWORD flags)
+{
+    (void)flags;
+    SdkD3DLockedRect* l = (SdkD3DLockedRect*)locked;
+    const int* r = (const int*)rect; /* RECT */
+    const DxBackBuffer* bb = self->device->bb;
+    if (!l)
+        return DX_E_POINTER;
+    l->Pitch = 0;
+    l->pBits = NULL;
+    if (!bb || !bb->pixels)
+        return (HRESULT)D9_D3DERR_INVALIDCALL;
+    if (r &&
+        (r[0] < 0 || r[1] < 0 || r[2] <= r[0] || r[3] <= r[1] || (UINT)r[2] > bb->width || (UINT)r[3] > bb->height))
+        return (HRESULT)D9_D3DERR_INVALIDCALL;
+    l->Pitch = (int)bb->pitch_bytes;
+    l->pBits = bb->pixels + (r ? (SIZE_T)r[1] * bb->pitch_bytes + (SIZE_T)r[0] * 4u : 0u);
+    return DX_S_OK;
+}
+static HRESULT d9surf_UnlockRect(D9ImplicitObject* self)
+{
+    (void)self;
+    return DX_S_OK;
+}
+
+#define D9_SWAP_VTBL_SLOTS 10
+#define D9_SURF_VTBL_SLOTS 17
+static void* g_d9_swap_vtbl[D9_SWAP_VTBL_SLOTS];
+static void* g_d9_surf_vtbl[D9_SURF_VTBL_SLOTS];
+static void d9obj_init_vtbl_once(void)
+{
+    static int g_inited = 0;
+    if (g_inited)
+        return;
+    g_inited = 1;
+    for (int i = 0; i < D9_SWAP_VTBL_SLOTS; ++i)
+        g_d9_swap_vtbl[i] = DX_HSTUB;
+    for (int i = 0; i < D9_SURF_VTBL_SLOTS; ++i)
+        g_d9_surf_vtbl[i] = DX_HSTUB;
+    g_d9_swap_vtbl[0] = (void*)d9swap_QueryInterface;
+    g_d9_swap_vtbl[1] = (void*)d9obj_AddRef;
+    g_d9_swap_vtbl[2] = (void*)d9obj_Release;
+    g_d9_swap_vtbl[3] = (void*)d9swap_Present;
+    /* 4 GetFrontBufferData */
+    g_d9_swap_vtbl[5] = (void*)d9swap_GetBackBuffer;
+    g_d9_swap_vtbl[6] = (void*)d9swap_GetRasterStatus;
+    g_d9_swap_vtbl[7] = (void*)d9swap_GetDisplayMode;
+    g_d9_swap_vtbl[8] = (void*)d9obj_GetDevice;
+    g_d9_swap_vtbl[9] = (void*)d9swap_GetPresentParameters;
+    g_d9_surf_vtbl[0] = (void*)d9surf_QueryInterface;
+    g_d9_surf_vtbl[1] = (void*)d9obj_AddRef;
+    g_d9_surf_vtbl[2] = (void*)d9obj_Release;
+    g_d9_surf_vtbl[3] = (void*)d9obj_GetDevice;
+    /* 4..6 private data, 7..8 priority */
+    g_d9_surf_vtbl[9] = (void*)DX_VSTUB; /* PreLoad */
+    g_d9_surf_vtbl[10] = (void*)d9surf_GetType;
+    g_d9_surf_vtbl[11] = (void*)d9surf_GetContainer;
+    g_d9_surf_vtbl[12] = (void*)d9surf_GetDesc;
+    g_d9_surf_vtbl[13] = (void*)d9surf_LockRect;
+    g_d9_surf_vtbl[14] = (void*)d9surf_UnlockRect;
+    /* 15 GetDC, 16 ReleaseDC */
+}
+
+/* Remember what the swap chain was made with. `params` may be NULL. */
+static void d9d_note_present(D9DeviceImpl* self, const void* params, UINT w, UINT h)
+{
+    if (params)
+        self->present = *(const SdkD3DPresentParameters*)params;
+    self->present.BackBufferWidth = w;
+    self->present.BackBufferHeight = h;
+    if (self->present.BackBufferCount == 0)
+        self->present.BackBufferCount = 1;
+    self->present.BackBufferFormat = 22; /* the pixels are always D3DFMT_X8R8G8B8 */
+    self->present.hDeviceWindow = self->hwnd;
+}
+
+/* GetSwapChain - slot 14. One implicit swap chain per device. */
 static HRESULT d9d_GetSwapChain(D9DeviceImpl* self, UINT idx, void** swap)
 {
     if (!swap)
         return DX_E_POINTER;
     *swap = NULL;
     if (idx != 0)
-        return DX_E_INVALIDARG;
-    self->refcount++;
-    *swap = self;
-    return DX_S_OK;
+        return (HRESULT)D9_D3DERR_INVALIDCALL;
+    return d9obj_handout(&self->swap_chain, swap);
 }
 
 /* GetNumberOfSwapChains — slot 15. */
@@ -1086,27 +1281,21 @@ static HRESULT d9d_Reset(D9DeviceImpl* self, void* params)
     self->bb = dx_bb_create(self->hwnd, w, h);
     if (!self->bb)
         return DX_E_OUTOFMEMORY;
+    d9d_note_present(self, params, w, h);
     self->viewport_w = (int)w;
     self->viewport_h = (int)h;
     return DX_S_OK;
 }
 
-/* GetBackBuffer — slot 18. v0 returns the device itself as the
- * back-buffer surface; the IDirect3DSurface9 vtable prefix
- * matches enough (AddRef / Release / GetDC / LockRect) that
- * callers can poke at the surface without crashing. */
+/* GetBackBuffer - slot 18. */
 static HRESULT d9d_GetBackBuffer(D9DeviceImpl* self, UINT swap_chain, UINT idx, UINT type, void** surf)
 {
-    (void)swap_chain;
-    (void)type;
     if (!surf)
         return DX_E_POINTER;
     *surf = NULL;
-    if (idx != 0)
-        return DX_E_INVALIDARG;
-    self->refcount++;
-    *surf = self;
-    return DX_S_OK;
+    if (swap_chain != 0)
+        return (HRESULT)D9_D3DERR_INVALIDCALL;
+    return d9swap_GetBackBuffer(&self->swap_chain, idx, type, surf);
 }
 
 /* GetRasterStatus — slot 19. v0 reports "not in vblank" with
@@ -1258,16 +1447,13 @@ static HRESULT d9_CreateDevice(D9Impl* self, UINT adapter, UINT dev_type, HWND f
     HWND hwnd = focus;
     if (present_params)
     {
-        const BYTE* p = (const BYTE*)present_params;
-        UINT bw = *(const UINT*)(p + 0);
-        UINT bh = *(const UINT*)(p + 4);
-        if (bw)
-            w = bw;
-        if (bh)
-            h = bh;
-        HWND hp = *(const HWND*)(p + 32);
-        if (hp)
-            hwnd = hp;
+        const SdkD3DPresentParameters* p = (const SdkD3DPresentParameters*)present_params;
+        if (p->BackBufferWidth)
+            w = p->BackBufferWidth;
+        if (p->BackBufferHeight)
+            h = p->BackBufferHeight;
+        if (p->hDeviceWindow)
+            hwnd = (HWND)p->hDeviceWindow;
     }
     d9d_init_vtbl_once();
     D9DeviceImpl* d = (D9DeviceImpl*)dx_heap_alloc(sizeof(*d));
@@ -1286,6 +1472,12 @@ static HRESULT d9_CreateDevice(D9Impl* self, UINT adapter, UINT dev_type, HWND f
         dx_heap_free(d);
         return DX_E_OUTOFMEMORY;
     }
+    d9obj_init_vtbl_once();
+    d->swap_chain.lpVtbl = g_d9_swap_vtbl;
+    d->swap_chain.device = d;
+    d->back_buffer.lpVtbl = g_d9_surf_vtbl;
+    d->back_buffer.device = d;
+    d9d_note_present(d, present_params, w, h);
     *out = d;
     return DX_S_OK;
 }

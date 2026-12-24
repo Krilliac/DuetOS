@@ -22,7 +22,9 @@ crypto, etc. The smokes share three properties:
   [`userland/apps/smoke_common.h`](../../userland/apps/smoke_common.h), which
   counts failures. `SmokeFinish("ring3-<name>")` then prints exactly one
   `[ring3-<name>] PASS` or `[ring3-<name>] FAIL` line (a single console
-  write) and exits 0 or 1. A smoke can no longer print PASS above a failed
+  write) and exits 0 or 1. A smoke whose checks cannot run on this boot calls
+  `SmokeSkip("ring3-<name>", reason)`: `[ring3-<name>] SKIP reason`, counted
+  as skipped, never as passed. A smoke can no longer print PASS above a failed
   step; `tools/test/test-smoke-verdict-contract.py` enforces this.
 - **Gating.** The PE-compat battery aggregator
   (`kPeCompatBattery` in `kernel/proc/ring3_smoke.cpp`) consumes that line
@@ -177,6 +179,7 @@ the closest existing smoke before adding a new one.
 | `process_smoke`, `proc2_smoke`, `proc3_smoke` | `CreateProcess`, `OpenProcess`, `GetExitCodeProcess`; `proc3_smoke` also runs in the `pe-hello` profile: wait, exit code, resume and terminate through the handles of `CreateProcess`, and that a PE32 child (`pe32_exit`) that leaves a `waveOut` stream open still ends |
 | `debug_smoke`, `debug2_smoke` | `DebugActiveProcess`, `WaitForDebugEvent`, debug event loop |
 | `psapi_smoke` | `EnumProcessModules`, `GetModuleFileNameEx` (GAP: built by `build-smokes.sh` but never spawned from `kernel/`, so no gate runs it; its exit code is unchecked) |
+| `gui_basics` | First `WM_PAINT`, `FillRect` / `BitBlt`, accelerators, clipboard, `TaskDialog`, popup menu, monitor rectangles (GAP: interactive, so no gate runs it; open it from Files, its exit code reports the counted checks when the window is closed) |
 | `dbghelp_smoke` | `MiniDumpWriteDump`, `SymGetLineFromAddr` |
 | `profile_smoke` | sample-based profiler hooks |
 | `trace_smoke` | ETW-style trace surface |
@@ -201,9 +204,9 @@ the closest existing smoke before adding a new one.
 | `disp_smoke`, `multimon_smoke` | `EnumDisplayDevices`, monitor enumeration |
 | `key_smoke` | keyboard event injection |
 | `atom_smoke` | global atom table |
-| `clipboard_smoke` | `OpenClipboard(NULL)`, `EmptyClipboard`, then `IsClipboardFormatAvailable(CF_TEXT)` is false and `CountClipboardFormats` is 0, `CloseClipboard` |
+| `clipboard_smoke` | `OpenClipboard(NULL)`, `EmptyClipboard`, no format left, then a `CF_UNICODETEXT` round trip, the synthesized `CF_TEXT`, two formats, `CloseClipboard`. Waits up to 60 s for the sign-in (the kernel refuses the clipboard behind the login gate), then reports SKIP |
 | `scrap_smoke` | cursor round-trip, `BlockInput(FALSE)` |
-| `accel_smoke` | `CreateAcceleratorTableW`, `CopyAcceleratorTableW` (count only: the user32 export is a stub), `DestroyAcceleratorTable`; `accel_test` covers translation |
+| `accel_smoke` | `CreateAcceleratorTableW`, `CopyAcceleratorTableW` (count and entries), `DestroyAcceleratorTable`; `accel_test` covers translation |
 | `dde_smoke` | DDE messaging (legacy) |
 | `shell_smoke` | `ShellExecute`, `SHGetSpecialFolderPath` |
 | `dwm_smoke` | `DwmGetWindowAttribute`, composition stubs |

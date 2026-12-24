@@ -82,6 +82,7 @@ When a slice ADDS a new DLL or new method:
 | `kernel/subsystems/win32/thunks_bytecode.inc` | 0 | 2 |
 | `kernel/subsystems/win32/thunks_table.inc` | 1 | 2 |
 | `kernel/subsystems/win32/vmap_syscall.cpp` | 0 | 3 |
+| `kernel/subsystems/win32/window_syscall.cpp` | 0 | 1 |
 | `userland/libs/advapi32` | 0 | 1 |
 | `userland/libs/advapi32_32` | 5 | 1 |
 | `userland/libs/common` | 0 | 6 |
@@ -2226,11 +2227,12 @@ on both.
   narrows text for drawing. `MessageBoxExA/W` delegate and ignore the language ID.
 - `CharLowerA/W` and `CharUpperA/W` also accept a single character encoded in
   the low word of the pointer argument.
-- `MapDialogRect` converts with the dialog's base units. `GetMonitorInfoA`
-  reports a fixed 1024×768 primary monitor. `SystemParametersInfoA/W`
-  read and write a preference store kept in the registry
-  (`user32_spi_core.h`); `SPI_GETWORKAREA` reports the whole screen, and an
-  unsupported action returns FALSE.
+- `MapDialogRect` converts with the dialog's base units. `GetMonitorInfoA/W`
+  and `EnumDisplayMonitors` report one primary monitor the size of the current
+  mode. Its work area, and `SPI_GETWORKAREA` in both DLLs, is the area a
+  maximised window fills (private `SYS_WIN_GET_METRIC` indices 0xD0E0/0xD0E1).
+  `SystemParametersInfoA/W` read and write a preference store kept in the
+  registry (`user32_spi_core.h`); an unsupported action returns FALSE.
 - `GetWindowTextLengthA/W` return the text length. `CheckDlgButton` and
   `CheckRadioButton` store the check state and tell the kernel;
   `IsDlgButtonChecked` reads it back. `DestroyIcon` returns success and frees
@@ -2251,8 +2253,17 @@ on both.
 - `ShowCursor` — STUB: always returns 0, so the common loop
   `while (ShowCursor(FALSE) >= 0);` never ends.
 - Clipboard: `OpenClipboard`, `CloseClipboard`,
-  `EmptyClipboard`, `GetClipboardData`, `SetClipboardData`
-  — GAP: format conversion is text-only, no CF_DIB / CF_HDROP
+  `EmptyClipboard`, `GetClipboardData`, `SetClipboardData`,
+  `IsClipboardFormatAvailable`, `CountClipboardFormats`,
+  `EnumClipboardFormats` — REAL for CF_TEXT and CF_UNICODETEXT
+  (UTF-8 in the kernel, up to 32 KiB), served to the foreground
+  program or a kCapInput holder. GAP: no CF_DIB / CF_HDROP
+- Keyboard state: `GetKeyState`, `GetAsyncKeyState` — REAL "down"
+  bit for the foreground program; a background one reads "up".
+  GAP: the toggle bit is always 0
+- `CreateAcceleratorTableA/W`, `CopyAcceleratorTableW`,
+  `DestroyAcceleratorTable` — REAL (entry round trip checked by
+  `accel_smoke`)
 - Accelerators: `LoadAcceleratorsA/W`, `TranslateAcceleratorA/W`
   — REAL. RT_ACCELERATOR tables loaded via pe_resources.h;
   TranslateAccelerator matches VK + modifiers and posts
@@ -2313,13 +2324,6 @@ on both.
   main-executable dialog or string resources, x64 user32 also tries an executable
   `.mui` satellite under `/disk/0/`, then `/disk/0/en-US/`, then the short
   `/disk/0/<stem>.MUI` spelling. Its raw and mapped-image buffers are each 64 KiB.
-- Accelerator tables: `CreateAcceleratorTableW` returns a sentinel
-  handle (0xACE10001; NULL when `n <= 0`), `CopyAcceleratorTableW`
-  returns the requested count without copying any entry, and
-  `DestroyAcceleratorTable` returns TRUE — all STUB
-  (`userland/libs/user32/user32.c`). `accel_smoke` asserts the create
-  handle, the echoed count (2) and the destroy TRUE (`// STUB:`); the
-  entry round-trip flips it when implemented.
 - Hooks: `SetWindowsHookExA/W`, `UnhookWindowsHookEx`,
   `CallNextHookEx` — STUB
 - Subclassing: `SetWindowSubclass` lives in comctl32 — STUB
@@ -2743,8 +2747,15 @@ Only glyph foreground pixels are drawn, preserving the window contents between s
 
 `InitCommonControls` also has explicit ordinal 17.
 `InitCommonControls` / `InitCommonControlsEx` — return success.
-`ImageList_*` — return canned handles. `PropertySheetA/W`,
-`TaskDialog`, `TaskDialogIndirect` — STUB.
+`ImageList_*` — return canned handles. `PropertySheetA/W` — STUB.
+`TaskDialog` — REAL for the common buttons: title, instruction,
+content (strings or `MAKEINTRESOURCE`), waits for the user and returns
+the pressed button id. user32 owns the prompt (`DuetOsTaskDialog`, a
+private export). GAP: the icon is not drawn.
+`TaskDialogIndirect` — GAP: same prompt for a common-buttons config;
+custom buttons, radio buttons and any callback (`pfCallback`, with or
+without the timer) return `E_NOTIMPL`, so a program falls back instead
+of getting an answer nobody gave.
 `SetWindowSubclass` / `RemoveWindowSubclass` /
 `DefSubclassProc` — STUB but callable.
 
@@ -3423,13 +3434,14 @@ primitive whose vertex or index lies past the bound buffer's end
 `D3DERR_INVALIDCALL`). GAP: streams 1..15 are accepted and ignored.
 Host test: `test_w3eg4_d3d9`.
 
+`GetSwapChain` (14), `Reset` (16) and `GetBackBuffer` (18) are REAL: the
+implicit swap chain and back buffer are objects of their own
+(`IDirect3DSwapChain9`: Present, GetBackBuffer, GetDevice,
+GetPresentParameters; `IDirect3DSurface9`: GetDesc, LockRect, UnlockRect,
+GetContainer, GetDevice). STUB there: GetFrontBufferData, GetDC. Host test:
+`test_d3d9_swapchain`.
+
 STUB / GAP:
-- 14 GetSwapChain and 18 GetBackBuffer return the device object itself
-  with `S_OK`, not a swap chain or a surface. A method called on the
-  result runs a device slot: surface `LockRect` lands on an
-  unimplemented slot, `ReleaseDC` lands on `Reset`, and swap-chain
-  `Present` lands on `TestCooperativeLevel`, so it returns success and
-  shows nothing.
 - 8 GetDisplayMode always reports 1280x720 at 60 Hz; 19
   GetRasterStatus always reports scan line 0, not in vertical blank.
 - 20 SetDialogBoxMode and 65 SetTexture return success and do nothing.
@@ -3534,7 +3546,7 @@ lists).
 IUnknown, 7 GetNodeCount, 8 CreateCommandQueue, 9
 CreateCommandAllocator, 10 CreateGraphicsPipelineState
 (input layout, VS/PS DXBC, depth, blend and cull state taken
-from the PSO desc), 11
+from the PSO desc at the SDK's offsets), 11
 CreateComputePipelineState (topology-undef PSO), 12
 CreateCommandList, 13 CheckFeatureSupport, 14
 CreateDescriptorHeap, 15 GetDescriptorHandleIncrementSize,
@@ -3861,7 +3873,9 @@ of the period asked for, one whole buffer per event). Host test:
 
 **IDirectDraw7** vtable — REAL: SetCooperativeLevel,
 SetDisplayMode (recorded but ignored), CreateSurface.
-**IDirectDrawSurface7** — REAL: Lock, Unlock, Blt (COLORFILL).
+**IDirectDrawSurface7** — REAL: Lock, Unlock, Blt (COLORFILL),
+GetSurfaceDesc, Flip, with the SDK's x64 `DDSURFACEDESC` / `DDSURFACEDESC2`
+(`dwSize` must be one of the two).
 STUB: hardware overlay, video memory paging, palette.
 
 ### d3dcompiler.dll — `D3DCompile`, `D3DCompile2`, `D3DCreateBlob`, `D3DReflect`, `D3DDisassemble`
@@ -4997,6 +5011,8 @@ The 'no path API' statement in the GDI section above is out of date: the per-DC 
 
 - `SetActiveWindow` / `SetForegroundWindow` (`SYS_WIN_SET_ACTIVE`): REAL, with a foreground lock. A process may activate only if it owns the active window, holds `kCapInput`, or spends its one-shot `Process::foreground_grant` (set at creation when the creator was a kernel task or held `kCapInput`). A refused call returns NULL and changes nothing; it is not counted as a sandbox denial. `SetFocus` is a separate syscall (`SYS_WIN_SET_FOCUS`) and is gated too: a non-null target is refused unless the caller owns the active window or holds `kCapInput` (non-consuming; the grant is not spent). `TrackPopupMenu` admits only the active window's owner.
 - `CreateWindowEx`: a creator without the foreground right gets its window registered, visible and buried at the bottom of z-order (never a kernel focus fallback until the user raises it), without `WM_ACTIVATE` or `WM_SETFOCUS`. The previously active window keeps the keyboard. With auto-BSP tiling on, a buried window is also left out of the tiled layout (unless the user already placed it on a workspace) and keeps its own rect beneath the tiles until raised. A create that fails (registry full, no task queue) does not spend the creator's grant.
+- A window that becomes visible (`CreateWindowEx`, `ShowWindow` from hidden) gets one `WM_PAINT` without an `InvalidateRect`.
+- x64 `BeginPaint` clears the window's previous frame (`SYS_WIN_BEGIN_PAINT`). GAP: 32-bit user32 does not, so blits stop after the window's blit pool fills; revisit with partial-update clearing.
 - `ShowWindow` (`SW_SHOW*`): a refused activation still shows the window (without activating it), so the return value and visibility match Windows.
 - `SetCapture` still requires the caller to own the active window, so it inherits the lock.
 - GAP: a child of a foreground untrusted parent gets no initial foreground grant, so a launcher-then-game flow needs a click after start.

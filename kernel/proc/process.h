@@ -162,7 +162,8 @@ enum Cap : u32
     // SYS_WIN_GET_KEYSTATE + SYS_WIN_GET_CURSOR async-input
     // family — the syscalls a Win32 keylogger or click-
     // recorder polls. Without this cap, GetKeyState reports
-    // "key up" for every code and GetCursorPos reports (0,0)
+    // "key up" for every code unless the caller owns the active
+    // window (ForegroundInputAllowed), and GetCursorPos reports (0,0)
     // — the same shape a process gets when no input has ever
     // been delivered, so callers don't trip on a novel error
     // path. Trusted profile holds the cap; kProfileSandbox

@@ -24,7 +24,45 @@
  */
 #include "smoke_common.h"
 
-extern long D3D12CreateDevice(void* adapter, UINT min_feature_level, const GUID* riid, void** device);
+#include <d3d12.h>
+
+#include "../../libs/dx_sdk_layout.h"
+
+/* The layout d3d12.dll reads must be the SDK's. */
+#define SAME(ours, sdk, field)                                                                                         \
+    _Static_assert(__builtin_offsetof(ours, field) == __builtin_offsetof(sdk, field), #sdk "::" #field)
+#define SAME_PSO(field) SAME(SdkD3D12GraphicsPipelineState, D3D12_GRAPHICS_PIPELINE_STATE_DESC, field)
+_Static_assert(sizeof(SdkD3D12GraphicsPipelineState) == sizeof(D3D12_GRAPHICS_PIPELINE_STATE_DESC), "size");
+_Static_assert(sizeof(SdkD3D12InputElement) == sizeof(D3D12_INPUT_ELEMENT_DESC), "size");
+SAME_PSO(VS.pShaderBytecode);
+SAME_PSO(VS.BytecodeLength);
+SAME_PSO(PS.pShaderBytecode);
+SAME_PSO(PS.BytecodeLength);
+SAME_PSO(BlendState.RenderTarget[0].BlendEnable);
+SAME_PSO(BlendState.RenderTarget[0].SrcBlend);
+SAME_PSO(BlendState.RenderTarget[0].DestBlend);
+SAME_PSO(BlendState.RenderTarget[0].BlendOp);
+SAME_PSO(BlendState.RenderTarget[0].SrcBlendAlpha);
+SAME_PSO(BlendState.RenderTarget[0].DestBlendAlpha);
+SAME_PSO(BlendState.RenderTarget[0].BlendOpAlpha);
+SAME_PSO(BlendState.RenderTarget[0].RenderTargetWriteMask);
+SAME_PSO(BlendState.RenderTarget[5]);
+SAME_PSO(SampleMask);
+SAME_PSO(RasterizerState.CullMode);
+SAME_PSO(RasterizerState.FrontCounterClockwise);
+SAME_PSO(DepthStencilState.DepthEnable);
+SAME_PSO(DepthStencilState.DepthWriteMask);
+SAME_PSO(DepthStencilState.DepthFunc);
+SAME_PSO(InputLayout.pInputElementDescs);
+SAME_PSO(InputLayout.NumElements);
+SAME_PSO(PrimitiveTopologyType);
+SAME_PSO(RTVFormats);
+SAME_PSO(CachedPSO);
+SAME_PSO(Flags);
+SAME(SdkD3D12InputElement, D3D12_INPUT_ELEMENT_DESC, SemanticName);
+SAME(SdkD3D12InputElement, D3D12_INPUT_ELEMENT_DESC, Format);
+SAME(SdkD3D12InputElement, D3D12_INPUT_ELEMENT_DESC, InputSlot);
+SAME(SdkD3D12InputElement, D3D12_INPUT_ELEMENT_DESC, AlignedByteOffset);
 
 /* IID_ID3D12Device = {189819f1-1db6-4b57-be54-1821339b85f7} */
 static const GUID kIidDevice = {0x189819f1, 0x1db6, 0x4b57, {0xbe, 0x54, 0x18, 0x21, 0x33, 0x9b, 0x85, 0xf7}};
@@ -86,7 +124,7 @@ void __cdecl mainCRTStartup(void)
     SmokeOut("[d3d12_smoke] starting\r\n");
 
     void* dev = NULL;
-    long hr = D3D12CreateDevice(NULL, 0xb000, &kIidDevice, &dev);
+    long hr = D3D12CreateDevice(NULL, D3D_FEATURE_LEVEL_11_0, &kIidDevice, &dev);
     SmokeOut("[d3d12_smoke] CreateDevice          = ");
     SmokeExpect((hr == 0 && dev), "PASS\r\n", "FAIL\r\n");
     if (!dev)
@@ -277,35 +315,45 @@ void __cdecl mainCRTStartup(void)
     SmokeOut("[d3d12_smoke] VBRes::GetGPUVA       = ");
     SmokeExpect((vb_va != 0), "PASS\r\n", "FAIL\r\n");
 
-    /* slot 10 = CreateGraphicsPipelineState(desc, riid, **out)
-     * The desc needs an InputLayout at offset 348 + topology type at 368.
-     * We zero everything else; v0 only reads those two fields. */
-    BYTE psodesc[400];
-    for (UINT i = 0; i < sizeof(psodesc); ++i)
-        psodesc[i] = 0;
-    /* InputLayout = D3D12_INPUT_LAYOUT_DESC at offset 348:
-     *   D3D12_INPUT_ELEMENT_DESC* pInputElementDescs (8)
-     *   UINT NumElements (4) */
-    BYTE ied[64];
-    for (UINT i = 0; i < sizeof(ied); ++i)
-        ied[i] = 0;
-    *(const char**)(ied + 0) = kPos;
-    *(UINT*)(ied + 12) = 6; /* DXGI_FORMAT_R32G32B32_FLOAT */
-    *(UINT*)(ied + 20) = 0;
-    *(const char**)(ied + 32) = kCol;
-    *(UINT*)(ied + 44) = 87; /* DXGI_FORMAT_B8G8R8A8_UNORM */
-    *(UINT*)(ied + 52) = 12;
-    *(const void**)(psodesc + 348) = (const void*)ied;
-    *(UINT*)(psodesc + 356) = 2;
-    *(UINT*)(psodesc + 368) = 3; /* PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE */
+    /* slot 10 = CreateGraphicsPipelineState(desc, riid, **out), with the
+     * description a program built against the SDK passes. Render target 5 is
+     * not used; the junk in it must not reach the pipeline. */
+    const D3D12_INPUT_ELEMENT_DESC ied[2] = {
+        {kPos, 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, 0, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0},
+        {kCol, 0, DXGI_FORMAT_B8G8R8A8_UNORM, 0, 12, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0}};
+    static D3D12_GRAPHICS_PIPELINE_STATE_DESC psodesc; /* static: zeroed without memset */
+    psodesc.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+    psodesc.BlendState.RenderTarget[5].SrcBlend = (D3D12_BLEND)0x5A5A5A5A;
+    psodesc.BlendState.RenderTarget[5].DestBlend = (D3D12_BLEND)0x5A5A5A5A;
+    psodesc.SampleMask = 0xFFFFFFFFu;
+    psodesc.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+    psodesc.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+    psodesc.InputLayout.pInputElementDescs = ied;
+    psodesc.InputLayout.NumElements = 2;
+    psodesc.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+    psodesc.NumRenderTargets = 1;
+    psodesc.RTVFormats[0] = DXGI_FORMAT_B8G8R8A8_UNORM;
+    psodesc.SampleDesc.Count = 1;
     void* pso = NULL;
     typedef long (*PFN_CreateGPSO)(void*, const void*, const GUID*, void**);
-    hr = ((PFN_CreateGPSO)dev_vt[10])(dev, psodesc, NULL, &pso);
+    hr = ((PFN_CreateGPSO)dev_vt[10])(dev, &psodesc, NULL, &pso);
     SmokeOut("[d3d12_smoke] CreateGraphicsPSO     = ");
     SmokeExpect((hr == 0 && pso), "PASS\r\n", "FAIL\r\n");
     if (hr != 0 || !pso)
     {
         SmokeAbort("ring3-d3d12-smoke", "createpso");
+    }
+
+    /* slot 7 = GetDevice: the parent device, with a reference. */
+    {
+        typedef long (*PFN_GetDevice)(void*, const GUID*, void**);
+        typedef unsigned long (*PFN_DevRelease)(void*);
+        void* parent = NULL;
+        hr = ((PFN_GetDevice)(*(void***)pso)[7])(pso, &kIidDevice, &parent);
+        SmokeOut("[d3d12_smoke] PSO::GetDevice        = ");
+        SmokeExpect(hr == 0 && parent == dev, "PASS\r\n", "FAIL\r\n");
+        if (parent)
+            ((PFN_DevRelease)dev_vt[2])(parent);
     }
 
     /* List record sequence:

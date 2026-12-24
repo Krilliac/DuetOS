@@ -85,6 +85,8 @@ declare -A APPS=(
     [datetime_smoke]="-lkernel32"
     [locale_smoke]="-lkernel32"
     [gdi_smoke]="-lkernel32 -luser32 -lgdi32"
+    # Interactive check of the GUI basics; built, not in the boot battery.
+    [gui_basics]="-lkernel32 -luser32 -lgdi32 -lcomctl32"
     [surface_smoke]="-lkernel32 -luser32 -lgdi32"
     [msg_smoke]="-lkernel32 -luser32"
     [pipe_smoke]="-lkernel32"
@@ -136,7 +138,7 @@ declare -A APPS=(
     [setupapi_smoke]="-lkernel32 -lsetupapi"
     [asyn_smoke]="-lkernel32"
     [wndmsg_smoke]="-lkernel32 -luser32"
-    [dialog_smoke]="-lkernel32 -luser32"
+    [dialog_smoke]="-lkernel32 -luser32 -lcomctl32"
     [scrap_smoke]="-lkernel32 -luser32"
     [trace_smoke]="-lkernel32 -ladvapi32"
     [wmi_smoke]="-lkernel32 -lole32"

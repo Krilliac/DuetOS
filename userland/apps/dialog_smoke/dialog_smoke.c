@@ -16,6 +16,8 @@
  */
 #include "smoke_common.h"
 
+#include <commctrl.h>
+
 /* ------------------------------------------------------------------ */
 /*  Helpers                                                           */
 /* ------------------------------------------------------------------ */
@@ -264,6 +266,25 @@ void __cdecl mainCRTStartup(void)
 
     SmokeOut("[dialog_smoke] DialogBox returned IDOK = ");
     SmokeExpect(ret == IDOK, "PASS\r\n", "FAIL\r\n");
+
+    /* A task dialog with custom buttons cannot be shown yet. It must fail
+     * instead of answering OK for the user. */
+    {
+        typedef HRESULT(WINAPI * TaskDialogIndirectFn)(const void*, int*, int*, BOOL*);
+        InitCommonControls(); /* a static import, so the loader maps comctl32 under emulation too */
+        HMODULE dll = LoadLibraryA("comctl32.dll");
+        TaskDialogIndirectFn ask = dll ? (TaskDialogIndirectFn)(void*)GetProcAddress(dll, "TaskDialogIndirect") : NULL;
+        /* TASKDIALOGCONFIG (packed, 160 bytes): cbSize at 0, cButtons at 60. */
+        static unsigned char config[160];
+        int pressed = -1;
+        DWORD off = 0;
+        PutDword(config, &off, sizeof(config));
+        off = 60;
+        PutDword(config, &off, 2);
+        SmokeOut("[dialog_smoke] TaskDialogIndirect custom buttons refused = ");
+        SmokeExpect(ask != NULL && FAILED(ask(config, &pressed, NULL, NULL)) && pressed != IDOK, "PASS\r\n",
+                    "FAIL\r\n");
+    }
 
     /* --- Final verdict ---------------------------------------- */
 

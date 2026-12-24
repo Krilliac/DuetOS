@@ -179,7 +179,7 @@ it before assuming a named export is real. Page-level limits:
    and refresh `docs/sync-wiki.sh` output.
 
 <!-- AUTO:dll_list -->
-*94 DLLs preloaded into every Win32 PE process.*
+*95 DLLs preloaded into every Win32 PE process.*
 
 | DLL | Exports (approx) | Path |
 |-----|------------------|------|
@@ -227,6 +227,7 @@ it before assuming a named export is real. Page-level limits:
 | `mmdevapi` | 3 | `userland/libs/mmdevapi/` |
 | `mpr` | 17 | `userland/libs/mpr/` |
 | `msimg32` | 5 | `userland/libs/msimg32/` |
+| `msi` | 1 | `userland/libs/msi/` |
 | `msvcp140` | 203 | `userland/libs/msvcp140/` |
 | `msvcrt_32` | 152 | `userland/libs/msvcrt_32/` |
 | `msvcrt` | 213 | `userland/libs/msvcrt/` |
@@ -255,8 +256,8 @@ it before assuming a named export is real. Page-level limits:
 | `ucrtbase_32` | 240 | `userland/libs/ucrtbase_32/` |
 | `ucrtbase` | 390 | `userland/libs/ucrtbase/` |
 | `uiautomationcore` | 12 | `userland/libs/uiautomationcore/` |
-| `user32_32` | 179 | `userland/libs/user32_32/` |
-| `user32` | 385 | `userland/libs/user32/` |
+| `user32_32` | 180 | `userland/libs/user32_32/` |
+| `user32` | 389 | `userland/libs/user32/` |
 | `userenv` | 27 | `userland/libs/userenv/` |
 | `uxtheme` | 41 | `userland/libs/uxtheme/` |
 | `vcruntime140_1` | 0 | `userland/libs/vcruntime140_1/` |

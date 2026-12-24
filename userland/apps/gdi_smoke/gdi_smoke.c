@@ -177,6 +177,37 @@ void __cdecl mainCRTStartup(void)
         path_ok = (ok_bez_rec && ok_flatten && ok_widen && ok_fill && ok_arc);
     }
 
+    /* FillRect into the memory DC: the brush's own colour lands in the
+     * bitmap, and only inside the rectangle. */
+    if (mem_dc != NULL && bmp != NULL)
+    {
+        HBRUSH bg = CreateSolidBrush(RGB(10, 20, 30));
+        HBRUSH red = CreateSolidBrush(RGB(220, 30, 40));
+        RECT all = {0, 0, 32, 32};
+        RECT part = {4, 4, 12, 12};
+        int r1 = FillRect(mem_dc, &all, bg);
+        int r2 = FillRect(mem_dc, &part, red);
+        SmokeOut("[gdi_smoke] FillRect(memory DC) = ");
+        /* GetPixel has no read-back here, so read the bitmap itself. */
+        static DWORD px[32 * 32];
+        static BITMAPINFO bi;
+        bi.bmiHeader.biSize = sizeof(bi.bmiHeader);
+        bi.bmiHeader.biWidth = 32;
+        bi.bmiHeader.biHeight = -32; /* top-down */
+        bi.bmiHeader.biPlanes = 1;
+        bi.bmiHeader.biBitCount = 32;
+        bi.bmiHeader.biCompression = BI_RGB;
+        int rows = GetDIBits(mem_dc, bmp, 0, 32, px, &bi, DIB_RGB_COLORS);
+        SmokeExpect(r1 && r2 && rows == 32 && (px[6 * 32 + 6] & 0xFFFFFFu) == 0xDC1E28u &&
+                        (px[20 * 32 + 20] & 0xFFFFFFu) == 0x0A141Eu,
+                    "PASS\r\n", "FAIL\r\n");
+        /* The desktop DC has no window to paint: FillRect must say so. */
+        SmokeOut("[gdi_smoke] FillRect(desktop DC)= ");
+        SmokeExpect(!FillRect(hdc_screen, &part, (HBRUSH)(COLOR_WINDOW + 1)), "PASS (stub-contract)\r\n", "FAIL\r\n");
+        DeleteObject(red);
+        DeleteObject(bg);
+    }
+
     /* DeleteObject + DeleteDC + ReleaseDC. */
     if (bmp != NULL)
     {

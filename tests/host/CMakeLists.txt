@@ -8449,13 +8449,10 @@ if(NOT MSVC)
                 -Wno-unused-parameter
     )
     # The harness calls the DLL through raw vtable slots (as dx_demo does), which
-    # -fsanitize=function rejects by design, and the PSO desc is read at a byte
-    # offset (348) that is not pointer-aligned; objects live until process exit.
+    # -fsanitize=function rejects by design; objects live until process exit.
     # -fsanitize=function is clang-only; GCC rejects it in -fno-sanitize=.
     if(CMAKE_C_COMPILER_ID MATCHES "Clang")
-        target_compile_options(test_l25_d3d12_draw PRIVATE -fno-sanitize=function,alignment)
-    else()
-        target_compile_options(test_l25_d3d12_draw PRIVATE -fno-sanitize=alignment)
+        target_compile_options(test_l25_d3d12_draw PRIVATE -fno-sanitize=function)
     endif()
     add_test(NAME l25_d3d12_draw COMMAND test_l25_d3d12_draw)
     set_tests_properties(l25_d3d12_draw PROPERTIES ENVIRONMENT "ASAN_OPTIONS=detect_leaks=0")
@@ -11938,6 +11935,7 @@ fuvm_extract_span(
 )
 host_kernel_function(dp_sec_win32_cfg_input subsystems/win32/window_syscall.cpp "void DoGdiBitBlt" dp_sec_win_bitblt)
 host_kernel_function(dp_sec_win32_cfg_input subsystems/win32/window_syscall.cpp "void DoWinGetKeyState" dp_sec_win_get_keystate)
+host_kernel_function(dp_sec_win32_cfg_input subsystems/win32/window_syscall.cpp "bool CallerMayUseInputLocked" dp_sec_win_caller_may)
 fuvm_extract_span(
     dp_sec_win32_cfg_input
     core/boot_tasks.cpp
@@ -11947,6 +11945,17 @@ fuvm_extract_span(
 )
 host_kernel_function(dp_sec_win32_cfg_input core/boot_tasks.cpp "void PostKeyUpLocked" dp_sec_boot_key_up)
 host_kernel_function(dp_sec_win32_cfg_input core/boot_tasks.cpp "void LetGoWindowKeysLocked" dp_sec_boot_keys_let_go)
+host_kernel_function(dp_sec_win32_cfg_input core/boot_tasks.cpp "void LetGoWindowKeys" dp_sec_boot_keys_let_go_all)
+fuvm_extract_span(
+    dp_sec_win32_cfg_input
+    core/boot_tasks.cpp
+    "        if (ev.code == kKeySecureAttention)"
+    "        // Per-event diagnostic (DEBUG-gated)"
+    dp_sec_boot_secure_attention
+)
+host_kernel_function(dp_sec_win32_cfg_input drivers/video/widget.cpp "void WindowInputTrackKey" dp_sec_track_key)
+host_kernel_function(dp_sec_win32_cfg_input drivers/video/widget.cpp "void WindowInputReleaseAllKeys" dp_sec_release_all_keys)
+host_kernel_function(dp_sec_win32_cfg_input drivers/video/widget.cpp "bool WindowKeyIsDown" dp_sec_key_is_down)
 
 add_test(
     NAME dp_sec_core_diag_contract
@@ -15173,3 +15182,58 @@ endforeach()
 target_compile_options(test_msi_binding PRIVATE $<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-Wno-conversion -Wno-shorten-64-to-32>)
 # msiexec's argument handling, its source compiled against stub imports.
 add_host_test(msiexec_cmdline)
+
+# Lane b1-win32-gui-basics: the shipping user32.c / comctl32.c against a fake
+# kernel (int80_shim.h turns `int $0x80` into a call). Needs a GNU-style
+# x86-64 assembler; the DLLs are LLP64 freestanding C, hence -w.
+if(NOT MSVC AND CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64")
+    foreach(
+        _b1
+        win32_keystate_denied
+        user32_clipboard
+        user32_fillrect
+        user32_menu_insert
+        user32_msgbox
+        comctl32_taskdialog
+        user32_monitor
+        d3d9_swapchain
+        ddraw_surface
+        gdi32_window_blit
+        duet_term_paste
+        d3d12_refcount_threads
+    )
+        add_executable(test_${_b1} test_${_b1}.c)
+        set_target_properties(test_${_b1} PROPERTIES C_EXTENSIONS ON)
+        target_compile_options(test_${_b1} PRIVATE -w -mno-red-zone)
+        if(CMAKE_C_COMPILER_ID STREQUAL "GNU")
+            target_compile_options(test_${_b1} PRIVATE -fno-toplevel-reorder)
+        endif()
+        add_test(NAME ${_b1} COMMAND test_${_b1})
+    endforeach()
+    # COM methods are called through table slots with the caller's types.
+    if(CMAKE_C_COMPILER_ID MATCHES "Clang")
+        target_compile_options(test_d3d9_swapchain PRIVATE -fno-sanitize=function)
+        target_compile_options(test_ddraw_surface PRIVATE -fno-sanitize=function)
+        target_compile_options(test_w2n_d3d12 PRIVATE -fno-sanitize=function)
+        target_compile_options(test_d3d12_refcount_threads PRIVATE -fno-sanitize=function)
+    endif()
+    find_package(Threads REQUIRED)
+    target_link_libraries(test_d3d12_refcount_threads PRIVATE Threads::Threads)
+    # After the system headers: only <duet/...> comes from the DuetOS libc.
+    target_compile_options(
+        test_duet_term_paste
+        PRIVATE "SHELL:-idirafter ${CMAKE_SOURCE_DIR}/../../userland/libc/include"
+    )
+endif()
+add_host_test(win32_input_access)
+target_compile_definitions(test_win32_input_access PRIVATE DUETOS_HOST_TEST=1)
+host_kernel_function_optional(win32_input_access subsystems/win32/window_syscall.cpp "bool CallerMayUseInputLocked" win32_input_access_caller_may)
+host_kernel_function(win32_input_access subsystems/win32/window_syscall.cpp "void DoWinGetKeyState" win32_input_access_keystate)
+host_kernel_function(win32_input_access subsystems/win32/window_syscall.cpp "void DoWinClipSetText" win32_input_access_clip_set)
+host_kernel_function(win32_input_access subsystems/win32/window_syscall.cpp "void DoWinClipGetText" win32_input_access_clip_get)
+add_host_test(win32_first_paint)
+host_kernel_function(win32_first_paint subsystems/win32/window_syscall.cpp "void DoWinShow" win32_first_paint_show)
+add_host_test(clipboard_smoke_gate)
+target_include_directories(test_clipboard_smoke_gate BEFORE PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/fake_win" "${CMAKE_SOURCE_DIR}/../../userland/apps")
+add_host_test(pe_compat_skip)
+host_kernel_function(pe_compat_skip proc/ring3_smoke.cpp "void PeCompatSmokeObserve" pe_compat_skip_observe)

@@ -460,6 +460,20 @@ static inline unsigned user32_32_cursor_get_state(const User32CursorState* st)
 #include "user32_32_msg_pure.h"
 #include "user32_32_nls.h"
 
+static unsigned char* user32_32_heap_alloc(unsigned bytes);
+static void user32_32_heap_free(void* p);
+static int user32_clip_sys_set(const char* utf8)
+{
+    return duet_syscall1(SYS_WIN_CLIP_SET_TEXT, (unsigned)(unsigned long)utf8);
+}
+static int user32_clip_sys_get(char* dst, unsigned cap)
+{
+    return duet_syscall2(SYS_WIN_CLIP_GET_TEXT, (unsigned)(unsigned long)dst, cap);
+}
+#define user32_clip_heap_alloc user32_32_heap_alloc
+#define user32_clip_heap_free user32_32_heap_free
+#include "../user32/user32_clip_impl.h"
+
 static User32DirtyTable s_dirty_table;
 static User32CursorState s_cursor_state = {USER32_32_IDC_ARROW};
 
@@ -997,7 +1011,7 @@ __declspec(dllexport) BOOL __stdcall SetForegroundWindow(HWND h)
 
 __declspec(dllexport) SHORT __stdcall GetKeyState(int vk)
 {
-    return (SHORT)duet_syscall1(SYS_WIN_GET_KEYSTATE, (unsigned)vk);
+    return user32_keystate_from_syscall(duet_syscall1(SYS_WIN_GET_KEYSTATE, (unsigned)vk));
 }
 
 __declspec(dllexport) SHORT __stdcall GetAsyncKeyState(int vk)
@@ -1009,12 +1023,12 @@ __declspec(dllexport) BOOL __stdcall GetCursorPos(void* pt)
 {
     if (!pt)
         return 0;
-    return duet_syscall1(SYS_WIN_GET_CURSOR, (unsigned)(unsigned long)pt) ? 1 : 0;
+    return duet_syscall1(SYS_WIN_GET_CURSOR, (unsigned)(unsigned long)pt) > 0; /* a refusal is negative */
 }
 
 __declspec(dllexport) BOOL __stdcall SetCursorPos(int x, int y)
 {
-    return duet_syscall2(SYS_WIN_SET_CURSOR, (unsigned)x, (unsigned)y) ? 1 : 0;
+    return duet_syscall2(SYS_WIN_SET_CURSOR, (unsigned)x, (unsigned)y) > 0;
 }
 
 __declspec(dllexport) HWND __stdcall SetCapture(HWND h)
@@ -1271,18 +1285,13 @@ __declspec(dllexport) BOOL __stdcall SetCaretBlinkTime(UINT msec)
 }
 
 /* ------------------------------------------------------------------
- * Clipboard
- *
- * The kernel owns one system-wide text clipboard. Open/Close/Empty
- * exist only to satisfy the Win32 protocol — there is no ownership
- * to arbitrate with a single clipboard and no other claimant.
+ * Clipboard (conversion and ownership rules: user32_clip_impl.h)
  * ------------------------------------------------------------------ */
-
-#define CF_TEXT 1
 
 __declspec(dllexport) BOOL __stdcall OpenClipboard(HWND owner)
 {
     (void)owner;
+    user32_clip_new_session();
     return 1;
 }
 
@@ -1293,33 +1302,23 @@ __declspec(dllexport) BOOL __stdcall CloseClipboard(void)
 
 __declspec(dllexport) BOOL __stdcall EmptyClipboard(void)
 {
-    static const char empty[1] = {'\0'};
-    return duet_syscall1(SYS_WIN_CLIP_SET_TEXT, (unsigned)(unsigned long)empty) ? 1 : 0;
+    user32_clip_new_session();
+    return user32_clip_sys_set("") > 0;
 }
-
-/* GetClipboardData hands back an HGLOBAL the caller may read. The
- * shadow buffer is refilled on every call, matching Win32's
- * "copy it out before the next call, do not free it" convention. */
-static char s_clipboard_shadow[1024];
 
 __declspec(dllexport) HANDLE __stdcall GetClipboardData(UINT fmt)
 {
-    if (fmt != CF_TEXT)
-        return (HANDLE)0;
-    s_clipboard_shadow[0] = '\0';
-    (void)duet_syscall2(SYS_WIN_CLIP_GET_TEXT, (unsigned)(unsigned long)s_clipboard_shadow,
-                        (unsigned)sizeof(s_clipboard_shadow));
-    /* An empty clipboard reads back as an empty C string, which is
-     * what a strlen-style caller expects. */
-    return (HANDLE)s_clipboard_shadow;
+    return (HANDLE)user32_clip_get(fmt);
 }
 
 __declspec(dllexport) HANDLE __stdcall SetClipboardData(UINT fmt, HANDLE data)
 {
-    if (fmt != CF_TEXT || !data)
-        return (HANDLE)0;
-    (void)duet_syscall1(SYS_WIN_CLIP_SET_TEXT, (unsigned)(unsigned long)data);
-    return data;
+    return user32_clip_set(fmt, (const void*)data) ? data : (HANDLE)0;
+}
+
+__declspec(dllexport) BOOL __stdcall IsClipboardFormatAvailable(UINT fmt)
+{
+    return user32_clip_available(fmt);
 }
 
 /* ------------------------------------------------------------------

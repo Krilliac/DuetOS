@@ -15,7 +15,7 @@
  * reports or reach driver internals through this path.
  *
  * kCapInput is gated centrally by `SyscallGate` (cap_table.def),
- * matching the sibling SYS_WIN_GET_KEYSTATE / SYS_WIN_GET_MOUSE_DELTA
+ * matching the sibling SYS_WIN_GET_CURSOR / SYS_WIN_GET_MOUSE_DELTA
  * input reads: a process missing the cap returns -1 from the gate
  * before ever reaching the handler.
  */

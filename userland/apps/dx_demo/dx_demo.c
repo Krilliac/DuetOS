@@ -24,6 +24,7 @@
  */
 
 #include "smoke_common.h"
+#include "../../libs/dx_sdk_layout.h"
 
 extern long D3D11CreateDeviceAndSwapChain(void* adapter, INT driver_type, void* sw, UINT flags, const void* fls,
                                           UINT nfls, UINT sdk, const void* desc, void** swap, void** dev,
@@ -1019,20 +1020,18 @@ static int test_d3d12_cube(void)
     /* PSO with input layout */
     static const char kPos[] = "POSITION";
     static const char kCol[] = "COLOR";
-    BYTE ied[64] = {0};
-    *(const char**)(ied + 0) = kPos;
-    *(UINT*)(ied + 12) = 6;
-    *(UINT*)(ied + 20) = 0;
-    *(const char**)(ied + 32) = kCol;
-    *(UINT*)(ied + 44) = 87;
-    *(UINT*)(ied + 52) = 12;
-    BYTE psodesc[400] = {0};
-    *(const void**)(psodesc + 348) = (const void*)ied;
-    *(UINT*)(psodesc + 356) = 2;
-    *(UINT*)(psodesc + 368) = 3; /* TRIANGLE */
+    const SdkD3D12InputElement ied[2] = {{kPos, 0, 6 /* R32G32B32_FLOAT */, 0, 0, 0, 0},
+                                         {kCol, 0, 87 /* B8G8R8A8_UNORM */, 0, 12, 0, 0}};
+    static SdkD3D12GraphicsPipelineState psodesc; /* static: zeroed without memset */
+    psodesc.BlendState.RenderTarget[0].RenderTargetWriteMask = 0x0F;
+    psodesc.RasterizerState.FillMode = 3; /* SOLID */
+    psodesc.RasterizerState.CullMode = 1; /* NONE */
+    psodesc.InputLayout.pInputElementDescs = ied;
+    psodesc.InputLayout.NumElements = 2;
+    psodesc.PrimitiveTopologyType = 3; /* TRIANGLE */
     void* pso = NULL;
     typedef long (*PFN_GPSO)(void*, const void*, const GUID*, void**);
-    hr = ((PFN_GPSO)dev_vt[10])(dev, psodesc, NULL, &pso);
+    hr = ((PFN_GPSO)dev_vt[10])(dev, &psodesc, NULL, &pso);
     if (!D12Created("CreateGraphicsPipelineState", hr, pso))
         return 0;
 
@@ -1507,22 +1506,18 @@ static int test_d3d12_multistream(void)
     /* PSO with input layout — POSITION at slot 0, COLOR at slot 3. */
     static const char kPos[] = "POSITION";
     static const char kCol[] = "COLOR";
-    BYTE ied[64] = {0};
-    *(const char**)(ied + 0) = kPos;
-    *(UINT*)(ied + 12) = 6; /* R32G32B32_FLOAT */
-    *(UINT*)(ied + 16) = 0; /* InputSlot 0 */
-    *(UINT*)(ied + 20) = 0;
-    *(const char**)(ied + 32) = kCol;
-    *(UINT*)(ied + 44) = 87; /* B8G8R8A8_UNORM */
-    *(UINT*)(ied + 48) = 3;  /* InputSlot 3 */
-    *(UINT*)(ied + 52) = 0;
-    BYTE psodesc[400] = {0};
-    *(const void**)(psodesc + 348) = (const void*)ied;
-    *(UINT*)(psodesc + 356) = 2;
-    *(UINT*)(psodesc + 368) = 3; /* TRIANGLE */
+    const SdkD3D12InputElement ied[2] = {{kPos, 0, 6 /* R32G32B32_FLOAT */, 0, 0, 0, 0},
+                                         {kCol, 0, 87 /* B8G8R8A8_UNORM */, 3, 0, 0, 0}};
+    static SdkD3D12GraphicsPipelineState psodesc; /* static: zeroed without memset */
+    psodesc.BlendState.RenderTarget[0].RenderTargetWriteMask = 0x0F;
+    psodesc.RasterizerState.FillMode = 3; /* SOLID */
+    psodesc.RasterizerState.CullMode = 1; /* NONE */
+    psodesc.InputLayout.pInputElementDescs = ied;
+    psodesc.InputLayout.NumElements = 2;
+    psodesc.PrimitiveTopologyType = 3; /* TRIANGLE */
     void* pso = NULL;
     typedef long (*PFN_GPSO)(void*, const void*, const GUID*, void**);
-    hr = ((PFN_GPSO)dev_vt[10])(dev, psodesc, NULL, &pso);
+    hr = ((PFN_GPSO)dev_vt[10])(dev, &psodesc, NULL, &pso);
     if (!D12Created("CreateGraphicsPipelineState", hr, pso))
         return 0;
 

@@ -149,6 +149,27 @@ typedef struct
     unsigned int ptr_size; /* sizeof(void*) of the CALLING ABI: 4 or 8 */
 } User32SpiEnv;
 
+/* Private SYS_WIN_GET_METRIC indices for the area a maximised window fills
+ * (kernel: DoWinGetMetric). Two 16-bit coordinates each, because a 32-bit
+ * program reads a 32-bit result. */
+#define USER32_METRIC_WORK_LT 0xD0E0 /* left | top << 16 */
+#define USER32_METRIC_WORK_RB 0xD0E1 /* right | bottom << 16 */
+
+/* Fill the work area from the two metrics. The whole screen when they do not
+ * describe a rectangle on it: the mode can change between the two calls. */
+static inline void user32_spi_set_work_area(User32SpiEnv* env, unsigned int lt, unsigned int rb)
+{
+    const int left = (int)(lt & 0xFFFFu);
+    const int top = (int)(lt >> 16);
+    const int right = (int)(rb & 0xFFFFu);
+    const int bottom = (int)(rb >> 16);
+    const int ok = left < right && top < bottom && right <= env->screen_w && bottom <= env->screen_h;
+    env->work_left = ok ? left : 0;
+    env->work_top = ok ? top : 0;
+    env->work_right = ok ? right : env->screen_w;
+    env->work_bottom = ok ? bottom : env->screen_h;
+}
+
 /* SPIF_* (fWinIni). */
 #define USER32_SPIF_UPDATEINIFILE 0x0001u
 #define USER32_SPIF_SENDCHANGE 0x0002u

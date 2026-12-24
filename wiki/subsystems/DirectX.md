@@ -258,12 +258,27 @@ also validate the canonical ABI.
 D3D11's vtable was canonical from v0; nothing changed there beyond
 the new method additions.
 
+Structures follow the same rule. `userland/libs/dx_sdk_layout.h` declares
+the x64 layouts the d3d9, d3d12 and ddraw DLLs exchange with programs, and
+the DLLs read and write only through those types. `d3d12_smoke`, `d3d9_smoke`
+and `ddraw_smoke` include the mingw-w64 `d3d12.h`, `d3d9.h` and `ddraw.h` and
+assert that every field used sits where the SDK puts it, so a wrong offset
+fails the build. (Until 2026-12-21 the D3D12 pipeline description was read
+at offset 348 instead of 552, and the demos used the same wrong offset.)
+
+Object identity: a D3D9 device owns one swap-chain and one back-buffer
+object, each with its own function table; a reference on either also holds
+the device. Every D3D12 child object holds a reference on its device and
+`GetDevice` returns it. Reference counts are atomic and each method table is
+filled once, because programs create and release objects from several threads.
+
 ## Threading & Locking Model
 
 The D3D DLLs run in the calling PE's user-mode context. COM device
 and context objects are **not** internally synchronised — D3D11's
 `ID3D11DeviceContext` is single-threaded by contract, matching the
-real API. The software rasterizer in `dx_raster.h` is header-only
+real API. D3D12 is the exception, as in the real API: creating objects
+and counting references is safe from any thread. The software rasterizer in `dx_raster.h` is header-only
 and stateless per call; it writes only the caller-owned
 `DxBackBuffer` in user memory. The only kernel crossing per frame is
 `Present` → `SYS_GDI_BITBLT`, which serialises through the one
@@ -372,6 +387,12 @@ D3D11 Vulkan back-end limits (v0):
 - **Window smaller than the back buffer** — the picture is cropped,
   not scaled. `SYS_GDI_BITBLT` has no stride argument, so the DLL
   always sends full-width rows and the compositor clips them.
+- **D3D12 pipeline state** — render target 0's blend state, cull mode,
+  front-face winding, depth state and the input layout are read; stencil,
+  sample mask, render targets 1..7 and `D3D12_APPEND_ALIGNED_ELEMENT` are not
+  (an element with that offset draws nothing).
+- **DirectDraw** — `GetAttachedSurface` is not implemented, so flip chains
+  have no back buffer yet; `Lock` ignores its rectangle.
 - **D3D12 next** — d3d12.dll still paints in userland; the DXGI
   factory's own swap chains are also unchanged.
 

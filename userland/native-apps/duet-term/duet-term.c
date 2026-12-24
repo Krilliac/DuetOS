@@ -18,7 +18,7 @@
  *
  * Keys beyond plain typing:
  *   Shift+PageUp / Shift+PageDown   scroll through the scrollback
- *   Shift+Insert                    paste the clipboard
+ *   Shift+Insert                    paste the clipboard (never submits a line)
  *   Ctrl+Shift+C                    copy the visible screen to the clipboard
  *
  * Threading / ownership: single-threaded. All state lives in one
@@ -67,11 +67,11 @@
 #define TERM_START_ROWS 25
 
 #define TERM_SCROLLBACK_LINES 1000U
-#define TERM_OUT_CAP 4096U  /* keystrokes / replies waiting for room in the PTY */
-#define TERM_IO_CHUNK 1024U /* one read from the master */
-#define TERM_IO_ROUNDS 16   /* master reads per loop turn: bounds the work between two frames */
+#define TERM_PASTE_CAP 32768U /* the kernel's clipboard limit (clipboard_utf8.h), so no text is ever cut */
+#define TERM_OUT_CAP (TERM_PASTE_CAP + 4096U) /* a whole paste, keystrokes and replies waiting for room in the PTY */
+#define TERM_IO_CHUNK 1024U                   /* one read from the master */
+#define TERM_IO_ROUNDS 16                     /* master reads per loop turn: bounds the work between two frames */
 #define TERM_CLIP_CAP ((size_t)VT_MAX_ROWS * ((size_t)VT_MAX_COLS + 1U) + 1U)
-#define TERM_PASTE_CAP 2048U
 #define TERM_LOOP_SLEEP_MS 10UL
 
 #define TERM_DEFAULT_FG 0x00CCCCCCU
@@ -320,24 +320,97 @@ static void scroll_view(term_t* t, int lines)
     }
 }
 
+/* Bytes of the well-formed UTF-8 character at `s` (RFC 3629: no overlong
+ * forms, no surrogates, nothing above U+10FFFF); 0 when there is none. */
+static size_t utf8_char_len(const unsigned char* s, size_t n)
+{
+    const unsigned char c = s[0];
+    unsigned char lo = 0x80U; /* range of the second byte */
+    unsigned char hi = 0xBFU;
+    size_t len;
+    if (c < 0x80U)
+        return 1U;
+    if (c >= 0xC2U && c <= 0xDFU)
+        len = 2U;
+    else if (c >= 0xE0U && c <= 0xEFU)
+        len = 3U;
+    else if (c >= 0xF0U && c <= 0xF4U)
+        len = 4U;
+    else
+        return 0U;
+    if (c == 0xE0U)
+        lo = 0xA0U;
+    else if (c == 0xEDU)
+        hi = 0x9FU;
+    else if (c == 0xF0U)
+        lo = 0x90U;
+    else if (c == 0xF4U)
+        hi = 0x8FU;
+    if (n < len || s[1] < lo || s[1] > hi)
+        return 0U;
+    for (size_t i = 2U; i < len; ++i)
+        if ((s[i] & 0xC0U) != 0x80U)
+            return 0U;
+    return len;
+}
+
+/* Make clipboard text safe to send, in place; returns its new length.
+ *
+ * Any program that was in front once can have written it, and the shell on
+ * the PTY runs a line on CR with this service's authority. A plain paste
+ * therefore never submits: line breaks and tabs become blanks. A program that
+ * turned bracketed paste on can tell a paste from typing and gets CR and TAB.
+ * Every other control is dropped in both modes, U+0080..U+009F (C1, among them
+ * CSI) included: an ESC or CSI in the text could end the bracket early.
+ * Malformed UTF-8 is dropped too. The kernel stores what a program gave it, and
+ * a raw 0x9B, an overlong form or a cut-off character could be read as one of
+ * those controls further on. */
+static size_t filter_paste(char* text, size_t n, int bracketed)
+{
+    size_t out = 0;
+    for (size_t i = 0; i < n; ++i)
+    {
+        const unsigned char c = (unsigned char)text[i];
+        const size_t len = utf8_char_len((const unsigned char*)text + i, n - i);
+        if (len == 0U)
+            continue;
+        if (c == '\r' || c == '\n')
+        {
+            if (c == '\r' && i + 1U < n && text[i + 1U] == '\n')
+                ++i; /* one line break, one CR */
+            text[out++] = bracketed ? '\r' : ' ';
+        }
+        else if (c == '\t')
+            text[out++] = bracketed ? '\t' : ' ';
+        else if (c < 0x20U || c == 0x7FU)
+            continue;
+        else if (c == 0xC2U && (unsigned char)text[i + 1U] <= 0x9FU)
+            ++i; /* a C1 control */
+        else
+        {
+            for (size_t k = 0; k < len; ++k)
+                text[out++] = text[i + k];
+            i += len - 1U;
+        }
+    }
+    return out;
+}
+
 static void paste_clipboard(term_t* t)
 {
-    const long n = sys6((long)DUET_SYS_WIN_CLIP_GET_TEXT, (long)(uintptr_t)t->paste, (long)TERM_PASTE_CAP, 0, 0, 0, 0);
-    if (n <= 0 || (size_t)n > (size_t)TERM_PASTE_CAP)
+    const long got =
+        sys6((long)DUET_SYS_WIN_CLIP_GET_TEXT, (long)(uintptr_t)t->paste, (long)TERM_PASTE_CAP, 0, 0, 0, 0);
+    if (got <= 0 || (size_t)got > (size_t)TERM_PASTE_CAP)
         return;
-    /* A terminal receives Enter as CR; and an ESC inside pasted text must
-     * not be able to end the bracketed-paste guard early. */
-    for (long i = 0; i < n; ++i)
-    {
-        if (t->paste[i] == '\n')
-            t->paste[i] = '\r';
-        else if (t->paste[i] == '\x1b')
-            t->paste[i] = '?';
-    }
-    if (t->vt.mode_bracketed_paste)
+    const int bracketed = t->vt.mode_bracketed_paste != 0;
+    const size_t n = filter_paste(t->paste, (size_t)got, bracketed);
+    /* All or nothing: text without its bracket would read as typing. */
+    if (n == 0U || n + (bracketed ? 12U : 0U) > (size_t)TERM_OUT_CAP - t->out_len)
+        return;
+    if (bracketed)
         queue_bytes(t, (const uint8_t*)"\x1b[200~", 6);
-    queue_bytes(t, (const uint8_t*)t->paste, (size_t)n);
-    if (t->vt.mode_bracketed_paste)
+    queue_bytes(t, (const uint8_t*)t->paste, n);
+    if (bracketed)
         queue_bytes(t, (const uint8_t*)"\x1b[201~", 6);
 }
 

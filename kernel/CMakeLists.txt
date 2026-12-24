@@ -1941,6 +1941,7 @@ macro(duetos_stub_dll name base_va exports)
     elseif("${name}" MATCHES "^(d3d9|d3d11|d3d12|d2d1)$")
         list(APPEND _extra_stub_deps
             "${CMAKE_SOURCE_DIR}/userland/libs/dx_shared.h"
+            "${CMAKE_SOURCE_DIR}/userland/libs/dx_sdk_layout.h"
             "${CMAKE_SOURCE_DIR}/userland/libs/dx_raster.h"
             "${CMAKE_SOURCE_DIR}/userland/libs/dx_dxbc_vm.h"
             "${CMAKE_SOURCE_DIR}/userland/libs/dx_vk.h") # d3d11 only; harmless for the rest
@@ -1949,7 +1950,8 @@ macro(duetos_stub_dll name base_va exports)
             "${CMAKE_SOURCE_DIR}/userland/libs/dx_shared.h"
             "${CMAKE_SOURCE_DIR}/userland/libs/dx_dxbc_vm.h")
     elseif("${name}" MATCHES "^(dxgi|ddraw|dinput8|dsound|dwrite|mmdevapi|xaudio2_8)$")
-        list(APPEND _extra_stub_deps "${CMAKE_SOURCE_DIR}/userland/libs/dx_shared.h")
+        list(APPEND _extra_stub_deps "${CMAKE_SOURCE_DIR}/userland/libs/dx_shared.h"
+            "${CMAKE_SOURCE_DIR}/userland/libs/dx_sdk_layout.h")
         if("${name}" MATCHES "^(dsound|mmdevapi|xaudio2_8)$")
             list(APPEND _extra_stub_deps
                 "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_audio_mix.h"

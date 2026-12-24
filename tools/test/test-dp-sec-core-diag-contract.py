@@ -64,8 +64,11 @@ class DpSecCoreDiagContractTest(unittest.TestCase):
         )
         ws = read_text("kernel/subsystems/win32/window_syscall.cpp")
         gks = function_body(ws, r"void\s+DoWinGetKeyState\s*\(")
-        self.assertIn("LoginIsActive()", gks)
-        self.assertIn("SecureAttentionScreenActive()", gks)
+        # The sample comes first: a gate that closes in between must hide it.
+        self.assertLess(gks.index("WindowKeyIsDown("), gks.index("CallerMayUseInputLocked("))
+        gate = function_body(ws, r"bool\s+CallerMayUseInputLocked\s*\(")
+        self.assertIn("LoginIsActive()", gate)
+        self.assertIn("SecureAttentionScreenActive()", gate)
 
     def test_gm_s07_02_panic_lock_free_fix_journal(self) -> None:
         panic = read_text("kernel/core/panic.cpp")

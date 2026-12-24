@@ -367,35 +367,117 @@ __declspec(dllexport) BOOL GetWindowSubclass(HANDLE hwnd, void* subclass, unsign
     return 0;
 }
 
-/* TaskDialog: minimal Vista+ task dialog. v0 has no window
- * manager wired here, so we return S_OK and fill out the result
- * with IDOK so the caller's "OK clicked" path runs. */
+/* TaskDialog - user32 owns the modal prompt (DuetOsTaskDialog); this side
+ * resolves string resources and reads the config. */
+typedef int (*cc_task_dialog_fn)(HANDLE owner, const wchar_t16* title, const wchar_t16* instruction,
+                                 const wchar_t16* content, unsigned int buttons, int default_id, int cancellable,
+                                 int* pressed);
+typedef int (*cc_load_string_w_fn)(HANDLE inst, unsigned int id, wchar_t16* buf, int cap);
+
+#define CC_E_FAIL ((long)(int)0x80004005u)
+#define CC_E_NOTIMPL ((long)(int)0x80004001u)
+#define CC_E_INVALIDARG ((long)(int)0x80070057u)
+
+/* A string argument may be MAKEINTRESOURCE(id): load it into `buf`. */
+static const wchar_t16* cc_dialog_string(HANDLE inst, const wchar_t16* s, wchar_t16* buf, int cap)
+{
+    const unsigned long long v = (unsigned long long)s;
+    if (v == 0ULL || v > 0xFFFFULL)
+        return s;
+    buf[0] = 0;
+    cc_load_string_w_fn load = (cc_load_string_w_fn)cc_user32_export("LoadStringW");
+    if (load)
+        (void)load(inst, (unsigned int)v, buf, cap);
+    return buf;
+}
+
+static long cc_task_dialog(HANDLE owner, HANDLE inst, const wchar_t16* title, const wchar_t16* main_inst,
+                           const wchar_t16* content, unsigned int buttons, int default_id, int cancellable, int* button)
+{
+    wchar_t16 title_buf[64];
+    wchar_t16 main_buf[256];
+    wchar_t16 content_buf[512];
+    int pressed = 0;
+    cc_task_dialog_fn show = (cc_task_dialog_fn)cc_user32_export("DuetOsTaskDialog");
+    if (button)
+        *button = 0;
+    if (!show)
+        return CC_E_FAIL;
+    const long hr =
+        show(owner, cc_dialog_string(inst, title, title_buf, 64), cc_dialog_string(inst, main_inst, main_buf, 256),
+             cc_dialog_string(inst, content, content_buf, 512), buttons, default_id, cancellable, &pressed);
+    if (hr == 0 && button)
+        *button = pressed;
+    return hr;
+}
+
 __declspec(dllexport) long TaskDialog(HANDLE owner, HANDLE inst, const wchar_t16* title, const wchar_t16* main_inst,
                                       const wchar_t16* content, int common_btns, const wchar_t16* icon, int* button)
 {
-    (void)owner;
-    (void)inst;
-    (void)title;
-    (void)main_inst;
-    (void)content;
-    (void)common_btns;
-    (void)icon;
-    if (button)
-        *button = 1; /* IDOK */
-    return 0;        /* S_OK */
+    (void)icon; /* GAP: the icon is not drawn - revisit with system icons in user32. */
+    return cc_task_dialog(owner, inst, title, main_inst, content, (unsigned int)common_btns, 0, 0, button);
 }
 
-/* TaskDialogIndirect — richer variant. Same v0 semantics. */
+/* TASKDIALOGCONFIG, byte-packed as in commctrl.h. */
+#pragma pack(push, 1)
+struct cc_taskdialogconfig
+{
+    unsigned int cbSize;
+    HANDLE hwndParent;
+    HANDLE hInstance;
+    unsigned int dwFlags;
+    unsigned int dwCommonButtons;
+    const wchar_t16* pszWindowTitle;
+    HANDLE hMainIcon;
+    const wchar_t16* pszMainInstruction;
+    const wchar_t16* pszContent;
+    unsigned int cButtons;
+    const void* pButtons;
+    int nDefaultButton;
+    unsigned int cRadioButtons;
+    const void* pRadioButtons;
+    int nDefaultRadioButton;
+    const wchar_t16* pszVerificationText;
+    const wchar_t16* pszExpandedInformation;
+    const wchar_t16* pszExpandedControlText;
+    const wchar_t16* pszCollapsedControlText;
+    HANDLE hFooterIcon;
+    const wchar_t16* pszFooter;
+    void* pfCallback;
+    long long lpCallbackData;
+    unsigned int cxWidth;
+};
+#pragma pack(pop)
+typedef char cc_taskdialogconfig_sz[(sizeof(struct cc_taskdialogconfig) == 160) ? 1 : -1];
+
+#define CC_TDF_ALLOW_DIALOG_CANCELLATION 0x0008u
+#define CC_TDF_VERIFICATION_FLAG_CHECKED 0x0100u
+#define CC_TDF_CALLBACK_TIMER 0x0800u
+
+/* GAP: custom buttons, radio buttons and any callback are refused, so the
+ * program falls back instead of getting an answer nobody gave (a callback may
+ * veto a button; ignoring it would overrule the program without a word); the
+ * footer, expander and verification text are not drawn - revisit when user32's
+ * prompt can lay those out and report its buttons. */
 __declspec(dllexport) long TaskDialogIndirect(const void* config, int* button, int* radio_button, int* verification)
 {
-    (void)config;
+    const struct cc_taskdialogconfig* c = (const struct cc_taskdialogconfig*)config;
     if (button)
-        *button = 1; /* IDOK */
+        *button = 0;
     if (radio_button)
         *radio_button = 0;
     if (verification)
         *verification = 0;
-    return 0;
+    if (!c || c->cbSize != sizeof(*c))
+        return CC_E_INVALIDARG;
+    if (c->cButtons != 0u || c->cRadioButtons != 0u || c->pfCallback != 0 || (c->dwFlags & CC_TDF_CALLBACK_TIMER) != 0u)
+        return CC_E_NOTIMPL;
+    const long hr = cc_task_dialog(c->hwndParent, c->hInstance, c->pszWindowTitle, c->pszMainInstruction, c->pszContent,
+                                   c->dwCommonButtons, c->nDefaultButton,
+                                   (c->dwFlags & CC_TDF_ALLOW_DIALOG_CANCELLATION) != 0u, button);
+    if (hr == 0 && verification)
+        *verification = (c->dwFlags & CC_TDF_VERIFICATION_FLAG_CHECKED) != 0u;
+    return hr;
 }
 
 /* _TrackMouseEvent — mouse-leave tracking. v0 reports success;

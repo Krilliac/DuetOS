@@ -51,6 +51,7 @@
 #include "drivers/audio/pcspk.h"
 #include "drivers/input/ps2mouse.h"
 #include "drivers/video/aero_start_menu.h"
+#include "drivers/video/clipboard_utf8.h"
 #include "drivers/video/duet_start_menu.h"
 #include "drivers/video/font8x8.h"
 #include "drivers/video/framebuffer.h"
@@ -145,6 +146,19 @@ bool CallerMayActivateLocked(duetos::core::Process* proc, bool has_input, duetos
 bool CallerMayActivateLocked(duetos::core::Process* proc, bool has_input)
 {
     return CallerMayActivateLocked(proc, has_input, duetos::drivers::video::WindowActive());
+}
+
+// May this process read the key state (`keys`) or use the clipboard now?
+// Caller holds CompositorLock, under which the active window changes, so the
+// answer cannot go stale before the data is read. `has_input` is sampled
+// before the lock, as above.
+bool CallerMayUseInputLocked(u64 pid, bool has_input, bool keys)
+{
+    using namespace duetos::drivers::video;
+    const WindowHandle active = WindowActive();
+    const bool owns = active != kWindowInvalid && WindowOwnedByProcess(active, pid);
+    return ForegroundInputAllowed(owns, has_input, keys && OverlayKeyboardOwner() != OverlaySurface::Desktop,
+                                  duetos::core::LoginIsActive() || duetos::security::SecureAttentionScreenActive());
 }
 
 u32 HwndToCompositorHandle(u64 hwnd_win32)
@@ -297,6 +311,10 @@ void DoWinCreate(arch::TrapFrame* frame)
         WindowPostMessage(h_comp, kWmActivate, 1 /* WA_ACTIVE */, 0);
         WindowPostMessage(h_comp, kWmSetFocus, 0, 0);
     }
+    // A new window is visible and wholly unpainted: it owes its program a
+    // first WM_PAINT without an InvalidateRect call.
+    WindowInvalidate(h_comp);
+    (void)WindowDrainPaints();
 
     // Force a full repaint so the window appears in the same
     // call — without this the user sees a window "exist" (their
@@ -408,6 +426,12 @@ void DoWinShow(arch::TrapFrame* frame)
                 // A show never fails because the foreground is refused: the
                 // window is shown, just not activated (Windows does the same).
                 WindowShowNoActivateLocked(h_comp);
+            }
+            if (!was_visible)
+            {
+                // Becoming visible invalidates the whole client area.
+                WindowInvalidate(h_comp);
+                (void)WindowDrainPaints();
             }
         }
     }
@@ -1711,28 +1735,32 @@ void DoGdiBitBlt(arch::TrapFrame* frame)
 
 // --- Async input state + cursor + capture -------------------------
 //
-// kCapInput is gated centrally by `SyscallGate` (cap_table.def) for
-// SYS_WIN_GET_KEYSTATE and SYS_WIN_GET_CURSOR — a process missing
-// the cap returns -1 from the gate before ever reaching these
-// handlers.
+// SYS_WIN_GET_CURSOR / SYS_WIN_SET_CURSOR are gated on kCapInput by
+// `SyscallGate` (cap_table.def): a process missing the cap never reaches
+// the handler. Key state and the clipboard are not in that table; they are
+// open to the foreground program, decided by CallerMayUseInputLocked.
 
 void DoWinGetKeyState(arch::TrapFrame* frame)
 {
     using namespace duetos::drivers::video;
-    // Never expose live key state to ring-3 while the login gate or
-    // Secure Attention Screen is collecting credentials.
-    if (duetos::core::LoginIsActive() || duetos::security::SecureAttentionScreenActive())
-    {
-        frame->rax = 0;
-        return;
-    }
+    frame->rax = 0;
     const u16 code = static_cast<u16>(frame->rdi & 0xFFFF);
-    // Win32 layout: high bit of low word set iff currently
-    // down; bit 0 set iff toggled (v1 doesn't track toggled —
-    // zero for now, except for CapsLock/NumLock which
-    // WindowKeyIsDown tracks as press events, not toggles).
+    const duetos::core::Process* proc = duetos::core::CurrentProcess();
+    if (proc == nullptr)
+        return;
+    const bool has_input = duetos::core::ProcessHasCap(proc, duetos::core::kCapInput);
+    CompositorLock();
+    // Sample first, decide second: a login gate or secure screen that comes up
+    // in between then hides the sample instead of leaking it.
     const bool down = WindowKeyIsDown(code);
-    frame->rax = down ? 0x8000u : 0;
+    const bool allowed = CallerMayUseInputLocked(proc->pid, has_input, /*keys=*/true);
+    CompositorUnlock();
+    // Win32 layout: bit 15 = currently down, bit 0 = toggled.
+    // GAP: the toggle bit is always 0 - revisit when the keyboard layer
+    // publishes the CapsLock / NumLock state.
+    // Not being in front reads as "no key down", as the caller's own UI
+    // expects; it is not a sandbox denial and must not count towards a kill.
+    frame->rax = (allowed && down) ? 0x8000u : 0;
 }
 
 void DoWinGetCursor(arch::TrapFrame* frame)
@@ -1979,54 +2007,86 @@ void DoWinGetCapture(arch::TrapFrame* frame)
 void DoWinClipSetText(arch::TrapFrame* frame)
 {
     using namespace duetos::drivers::video;
-    duetos::core::Process* proc = duetos::core::CurrentProcess();
-    if (proc == nullptr || !duetos::core::ProcessHasCap(proc, duetos::core::kCapInput))
+    const duetos::core::Process* proc = duetos::core::CurrentProcess();
+    const u64 user_text = frame->rdi;
+    frame->rax = 0;
+    if (proc == nullptr)
+        return;
+    // User memory is staged before the compositor lock is taken.
+    char* utf8 = static_cast<char*>(duetos::mm::KMalloc(kClipboardUtf8Max));
+    if (utf8 == nullptr)
+        return;
+    utf8[0] = '\0'; // a null pointer clears the clipboard
+    if (user_text != 0 && !CopyUserString(utf8, kClipboardUtf8Max, user_text))
     {
-        duetos::core::RecordSandboxDenial(duetos::core::kCapInput);
-        frame->rax = 0;
+        // Bad pointer or longer than the clipboard: refuse, keep the old text.
+        // What fitted was copied before the call failed.
+        ClipboardScrub(utf8, kClipboardUtf8Max);
+        duetos::mm::KFree(utf8);
         return;
     }
+    u32 len = 0;
+    while (utf8[len] != '\0')
+        ++len;
     char text[kWindowClipboardMax];
-    if (!CopyUserString(text, sizeof(text), frame->rdi))
-    {
-        text[0] = '\0';
-    }
+    ClipboardAsciiFromUtf8(utf8, text, sizeof(text));
+    const bool has_input = duetos::core::ProcessHasCap(proc, duetos::core::kCapInput);
     CompositorLock();
-    // A ring-3 process is not the local console typing: its text is never
-    // pasted into the kernel shell with Local authority (widget.h).
-    WindowClipboardSetTextUntrusted(text);
+    const bool allowed = CallerMayUseInputLocked(proc->pid, has_input, /*keys=*/false);
+    if (allowed)
+    {
+        // A ring-3 process is not the local console typing: its text is never
+        // pasted into the kernel shell with Local authority (widget.h). This
+        // call also drops the previous UTF-8 copy.
+        WindowClipboardSetTextUntrusted(text);
+        g_clipboard_utf8.Set(utf8, len);
+    }
     CompositorUnlock();
-    frame->rax = 1;
+    ClipboardScrub(text, sizeof(text));
+    ClipboardScrub(utf8, len);
+    duetos::mm::KFree(utf8);
+    frame->rax = allowed ? 1 : 0;
 }
 
 void DoWinClipGetText(arch::TrapFrame* frame)
 {
     using namespace duetos::drivers::video;
-    duetos::core::Process* proc = duetos::core::CurrentProcess();
-    if (proc == nullptr || !duetos::core::ProcessHasCap(proc, duetos::core::kCapInput))
-    {
-        duetos::core::RecordSandboxDenial(duetos::core::kCapInput);
-        frame->rax = 0;
-        return;
-    }
+    const duetos::core::Process* proc = duetos::core::CurrentProcess();
     const u64 user_ptr = frame->rdi;
     const u64 cap = frame->rsi;
-    if (user_ptr == 0 || cap == 0)
+    frame->rax = 0;
+    if (proc == nullptr || (user_ptr != 0 && cap == 0))
+        return;
+    const bool has_input = duetos::core::ProcessHasCap(proc, duetos::core::kCapInput);
+    if (user_ptr == 0)
     {
-        frame->rax = 0;
+        // Length only. Programs ask on every idle pass to update a Paste
+        // button, so nothing is allocated or copied.
+        CompositorLock();
+        if (CallerMayUseInputLocked(proc->pid, has_input, /*keys=*/false))
+            frame->rax = g_clipboard_utf8.Present() ? g_clipboard_utf8.Length() : WindowClipboardLength();
+        CompositorUnlock();
         return;
     }
-    const u32 bounded_cap = (cap > kWindowClipboardMax) ? kWindowClipboardMax : static_cast<u32>(cap);
-    char kbuf[kWindowClipboardMax];
+    const u32 bounded_cap = cap > kClipboardUtf8Max ? kClipboardUtf8Max : static_cast<u32>(cap);
+    char* kbuf = static_cast<char*>(duetos::mm::KMalloc(bounded_cap));
+    if (kbuf == nullptr)
+        return;
     CompositorLock();
-    const u32 n = WindowClipboardGetText(kbuf, bounded_cap);
-    CompositorUnlock();
-    if (!duetos::mm::CopyToUser(reinterpret_cast<void*>(user_ptr), kbuf, n + 1))
+    const bool allowed = CallerMayUseInputLocked(proc->pid, has_input, /*keys=*/false);
+    u32 n = 0;
+    if (allowed)
     {
-        frame->rax = 0;
-        return;
+        n = g_clipboard_utf8.Present() ? g_clipboard_utf8.Get(kbuf, bounded_cap)
+                                       : WindowClipboardGetText(kbuf, bounded_cap);
     }
-    frame->rax = n;
+    CompositorUnlock();
+    if (allowed && duetos::mm::CopyToUser(reinterpret_cast<void*>(user_ptr), kbuf, static_cast<u64>(n) + 1))
+    {
+        frame->rax = n;
+    }
+    ClipboardScrub(kbuf, n);
+    duetos::mm::KFree(kbuf);
 }
 
 // --- Window longs + dirty / paint / active / metrics / enum ------
@@ -2584,6 +2644,20 @@ void DoWinGetMetric(arch::TrapFrame* frame)
     case 29 /* SM_CYMINTRACK */:
         rv = 50;
         break;
+    case 0xD0E0 /* private: work area, left | top << 16 */:
+    case 0xD0E1 /* private: work area, right | bottom << 16 */:
+    {
+        // user32's GetMonitorInfo and SPI_GETWORKAREA (user32_spi_core.h).
+        u32 left = 0;
+        u32 top = 0;
+        u32 right = 0;
+        u32 bottom = 0;
+        CompositorLock();
+        WindowWorkArea(&left, &top, &right, &bottom);
+        CompositorUnlock();
+        rv = (idx == 0xD0E0) ? (left | (top << 16)) : (right | (bottom << 16));
+        break;
+    }
     default:
         rv = 0;
         break;
@@ -2844,8 +2918,7 @@ void DoWinCaret(arch::TrapFrame* frame)
     if (op == 6)
     {
         // SetCaretBlinkTime mutates the global desktop caret cadence; gate on
-        // kCapInput before taking CompositorLock (matching DoWinClipSetText /
-        // DoWinBeep).
+        // kCapInput before taking CompositorLock (matching DoWinBeep).
         if (!duetos::core::ProcessHasCap(proc, duetos::core::kCapInput))
         {
             duetos::core::RecordSandboxDenial(duetos::core::kCapInput);

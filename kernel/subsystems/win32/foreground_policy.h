@@ -44,4 +44,15 @@ constexpr bool KeyEventVoidsForegroundGrant(bool is_release, bool has_key_code)
     return !is_release && has_key_code;
 }
 
+// Reading the live key state or the clipboard. Without kCapInput a process is
+// served only while it owns the active window, so a background program can
+// neither log keys nor watch the clipboard. `overlay_takes_keys`: a kernel
+// dialog, launcher or menu receives the keystrokes instead of the active
+// window. Nobody is served while credentials are being typed.
+constexpr bool ForegroundInputAllowed(bool caller_owns_active, bool caller_has_input_cap, bool overlay_takes_keys,
+                                      bool auth_screen_active)
+{
+    return !auth_screen_active && (caller_has_input_cap || (caller_owns_active && !overlay_takes_keys));
+}
+
 } // namespace duetos::subsystems::win32

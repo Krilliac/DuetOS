@@ -858,6 +858,9 @@ enum SyscallNumber : u64
     //         held; low bit set iff toggled (v1: toggled bit
     //         not tracked — always 0). Backs Win32 GetKeyState
     //         + GetAsyncKeyState.
+    //   Served to the owner of the active window or a kCapInput
+    //   holder; anyone else (and everyone during login or the
+    //   secure screen) reads 0.
     SYS_WIN_GET_KEYSTATE = 77,
 
     // SYS_WIN_GET_CURSOR — read cursor position.
@@ -886,16 +889,21 @@ enum SyscallNumber : u64
     SYS_WIN_GET_CAPTURE = 82,
 
     // SYS_WIN_CLIP_SET_TEXT — replace clipboard text.
-    //   rdi = user pointer to NUL-terminated ASCII (nullable).
-    //   rax = 1 always. Backs Win32 SetClipboardData(CF_TEXT)
-    //         via the user32 wrapper.
+    //   rdi = user pointer to NUL-terminated UTF-8, at most
+    //         32 KiB with the NUL (null clears).
+    //   rax = 1 when stored; 0 when refused (same rule as
+    //         SYS_WIN_GET_KEYSTATE), too long or unreadable.
+    //         Backs Win32 SetClipboardData via user32.
     SYS_WIN_CLIP_SET_TEXT = 83,
 
     // SYS_WIN_CLIP_GET_TEXT — read clipboard text.
-    //   rdi = user buffer pointer, rsi = buffer capacity.
-    //   rax = stored length in bytes (0 if empty / bad
-    //         pointer / zero cap). Backs Win32
-    //         GetClipboardData(CF_TEXT).
+    //   rdi = user buffer pointer (0 = return the length only),
+    //   rsi = buffer capacity. UTF-8, cut on a character
+    //         boundary.
+    //   rax = bytes copied without the NUL (0 if empty / bad
+    //         pointer / zero cap / refused, see
+    //         SYS_WIN_GET_KEYSTATE). Backs Win32
+    //         GetClipboardData.
     SYS_WIN_CLIP_GET_TEXT = 84,
 
     // SYS_WIN_GET_LONG — read a per-window long slot.

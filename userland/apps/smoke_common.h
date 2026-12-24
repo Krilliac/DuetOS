@@ -15,6 +15,9 @@
  *                                          counts the step if !ok
  *   SmokeFail(text)                        prints a failure line and counts it
  *   SmokeAbort(label, reason)              early "[label] FAIL reason", exit 1
+ *   SmokeSkip(label, reason)               early "[label] SKIP reason", exit 0:
+ *                                          the checks cannot run on this boot;
+ *                                          the row counts as skipped, not passed
  *   SmokeVerdict(label) + SmokeExit()      the same, split around a delay
  *   SmokeFinish("ring3-<name>")            PASS iff no step failed;
  *                                          ExitProcess(0) / ExitProcess(1)
@@ -158,6 +161,28 @@ static inline void SmokeFinish(const char* label)
 {
     SmokeVerdict(label);
     SmokeExit();
+}
+
+/* The state of the machine, not a defect, keeps the checks from running.
+ * One console write, read by the battery observer as the row's outcome. A
+ * check that already failed is not hidden: the row then reports FAIL. */
+static inline void SmokeSkip(const char* label, const char* reason)
+{
+    char line[160];
+    const DWORD cap = (DWORD)sizeof(line);
+    DWORD len = 0;
+    if (g_smoke_failures != 0)
+    {
+        SmokeFinish(label);
+        return;
+    }
+    len = SmokeAppend(line, 0, cap, "[");
+    len = SmokeAppend(line, len, cap, label);
+    len = SmokeAppend(line, len, cap, "] SKIP ");
+    len = SmokeAppend(line, len, cap, reason);
+    SmokeAppend(line, len, cap, "\r\n");
+    SmokeOut(line);
+    ExitProcess(0u);
 }
 
 #endif /* DUETOS_SMOKE_COMMON_H */

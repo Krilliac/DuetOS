@@ -767,10 +767,8 @@ static void user32_spi_env(User32SpiEnv* env)
         h = 768;
     env->screen_w = w;
     env->screen_h = h;
-    env->work_left = 0;
-    env->work_top = 0;
-    env->work_right = w;
-    env->work_bottom = h;
+    user32_spi_set_work_area(env, (unsigned int)GetSystemMetrics(USER32_METRIC_WORK_LT),
+                             (unsigned int)GetSystemMetrics(USER32_METRIC_WORK_RB));
     env->ptr_size = (unsigned)sizeof(void*);
 }
 

@@ -17163,7 +17163,7 @@ Rejected:
 - Hand-maintaining a second font table. `tools/build/gen-duet-term-font.py` derives it from `font8x8.cpp` and a host test compares all 256 codes with `Font8x8Lookup`.
 - Replacing the kernel `Terminal` app now. `duet-term` has no launcher entry, no signals and no selection yet (Roadmap, Terminal emulator); it is started on demand and the built-in terminal stays the default.
 - Posting `Ctrl+C` to a ring-3 window as `WM_CHAR` `0x03`. Every other Ctrl chord arrives as the plain character with `VK_CONTROL` down in `SYS_WIN_GET_KEYSTATE` (`KbdReaderTask` posts `WM_CHAR` only for `0x20..0x7E`, Enter and Backspace); one chord with a different encoding would be a special case in every client. `Ctrl+C` now takes the same path (fix cycle 1: the ring-3 branch of the chord used to end in the chord's `continue`, which dropped the key).
-- Starting `duet-term` from the console `usershell` (a `/bin/duet-term` ramfs node). The shell starts programs with `DUET_SPAWN_FLAG_LEAST_PRIV`, which leaves `kCapSerialConsole`, `kCapFsRead`, `kCapFsWrite` and `kCapSpawnThread` (`ApplyLeastPrivilegeIfRequested`); the terminal also needs `kCapInput` for modifier state and the clipboard. Widening what the shell hands out is a privilege decision, not a launcher. `svc start duet-term` in an administrator kernel shell stays the start path until the launcher entry on the Roadmap.
+- Starting `duet-term` from the console `usershell` (a `/bin/duet-term` ramfs node). The shell starts programs with `DUET_SPAWN_FLAG_LEAST_PRIV`, which leaves `kCapSerialConsole`, `kCapFsRead`, `kCapFsWrite` and `kCapSpawnThread` (`ApplyLeastPrivilegeIfRequested`); the terminal also needs `kCapInput` for modifier state and the clipboard (superseded 2026-12-21: the program in front needs no capability for either, see "Key state and clipboard"; the other missing capabilities still rule this out). Widening what the shell hands out is a privilege decision, not a launcher. `svc start duet-term` in an administrator kernel shell stays the start path until the launcher entry on the Roadmap.
 
 ### CI guards are invoked explicitly and pinned by a wiring contract (2026-12-19, fleet B1)
 `check-workflow-contexts.py`, `vmm-parser-vectors.py`, `test-gpt-image-lfn.py`, `check-smoke-line-atomicity.py`, the hosted Rust tests (`cargo-host-test.sh`), the Rust 802.11 cargo-fuzz harness and duet-pkg had no CI caller. `check-workflow-contexts.py` now runs in its own `.github/workflows/workflow-lint.yml` and is not a `build.yml` job (the Rejected list says why). `build.yml` runs each of the rest in a named job (`ci-guards`, `rust-host-tests`, `pkg-host-tests`, `fuzz`). `tools/test/test-ci-guard-wiring-contract.py` fails if a job in either workflow drops its invocations, a `build.yml` guard job leaves the publish gates, or a guard job sets `continue-on-error`. The split verdict-write check runs as a ratchet (`--gate --max-verdict N`, N = the count on main) because converting every site is a separate userland change.
@@ -21043,3 +21043,30 @@ Ruled out:
 - **Revisit when:** the elevation broker can grant a launched installer write access, or a wanted package needs one of the refused tables.
 - **Addendum (2026-12-23, c-msi):** every "does it exist" callback of `MsiHost` answers there / not there / could not look, and only "file not found" is "not there". The installer deletes and writes nothing on "could not look". This rules out a lookup that returns a truth value: a full handle table read as "not installed" and the cached package of an installed product was deleted.
 
+### Key state and clipboard: foreground program, not a capability at launch (2026-12-21, b1-win32-gui-basics)
+
+`SYS_WIN_GET_KEYSTATE`, `SYS_WIN_CLIP_SET_TEXT` and `SYS_WIN_CLIP_GET_TEXT` left the static `kCapInput` table. The handlers (`CallerMayUseInputLocked`, `ForegroundInputAllowed`) serve a `kCapInput` holder, or the process that owns the active window; both the decision and the read happen under one hold of the compositor lock, under which the active window changes. Key state also reads 0 while any of the shell's or the kernel's own surfaces has the keyboard (`OverlayKeyboardOwner`, the one list, which the keyboard reader uses too), and for everyone during login and the secure screen (the key is sampled before that check, so a gate that closes in between hides it). A refusal returns 0 and is not a sandbox denial.
+
+The clipboard keeps two forms: the ASCII text with its history ring for kernel apps (`widget.cpp`) and the full UTF-8 text a Win32 program stored (`clipboard_utf8.h`, 32 KiB), wiped by every other clipboard change. A reader therefore gets line breaks and control bytes, and a reader that feeds a shell filters them itself: `duet-term` drops them (`filter_paste`), as the kernel Terminal does.
+
+The polled key table forgets every held key (`WindowInputReleaseAllKeys`) whenever the login gate, the secure screen or an elevation prompt reads the keyboard, because their key releases never reach the tracker. The image guard's prompt hands such releases back itself. The `WM_KEYUP` a window is owed is the business of `WindowHeldKeys` (m-overlays, above).
+
+Rejected:
+- A second table in `widget.cpp` for the window that got a press, and a second list of overlays: this lane had both until it met `WindowHeldKeys` and `OverlayKeyboardOwner` on main.
+- Filtering control bytes in the clipboard syscall for `duet-term`'s sake: an editor needs the line breaks it copied.
+- Granting `kCapInput` to launched programs: it also opens raw stdin, gamepad, cursor warping and foreground stealing, and a background program could log keys.
+- Counting a background read as a sandbox denial: games poll `GetAsyncKeyState` every frame and would be killed for losing focus.
+- New syscall numbers for Unicode text: ASCII is a subset of UTF-8, so 83 / 84 carry it without a second entry point.
+- Serving `kCapInput` holders behind the login gate so that the bare-metal `clipboard_smoke` row passes: the row waits for the sign-in and then reports SKIP, which the battery counts as skipped. A PASS for checks that never ran was rejected too.
+
+### DirectX structures: one layout header, checked against the SDK (2026-12-21, b1-win32-gui-basics)
+
+`userland/libs/dx_sdk_layout.h` holds the x64 layouts the d3d9, d3d12 and ddraw DLLs share with programs. The smoke programs include the mingw-w64 SDK headers and assert field by field that the two agree.
+
+Rejected:
+- Byte offsets in the DLL and the same offsets in the demos: both were wrong together and every check passed.
+- Including the mingw-w64 headers in the DLLs: they are built freestanding with clang for the MSVC target and have no Windows SDK on the include path.
+
+### Task dialog: refuse what cannot be shown (2026-12-21, b1-win32-gui-basics)
+
+`TaskDialog` waits for the user without a limit and returns `E_FAIL` when the prompt could not be shown. `TaskDialogIndirect` returns `E_NOTIMPL` for custom or radio buttons and for a config with a callback, which could veto a button. Rejected: a default answer, or a timeout like `MessageBox` has for headless smokes. A program reads either as consent the user never gave.

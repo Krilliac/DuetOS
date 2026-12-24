@@ -350,6 +350,10 @@ void WindowMinimize(WindowHandle h);
 /// maximized flag without restoring the snapshot).
 void WindowMaximize(WindowHandle h);
 
+/// The screen area a maximized window fills: the framebuffer minus the
+/// taskbar and the top strip. Caller holds the compositor lock.
+void WindowWorkArea(u32* left, u32* top, u32* right, u32* bottom);
+
 /// Restore the window to its pre-maximize bounds. No-op if the
 /// window isn't currently maximized.
 void WindowRestore(WindowHandle h);
@@ -1030,6 +1034,14 @@ constexpr u32 kWindowVkStateSize = 256;
 /// only with keys we don't otherwise expose.
 void WindowInputTrackKey(u16 code, bool down);
 
+/// Forget every held key. The kbd reader calls this when something other than
+/// its own loop took the keys (login gate, secure screen, elevation prompt):
+/// the releases never reached WindowInputTrackKey, and a key must not read as
+/// held afterwards. A key still held counts again on its next press or repeat.
+/// The WM_KEYUP a window is owed is WindowHeldKeys' business. Kbd-reader task
+/// only, like WindowInputTrackKey.
+void WindowInputReleaseAllKeys();
+
 /// True iff `code` is currently down. Always false for codes
 /// outside the tracked range.
 bool WindowKeyIsDown(u16 code);
@@ -1093,7 +1105,8 @@ constexpr u32 kWindowClipboardHistoryDepth = 8;
 /// `kWindowClipboardMax` ASCII bytes (non-ASCII stored as '?').
 /// A null pointer clears the clipboard. The previous value is
 /// pushed onto the history ring (deduped — setting the same text
-/// twice in a row leaves the ring unchanged).
+/// twice in a row leaves the ring unchanged). Any earlier UTF-8 copy
+/// (clipboard_utf8.h) is dropped.
 /// The clipboard remembers which line wrote it: Local only when the caller
 /// is dispatching the local console's input (CurrentDesktopInputSource).
 /// Caller holds the compositor lock.
@@ -1119,6 +1132,9 @@ void WindowClipboardClear();
 /// including NUL). Returns the stored length (bytes without
 /// NUL), always ≤ cap - 1 once the call returns.
 u32 WindowClipboardGetText(char* dst, u32 cap);
+
+/// Length of the current clipboard text, without the NUL.
+u32 WindowClipboardLength();
 
 /// History-ring depth, in entries. The ring stores up to
 /// `kWindowClipboardHistoryDepth` previous clipboard payloads

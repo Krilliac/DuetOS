@@ -2254,7 +2254,9 @@ bool SpawnOnDemand(const char* kind)
 //             or timed out without a verdict (one detail line per
 //             failure follows the summary).
 //   skipped = rows gated off this boot (emulator / profile / blob
-//             not built) + the no-verdict-by-design images.
+//             not built) + the no-verdict-by-design images + rows
+//             whose PE printed "[label] SKIP reason" because its
+//             checks could not run (e.g. login gate up).
 //
 // WHY A TABLE
 //   The spawn set and the aggregator's expected set derive from the
@@ -2566,7 +2568,7 @@ constexpr u64 kPeCompatLabelMax = 48;
 ///     or ceiling.
 enum class PeCompatState : u8
 {
-    Skipped = 0,  // gate off / blob not built — never spawned
+    Skipped = 0,  // gate off / blob not built, or "[label] SKIP ..." observed
     NoVerdict,    // spawned, but the image never reports by design
     Awaiting,     // spawned; no verdict line seen yet
     Pass,         // "[label] PASS" observed
@@ -3136,7 +3138,7 @@ void PeCompatSmokeObserve(const char* buf, u64 len)
         {
             continue;
         }
-        // Bounded scan for the closing bracket of "[<label>] PASS|FAIL".
+        // Bounded scan for the closing bracket of "[<label>] PASS|FAIL|SKIP".
         const u64 hard_stop = pos + 1 + kPeCompatLabelMax;
         const u64 close_limit = (hard_stop < len) ? hard_stop : len;
         u64 close = pos + 1;
@@ -3156,7 +3158,8 @@ void PeCompatSmokeObserve(const char* buf, u64 len)
         const char* tok = buf + close + 2;
         const bool is_pass = tok[0] == 'P' && tok[1] == 'A' && tok[2] == 'S' && tok[3] == 'S';
         const bool is_fail = tok[0] == 'F' && tok[1] == 'A' && tok[2] == 'I' && tok[3] == 'L';
-        if (!is_pass && !is_fail)
+        const bool is_skip = tok[0] == 'S' && tok[1] == 'K' && tok[2] == 'I' && tok[3] == 'P';
+        if (!is_pass && !is_fail && !is_skip)
         {
             continue;
         }
@@ -3177,7 +3180,9 @@ void PeCompatSmokeObserve(const char* buf, u64 len)
             {
                 continue;
             }
-            const u8 verdict = static_cast<u8>(is_pass ? PeCompatState::Pass : PeCompatState::FailReported);
+            const u8 verdict = static_cast<u8>(is_pass   ? PeCompatState::Pass
+                                               : is_skip ? PeCompatState::Skipped
+                                                         : PeCompatState::FailReported);
             while (cur == static_cast<u8>(PeCompatState::Awaiting) || cur == static_cast<u8>(PeCompatState::Pending))
             {
                 if (__atomic_compare_exchange_n(&g_pe_compat_state[e], &cur, verdict, false, __ATOMIC_ACQ_REL,

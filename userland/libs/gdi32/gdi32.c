@@ -1244,6 +1244,15 @@ static HANDLE gdi32_hwnd_from_hdc(HDC dc)
     return (HANDLE)(v & ~GDI_TAG);
 }
 
+/* The handle the kernel knows a DC by: the bare HWND for a window DC, the
+ * value itself for a memory DC. Passing the tagged form makes the kernel
+ * refuse the call. */
+static unsigned long long gdi32_kernel_dc(HDC dc)
+{
+    const unsigned long long v = (unsigned long long)dc;
+    return ((v & GDI_TAG) == GDI_TAG) ? (v & ~GDI_TAG) : v;
+}
+
 /* --- DC clip state (forward declarations) ------------------------
  *
  * The clip engine (per-DC clip-region pool + the SelectClipRgn /
@@ -2627,8 +2636,8 @@ __declspec(dllexport) BOOL BitBlt(HDC dst, INT x, INT y, INT w, INT h, HDC src, 
      * kernel's `BitBltArgs` struct in
      * `kernel/subsystems/win32/gdi_objects.cpp` (9 x u64). */
     unsigned long long args[9];
-    args[0] = (unsigned long long)dst;
-    args[5] = (unsigned long long)src;
+    args[0] = gdi32_kernel_dc(dst);
+    args[5] = gdi32_kernel_dc(src);
     args[8] = (unsigned long long)rop;
     /* Destination clip: a 1:1 blit decomposes exactly -- one kernel
      * blit per clip piece, with the source origin shifted by the same
@@ -2679,12 +2688,12 @@ __declspec(dllexport) BOOL StretchBlt(HDC dst, INT x, INT y, INT w, INT h, HDC s
     if (w <= 0 || h <= 0 || sw <= 0 || sh <= 0)
         return 0;
     gdi32_flush_dibsections();
-    args[0] = (unsigned long long)dst;
+    args[0] = gdi32_kernel_dc(dst);
     args[1] = (unsigned long long)(unsigned int)x;
     args[2] = (unsigned long long)(unsigned int)y;
     args[3] = (unsigned long long)(unsigned int)w;
     args[4] = (unsigned long long)(unsigned int)h;
-    args[5] = (unsigned long long)src;
+    args[5] = gdi32_kernel_dc(src);
     args[6] = (unsigned long long)(unsigned int)sx;
     args[7] = (unsigned long long)(unsigned int)sy;
     args[8] = (unsigned long long)(unsigned int)sw;
@@ -2746,7 +2755,7 @@ __declspec(dllexport) INT DrawTextW(HDC dc, const wchar_t16* text, INT len, void
     long long rv;
     __asm__ volatile("int $0x80"
                      : "=a"(rv)
-                     : "a"((long long)SYS_GDI_DRAW_TEXT_W), "D"((long long)(unsigned long long)dc),
+                     : "a"((long long)SYS_GDI_DRAW_TEXT_W), "D"((long long)gdi32_kernel_dc(dc)),
                        "S"((long long)(unsigned long long)text), "d"((long long)len), "r"(r10_r), "r"(r8_f)
                      : "memory");
     return (INT)(rv > 0 ? rv : 0);

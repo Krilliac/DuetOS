@@ -1894,6 +1894,8 @@ void KbdReaderTask(void*)
             LetGoWindowKeys(window_keys);
             if (duetos::security::SecureAttentionRun() == duetos::security::SakResult::LockRequested)
                 LockScreenFromKeyboard();
+            // It read the keys itself, releases included.
+            duetos::drivers::video::WindowInputReleaseAllKeys();
             continue;
         }
         // Per-event diagnostic (DEBUG-gated): each line is one event
@@ -1950,6 +1952,13 @@ void KbdReaderTask(void*)
             duetos::drivers::video::WindowInputTrackKey(0x10, (ev.modifiers & kKeyModShift) != 0);
             duetos::drivers::video::WindowInputTrackKey(0x11, (ev.modifiers & kKeyModCtrl) != 0);
             duetos::drivers::video::WindowInputTrackKey(0x12, (ev.modifiers & kKeyModAlt) != 0);
+        }
+        else
+        {
+            // The gate keeps every edge to itself, so a key pressed before it
+            // came up (the K of Ctrl+Alt+K) would read as held after sign-in.
+            // (The windows' own keys are let go of below.)
+            duetos::drivers::video::WindowInputReleaseAllKeys();
         }
         // Record a real key's release for the auto-repeat run detector
         // below (it keys off the release->re-press gap). Modifier-only

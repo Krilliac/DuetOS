@@ -16,6 +16,7 @@
  */
 
 #include "../dx_shared.h"
+#include "../dx_sdk_layout.h"
 
 /* IID_IDirectDraw7 = {15e65ec0-3b9c-11d2-b92f-00609797ea5b} */
 static const DxGuid kIID_IDirectDraw7 = {0x15e65ec0, 0x3b9c, 0x11d2, {0xb9, 0x2f, 0x00, 0x60, 0x97, 0x97, 0xea, 0x5b}};
@@ -24,15 +25,12 @@ static const DxGuid kIID_IDirectDrawSurface7 = {
     0x06675a80, 0x3b9b, 0x11d2, {0xb9, 0x2f, 0x00, 0x60, 0x97, 0x97, 0xea, 0x5b}};
 
 /* ---------------------------------------------------------------- *
- * IDirectDrawSurface7 — 51-method vtable. v0 implements:           *
- *   slot 3  AddAttachedSurface                                      *
- *   slot 5  Blt / 7 BltFast                                         *
- *   slot 9  Flip                                                    *
- *   slot 18 GetPixelFormat                                          *
- *   slot 20 GetSurfaceDesc                                          *
+ * IDirectDrawSurface7 - slots as in ddraw.h. v0 implements:        *
+ *   slot 0  QueryInterface / 1 AddRef / 2 Release                   *
+ *   slot 5  Blt                                                     *
+ *   slot 11 Flip                                                    *
+ *   slot 22 GetSurfaceDesc                                          *
  *   slot 25 Lock / 32 Unlock                                        *
- *   slot 29 Restore                                                 *
- *   slot 31 SetColorKey                                             *
  * ---------------------------------------------------------------- */
 
 #define DDS_VTBL_SLOTS 51
@@ -77,22 +75,45 @@ static ULONG dds_Release(DdsImpl* self)
     return self->refcount;
 }
 
-/* DDSURFACEDESC2 (124 bytes): we read width(@12), height(@16),
- * pitch/lpSurface(@24/@36) get filled in on Lock. */
+/* Fill the caller's DDSURFACEDESC (version 1) or DDSURFACEDESC2; dwSize says
+ * which, and nothing past it is written. */
+static HRESULT dds_fill_desc(const DdsImpl* self, void* desc, void* pixels)
+{
+    SdkDDSurfaceDesc2 d;
+    if (!desc)
+        return DX_E_POINTER;
+    const DWORD size = *(const DWORD*)desc;
+    if (size != sizeof(d) && size != SDK_DDSURFACEDESC1_SIZE)
+        return DX_E_INVALIDARG; /* DDERR_INVALIDPARAMS */
+    dx_memzero(&d, sizeof(d));
+    d.dwSize = size;
+    d.dwFlags = 0x1 | 0x2 | 0x4 | 0x8 | 0x1000; /* CAPS | HEIGHT | WIDTH | PITCH | PIXELFORMAT */
+    d.dwHeight = self->height;
+    d.dwWidth = self->width;
+    d.lPitch = self->bb ? (int)self->bb->pitch_bytes : 0;
+    if (pixels)
+    {
+        d.dwFlags |= 0x800; /* DDSD_LPSURFACE */
+        d.lpSurface = pixels;
+    }
+    d.ddpfPixelFormat.dwSize = sizeof(d.ddpfPixelFormat);
+    d.ddpfPixelFormat.dwFlags = 0x40; /* DDPF_RGB */
+    d.ddpfPixelFormat.dwRGBBitCount = 32;
+    d.ddpfPixelFormat.dwRBitMask = 0x00FF0000u;
+    d.ddpfPixelFormat.dwGBitMask = 0x0000FF00u;
+    d.ddpfPixelFormat.dwBBitMask = 0x000000FFu;
+    d.ddsCaps[0] = self->is_primary ? 0x200u : 0x40u; /* DDSCAPS_PRIMARYSURFACE / OFFSCREENPLAIN */
+    dx_memcpy(desc, &d, size);
+    return DX_S_OK;
+}
 static HRESULT dds_Lock(DdsImpl* self, void* rect, void* desc, DWORD flags, HANDLE evt)
 {
     (void)rect;
     (void)flags;
     (void)evt;
-    if (!desc || !self->bb)
+    if (!self->bb)
         return DX_E_POINTER;
-    BYTE* d = (BYTE*)desc;
-    *(DWORD*)(d + 12) = self->width;
-    *(DWORD*)(d + 16) = self->height;
-    *(DWORD*)(d + 24) = self->bb->pitch_bytes;
-    /* lpSurface is a void* at offset 36 in DDSURFACEDESC2. */
-    *(void**)(d + 36) = self->bb->pixels;
-    return DX_S_OK;
+    return dds_fill_desc(self, desc, self->bb->pixels);
 }
 static HRESULT dds_Unlock(DdsImpl* self, void* rect)
 {
@@ -108,11 +129,11 @@ static HRESULT dds_Blt(DdsImpl* self, void* dst_rect, DdsImpl* src, void* src_re
     (void)fx;
     if (!self->bb)
         return DX_E_INVALIDARG; /* surface detached from back buffer */
-    if (flags & 0x0400)         /* DDBLT_COLORFILL — fx contains DDBLTFX with dwFillColor at +12 */
+    if (flags & 0x0400)         /* DDBLT_COLORFILL */
     {
         DWORD color = 0;
         if (fx)
-            color = *(const DWORD*)((const BYTE*)fx + 12);
+            color = ((const SdkDDBltFx*)fx)->dwFillColor;
         DWORD* p = (DWORD*)self->bb->pixels;
         UINT n = self->width * self->height;
         for (UINT i = 0; i < n; ++i)
@@ -138,15 +159,7 @@ static HRESULT dds_Flip(DdsImpl* self, DdsImpl* override_target, DWORD flags)
 }
 static HRESULT dds_GetSurfaceDesc(DdsImpl* self, void* desc)
 {
-    if (!desc)
-        return DX_E_POINTER;
-    BYTE* d = (BYTE*)desc;
-    dx_memzero(d, 124);
-    *(DWORD*)(d + 0) = 124;
-    *(DWORD*)(d + 12) = self->width;
-    *(DWORD*)(d + 16) = self->height;
-    *(DWORD*)(d + 24) = self->bb ? self->bb->pitch_bytes : 0;
-    return DX_S_OK;
+    return dds_fill_desc(self, desc, NULL);
 }
 
 static void* g_dds_vtbl[DDS_VTBL_SLOTS];
@@ -162,8 +175,8 @@ static void dds_init_vtbl_once(void)
     g_dds_vtbl[1] = (void*)dds_AddRef;
     g_dds_vtbl[2] = (void*)dds_Release;
     g_dds_vtbl[5] = (void*)dds_Blt;
-    g_dds_vtbl[9] = (void*)dds_Flip;
-    g_dds_vtbl[20] = (void*)dds_GetSurfaceDesc;
+    g_dds_vtbl[11] = (void*)dds_Flip;
+    g_dds_vtbl[22] = (void*)dds_GetSurfaceDesc;
     g_dds_vtbl[25] = (void*)dds_Lock;
     g_dds_vtbl[32] = (void*)dds_Unlock;
 }
@@ -196,12 +209,8 @@ static DdsImpl* dds_alloc(UINT w, UINT h, BOOL primary, HWND hwnd)
 
 /* ---------------------------------------------------------------- *
  * IDirectDraw7 — IUnknown(3) + 27 methods. v0 implements:          *
- *   slot 3  Compact (no-op)                                         *
- *   slot 4  CreateClipper                                           *
  *   slot 6  CreateSurface                                           *
- *   slot 8  EnumDisplayModes                                        *
  *   slot 11 GetCaps                                                 *
- *   slot 14 GetDisplayMode                                          *
  *   slot 19 RestoreDisplayMode                                      *
  *   slot 20 SetCooperativeLevel                                     *
  *   slot 21 SetDisplayMode                                          *
@@ -244,18 +253,20 @@ static ULONG dd_Release(DdImpl* self)
     }
     return self->refcount;
 }
-/* DDSURFACEDESC2 (124B) — caller passes flags + caps + width + height */
+/* The caller passes flags, caps, width and height (DDSURFACEDESC or DESC2:
+ * the same up to ddsCaps). */
 static HRESULT dd_CreateSurface(DdImpl* self, const void* desc, void** out, void* unk)
 {
     (void)unk;
     if (!desc || !out)
         return DX_E_POINTER;
-    const BYTE* d = (const BYTE*)desc;
-    UINT w = *(const DWORD*)(d + 12);
-    UINT h = *(const DWORD*)(d + 16);
-    /* Caps DWORD lives at offset 108 in DDSURFACEDESC2; DDSCAPS_PRIMARYSURFACE = 0x200. */
-    DWORD caps0 = *(const DWORD*)(d + 108);
-    BOOL primary = (caps0 & 0x200) != 0;
+    *out = NULL;
+    const SdkDDSurfaceDesc2* d = (const SdkDDSurfaceDesc2*)desc;
+    if (d->dwSize != sizeof(*d) && d->dwSize != SDK_DDSURFACEDESC1_SIZE)
+        return DX_E_INVALIDARG;                     /* DDERR_INVALIDPARAMS */
+    UINT w = (d->dwFlags & 0x4u) ? d->dwWidth : 0;  /* DDSD_WIDTH */
+    UINT h = (d->dwFlags & 0x2u) ? d->dwHeight : 0; /* DDSD_HEIGHT */
+    BOOL primary = (d->ddsCaps[0] & 0x200u) != 0;   /* DDSCAPS_PRIMARYSURFACE */
     if (primary && (w == 0 || h == 0))
     {
         w = self->mode_w ? self->mode_w : 640;
