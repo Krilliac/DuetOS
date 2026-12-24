@@ -88,6 +88,8 @@ struct Disk
         model::g_incarnation = 7;
         model::g_caps = core::CapSetUserLaunch();
         model::g_tmp_graft = false;
+        model::g_disk_graft = false;
+        model::g_unpinned_mkdirs = 0;
         model::g_current = nullptr;
         const char* const dirs[] = {"/GAMES", "/GAMES/Quake", "/GAMES/Quake/maps", "/GAMES/Quake2", "/GAMES/Other",
                                     "/APPS",  "/APPS/Other",  "/APPS/Other/SUB",   "/SECRET",       "/DOWNLOAD"};
@@ -218,10 +220,12 @@ void TestOwnFolderAndDataFolder()
 } // namespace
 
 #include "app_path_grants_cases.h"
+#include "app_path_grants_sessions.h"
 
 int main()
 {
     TestOwnFolderAndDataFolder();
+    RunSessionCases();
     RunGrantCases();
     return ::duetos_host_test::finish_main("test_app_path_grants");
 }

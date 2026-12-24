@@ -301,6 +301,9 @@ bool ParseDiskPath(const ::duetos::core::Process* proc, const char* path, u32* o
         !VfsMountVisibleFromRoot(proc->root, mount_point) || VfsMountFind(mount_point) != nullptr)
         return false;
     *out_idx = idx;
+    // As in VfsMapPathForProcess: nothing outside a grant looks writable.
+    if (out_read_only != nullptr)
+        *out_read_only = ::duetos::core::ProcessWritesLimitedToGrants(proc);
     return CopyCStringCap(out_rest, sizeof(out_rest), (rest[0] == '\0') ? "/" : rest);
 }
 
@@ -1475,6 +1478,10 @@ static u64 WriteForProcessImpl(::duetos::core::Process* proc, u64 handle, const 
     Process::Win32FileHandle h = operation.Snapshot();
     if (!Win32FileAccessAllows(h.granted_access, kWin32FileNeedWrite))
         return u64(-1); // handle not opened for write (S5)
+    // The account whose data folder this row lies in has left the desktop. Not
+    // a sandbox denial: a program that goes on saving would be killed for it.
+    if (::duetos::core::ProcessWriteRowLapsed(proc, h.granted_access))
+        return u64(-1);
     // A process with a write grant writes through rows of that grant only,
     // whichever entry it came in by: its positional writes pass the central
     // gate without kCapFsWrite.
@@ -1843,6 +1850,8 @@ u64 TruncateForProcess(::duetos::core::Process* proc, u64 handle, i64 new_size)
     if (::duetos::core::ProcessWritesLimitedToGrants(proc) &&
         (h.granted_access & ::duetos::core::kPathGrantWriteRow) == 0)
         return u64(-1); // not a file of the write grant (WriteForProcessImpl)
+    if (::duetos::core::ProcessWriteRowLapsed(proc, h.granted_access))
+        return u64(-1);
 
     if (h.is_canary)
     {

@@ -7403,6 +7403,12 @@ host_kernel_function_optional(auth_gui_logout_gl security/login.cpp "DesktopLogo
 host_kernel_function_optional(auth_gui_logout_gl security/login.cpp "void ReopenGateIn" gl_login_reopen_gate_in)
 host_kernel_function_optional(auth_gui_logout_gl security/login.cpp "LoginMode GateModeForDisplay" gl_login_gate_mode_for_display)
 host_kernel_function(auth_gui_logout_gl apps/settings.cpp "void DoLogOut" gl_settings_do_log_out)
+host_kernel_function(auth_gui_logout_gl security/login.cpp "void BindDesktopToSession" gl_login_bind_desktop)
+host_kernel_function(auth_gui_logout_gl security/login.cpp "void HandDesktopTo" gl_login_hand_desktop)
+host_kernel_function(auth_gui_logout_gl security/login.cpp "bool LoginDesktopFollowSession" gl_login_follow_session)
+host_kernel_function(auth_gui_logout_gl apps/user_scope.cpp "bool DesktopSessionUser" gl_desktop_session_user)
+host_kernel_function(auth_gui_logout_gl shell/shell_security.cpp "void CmdSu" gl_shell_cmd_su)
+host_kernel_function(auth_gui_logout_gl shell/shell_exec.cpp "void ShellUserLaunchInit" gl_shell_launch_init)
 target_sources(
     test_auth_gui_logout_gl
     PRIVATE
@@ -12174,6 +12180,7 @@ fuvm_extract_span(
 host_kernel_function(dp_sec_win32_cfg_input drivers/video/widget.cpp "void WindowInputTrackKey" dp_sec_track_key)
 host_kernel_function(dp_sec_win32_cfg_input drivers/video/widget.cpp "void WindowInputReleaseAllKeys" dp_sec_release_all_keys)
 host_kernel_function(dp_sec_win32_cfg_input drivers/video/widget.cpp "bool WindowKeyIsDown" dp_sec_key_is_down)
+host_kernel_function(dp_sec_win32_cfg_input drivers/video/widget.cpp "bool WindowKeyIsOverlays" dp_sec_key_is_overlays)
 
 add_test(
     NAME dp_sec_core_diag_contract
@@ -13824,6 +13831,7 @@ endif()
 # Bold text on the 8x8 themes: ChromeTextDraw's second pass must not erase the
 # first. The function is lifted out of chrome_text.cpp and paints into a buffer.
 add_host_test(chrome_text_bold)
+fuvm_extract_span(chrome_text_bold drivers/video/chrome_text.cpp "constexpr u32 kBitmapCutBytes = 256;" "\n}" ctb_bitmap_cut)
 host_kernel_function(chrome_text_bold drivers/video/chrome_text.cpp "void DrawImpl" ctb_draw_impl)
 host_kernel_function(chrome_text_bold drivers/video/chrome_text.cpp "void ChromeTextDraw" ctb_draw)
 
@@ -14154,6 +14162,7 @@ add_test(NAME js_string_producer_contract COMMAND "${Python3_EXECUTABLE}" "${CMA
 
 # CI installs packages through one script, without the recommendations that a slow mirror turned into killed jobs.
 add_test(NAME ci_apt_install_contract COMMAND ${Python3_EXECUTABLE} "${CMAKE_SOURCE_DIR}/../../tools/test/test-ci-apt-install-contract.py")
+add_test(NAME boot_flavor_reader COMMAND ${Python3_EXECUTABLE} "${CMAKE_SOURCE_DIR}/../../tools/test/test-boot-flavor-reader.py")
 
 # n-usb-smokes: the QEMU smokes take values only out of finished log lines.
 add_test(NAME guest_log_reading_contract COMMAND ${Python3_EXECUTABLE} "${CMAKE_SOURCE_DIR}/../../tools/test/test-guest-log-reading-contract.py")
@@ -15763,6 +15772,8 @@ host_kernel_function(app_path_grants proc/process.cpp "bool ProcessSetPathGrants
 host_kernel_function(app_path_grants proc/process.cpp "Process* ProcessCreate" apg_process_create)
 host_kernel_function(app_path_grants fs/file_route.cpp "u64 DuplicateForChild" apg_duplicate_for_child)
 host_kernel_function(app_path_grants subsystems/win32/file_syscall.cpp "void DoFileUnlink" apg_do_file_unlink)
+host_kernel_function(app_path_grants security/auth.cpp "void LocalAccountOpenedLocked" apg_local_account_opened)
+host_kernel_function(app_path_grants shell/shell_exec.cpp "void ShellUserLaunchInit" apg_shell_launch_init)
 target_sources(test_app_path_grants PRIVATE
     "${CMAKE_SOURCE_DIR}/../../kernel/proc/user_launch.cpp"
     "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha256.cpp")
@@ -15887,6 +15898,21 @@ target_sources(test_app_button_states PRIVATE
     "${_b1tc_video}/glyph_cache.cpp"
     "${_b1tc_video}/app_widgets/app_button.cpp"
     "${_b1tc_video}/app_widgets/app_palette.cpp"
+)
+target_compile_definitions(test_app_button_states PRIVATE DUETOS_SOURCE_DIR="${CMAKE_SOURCE_DIR}/../..")
+
+# The accent as text reads on every client fill of every theme.
+add_host_test(accent_text_contrast)
+target_sources(test_accent_text_contrast PRIVATE
+    "${_b1tc_video}/theme.cpp"
+    "${_b1tc_video}/ui_metrics.cpp"
+    "${_b1tc_video}/chrome_text.cpp"
+    "${_b1tc_video}/chrome_text_layout.cpp"
+    "${_b1tc_video}/ttf.cpp"
+    "${_b1tc_video}/ttf_raster.cpp"
+    "${_b1tc_video}/glyph_cache.cpp"
+    "${_b1tc_video}/app_widgets/app_palette.cpp"
+    "${_b1tc_video}/app_widgets/app_text.cpp"
 )
 
 # b1-glass-wallpaper: when the Aurora wallpaper's pictures are built, by whom,

@@ -21380,6 +21380,35 @@ Rejected:
 - **Decision:** `FormatUptime` spells its units ("3 h 12 min").
 - **Rules out:** a card with a fixed height; it follows its rows.
 
+### Review findings of joined lanes (2026-12-24, tidy-1)
+
+- **A data folder ends with its account's turn at the desktop.** Every launch grant records an epoch, and
+  `AuthLoginOn` advances it when a Local session opens for another account than the last Local one; an older
+  write grant matches nothing from then on. Rejected: advancing it where the desktop state is rebound
+  (`BindDesktopToSession`), because after `su` that runs only at the next use of Notes, Calendar or the browser,
+  so the old programs wrote on until then and the new user's own first programs lost their folder at it. Also
+  rejected: ending the programs (unsaved work is lost; that is the owner's choice), walking the process list to
+  strip grants (tables are read without a lock because they never change), and bringing the grant back when the
+  account returns (the program ran on the other user's screen in between). A refused write is an ordinary error
+  and no sandbox denial, because repeated denials kill the program.
+- **Accent text keeps its hue.** `ReadableTint` (`contrast.h`) moves an accent toward black or white until it reads
+  at 4.5:1 on the fill it stands on; headings, selected tabs, ABI pills and the dock's labels use it. One stored
+  `accent_text` per theme cannot do it: a light theme has dark clients and a dark one a cream client.
+  `Theme::accent_text` stays for icons, scrollbars and the Files sidebar. This replaces the 2026-12-21 rejection of
+  a contrast function in the kernel, which `contrast.h` had already overtaken.
+- **On the 8x8 path a clipped label ends at its last whole cell.** It used to run over the next key ("Both behave as
+  before", 2026-12-21, no longer holds).
+- **A change between light and dark shows the new picture's base colours at once**, not the old wallpaper, and the
+  picture goes on screen before its blurred copy is built. Rules out holding four screen images at a time.
+- **The high map keeps the 16 largest runs of RAM**, not the first 16. Rejected: a longer table, because
+  `HighMapContains` runs on every address translation.
+- **Direct2D has no pixel budget per batch.** A command looks at each pixel of its clip once at most, so a batch of
+  62 commands is bounded by 62 fills, and it can be stopped every 64K pixels. A bound in terms of the pixels drawn
+  does not exist: a wide stroke can look at millions and draw none. Letters whose layout position is saturated are
+  left out rather than drawn on top of each other.
+- **A boot log without a whole flavor banner fails the smoke** in all three drivers (`tools/test/boot-flavor.sh`).
+  Rejected: treating it as a build without self-tests, which switched their signatures off.
+
 ### Loader and Win32 security fixes from the re-audit (2026-12-23, v-cve-win32)
 
 Nine findings of the security re-audit in the PE loader and the Win32

@@ -14,6 +14,7 @@
 #endif
 #include "log/klog.h"
 #include "mm/kheap.h"
+#include "proc/path_grants.h"
 #include "security/event_ring.h"
 #include "security/password_hash.h"
 #include "security/rbac.h"
@@ -110,6 +111,10 @@ constinit u64 g_session_generation = 0;
 // guarded by g_auth_lock; the hook itself always runs outside it.
 constinit AuthSessionChangeHook g_session_change_hook = nullptr;
 constinit bool g_session_change_pending = false;
+
+// The account that last opened a session at the local console; empty until one
+// did. It outlives the session. Guarded by g_auth_lock.
+constinit char g_last_local_name[kAuthNameMax] = {};
 
 // AuthLineMayPower inputs besides the session. Both guarded by g_auth_lock.
 constinit bool g_autologin_desktop = false;
@@ -368,6 +373,21 @@ bool EndSessionLocked()
     g_session.role = AuthRole::Guest;
     SessionChangedLocked();
     return true;
+}
+
+// Caller holds g_auth_lock and has just opened a Local session for `name`.
+// Programs of another account go on running on the new user's screen; from here
+// on they cannot use that account's data folders (proc/path_grants.h). Moved
+// before the lock is dropped, so a launcher that reads the epoch and then the
+// name never gives the account before a current grant.
+void LocalAccountOpenedLocked(const char* name)
+{
+    if (name[0] == '\0' || StrEqual(g_last_local_name, name))
+    {
+        return;
+    }
+    StrCopy(g_last_local_name, name, kAuthNameMax);
+    PathGrantEpochAdvance();
 }
 
 u32 BoundedStrLenU32(const char* s)
@@ -1900,6 +1920,10 @@ bool AuthLoginOn(const char* username, const char* password, AuthChannel channel
             g_session.channel = channel; // the COM1 login gate marks Serial afterwards
             StrCopy(g_session.name, a->name, kAuthNameMax);
             SessionChangedLocked();
+            if (channel == AuthChannel::Local)
+            {
+                LocalAccountOpenedLocked(a->name);
+            }
             ok = true;
         }
     }

@@ -368,12 +368,14 @@ inline bool BitmapIsUsed(u64 frame)
 // (allocated by AllocateFrame post-init). Track them explicitly so
 // FreeFrame can panic on any attempt to free one.
 //
-// 256 slots × 8 bytes = 2 KiB. A typical x86_64 kernel image with
+// 768 slots × 8 bytes = 6 KiB. A typical x86_64 kernel image with
 // W^X protection split across .text/.rodata/.data/.bss takes ~10-20
 // PTs (one per 2 MiB region the protection flags need to subdivide).
 // 256 leaves headroom for future kernel-half mappings (per-CPU areas,
-// MMIO arenas) without forcing a dynamic-grow path.
-constexpr u32 kMaxKernelPtFrames = 256;
+// MMIO arenas) without forcing a dynamic-grow path. The other 512 are for the
+// high map (mm/high_map.h): on a CPU without 1 GiB pages it takes one table per
+// GiB of its 512 GiB slot, and a full list would leave later tables unguarded.
+constexpr u32 kMaxKernelPtFrames = 256 + 512;
 constinit PhysAddr g_kernel_pt_frames[kMaxKernelPtFrames] = {};
 constinit u32 g_kernel_pt_count = 0;
 

@@ -16,7 +16,8 @@
  *   - /APPDATA/<32 hex>, read and write, made on first launch. The name is
  *     SHA-256 over the account and the program's path, so another program or
  *     another account gets another folder, and neither name can steer it. No
- *     account, no folder.
+ *     account, no folder. The grant ends when another account signs in at the
+ *     desktop (PathGrantsCurrent); the program goes on without the folder.
  *
  * For a PE it also sets the current directory to the program's folder and the
  * module path to the program's real X:\ path, so relative names and
@@ -57,8 +58,9 @@ struct UserLaunchContext
 void UserLaunchContextInit(UserLaunchContext* context, UserLaunchImage image, const char* user, u32 volume,
                            const char* path, u64 mount_incarnation);
 
-/// SpawnPrepareCallback; `context` is a UserLaunchContext. Always lets the
-/// spawn go on: an app that could not be given its grants runs without them.
+/// SpawnPrepareCallback; `context` is a UserLaunchContext. False, and no
+/// program, when the child cannot take the grants because it is not a fresh
+/// sandboxed process: it would run with folders meant for another one.
 bool UserLaunchPrepareChild(Process* child, void* context);
 
 } // namespace duetos::core

@@ -117,15 +117,49 @@ void TestCollect()
                             {3 * kGiB - 2 * kMiB, ~0ULL, false}}),
                    {{2 * kGiB + 4 * kMiB, 3 * kGiB - 2 * kMiB}}));
     EXPECT_TRUE(Is(Collect({{2 * kGiB, 3 * kGiB, true}, {kGiB, 4 * kGiB, false}}), {}));
+    // An unusable range of no length takes nothing away, wherever it lies.
+    EXPECT_TRUE(Is(Collect({{2 * kGiB, 3 * kGiB, true},
+                            {2 * kGiB, 2 * kGiB, false},
+                            {2 * kGiB + 0x1000, 2 * kGiB + 0x1000, false},
+                            {2 * kGiB + 5 * kMiB, 2 * kGiB + 5 * kMiB, false},
+                            {3 * kGiB, 3 * kGiB, false},
+                            {2 * kGiB + 9 * kMiB, 2 * kGiB + 9 * kMiB, true},
+                            {5 * kGiB, 5 * kGiB, true}}),
+                   {{2 * kGiB, 3 * kGiB}}));
     // More RAM than one PML4 slot can map.
     EXPECT_TRUE(Is(Collect({{4 * kGiB, 2048 * kGiB, true}}), {{4 * kGiB, 512 * kGiB}}));
-    // More runs than the table holds: the first ones are kept.
+    // More runs than the table holds.
     std::vector<Range> many;
     for (u64 i = 0; i < 40; ++i)
     {
         many.push_back({2 * kGiB + i * 8 * kMiB, 2 * kGiB + i * 8 * kMiB + 4 * kMiB, true});
     }
     EXPECT_EQ(Collect(many).count, HighMapRuns::kMax);
+    // Firmware that breaks the RAM below 4 GiB into many pieces still has most
+    // of it in one piece above: the largest runs are kept, in ascending order,
+    // wherever they lie.
+    const std::vector<Range> small = many;
+    many.push_back({4 * kGiB, 16 * kGiB, true});
+    const HighMapRuns kept = Collect(many);
+    EXPECT_EQ(kept.count, HighMapRuns::kMax);
+    EXPECT_TRUE(HighMapContains(kept, 4 * kGiB) && HighMapContains(kept, 16 * kGiB - 1));
+    EXPECT_EQ(kept.left_out, (41 - HighMapRuns::kMax) * 4 * kMiB);
+    many = small;
+    many.insert(many.begin(), {kGiB + 512 * kMiB, 2 * kGiB - 8 * kMiB, true});
+    many[20].end += 2 * kMiB;
+    const HighMapRuns mixed = Collect(many);
+    EXPECT_EQ(mixed.count, HighMapRuns::kMax);
+    EXPECT_TRUE(HighMapContains(mixed, kGiB + 512 * kMiB) && HighMapContains(mixed, many[20].base));
+    for (u32 i = 1; i < mixed.count; ++i)
+    {
+        EXPECT_TRUE(mixed.run[i - 1].end <= mixed.run[i].base);
+    }
+    // Exactly as many as the table holds.
+    const std::vector<Range> full(small.begin(), small.begin() + HighMapRuns::kMax);
+    const HighMapRuns exact = Collect(full);
+    EXPECT_EQ(exact.count, HighMapRuns::kMax);
+    EXPECT_TRUE(exact.run[HighMapRuns::kMax - 1].base == full.back().base);
+    EXPECT_EQ(exact.left_out, 0u);
 }
 
 // Page tables in host memory, addressed by made-up physical addresses.

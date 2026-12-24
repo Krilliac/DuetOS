@@ -486,6 +486,155 @@ void TestThemeChangeDoesNotBuildInTheCompose()
     EXPECT_EQ(g_live_frames, frames);
 }
 
+// One builder step, and whether it put something new on the screen.
+bool BuildStep()
+{
+    bool published = false;
+    AuroraWallpaperBuildStep(&published);
+    return published;
+}
+
+// The windows change their colours at once, so between a dark and a light
+// theme the old picture must not stay: dark labels on a dark wallpaper cannot
+// be read. The base colours of the new picture stand in, and the picture goes
+// on screen before its blurred copy is built.
+void TestLightChromeNeverStandsOnADarkPicture()
+{
+    const std::vector<u32> light = Picture(ThemeId::DuetLight);
+    const std::vector<u32> dark = Picture(ThemeId::Duet);
+    struct Change
+    {
+        ThemeId from;
+        ThemeId to;
+        const std::vector<u32>& want;
+    };
+    const Change changes[] = {{ThemeId::Duet, ThemeId::DuetLight, light}, {ThemeId::DuetLight, ThemeId::Duet, dark}};
+    for (const Change& c : changes)
+    {
+        LeaveAurora();
+        const std::vector<u32> old = Picture(c.from);
+        Compose(c.from, true);
+        RunBuilder();
+        EXPECT_TRUE(Compose(c.from, true));
+
+        EXPECT_FALSE(Compose(c.to, true)); // no glass from the old picture either
+        EXPECT_FALSE(g_picture_blitted);
+        EXPECT_TRUE(g_plain_base);
+
+        // Back before anything was built: the old picture is right again.
+        EXPECT_TRUE(Compose(c.from, true));
+        EXPECT_TRUE(g_picture_blitted);
+        EXPECT_TRUE(g_screen == old);
+
+        EXPECT_FALSE(Compose(c.to, true));
+        EXPECT_TRUE(BuildStep());
+        EXPECT_FALSE(Compose(c.to, true));
+        EXPECT_TRUE(g_picture_blitted);
+        EXPECT_TRUE(g_screen == c.want);
+        EXPECT_EQ(g_live_frames, FramesOfScreen());
+        EXPECT_TRUE(BuildStep());
+        EXPECT_TRUE(Compose(c.to, true));
+        EXPECT_FALSE(BuildStep());
+        EXPECT_EQ(g_live_frames, 2u * FramesOfScreen());
+    }
+    LeaveAurora();
+}
+
+// What the builder task does: sleep unless somebody woke it since the step
+// before the last one began.
+void RunBuilderWhileWoken(u32 seen)
+{
+    for (u32 i = 0; i < 8 && g_wakes != seen; ++i)
+    {
+        seen = g_wakes;
+        BuildStep();
+    }
+}
+
+// A change of mind while the builder works must not leave the glass without
+// its blurred copy: whoever comes back to the picture wakes the builder.
+void TestBlurredCopyAfterAChangeOfMind()
+{
+    // To another theme and back while the other theme's picture is built.
+    LeaveAurora();
+    Compose(ThemeId::Duet, true);
+    EXPECT_TRUE(BuildStep()); // Duet's picture; its copy is the next step
+    g_during_build = [] { Compose(ThemeId::DuetViolet, true); };
+    BuildStep(); // the copy for Duet is thrown away
+    u32 seen = g_wakes;
+    g_during_build = [] { Compose(ThemeId::Duet, true); };
+    BuildStep(); // so is Violet's picture
+    RunBuilderWhileWoken(seen);
+    EXPECT_TRUE(Compose(ThemeId::Duet, true));
+
+    // The same, back before the builder came to the other picture at all.
+    LeaveAurora();
+    Compose(ThemeId::Duet, true);
+    EXPECT_TRUE(BuildStep());
+    seen = g_wakes;
+    Compose(ThemeId::DuetViolet, true);
+    Compose(ThemeId::Duet, true);
+    RunBuilderWhileWoken(seen);
+    EXPECT_TRUE(Compose(ThemeId::Duet, true));
+
+    // To a theme without the picture while the copy is built. The builder then
+    // sleeps out the grace time; coming back within it wakes it.
+    LeaveAurora();
+    Compose(ThemeId::Duet, true);
+    EXPECT_TRUE(BuildStep());
+    g_during_build = [] { Compose(ThemeId::Classic); };
+    BuildStep();
+    BuildStep();
+    seen = g_wakes;
+    Compose(ThemeId::Duet, true);
+    RunBuilderWhileWoken(seen);
+    EXPECT_TRUE(Compose(ThemeId::Duet, true));
+
+    // With the copy there, coming back is no work for the builder.
+    Compose(ThemeId::Classic);
+    BuildStep();
+    seen = g_wakes;
+    EXPECT_TRUE(Compose(ThemeId::Duet, true));
+    EXPECT_EQ(g_wakes, seen);
+    LeaveAurora();
+    EXPECT_EQ(g_live_frames, 0u);
+}
+
+// The picture was refused twice, then another wallpaper was up for a while:
+// coming back asks for the memory again.
+void TestRefusedPictureIsAskedForAgain()
+{
+    const std::vector<u32> duet = Picture(ThemeId::Duet);
+    for (const bool stay : {false, true})
+    {
+        LeaveAurora();
+        g_frame_limit = 0;
+        Compose(ThemeId::Duet);
+        RunBuilder();
+        CompositorLock();
+        EXPECT_FALSE(AuroraWallpaperPaint(0x2DD4BFu, 0xF59E0Bu, false));
+        CompositorUnlock();
+        g_frame_limit = ~0ULL;
+        // Without a detour the refusal stands: no attempt on every compose.
+        const u32 attempts = g_attempts;
+        CompositorLock();
+        EXPECT_FALSE(AuroraWallpaperPaint(0x2DD4BFu, 0xF59E0Bu, false));
+        CompositorUnlock();
+        RunBuilder();
+        EXPECT_EQ(g_attempts, attempts);
+        Compose(ThemeId::Classic);
+        if (stay)
+        {
+            RunBuilder();
+            g_tick += 1000;
+            RunBuilder();
+        }
+        EXPECT_TRUE(Picture(ThemeId::Duet) == duet);
+    }
+    LeaveAurora();
+    EXPECT_EQ(g_live_frames, 0u);
+}
+
 void TestBlurredCopyIsBuiltOnDemand()
 {
     LeaveAurora();
@@ -754,6 +903,9 @@ int main()
     TestResolutionChange();
     if (&AuroraWallpaperBuildStep != nullptr)
     {
+        TestLightChromeNeverStandsOnADarkPicture();
+        TestBlurredCopyAfterAChangeOfMind();
+        TestRefusedPictureIsAskedForAgain();
         TestShortOfMemory();
         TestGlassSurvivesAThemeChangeInTightMemory();
         TestPictureStaysWhileItIsBlurred();

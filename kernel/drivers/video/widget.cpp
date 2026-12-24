@@ -1179,6 +1179,8 @@ void WakeWindowMsgWaitersNow()
 // from the ring directly — so this table is effectively a Win32
 // compat shim.
 constinit u8 g_vk_state[kWindowVkStateSize / 8] = {};
+// The held keys whose press went to an overlay (the launcher, the quake shell).
+constinit u8 g_vk_overlay[kWindowVkStateSize / 8] = {};
 
 // Last KeyEvent modifier bitmask. Updated by the kbd-reader
 // thread after every event so peripheral consumers (wheel
@@ -5514,20 +5516,26 @@ void WindowInputTrackKey(u16 code, bool down)
 {
     const u32 idx = code & 0xFF;
     const u32 byte = idx / 8;
-    const u32 bit = idx % 8;
-    if (down)
+    const u8 mask = static_cast<u8>(1u << (idx % 8));
+    if (!down)
     {
-        g_vk_state[byte] |= static_cast<u8>(1u << bit);
+        g_vk_state[byte] &= static_cast<u8>(~mask);
+        g_vk_overlay[byte] &= static_cast<u8>(~mask);
+        return;
     }
-    else
+    // The first press says whose the key is; the repeats that follow do not.
+    if ((g_vk_state[byte] & mask) == 0 && OverlayKeyboardOwner() != OverlaySurface::Desktop)
     {
-        g_vk_state[byte] &= static_cast<u8>(~(1u << bit));
+        g_vk_overlay[byte] |= mask;
     }
+    g_vk_state[byte] |= mask;
 }
 
 void WindowInputReleaseAllKeys()
 {
     for (u8& keys : g_vk_state)
+        keys = 0;
+    for (u8& keys : g_vk_overlay)
         keys = 0;
 }
 
@@ -5537,6 +5545,12 @@ bool WindowKeyIsDown(u16 code)
     const u32 byte = idx / 8;
     const u32 bit = idx % 8;
     return (g_vk_state[byte] & (1u << bit)) != 0;
+}
+
+bool WindowKeyIsOverlays(u16 code)
+{
+    const u32 idx = code & 0xFF;
+    return (g_vk_overlay[idx / 8] & (1u << (idx % 8))) != 0;
 }
 
 void WindowSetModifierState(u8 modifiers)

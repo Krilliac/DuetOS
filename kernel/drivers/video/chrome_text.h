@@ -68,9 +68,9 @@ void ChromeTextDraw(ChromeTextRole role, u32 x, u32 y, const char* text, u32 fg,
 
 /// ChromeTextDraw that touches no pixel outside `clip`: glyph rows and
 /// columns beyond it are cut. For text in a band that may be shorter than
-/// the line (status strips) or narrower than the string. TrueType path
-/// only; the 8x8 bitmap path has no clipped draw and paints exactly what
-/// ChromeTextDraw paints, so the bitmap themes do not change.
+/// the line (status strips) or narrower than the string. The 8x8 bitmap path
+/// draws the whole cells that end inside the clip's right edge and leaves the
+/// rest out; it does not cut rows or the left side.
 /// Same context as ChromeTextDraw.
 void ChromeTextDrawClippedTo(ChromeTextRole role, u32 x, u32 y, const char* text, u32 fg, u32 bg,
                              ChromeTextWeight weight, const ChromeTextClip& clip);

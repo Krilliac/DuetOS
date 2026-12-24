@@ -12,7 +12,8 @@ DUETOS_DIFF_BOCHS_SCRIPT), so no emulator is needed. Pins:
   - serial interleave (a klog line inside a sentinel, or another writer's
     fragment glued in front of one) is repaired, not dropped: the repaired
     rows converge, and a sentinel that is missing or differs after repair
-    still diverges (flake family FL-diff-boot-smoke-trunc).
+    still diverges (flake family FL-diff-boot-smoke-trunc);
+  - all of that with the CR LF line ends of a real serial log too.
 """
 
 from __future__ import annotations
@@ -60,7 +61,8 @@ rcvar="STUB_RC_${row}"; extravar="STUB_EXTRA_${row}"
   esac
   # %b so one STUB_EXTRA can carry several physical lines (backslash-n).
   [[ -n "${!extravar:-}" ]] && printf '%b\n' "${!extravar}"
-} > "${dir}/smoke-${profile}.log"
+  true
+} | { if [[ -n "${STUB_CRLF:-}" ]]; then sed 's/$/\r/'; else cat; fi; } > "${dir}/smoke-${profile}.log"
 exit "${!rcvar:-0}"
 """
 
@@ -166,6 +168,9 @@ CASES = [
      {"STUB_EXTRA_A": MARKER + "\\n" + SLEEP, "STUB_EXTRA_B": "duet$ " + MARKER + "\\nduet$ " + SLEEP,
       "STUB_EXTRA_C": "$ " + MARKER + "\\n" + SLEEP}, 0),
     # A klog line and the prompt that the shell draws again after it, inside a sentinel.
+    ("a prompt alone between the halves of a sentinel -> 0",
+     {"STUB_EXTRA_A": BLOCK_WHOLE, "STUB_EXTRA_B": BLOCK_WHOLE,
+      "STUB_EXTRA_C": "[block] registered name=" + KLOG + "\\nduet$ \\nraid_st0 handle=0x4 gen=0x1 writable=yes"}, 0),
     ("rest of a sentinel behind a redrawn prompt -> 0",
      {"STUB_EXTRA_A": BLOCK_WHOLE, "STUB_EXTRA_B": BLOCK_WHOLE,
       "STUB_EXTRA_C": "[block] registered name=" + KLOG + "\\n$ raid_st0 handle=0x4 gen=0x1 writable=yes"}, 0),
@@ -199,7 +204,7 @@ def main() -> int:
         print("SKIP: needs a POSIX bash (CI/Node1)")
         return 0
     bad = 0
-    for name, env, want in CASES:
+    for name, env, want in CASES + [(f"{n} (CR LF)", {**e, "STUB_CRLF": "1"}, w) for n, e, w in CASES]:
         rc, out = run(env)
         status = "ok" if rc == want else "FAIL"
         print(f"{status}: {name}: rc={rc} want={want}")

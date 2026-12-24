@@ -48,6 +48,7 @@ struct HighMapRuns
     static constexpr u32 kMax = 16;
     HighMapRun run[kMax];
     u32 count;
+    u64 left_out; // bytes of mappable RAM for which the table had no room
 };
 
 /// True if physical address `phys` is covered. Usually one or two compares:
@@ -64,16 +65,53 @@ constexpr bool HighMapContains(const HighMapRuns& runs, u64 phys)
     return false;
 }
 
+namespace detail
+{
+
+/// Append `next`, which lies above every run of `out`. A full table drops its
+/// smallest run for it, or `next` itself: firmware that cuts the RAM below
+/// 4 GiB into many pieces must not cost the machine what lies above.
+constexpr void HighMapKeepLargest(HighMapRuns& out, HighMapRun next)
+{
+    if (out.count == HighMapRuns::kMax)
+    {
+        u32 least = 0;
+        for (u32 i = 1; i < out.count; ++i)
+        {
+            if (out.run[i].end - out.run[i].base < out.run[least].end - out.run[least].base)
+            {
+                least = i;
+            }
+        }
+        const u64 dropped = out.run[least].end - out.run[least].base;
+        if (next.end - next.base <= dropped)
+        {
+            out.left_out += next.end - next.base;
+            return;
+        }
+        out.left_out += dropped;
+        for (u32 i = least + 1; i < out.count; ++i)
+        {
+            out.run[i - 1] = out.run[i];
+        }
+        --out.count;
+    }
+    out.run[out.count++] = next;
+}
+
+} // namespace detail
+
 /// Build the list of mappable RAM runs in [1 GiB, 512 GiB), ascending and
-/// disjoint. `for_each_range(cb)` must call `cb(base, end, usable)` for every
+/// disjoint: the HighMapRuns::kMax largest ones, `left_out` counts the rest.
+/// `for_each_range(cb)` must call `cb(base, end, usable)` for every
 /// range of the firmware memory map plus every range the kernel must not hand
 /// out (usable = false). Ranges may come in any order, touch or overlap; what
-/// any range calls unusable wins. Runs past HighMapRuns::kMax are left out.
+/// any range calls unusable wins. A range with `base >= end` is ignored.
 template <class ForEachRange> constexpr HighMapRuns HighMapCollect(ForEachRange&& for_each_range)
 {
     HighMapRuns out{};
     u64 pos = kHighMapFirstPhys;
-    while (out.count < HighMapRuns::kMax)
+    for (;;)
     {
         // The next usable byte at or after pos, and how far usable ranges chain on from it.
         u64 start = kHighMapEndPhys;
@@ -114,7 +152,7 @@ template <class ForEachRange> constexpr HighMapRuns HighMapCollect(ForEachRange&
             for_each_range(
                 [&](u64 base, u64 end, bool usable)
                 {
-                    if (usable || base >= stop || end <= start || start >= stop)
+                    if (usable || base >= end || base >= stop || end <= start || start >= stop)
                     {
                         return;
                     }
@@ -139,7 +177,7 @@ template <class ForEachRange> constexpr HighMapRuns HighMapCollect(ForEachRange&
         const u64 last = stop & ~(kHighMapLeaf2M - 1);
         if (first < last)
         {
-            out.run[out.count++] = HighMapRun{first, last};
+            detail::HighMapKeepLargest(out, HighMapRun{first, last});
         }
     }
     return out;

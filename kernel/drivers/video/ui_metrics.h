@@ -173,6 +173,7 @@ inline constexpr u8 kUiSelectedAlpha = 72; // accent over the surface
 inline constexpr u8 kUiMutedAlpha = 166;   // ink over the surface, no lower
 inline constexpr u8 kUiDisabledAlpha = 96; // ink over the surface
 inline constexpr u8 kUiBorderStrongAlpha = 128;
+inline constexpr u8 kUiScrollThumbAlpha = 140; // 3:1 on the zebra rows of the light themes too
 
 /// Corner radius of a control and of its hover pill.
 inline constexpr u32 kUiControlRadius = 6;

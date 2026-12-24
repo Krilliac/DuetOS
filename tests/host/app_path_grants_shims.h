@@ -66,6 +66,9 @@ inline core::CapSet g_caps{};
 inline core::Process::Win32FileHandle g_rows[16] = {};
 inline bool g_row_used[16] = {};
 inline bool g_tmp_graft = false;                  // the sandbox root shows the /tmp mount
+inline bool g_disk_graft = false;                 // the sandbox root shows /disk/0
+inline u32 g_pins = 0;                            // Fat32PinnedVolumeGuard objects alive
+inline u32 g_unpinned_mkdirs = 0;                 // folders made while a remount could slip in
 inline std::map<u64, std::string> g_user_strings; // AddressSpaceWriteUserMemory: address -> bytes
 
 // FAT32 name rules that matter here: split on '/', ".." refused, compare
@@ -296,7 +299,8 @@ bool VfsFormatDiskMountPoint(u32 idx, char* out, u64 cap)
 // can graft /tmp into it.
 bool VfsMountVisibleFromRoot(const RamfsNode* root, const char* mount_point)
 {
-    return root == RamfsTrustedRoot() || (model::g_tmp_graft && std::strcmp(mount_point, "/tmp") == 0);
+    return root == RamfsTrustedRoot() || (model::g_tmp_graft && std::strcmp(mount_point, "/tmp") == 0) ||
+           (model::g_disk_graft && std::strcmp(mount_point, "/disk/0") == 0);
 }
 u64 RamfsFileSize(const RamfsNode*)
 {
@@ -592,8 +596,12 @@ bool Fat32VolumeMatchesIdentity(const Volume* v, u32, u32, u64 inc)
 Fat32PinnedVolumeGuard::Fat32PinnedVolumeGuard(const Volume* v, u32, u32, u64)
     : m_slot(0), m_owns(false), m_valid(v != nullptr)
 {
+    ++model::g_pins;
 }
-Fat32PinnedVolumeGuard::~Fat32PinnedVolumeGuard() {}
+Fat32PinnedVolumeGuard::~Fat32PinnedVolumeGuard()
+{
+    --model::g_pins;
+}
 bool Fat32LookupPath(const Volume*, const char* path, DirEntry* out)
 {
     const model::Node* n = model::Find(path);
@@ -625,6 +633,7 @@ bool Fat32DeleteAtPath(const Volume*, const char* path)
 }
 bool Fat32MkdirAtPath(const Volume*, const char* path)
 {
+    model::g_unpinned_mkdirs += (model::g_pins == 0) ? 1u : 0u;
     return model::Add(path, true);
 }
 i64 Fat32WriteAtSlot(const Volume*, u64 pos, u64, u64 at, const void* src, u64 len, Fat32SlotWriteMode, u64* before,

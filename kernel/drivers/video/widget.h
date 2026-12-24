@@ -1046,6 +1046,11 @@ void WindowInputReleaseAllKeys();
 /// outside the tracked range.
 bool WindowKeyIsDown(u16 code);
 
+/// True iff `code` is down and was pressed while an overlay had the keyboard
+/// (OverlayKeyboardOwner). When the overlay closes over the held key, the
+/// program that is then in front must not read it.
+bool WindowKeyIsOverlays(u16 code);
+
 /// Cache of the last KeyEvent modifier bitmask. The kbd reader
 /// publishes after every event so peripheral consumers (mouse-
 /// wheel handlers, drag handlers, etc.) can branch on Ctrl /

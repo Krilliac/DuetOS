@@ -2,6 +2,7 @@
 
 #include "drivers/video/blend_math.h"
 #include "drivers/video/chrome_text.h"
+#include "drivers/video/contrast.h"
 #include "drivers/video/framebuffer.h"
 #include "drivers/video/shadow.h"
 #include "drivers/video/theme.h"
@@ -231,8 +232,8 @@ void WindowTabsRenderStrip(u32 win_x, u32 win_y, u32 win_w, u32 title_h, u32 hos
                 const u32 badge_bg = BlendOver(fill, abi_rgb, light_surface ? u8{48u} : u8{60u});
                 FramebufferFillRoundRect(badge_x, badge_y, badge_w, badge_h, 3u, badge_bg);
                 const u32 by = (badge_h > text_h) ? (badge_y + (badge_h - text_h) / 2u) : badge_y;
-                ChromeTextDraw(ChromeTextRole::Caption, badge_x + 3u, by, abi_label, abi_rgb, badge_bg,
-                               ChromeTextWeight::Bold);
+                ChromeTextDraw(ChromeTextRole::Caption, badge_x + 3u, by, abi_label, ReadableTint(abi_rgb, badge_bg),
+                               badge_bg, ChromeTextWeight::Bold);
                 text_right = badge_x - 4u;
             }
         }

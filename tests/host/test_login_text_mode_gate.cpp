@@ -36,6 +36,7 @@
 #include "drivers/video/quick_launcher.h"
 #include "drivers/video/widget.h"
 #include "net/cookies.h"
+#include "proc/path_grants.h"
 #include "security/auth.h"
 #include "security/login.h"
 #include "shell/shell.h"

@@ -313,6 +313,15 @@ colour.
   Duet Blue, Duet Violet, Duet Aero Light), `UiAccentFill` (a filled
   button: the accent, or `accent_text` on a light surface) and `UiOnAccent`
   (near-black on a bright fill, white on a dark one).
+- **Accent text on a given fill**: `ReadableTint(tint, fill)`
+  (`drivers/video/contrast.h`) returns the tint, moved toward black or white
+  only as far as 4.5:1 needs. `AppThemeSurface` headings and selected tabs,
+  `AppPillDraw`, the dock's stats pill, the top strip's chips, the Aero start
+  menu's and the window tabs' badges, Help, HexView, Device Manager, Task
+  Manager and the Kernel Log go through it. Do the same for any text in
+  `AppPalette::accent` / `accent_peer`: a theme's own `accent_text` fits only
+  its usual surface, and light themes have dark clients (Terminal, ImageView).
+  Host test: `test_accent_text_contrast`.
 - **States.** Hover, pressed and selected are the accent at alpha 32, 56
   and 72 over the surface (`UiStateWash`); text keeps its ink. `AppButton`
   paints its hover and pressed fills this way on the TrueType themes (a key
@@ -384,11 +393,14 @@ Vertical placement: `ChromeTextDraw(role, x, y)` puts the baseline at
 (`chrome_text_layout.h`), which centres the capital band and not the em
 box; `AppLabel` and `AppButton` do, and draw through
 `ChromeTextDrawClippedTo`, so a label never touches a pixel outside its
-bounds (TrueType themes; the 8x8 path is unchanged).
+bounds. The 8x8 path leaves out the cells that do not fit. A key's label keeps
+a grid step (4 px) free on each side and drops to the caption size before it
+is cut; `AppButtonWidthFor(label, weight, min)` is the width that holds it at
+body size.
 
 Scrollbars have one painter (`ScrollbarPaintThumb` in `scrollbar.h`, used
 by `ScrollbarPaint` and the `AppScrollbar` widget): on TrueType themes no
-track, a pill thumb in ink at alpha 128 (166 hovered, the accent while
+track, a pill thumb in ink at alpha 140 (166 hovered, the accent while
 dragged), at least 24 px long (32 at step 1), nothing when nothing
 overflows. Bitmap themes keep the square slab. `ScrollbarPaint` always
 draws the rest look: the thumb drag of an app's list is tracked by the

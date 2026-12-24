@@ -115,6 +115,22 @@ FAT32 folders to it (`kernel/proc/path_grants.h`, `Process::path_grants`):
   volume is in the slot by then, nothing is granted and no data folder is
   made on it (the spawn refuses such a launch anyway).
 - FAT32 has no links, so a path below a granted folder cannot lead out of it.
+- The data folder ends with its account's turn at the desktop. A program that
+  was started survives a logout and its window is still there for the next
+  user. When a Local session opens for another account than the last Local one
+  (at the gate, or `su` / `login` in the desktop Terminal), `AuthLoginOn`
+  (`security/auth.cpp`) advances an epoch under the auth lock. Every grant table
+  recorded the epoch at launch, and from then on an older table opens, lists,
+  creates and changes nothing in a data folder, also not through a handle that
+  is already open for writing, and not when the first account comes back. One
+  write that was past the check at that moment may still finish. The same
+  account returning after a lock or a logout keeps its folders, and a `login` on
+  COM1 or drsh ends nobody's. The launchers (`DesktopUserLaunchInit`,
+  `ShellUserLaunchInit`) read the epoch before the account's name, so a sign-in
+  in between can only give a grant that is already over. The program is not
+  ended and gets ordinary errors, not sandbox denials, which would kill it. Host
+  tests: `test_app_path_grants` (`app_path_grants_sessions.h`),
+  `test_auth_gui_logout_gl` (`auth_desktop_account_cases.h`).
 
 A write grant replaces `kCapFsWrite` for create, rename, mkdir, unlink, write
 and truncate, and only inside the data folder: `VfsMapPathForProcess` reports
@@ -173,6 +189,11 @@ guard's prompt are not counted: that time is the user's. See
 
 ## What's Missing
 
+- **Programs outlive their user**: nothing ends a launched program at logout or
+  user switch. It loses the data folder (above) but keeps running, keeps its
+  window on the next user's desktop, can still read its own folder, and can
+  read on through a data file that it had open. See the Roadmap, "Programs of
+  the user before".
 - **App data is private from other apps, not from users**: FAT32 has no
   owners, so anyone at the desktop can open `/APPDATA` in Files. A program
   replaced at the same path inherits the data folder of the old one.

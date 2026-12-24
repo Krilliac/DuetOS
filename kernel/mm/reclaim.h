@@ -14,9 +14,9 @@
  *   DLL copy goes back to the kernel heap, which may keep the frames.
  *
  * WHEN
- *   - The `kreclaim` thread checks four times a second. Below the low
- *     watermark it reclaims until the high watermark is reached or nothing is
- *     left to give.
+ *   - The `kreclaim` thread checks once a second, four times a second when free
+ *     memory is under the high watermark. Below the low watermark it reclaims
+ *     until the high watermark is reached or nothing is left to give.
  *   - AllocateUserFrame (user commit, mmap, page-cache fill) reclaims before it
  *     reports that no frame is left, through ReclaimForUserFrame.
  *   - Page tables, DLL loads and program loads reclaim before they give up.
@@ -64,6 +64,11 @@ u64 ReclaimRun(const ReclaimRequest& request);
 /// Below the low watermark, reclaim until the high one. No-op otherwise.
 /// Returns false when memory is short and nothing more could be freed.
 bool ReclaimToHighWatermark();
+
+/// How long the watermark thread sleeps after ReclaimToHighWatermark returned
+/// `useful`: 250 ms while free memory is under the high watermark, 1 s above it
+/// (an idle machine), 10 s when nothing is left to give back.
+u64 ReclaimNextLookTicks(bool useful);
 
 /// Call before allocating a low frame in a task that may sleep: reclaims when
 /// low memory is used up.

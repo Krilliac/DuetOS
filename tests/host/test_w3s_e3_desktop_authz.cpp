@@ -38,6 +38,7 @@
 // a handshake on another task could hand its pin to this connection.
 #include "host_test_helper.h"
 #include "util/types.h"
+#include "proc/path_grants.h"
 #include "time/realtime_floor.h"
 
 #include <cctype>

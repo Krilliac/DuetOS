@@ -292,6 +292,7 @@
 #include "drivers/tty/pty.h"
 #include "drivers/tty/devpts.h"
 #include "drivers/video/console.h"
+#include "drivers/video/contrast.h"
 #include "drivers/video/cursor.h"
 #include "drivers/video/framebuffer.h"
 #include "drivers/video/osk.h"
@@ -4649,8 +4650,8 @@ void BootBringupDesktop(duetos::uptr multiboot_info)
             }
             else
             {
-                r.info = pal.aurora ? pal.accent : kFgInfoFlat;
-                r.warn = pal.aurora ? pal.accent_peer : kFgWarnFlat;
+                r.info = pal.aurora ? duetos::drivers::video::ReadableTint(pal.accent, bg_rgb) : kFgInfoFlat;
+                r.warn = pal.aurora ? duetos::drivers::video::ReadableTint(pal.accent_peer, bg_rgb) : kFgWarnFlat;
                 r.error = pal.aurora ? pal.danger : kFgErrorFlat;
                 r.debug = pal.aurora ? pal.ink_3 : kFgDebugFlat;
                 r.body_fg = pal.aurora ? pal.ink_2 : kFgInfoFlat;

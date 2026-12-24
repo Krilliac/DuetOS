@@ -193,7 +193,8 @@ untangle_serial() {
                 print substr(line, 1, RLENGTH)
                 line = substr(line, RLENGTH + 1)
             }
-            if (line == "" && $0 != "") next
+            # Only prompts stood here. A real serial log ends its lines in CR LF.
+            if (line ~ /^\r?$/ && $0 !~ /^\r?$/) next
             if (carry != "" && line ~ ("^(" stamp "|" tag "|" text ")")) {
                 emit(carry)
                 carry = ""

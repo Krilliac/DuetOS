@@ -102,11 +102,16 @@ before anyone has signed in, and of a machine without a framebuffer. It
 is painted when it comes up and after every key.
 
 **Desktop state follows the session (E-S7).** The per-user desktop state
-(Notes document, undo ring and find query; the browser cookie jar)
+(the browser cookie jar and what the desktop apps hold in memory)
 belongs to one auth session: the session-slot generation it was bound
 to. Each gate admission (`SubmitAndHandOver` -> `HandDesktopTo`, GUI and
-TTY) clears it (`CookieJarClear` + `CookieJarSave`,
-`NotesResetForLogout`) and binds it to the new session. The one
+TTY) clears it (`CookieJarClear` + `CookieJarSave`, then one hook per app)
+and binds it to the new session. `kDesktopScrubHooks` (`login.cpp`) lists the
+hooks: Notes, Files with Quick Look, HexView, ImageView, Calendar, the browser
+with its tabs and history, Terminal, Calculator, the notification centre, the
+clipboard, the start menus, the Quick Launcher, an open dialog and the text
+console. Programs that the account before started lose their data folder
+already when the new account's Local session opens ([Sandboxing](Sandboxing.md)). The one
 exception is the screen lock: when the gate was raised by `LoginLock` on
 the very session that owns the state and the same account unlocks, the
 state is kept. A logout followed by a login, even by the same account,
@@ -117,8 +122,8 @@ clears and rebinds when the slot was written since binding. A Notes save
 after such a change is refused. A Set-Cookie from a fetch that started
 under the previous session is dropped (`OnSetCookie` compares the
 session generation). The first use after an autologin=1 boot binds
-without clearing. GAP: browser tabs, history, bookmarks and the
-clipboard still pass to the next session. The one shared cookie file
+without clearing. GAP: programs are not ended at a user switch, so their
+windows pass to the next session. The one shared cookie file
 means cookies last one session (they do not survive reboot or logout),
 and existing legacy `NOTES.TXT` files are orphaned without automatic
 migration (per-user Notes documents live under `NOTES/<fnv32>.TXT`). A

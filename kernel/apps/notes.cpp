@@ -381,6 +381,7 @@ constinit char g_status_text[80] = {};
 using duetos::drivers::video::ChromeTextRole;
 using duetos::drivers::video::ChromeTextWeight;
 using duetos::drivers::video::app_widgets::AppButton;
+using duetos::drivers::video::app_widgets::AppButtonWidthFor;
 using duetos::drivers::video::app_widgets::AppLabel;
 using duetos::drivers::video::app_widgets::AppToolbar;
 using duetos::drivers::video::app_widgets::Compose;
@@ -473,10 +474,21 @@ void RebindToolbarBounds(u32 cx, u32 cy, u32 cw, u32 ch)
         &g_notes.chain.tail.tail.tail.head,
         &g_notes.chain.tail.tail.tail.tail.head,
     };
+    // Each key as wide as its word, as in Files. In a window too narrow for
+    // that the keys share one width and AppButton shrinks or cuts the words.
+    u32 key_w[4];
+    u32 total = 2U * kToolbarPadX + 3U * kToolbarBtnGap;
     for (u32 i = 0; i < 4; ++i)
     {
-        buttons[i]->bounds = Rect{cx + kToolbarPadX + i * (kToolbarBtnW + kToolbarBtnGap), cy + kToolbarPadY,
-                                  kToolbarBtnW, kToolbarBtnH};
+        key_w[i] = AppButtonWidthFor(buttons[i]->label, buttons[i]->weight, kToolbarBtnW);
+        total += key_w[i];
+    }
+    u32 key_x = cx + kToolbarPadX;
+    for (u32 i = 0; i < 4; ++i)
+    {
+        const u32 w = (total <= cw) ? key_w[i] : kToolbarBtnW;
+        buttons[i]->bounds = Rect{key_x, cy + kToolbarPadY, w, kToolbarBtnH};
+        key_x += w + kToolbarBtnGap;
     }
 
     auto& label = g_notes.chain.tail.tail.tail.tail.tail.head;

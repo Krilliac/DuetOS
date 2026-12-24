@@ -549,17 +549,20 @@ live on top by `wallpaper.cpp`.
 
 The `wallpaper-build` task makes the surfaces, not the compose. A compose
 that finds no picture for its (geometry, palette) asks for one and goes
-on with the previous picture. If there is none of this size, a gradient of
-the palette's base colours stands in for it. The flat topo + arcs painter
-runs only when there was no memory for the picture.
+on with the previous picture. If there is none of this size, or the theme
+changed between light and dark (the windows already have their new colours, and
+dark labels cannot be read on the dark picture), a gradient of the palette's
+base colours stands in for it. The flat topo + arcs painter
+runs only when there was no memory for the picture; the builder asks again
+after another wallpaper was shown.
 The builder renders in bands on `ParallelRows` without the compositor
 lock, takes the lock to publish, and composes once. A picture that is
 needed before the builder task has started (boot) is rendered in place.
 The blurred copy behind the glass is a second surface and is built when a
-painter first asks for it (`AuroraWallpaperHasPreblurred`). A theme change
-holds the old pair until the new one is published; if the new blurred copy
-does not fit beside it, the builder publishes the picture, frees the old
-pair and tries the copy once more. Once no compose has used the picture for
+painter first asks for it (`AuroraWallpaperHasPreblurred`). One builder step
+makes one of the two: a theme change publishes the new picture, frees the old
+pair, and then makes the new copy, so at most three screen images exist at a
+time and glass uses the live blur in between. Once no compose has used the picture for
 3 s (a plain theme is on), the builder frees both. Memory is always given
 back after the compositor lock is dropped, because freeing fills every page
 (8 MiB at 1280x800, 63 MiB at 4K).

@@ -293,6 +293,19 @@ static void test_file_attributes_report_denied(void)
     W2A_EXPECT(GetFileAttributesExA("X:\\d\\there.txt", 0, data) == 0);
     W2A_EXPECT(g_w2a_last_error == 5u);
     W2A_EXPECT(GetFileAttributesA("X:\\") == 0x10u); /* a drive root needs no lookup */
+
+    /* The setter asks first, and its question can be refused too. */
+    static const wchar_t16 kWide[] = {'X', ':', '\\', 'd', '\\', 'a', 0};
+    g_w2a_last_error = 0u;
+    W2A_EXPECT(SetFileAttributesA("X:\\d\\there.txt", 1u) == 0);
+    W2A_EXPECT(g_w2a_last_error == 5u);
+    g_w2a_last_error = 0u;
+    W2A_EXPECT(SetFileAttributesW(kWide, 1u) == 0);
+    W2A_EXPECT(g_w2a_last_error == 5u);
+    g_qattr_rv = 0;
+    W2A_EXPECT(SetFileAttributesA("X:\\d\\there.txt", 1u) == 0);
+    W2A_EXPECT(g_w2a_last_error == 2u);
+    W2A_EXPECT(g_setmode_calls == 0);
 }
 
 static void test_overlong_a_paths_fail_closed(void)

@@ -335,7 +335,9 @@ void CopyName(char* dst, const char* src, u32 cap)
 // scrollback is scrubbed), and a Terminal tab bound to a PTY or usershell
 // keeps that program attached (GAPs in terminal.cpp). The pre-per-user shared
 // CALENDAR.TXT and BOOKMARK.TXT at the FAT root stay on disk, unowned and
-// never loaded. Saving the
+// never loaded. Programs that the previous user started are not ended: they
+// lose that user's data folder (AuthLoginOn) but keep their windows -
+// revisit with the owner's decision (Roadmap, "Programs of the user before"). Saving the
 // cleared (empty) jar removes COOKIES.TXT and COOKIES.TMP without any
 // write or allocation; only a failed FAT delete (WARNed by cookies.cpp)
 // can leave the previous jar on disk.

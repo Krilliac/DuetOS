@@ -1249,10 +1249,11 @@ namespace
 // origin, both coordinates > 0; negative inside. Exact for a circle. Otherwise
 // first order (the ellipse equation over its slope), which is good near the edge;
 // further inside it is limited by the way straight up and straight across.
-// GAP: the estimate holds while the stroke is narrow against the curve. Every filled shape, and an outline up to 3:1
-// with a stroke up to half its small radius, is within 1.5 pixels of the true one (host test gwd_d2d_cost). A flatter
-// ellipse or a wider stroke is off at the tips: 350x30 by 2 pixels at a stroke of 7.5, by 7 at 30, by 19 at 90 --
-// revisit when a program draws one.
+// GAP: the estimate holds while the stroke is narrow against the curve, and its error grows with the shape. Every
+// filled shape, and an outline up to 3:1 with a stroke up to half its small radius, is off by at most 1.5 pixels or
+// 3 % of the small radius, whichever is more (host test gwd_d2d_cost: 4.3 pixels at 450x150 with a stroke of 75). A
+// flatter ellipse or a wider stroke is off at the tips: 350x30 by 2 pixels at a stroke of 7.5, by 7 at 30, by 19 at 90
+// -- revisit when a program draws one.
 Fx16_16 EllipseDistance(Fx16_16 qx, Fx16_16 qy, Fx16_16 rx, Fx16_16 ry) noexcept
 {
     if (rx == ry)
@@ -1299,8 +1300,8 @@ PixelSpan PixelsBetween(i64 from, i64 to, PixelSpan limit) noexcept
 
 struct RoundedBox
 {
-    Fx16_16 cx;
-    Fx16_16 cy;
+    i64 cx; // 16.16 like the rest, but it can lie past the range of Fx16_16
+    i64 cy;
     Fx16_16 inner_hx; // from the centre to where the corners begin
     Fx16_16 inner_hy;
     Fx16_16 rx;
@@ -1330,6 +1331,10 @@ i64 ReachOfRow(const RoundedBox& box, i64 qy, bool up) noexcept
 // Fills the box, or draws its outline. Only pixels near the edge need the
 // distance to it: a point `margin` away from the shape has no part of it within
 // `margin` above or below, and a point that deep inside has the shape all around.
+// That makes the usual shape cost its edge. It is no bound in terms of what is
+// drawn: a corner row spans as far as the curve runs in `2 * margin` rows, so a
+// wide stroke can look at many pixels and draw few. What always holds is that
+// every pixel of the clip is looked at once at most, as when it is filled.
 bool RasterRoundedBox(D2dRenderTarget& rt, const RoundedBox& box, const D2dBrush& brush, bool filled,
                       Fx16_16 half_stroke) noexcept
 {
@@ -1344,7 +1349,7 @@ bool RasterRoundedBox(D2dRenderTarget& rt, const RoundedBox& box, const D2dBrush
     for (i32 py_i = rows.begin; py_i < rows.end; ++py_i)
     {
         const Fx16_16 py = FxAdd(FxFromInt(py_i), kFxHalf);
-        const Fx16_16 qy = FxSub(FxAbs(FxSub(py, box.cy)), box.inner_hy);
+        const Fx16_16 qy = FxClamp64(Abs64(static_cast<i64>(py) - box.cy) - box.inner_hy);
 
         const i64 far = ReachOfRow(box, static_cast<i64>(qy) - margin, true);
         if (far < 0)
@@ -1366,7 +1371,7 @@ bool RasterRoundedBox(D2dRenderTarget& rt, const RoundedBox& box, const D2dBrush
             const Fx16_16 px = FxAdd(FxFromInt(px_i), kFxHalf);
             if (px_i < inner.begin || px_i >= inner.end)
             {
-                const Fx16_16 qx = FxSub(FxAbs(FxSub(px, box.cx)), box.inner_hx);
+                const Fx16_16 qx = FxClamp64(Abs64(static_cast<i64>(px) - box.cx) - box.inner_hx);
                 const Fx16_16 dist = (qx > kFxZero && qy > kFxZero) ? EllipseDistance(qx, qy, box.rx, box.ry)
                                                                     : FxMaxVal(FxSub(qx, box.rx), FxSub(qy, box.ry));
                 const u8 upto = SdfToCoverage(FxSub(dist, half_stroke));
@@ -1393,12 +1398,15 @@ RoundedBox MakeRoundedBox(Fx16_16 x, Fx16_16 y, Fx16_16 w, Fx16_16 h, Fx16_16 rx
     const Fx16_16 half_h = h / 2;
     Fx16_16 crx = FxClamp(rx, kFxZero, half_w);
     Fx16_16 cry = FxClamp(ry, kFxZero, half_h);
-    if (crx == kFxZero || cry == kFxZero)
+    // A corner of a larger box under half a pixel is square: nobody can see it,
+    // and the slope of an ellipse that thin is out of range.
+    if (crx == kFxZero || cry == kFxZero || (crx < kFxHalf && crx < half_w) || (cry < kFxHalf && cry < half_h))
     {
         crx = kFxZero;
         cry = kFxZero;
     }
-    return RoundedBox{FxAdd(x, half_w), FxAdd(y, half_h), FxSub(half_w, crx), FxSub(half_h, cry), crx, cry};
+    return RoundedBox{
+        static_cast<i64>(x) + half_w, static_cast<i64>(y) + half_h, FxSub(half_w, crx), FxSub(half_h, cry), crx, cry};
 }
 
 } // namespace

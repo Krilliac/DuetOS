@@ -122,7 +122,7 @@ constinit bool g_builder_live = false;
 constinit bool g_request_pending = false; // the builder owes a picture for g_request_key
 constinit BackdropKey g_request_key{};
 constinit bool g_blur_wanted = false; // a glass surface asked for the blurred copy
-constinit bool g_blur_failed = false; // no memory for it; live blur stands until the next request
+constinit bool g_blur_failed = false; // no memory for it; live blur stands until the next request or release
 constinit bool g_failed = false;      // no memory for g_failed_key; the flat painter stands
 constinit BackdropKey g_failed_key{};
 constinit bool g_builder_reads_cache = false; // the builder is blurring g_picture right now
@@ -497,12 +497,15 @@ bool BuildBlurred(sched::WorkPool* pool, const u32* src, u32* dst, u32 w, u32 h)
     return true;
 }
 
-// The picture on screen is `g_picture` (not another wallpaper, and not a
-// stand-in for one of another size).
+// The picture on screen is `g_picture`: not another wallpaper, and not the
+// stand-in for one of another size or on the other side of light and dark. The
+// windows take their new colours at once, and dark labels on the dark picture
+// (or light ones on the light picture) cannot be read until the next is built.
 bool PictureShown()
 {
     const auto fb = FramebufferGet();
-    return g_cache_valid && !g_unused && g_key.w == fb.width && g_key.h == fb.height;
+    return g_cache_valid && !g_unused && g_key.w == fb.width && g_key.h == fb.height &&
+           (!g_request_pending || g_request_key.light == g_key.light);
 }
 
 bool BlurredReady()
@@ -572,6 +575,7 @@ bool AuroraWallpaperPaint(u32 accent_native, u32 accent_peer, bool light)
                           accent_peer & 0x00FFFFFFu,
                           light,
                           IsDuetAeroTheme(ThemeCurrentId())};
+    const bool came_back = g_unused || g_request_pending;
     g_unused = false;
     if (!g_cache_valid || g_key != key)
     {
@@ -603,9 +607,15 @@ bool AuroraWallpaperPaint(u32 accent_native, u32 accent_peer, bool light)
     else
     {
         g_request_pending = false; // back to the picture on screen before another one was ready
+        if (came_back && g_blur_wanted && !g_blur_failed && !g_preblurred_valid)
+        {
+            // The builder throws away what it is making, and glass that has
+            // asked for the blurred copy once does not wake it again.
+            KickBuilder();
+        }
     }
-    // While a build runs the old picture stays up. Without one of this size,
-    // the picture's own base colours stand in for it.
+    // While a build runs the old picture stays up. Where it cannot, the new
+    // picture's own base colours stand in for it (see PictureShown).
     if (PictureShown())
     {
         FramebufferBlit(0, 0, g_picture.px, key.w, key.h, key.w);
@@ -620,6 +630,11 @@ bool AuroraWallpaperPaint(u32 accent_native, u32 accent_peer, bool light)
 
 void AuroraWallpaperNotUsed()
 {
+    // A refusal holds only while the wallpaper stays on screen: when it comes
+    // back the memory may be there. Before the return below, because after a
+    // refusal there is no picture and no request.
+    g_failed = false;
+    g_blur_failed = false;
     if (g_unused || (g_picture.px == nullptr && !g_request_pending))
     {
         return;
@@ -641,7 +656,6 @@ u64 AuroraWallpaperReleaseUnused()
     if (g_unused && !g_builder_reads_cache)
     {
         DetachSurfaces(&picture, &blurred);
-        g_failed = false; // the memory may be there next time
     }
     CompositorUnlockOnly(); // a shrinker may be inside a page fault: no work for others here
     const u64 bytes = (picture.frames + blurred.frames) * mm::kPageSize;
@@ -686,10 +700,12 @@ u64 AuroraWallpaperBuildStep(bool* published)
         return 0;
     }
     const bool want_picture = g_request_pending;
-    const bool want_blur = g_blur_wanted && !g_blur_failed && (want_picture || (g_cache_valid && !g_preblurred_valid));
+    // One of the two per step: a new picture goes on screen, and the old pair's
+    // memory back, before its blurred copy is made.
+    const bool want_blur = !want_picture && g_blur_wanted && !g_blur_failed && g_cache_valid && !g_preblurred_valid;
     const BackdropKey key = want_picture ? g_request_key : g_key;
     const u32* current = g_picture.px;
-    g_builder_reads_cache = want_blur && !want_picture;
+    g_builder_reads_cache = want_blur;
     CompositorUnlock();
     if (!want_picture && !want_blur)
     {
@@ -705,8 +721,9 @@ u64 AuroraWallpaperBuildStep(bool* published)
         Surface old_picture{};
         Surface old_blurred{};
         CompositorLock();
+        const bool blur_wanted = g_blur_wanted;
         DetachSurfaces(&old_picture, &old_blurred);
-        g_blur_wanted = want_blur;
+        g_blur_wanted = blur_wanted;
         CompositorUnlock();
         FreeSurface(&old_picture);
         FreeSurface(&old_blurred);
@@ -729,11 +746,9 @@ u64 AuroraWallpaperBuildStep(bool* published)
     {
         BuildPicture(pool, picture.px, key);
     }
-    const u64 picture_ms = ElapsedMs(t0);
-    const u64 t1 = time::MonotonicNs();
-    const bool blur_ok = want_blur && AllocSurface(key.w, key.h, &blurred) &&
-                         BuildBlurred(pool, want_picture ? picture.px : current, blurred.px, key.w, key.h);
-    const u64 blur_ms = ElapsedMs(t1);
+    const bool blur_ok =
+        want_blur && AllocSurface(key.w, key.h, &blurred) && BuildBlurred(pool, current, blurred.px, key.w, key.h);
+    const u64 build_ms = ElapsedMs(t0);
     if (!blur_ok)
     {
         FreeSurface(&blurred);
@@ -744,30 +759,30 @@ u64 AuroraWallpaperBuildStep(bool* published)
     // The theme or the resolution may have changed again since the build
     // began; the request that came with it has bumped the sequence.
     const bool wanted = !g_unused && (want_picture ? (g_request_pending && g_request_key == key) : !g_request_pending);
-    if (wanted)
+    if (wanted && want_picture)
     {
-        if (want_picture)
+        SwapSurfaces(&g_picture, &picture);
+        SwapSurfaces(&g_blurred, &blurred); // the old picture's copy goes with it
+        g_key = key;
+        g_cache_valid = true;
+        g_preblurred_valid = false;
+        g_request_pending = false;
+        if (g_blur_wanted)
         {
-            SwapSurfaces(&g_picture, &picture);
-            g_key = key;
-            g_cache_valid = true;
-            g_request_pending = false;
+            KickBuilder(); // the copy is the next step
         }
-        if (want_picture || blur_ok)
+        *published = true;
+    }
+    else if (wanted)
+    {
+        if (blur_ok)
         {
-            // A new picture without a copy of its own drops the old copy too.
             SwapSurfaces(&g_blurred, &blurred);
-            g_preblurred_valid = blur_ok;
         }
-        // The copy may have been refused only because the old pair still held
-        // its memory, which goes back below: then ask for it once more. That
-        // round has no old pair, so a second refusal is final.
-        const bool frees_memory = want_picture && (picture.px != nullptr || blurred.px != nullptr);
-        g_blur_failed = want_blur && !blur_ok && !frees_memory;
-        if (want_blur && !blur_ok && frees_memory)
-        {
-            KickBuilder();
-        }
+        g_preblurred_valid = blur_ok;
+        // The old pair was given back in the step before, so this is final
+        // until the theme changes or the wallpaper leaves the screen.
+        g_blur_failed = !blur_ok;
         *published = true;
     }
     CompositorUnlock();
@@ -777,11 +792,11 @@ u64 AuroraWallpaperBuildStep(bool* published)
     const u64 threads = sched::ParallelRowsSlots(pool);
     if (want_picture)
     {
-        KLOG_INFO_2V("video/aurora", "backdrop built", "ms", picture_ms, "threads", threads);
+        KLOG_INFO_2V("video/aurora", "backdrop built", "ms", build_ms, "threads", threads);
     }
     if (blur_ok)
     {
-        KLOG_INFO_2V("video/aurora", "blurred copy built", "ms", blur_ms, "threads", threads);
+        KLOG_INFO_2V("video/aurora", "blurred copy built", "ms", build_ms, "threads", threads);
     }
     return 0;
 }

@@ -125,6 +125,36 @@ constinit bool s_passed = false;
 namespace
 {
 
+constexpr u32 kBitmapCutBytes = 256;
+
+// `text` itself when it has at most `cells` cells, else its first `cells` ones
+// copied into `buf`. Text that is cut and does not fit `buf` ends there.
+const char* BitmapTextThatFits(const char* text, u32 cells, char (&buf)[kBitmapCutBytes])
+{
+    if (Font8x8CellCount(text) <= cells)
+    {
+        return text;
+    }
+    const char* end = text;
+    for (u32 i = 0; i < cells; ++i)
+    {
+        const char* next = end;
+        (void)Font8x8NextCell(next);
+        if (static_cast<u64>(next - text) >= kBitmapCutBytes)
+        {
+            break;
+        }
+        end = next;
+    }
+    u32 n = 0;
+    for (const char* p = text; p != end; ++p)
+    {
+        buf[n++] = *p;
+    }
+    buf[n] = '\0';
+    return buf;
+}
+
 // The one draw. `clip` is null for an unclipped draw.
 void DrawImpl(ChromeTextRole role, u32 x, u32 y, const char* text, u32 fg, u32 bg, ChromeTextWeight weight,
               const ChromeTextClip* clip)
@@ -170,6 +200,12 @@ void DrawImpl(ChromeTextRole role, u32 x, u32 y, const char* text, u32 fg, u32 b
         return;
     }
 
+    char cut[kBitmapCutBytes];
+    if (clip != nullptr)
+    {
+        const u32 right = clip->x + clip->w;
+        text = BitmapTextThatFits(text, (right > x) ? (right - x) / (8U * spec.bitmap_scale) : 0U, cut);
+    }
     FramebufferDrawStringScaled(x, y, text, fg, bg, spec.bitmap_scale);
     if (weight == ChromeTextWeight::Bold)
     {

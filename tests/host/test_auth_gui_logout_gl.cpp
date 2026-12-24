@@ -117,6 +117,10 @@ struct State
     const char* status;
     bool locked;
     char locked_user[kUsernameFieldMax];
+    char desktop_owner[kUsernameFieldMax];
+    duetos::u64 desktop_generation;
+    duetos::u64 gate_generation;
+    bool desktop_bound;
 };
 State g_login = {};
 u32 g_repaints = 0;
@@ -538,6 +542,10 @@ void TestRefusalText()
 
 } // namespace
 
+#if defined(GL_HAVE_DESKTOP_LOGOUT)
+#include "auth_desktop_account_cases.h"
+#endif
+
 namespace duetos::security
 {
 void SetHostTestArgon2idProfile(u32 memory_kib, u32 time_cost); // password_hash.cpp, DUETOS_HOST_TEST only
@@ -560,6 +568,7 @@ int main()
     TestSwitchUserRefusedForCom1Session();
     TestSwitchUserIgnoredFromRemoteLine();
     TestRefusalText();
+    RunDesktopAccountCases();
 #else
     // A tree without LoginDesktopLogout has no desktop logout rule to test.
     EXPECT_TRUE(false);

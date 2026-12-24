@@ -1,6 +1,7 @@
 #include "proc/user_launch.h"
 
 #include "crypto/sha256.h"
+#include "drivers/storage/block.h"
 #include "fs/fat32.h"
 #include "fs/vfs.h"
 #include "log/klog.h"
@@ -103,16 +104,21 @@ void UserLaunchContextInit(UserLaunchContext* context, UserLaunchImage image, co
         return;
     *context = UserLaunchContext{};
     context->image = image;
+    context->grants.epoch = PathGrantEpochNow();
 
     char app[kPathGrantPrefixCap];
     if (path == nullptr || !fs::VfsJoinSubtreePath("/", path, sizeof(app), app, sizeof(app)) ||
         !PathGrantPathIsCanonical(app))
         return;
     const fs::fat32::Volume* vol = fs::fat32::Fat32Volume(volume);
-    const u64 incarnation = vol != nullptr ? fs::fat32::Fat32VolumeMountIncarnation(vol) : 0;
+    if (vol == nullptr || mount_incarnation == 0)
+        return;
+    // Held to the end: the folders below are made on the volume checked here.
+    fs::fat32::Fat32PinnedVolumeGuard pin(vol, drivers::storage::kBlockHandleInvalid, 0, mount_incarnation);
+    const u64 incarnation = fs::fat32::Fat32VolumeMountIncarnation(vol);
     // Another volume in the slot than the one the program was found on: the
     // spawn refuses it, and this volume gets no data folder for it.
-    if (incarnation == 0 || incarnation != mount_incarnation)
+    if (!pin.Valid() || incarnation != mount_incarnation)
         return;
 
     char dir[kPathGrantPrefixCap];
@@ -164,7 +170,12 @@ bool UserLaunchPrepareChild(Process* child, void* raw_context)
     if (child == nullptr || context == nullptr)
         return false;
     if (context->grants.count != 0 && !ProcessSetPathGrantsBeforePublish(child, context->grants))
-        KLOG_WARN("proc/user-launch", "path grants refused; the app runs without them");
+    {
+        // It holds others already (inherited from a granted launcher), or is no
+        // sandboxed child: it would run with the wrong folders.
+        KLOG_WARN("proc/user-launch", "path grants refused; the app is not started");
+        return false;
+    }
 
     if (context->image == UserLaunchImage::Pe && child->as != nullptr)
     {

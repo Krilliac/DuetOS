@@ -1,5 +1,6 @@
 #include "apps/files.h"
 
+#include "apps/desktop_launch.h"
 #include "apps/files_a11y.h"
 #include "apps/files_filter.h"
 #include "apps/files_job.h"
@@ -23,6 +24,7 @@
 #include "drivers/video/app_widgets/widget_group.h"
 #include "drivers/video/blend_math.h"
 #include "drivers/video/chrome_text.h"
+#include "drivers/video/contrast.h"
 #include "drivers/video/ui_metrics.h"
 #include "drivers/video/framebuffer.h"
 #include "drivers/video/cursor.h"
@@ -2726,8 +2728,8 @@ void DrawCrumbText(u32 cx, u32 cy, u32 cw, const duetos::drivers::video::app_wid
         {
             const u32 bx_min = g.search.x + kCrumbPad;
             const u32 bx_right = g.search.x + g.search.w - kCrumbPad;
-            AppTextCellRight(ChromeTextRole::Caption, bx_right, bx_min, g.search.y, g.search.h, badge, p.accent,
-                             p.recess);
+            AppTextCellRight(ChromeTextRole::Caption, bx_right, bx_min, g.search.y, g.search.h, badge,
+                             duetos::drivers::video::ReadableTint(p.accent, p.recess), p.recess);
         }
     }
 }
@@ -3279,8 +3281,6 @@ bool MaybeLaunchFat32Entry(const duetos::fs::fat32::DirEntry& e)
     }
 
     // What the program may reach on disk: its own folder and its data folder.
-    char session_user[duetos::core::kAuthNameMax] = {};
-    (void)duetos::apps::user_scope::DesktopSessionUser(session_user, sizeof(session_user));
     duetos::core::UserLaunchContext launch;
     duetos::u64 pid = 0;
     if (is_exe)
@@ -3290,7 +3290,7 @@ bool MaybeLaunchFat32Entry(const duetos::fs::fat32::DirEntry& e)
             duetos::drivers::video::NotifyShow("file too large to launch");
             return true;
         }
-        duetos::core::UserLaunchContextInit(&launch, duetos::core::UserLaunchImage::Pe, session_user, 0, origin_path,
+        duetos::apps::DesktopUserLaunchInit(&launch, duetos::core::UserLaunchImage::Pe, origin_path,
                                             e.mount_incarnation);
         pid = duetos::core::SpawnPeFromFat32(tag, /*origin_volume=*/0, origin_path, e.mount_incarnation,
                                              UserLaunchCaps(), duetos::fs::RamfsSandboxRoot(), kUserLaunchFrames,
@@ -3318,7 +3318,7 @@ bool MaybeLaunchFat32Entry(const duetos::fs::fat32::DirEntry& e)
             duetos::drivers::video::NotifyShow("read failed");
             return true;
         }
-        duetos::core::UserLaunchContextInit(&launch, duetos::core::UserLaunchImage::Elf, session_user, 0,
+        duetos::apps::DesktopUserLaunchInit(&launch, duetos::core::UserLaunchImage::Elf,
                                             origin_st == fpath::PathStatus::Ok ? origin_path : nullptr,
                                             e.mount_incarnation);
         pid = duetos::core::SpawnElfFile(tag, staging, e.size_bytes, UserLaunchCaps(), duetos::fs::RamfsSandboxRoot(),

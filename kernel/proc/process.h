@@ -2419,6 +2419,13 @@ inline bool ProcessWritesLimitedToGrants(const Process* process)
     return process != nullptr && PathGrantTableHasWrite(process->path_grants);
 }
 
+/// True for an open file row (`Win32FileHandle::granted_access`) of a write
+/// grant that is no longer current: nothing may be written through it.
+inline bool ProcessWriteRowLapsed(const Process* process, u32 granted_access)
+{
+    return (granted_access & kPathGrantWriteRow) != 0 && process != nullptr && !PathGrantsCurrent(process->path_grants);
+}
+
 /// Copy `src`'s namespace root (`root`, `root_node`, `has_custom_vfs_root`)
 /// onto `dst` for `fork`/`spawn` without holding two process locks at once.
 bool ProcessInheritRoot(Process* dst, const Process* src);

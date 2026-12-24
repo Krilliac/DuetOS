@@ -435,7 +435,11 @@ CI is wired in `.github/workflows/`:
   and after: kernel builds 234 to 135 MB, flavor matrix, domain-fault and
   installer 280 to 157 MB, tool smokes 49 to 24 MB, QEMU smokes 53 to 36 MB,
   aarch64 60 to 30 MB. Pinned by `tools/test/test-ci-apt-install-contract.py`,
-  which fails on a step that runs apt itself.
+  which fails on a step that runs apt itself. The `host-tests` job names
+  `python3-yaml` and `llvm-18` too: contract tests in that suite need them.
+  Before dropping a QEMU package, run `tools/test/qemu-without-packages.sh
+  PACKAGE...` as root: it hides the package's files in a mount namespace and
+  starts QEMU with every device, display and firmware the smokes use.
 - `diff-boot-smoke` (differential boot matrix) is a blocking gate (owner
   decision 16). QEMU rows A-C must pass and produce the same canonical sentinel
   set; `filter_canonical` in `tools/test/diff-boot-smoke.sh` normalises the

@@ -527,6 +527,10 @@ void PagingMapHighMemory()
     }
     PublishHighPhysMap(runs);
     FrameAllocatorEnableHighMemory();
+    if (runs.left_out != 0)
+    {
+        KLOG_WARN_V("mm/paging", "RAM above 1 GiB in too many pieces; bytes not used", runs.left_out);
+    }
     for (u32 i = 0; i < runs.count; ++i)
     {
         SerialWrite("[mm] high map: phys ");

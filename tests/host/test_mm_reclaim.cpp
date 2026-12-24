@@ -438,13 +438,16 @@ void TestWatermarks()
     g_first.per_scan = 100;
     g_first.Fill(mm::FreeFramesCount() - low - 32);
     EXPECT_TRUE(mm::ReclaimToHighWatermark());
-    EXPECT_EQ(g_first.scans, u64{0}); // above the low watermark
+    EXPECT_EQ(g_first.scans, u64{0});                   // above the low watermark
+    EXPECT_EQ(mm::ReclaimNextLookTicks(true), u64{25}); // but close to it
     g_first.Fill(g_first.frames.size() + 64);
     EXPECT_TRUE(mm::FreeFramesCount() < low);
     EXPECT_TRUE(mm::ReclaimToHighWatermark());
     EXPECT_TRUE(g_first.scans > 5);
     EXPECT_TRUE(mm::FreeFramesCount() >= high);
     EXPECT_TRUE(mm::FreeFramesCount() < high + 256);
+    EXPECT_EQ(mm::ReclaimNextLookTicks(true), u64{100});
+    EXPECT_EQ(mm::ReclaimNextLookTicks(false), u64{1000});
 
     // Memory in real use: says so and returns instead of spinning.
     while (mm::FreeFramesCount() > low / 2)

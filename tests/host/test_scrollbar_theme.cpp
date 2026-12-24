@@ -17,6 +17,7 @@
 
 #include "ui_theme_host.h"
 
+#include "drivers/video/app_widgets/app_palette.h"
 #include "drivers/video/app_widgets/app_scrollbar.h"
 #include "drivers/video/app_widgets/app_widget_math.h"
 #include "drivers/video/scrollbar.h"
@@ -171,6 +172,10 @@ int main()
             std::fprintf(stderr, "%s: thumb %06X on track %06X is %.2f:1, needs 3:1\n", tc.name, shared.thumb,
                          shared.track, contrast);
         EXPECT_TRUE(contrast >= 3.0);
+        // The same thumb over a zebra row, with room for antialiased edges.
+        const Theme& theme = ThemeCurrent();
+        const duetos::u32 row = AppPaletteMake(UiSurface(theme), theme.taskbar_accent, theme.accent_peer, true).wash;
+        EXPECT_TRUE(WcagContrast(BlendOver(row, UiInk(theme), kUiScrollThumbAlpha), row) >= 3.3);
 
         // Pill, inset from the bar's edge.
         if (shared.box_corner != shared.track)

@@ -23,6 +23,11 @@
  *   - Only FAT32 is granted. FAT32 has no symbolic or hard links, so a path
  *     under the prefix cannot lead out of it.
  *   - A write grant covers what lies below the folder, not the folder itself.
+ *   - A write grant ends with its account's turn at the desktop: when another
+ *     account signs in at the local console, every write grant given before
+ *     that matches nothing, for good (PathGrantsCurrent). Programs outlive a
+ *     logout, and the next user has their windows. The same account coming back
+ *     keeps them, and so does a login on COM1 or drsh.
  *   - A table is written once, while the process is still private, and only
  *     read afterwards, so readers take no lock. Children copy the parent's
  *     table and can never add to it.
@@ -64,8 +69,36 @@ struct PathGrant
 struct PathGrantTable
 {
     u32 count;
+    u64 epoch; ///< PathGrantEpochNow() at launch
     PathGrant grants[kPathGrantMax];
 };
+
+namespace path_grant_detail
+{
+/// How often a session at the local console opened for another account than
+/// the one before. Atomic.
+inline constinit u64 g_epoch = 0;
+} // namespace path_grant_detail
+
+inline u64 PathGrantEpochNow()
+{
+    return __atomic_load_n(&path_grant_detail::g_epoch, __ATOMIC_ACQUIRE);
+}
+
+/// Another account signs in at the local console (AuthLoginOn, under the auth
+/// lock). A launcher reads the epoch first and the account's name second. Any
+/// context.
+inline void PathGrantEpochAdvance()
+{
+    (void)__atomic_add_fetch(&path_grant_detail::g_epoch, 1, __ATOMIC_ACQ_REL);
+}
+
+/// False once another account has signed in at the desktop since the launch. A write
+/// that passed this check just before the change may still finish.
+inline bool PathGrantsCurrent(const PathGrantTable& table)
+{
+    return table.epoch == PathGrantEpochNow();
+}
 
 namespace path_grant_detail
 {
@@ -165,7 +198,7 @@ inline constexpr bool PathGrantTableHasWrite(const PathGrantTable& table)
 
 inline constexpr bool PathGrantTablesEqual(const PathGrantTable& a, const PathGrantTable& b)
 {
-    if (a.count != b.count)
+    if (a.count != b.count || a.epoch != b.epoch)
         return false;
     for (u32 i = 0; i < a.count && i < kPathGrantMax; ++i)
     {
@@ -186,17 +219,19 @@ inline constexpr bool PathGrantTablesEqual(const PathGrantTable& a, const PathGr
 /// What the table allows on `path` (canonical, volume-relative) of the live
 /// volume (`volume`, `mount_incarnation`): None, ReadFiles, ReadTree or Write.
 /// ReadFiles = a direct child of such a folder: the caller must still refuse it
-/// unless it is a regular file, which the path alone does not tell.
-inline constexpr PathGrantAccess PathGrantLookup(const PathGrantTable& table, u32 volume, u64 mount_incarnation,
-                                                 const char* path)
+/// unless it is a regular file, which the path alone does not tell. A write
+/// grant that is no longer current gives nothing, not even reading.
+inline PathGrantAccess PathGrantLookup(const PathGrantTable& table, u32 volume, u64 mount_incarnation, const char* path)
 {
     if (mount_incarnation == 0 || !PathGrantPathIsCanonical(path))
         return PathGrantAccess::None;
+    const bool current = PathGrantsCurrent(table);
     PathGrantAccess best = PathGrantAccess::None;
     for (u32 i = 0; i < table.count && i < kPathGrantMax; ++i)
     {
         const PathGrant& g = table.grants[i];
-        if (g.volume != volume || g.mount_incarnation != mount_incarnation)
+        if (g.volume != volume || g.mount_incarnation != mount_incarnation ||
+            (g.access == PathGrantAccess::Write && !current))
             continue;
         u32 k = 0;
         while (k < g.prefix_len && path[k] != '\0' &&

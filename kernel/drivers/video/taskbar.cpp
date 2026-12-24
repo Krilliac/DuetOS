@@ -11,6 +11,7 @@
 #include "drivers/video/blend_math.h"
 #include "drivers/video/chrome_text.h"
 #include "drivers/video/chrome_text_layout.h"
+#include "drivers/video/contrast.h"
 #include "drivers/video/cursor.h"
 #include "drivers/video/duet_start_menu.h"
 #include "drivers/video/framebuffer.h"
@@ -2192,9 +2193,10 @@ void TaskbarRedraw()
                 FramebufferDrawRoundRect(pill_x, pill_y, pill_w, pill_h, pill_radius, g_border);
                 const u32 pill_text_y = ChromeTextCenterY(ChromeTextRole::Caption, pill_y, pill_h);
                 // Left half: "CPU NN%". The label picks up the theme
-                // accent, the digits the bright ink.
-                ChromeTextDraw(ChromeTextRole::Caption, pill_x + pill_pad_x, pill_text_y, "CPU", g_accent,
-                               g_tab_inactive);
+                // accent, as far as it can be read on the pill, the digits
+                // the bright ink.
+                ChromeTextDraw(ChromeTextRole::Caption, pill_x + pill_pad_x, pill_text_y, "CPU",
+                               ReadableTint(g_accent, g_tab_inactive), g_tab_inactive);
                 ChromeTextDraw(ChromeTextRole::Caption, pill_x + pill_pad_x + cpu_label_w, pill_text_y, cpu_txt, g_fg,
                                g_tab_inactive);
                 const u32 spark_x = pill_x + pill_pad_x + left_w + kSparkGap;
@@ -2214,7 +2216,8 @@ void TaskbarRedraw()
                                       1000u;
                 const u32 amber_ink = (pill_luma > 128u) ? 0x009A5B06u : 0x00F5B73Au;
                 const u32 right_x = spark_x + kSparkW + sep_w;
-                ChromeTextDraw(ChromeTextRole::Caption, right_x, pill_text_y, "MEM", amber_ink, g_tab_inactive);
+                ChromeTextDraw(ChromeTextRole::Caption, right_x, pill_text_y, "MEM",
+                               ReadableTint(amber_ink, g_tab_inactive), g_tab_inactive);
                 ChromeTextDraw(ChromeTextRole::Caption, right_x + mem_label_w, pill_text_y, mem_txt, g_fg,
                                g_tab_inactive);
                 tray_right = (pill_x >= tray_gap) ? pill_x - tray_gap : 0;

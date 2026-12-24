@@ -124,4 +124,34 @@ constexpr u32 PickReadableInk(u32 preferred_rgb, u32 face_a_rgb, u32 face_b_rgb,
     return (black_ratio > ink_ratio) ? kReadableInkBlack : ink;
 }
 
+/// `tint_rgb` as text on `face_rgb`: the tint itself where it reaches
+/// `min_ratio_x1000`, otherwise the same hue moved toward black or white,
+/// whichever stands out more from the face, by as many sixteenths as it takes.
+/// For accents and badges, which must stay recognisable: PickReadableInk
+/// gives up the colour, this one does not. Every face has an answer at 4.5:1.
+constexpr u32 ReadableTint(u32 tint_rgb, u32 face_rgb, u32 min_ratio_x1000 = kContrastTextMinX1000)
+{
+    const u32 tint = tint_rgb & 0x00FFFFFFU;
+    if (ContrastRatioX1000(tint, face_rgb) >= min_ratio_x1000)
+    {
+        return tint;
+    }
+    const u32 toward =
+        (ContrastRatioX1000(kReadableInkBlack, face_rgb) >= ContrastRatioX1000(kReadableInkLight, face_rgb)) ? 0x00U
+                                                                                                             : 0xFFU;
+    for (u32 step = 1; step < 16U; ++step)
+    {
+        u32 ink = 0;
+        for (u32 shift = 0; shift <= 16U; shift += 8U)
+        {
+            ink |= ((((tint >> shift) & 0xFFU) * (16U - step) + toward * step) / 16U) << shift;
+        }
+        if (ContrastRatioX1000(ink, face_rgb) >= min_ratio_x1000)
+        {
+            return ink;
+        }
+    }
+    return toward * 0x00010101U;
+}
+
 } // namespace duetos::drivers::video

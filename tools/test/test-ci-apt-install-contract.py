@@ -83,6 +83,11 @@ def violations(name: str, block: str) -> list[str]:
     # gets its default network card, as the aarch64 panic run does.
     if any(p.startswith("qemu-system-") for p in named) and not {"qemu-system-x86", "ipxe-qemu"} & named:
         errs.append(f"{name}: QEMU for another machine than x86 does not bring ipxe-qemu; name it")
+    # The host suite holds contract tests as well: one imports yaml, one skips
+    # its live case without llvm-objdump-18. The runner image has had both, but
+    # nothing says that it will.
+    if re.search(r"ctest --test-dir \S*host-tests", text) and not {"python3-yaml", "llvm-18"} <= named:
+        errs.append(f"{name}: runs the host tests but does not name python3-yaml and llvm-18")
     if "qemu-system-x86" in named and "ovmf" not in named:
         errs.append(f"{name}: has QEMU but does not name ovmf")
     if "grub-common" in named and not {"grub-pc-bin", "grub-efi-amd64-bin", "xorriso", "mtools"} <= named:
@@ -188,6 +193,8 @@ class Workflows(unittest.TestCase):
             CALL + " --install-recommends ovmf": "is not a package name",
             CALL + " gcc-mingw-w64-x86-64": "second compiler",
             CALL + " clang-18\n          cmake -S tests/host -B b": "libclang-rt-18-dev",
+            CALL + " llvm-18\n          ctest --test-dir build/host-tests -j2": "python3-yaml and llvm-18",
+            CALL + " python3-yaml\n          ctest --test-dir build/host-tests -j2": "python3-yaml and llvm-18",
             CALL + " qemu-system-x86": "ovmf",
             CALL + " qemu-system-arm": "ipxe-qemu",
             CALL + " qemu-system-misc qemu-efi-aarch64": "ipxe-qemu",
@@ -199,7 +206,8 @@ class Workflows(unittest.TestCase):
             with self.subTest(text):
                 self.assertIn(want, "\n".join(violations("job", checkout + text)))
         self.assertIn("before actions/checkout", "\n".join(violations("job", "        run: " + CALL + " ovmf")))
-        good = (CALL + " \\\n            ovmf g++ # why", "# sudo apt-get install -y ovmf", "echo 'installs apt packages'",
+        good = (CALL + " \\\n            ovmf g++ # why",
+                CALL + " python3-yaml llvm-18\n          ctest --test-dir build/host-tests", "# sudo apt-get install -y ovmf", "echo 'installs apt packages'",
                 CALL + " qemu-system-arm ipxe-qemu", CALL + " qemu-system-x86 qemu-system-arm ovmf",
                 CALL + ' ovmf\n          git checkout --detach "${SOURCE_SHA}"',
                 CALL + " ovmf\n      - uses: actions/checkout@v4\n        with:\n          ref: ${{ needs.a.outputs.sha }}")

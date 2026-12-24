@@ -1,6 +1,9 @@
 // g-win-draw: what a Direct2D shape costs, counted in pixels and never in time.
 //  - an outline, a line and a filled shape look at the pixels near their edge
-//    or in their area, not at the whole box around them;
+//    or in their area, not at the whole box around them, for shapes on the
+//    scale of the target. That is a saving, not a bound: what always holds is
+//    that a command looks at no pixel twice and at none outside the clip, so it
+//    costs at most what filling the clip would;
 //  - a killed thread stops inside one large command, not only between two;
 //  - letters whose place in a line is not known are not drawn on top of each other;
 //  - skipping pixels loses none: ellipses and lines against their true distance,
@@ -138,6 +141,115 @@ void TestLinesCostTheirLength()
         }
         EXPECT_TRUE(c.rt.pixels_visited <= allowed);
     }
+}
+
+// Shapes made to look at many pixels and draw few. No bound in terms of what
+// they draw holds for them; the clip's area does, for every command.
+void TestNoCommandCostsMoreThanTheClip()
+{
+    constexpr u32 kW = 3840u, kH = 2160u;
+    const D2dBrush red = D2dBrush::MakeSolid(kRed);
+    const D2dRect clips[] = {{0, 0, static_cast<i32>(kW), static_cast<i32>(kH)}, {100, 50, 1300, 90}, {7, 7, 8, 8}};
+    for (const D2dRect& clip : clips)
+    {
+        const u64 area = static_cast<u64>(clip.right - clip.left) * static_cast<u64>(clip.bottom - clip.top);
+        for (u32 kind = 0; kind < 7u; ++kind)
+        {
+            Canvas c(kW, kH);
+            EXPECT_TRUE(c.rt.PushClip(clip));
+            bool done = false;
+            switch (kind)
+            {
+            case 0: // passes the corner of the target at half its width: looks at millions, draws none
+                done = D2dDrawLine(c.rt, Fx(-27529.96), Fx(5300.68), Fx(16384), Fx(26538.81), red, Fx(26203.1));
+                break;
+            case 1:
+                done = D2dDrawRoundedRect(c.rt, Fx(-1542), Fx(-8983), Fx(10277), Fx(14954), Fx(3825), Fx(6766), red,
+                                          Fx(2288));
+                break;
+            case 2: // a stroke of one unit draws nothing at all
+                done = D2dDrawRoundedRect(c.rt, 0, 0, Fx(3840), Fx(2160), Fx(1920), Fx(1080), red, 1);
+                break;
+            case 3:
+                done = D2dDrawRoundedRect(c.rt, kFxMin, kFxMin, kFxMax, kFxMax, kFxMax, 1, red, kFxMax);
+                break;
+            case 4:
+                done = D2dDrawLine(c.rt, kFxMin, kFxMin, kFxMax, kFxMax, red, kFxMax);
+                break;
+            case 5:
+                done = D2dDrawLine(c.rt, kFxMin, kFxMax, kFxMax, kFxMin, red, kFxOne + 1);
+                break;
+            default:
+                done = D2dFillRoundedRect(c.rt, kFxMin, kFxMin, kFxMax, kFxMax, kFxMax, kFxMax, red);
+                break;
+            }
+            EXPECT_TRUE(done);
+            if (c.rt.pixels_visited > area)
+            {
+                std::printf("command %u: FAIL: %llu visited in a clip of %llu\n", kind,
+                            static_cast<unsigned long long>(c.rt.pixels_visited),
+                            static_cast<unsigned long long>(area));
+            }
+            EXPECT_TRUE(c.rt.pixels_visited <= area);
+        }
+    }
+}
+
+// Corner radii below half a pixel cannot be seen; they are drawn as square
+// corners, not as an ellipse whose slope is out of range.
+void TestHairThinCornersAreSquare()
+{
+    const D2dBrush red = D2dBrush::MakeSolid(kRed);
+    const Fx16_16 radii[][2] = {{1, 32767}, {32767, 1}, {1, 1}, {100, 32767}, {1, Fx(40)}, {Fx(40), 1}};
+    for (const auto& r : radii)
+    {
+        for (const Fx16_16 stroke : {Fx(20), Fx(3), kFxZero})
+        {
+            Canvas thin(200, 150);
+            Canvas square(200, 150);
+            const auto draw = [&](Canvas& c, Fx16_16 rx, Fx16_16 ry)
+            {
+                return stroke == kFxZero
+                           ? D2dFillRoundedRect(c.rt, Fx(30), Fx(30), Fx(120), Fx(90), rx, ry, red)
+                           : D2dDrawRoundedRect(c.rt, Fx(30), Fx(30), Fx(120), Fx(90), rx, ry, red, stroke);
+            };
+            EXPECT_TRUE(draw(thin, r[0], r[1]));
+            EXPECT_TRUE(draw(square, 0, 0));
+            u32 wrong = 0;
+            for (usize i = 0; i < thin.pixels.size(); ++i)
+            {
+                wrong += (thin.pixels[i] != square.pixels[i]) ? 1u : 0u;
+            }
+            if (wrong != 0u)
+            {
+                std::printf("radii %d %d units, stroke %.0f: FAIL: %u pixels are not those of square corners\n", r[0],
+                            r[1], stroke / 65536.0, wrong);
+            }
+            EXPECT_EQ(wrong, 0u);
+        }
+    }
+}
+
+// The middle of a shape can lie past the largest coordinate. It must not be
+// pulled back onto the range: the stroke would come back with it.
+void TestAShapePastTheRangeStaysThere()
+{
+    const D2dBrush red = D2dBrush::MakeSolid(kRed);
+    const auto blended = [&](Fx16_16 x, Fx16_16 y, Fx16_16 w, Fx16_16 h, Fx16_16 r, Fx16_16 stroke)
+    {
+        Canvas c(200, 150);
+        EXPECT_TRUE(D2dDrawRoundedRect(c.rt, x, y, w, h, r, r, red, stroke));
+        return c.rt.pixels_blended;
+    };
+    // Left edge at 30000, half a stroke of 16383.5: nothing left of 13616.
+    EXPECT_EQ(blended(Fx(30000), Fx(-100), Fx(32767), Fx(400), 0, Fx(32767)), 0u);
+    EXPECT_EQ(blended(Fx(30000), Fx(-100), Fx(32767), Fx(400), Fx(50), Fx(32767)), 0u);
+    EXPECT_EQ(blended(Fx(-100), Fx(30000), Fx(400), Fx(32767), Fx(50), Fx(32767)), 0u);
+    // Left edge at 16400: the stroke reaches column 16.5, as it does for a
+    // narrow box with the same left edge and its middle in range.
+    const u64 far = blended(Fx(16400), Fx(-1000), Fx(32767), Fx(4000), 0, Fx(32767));
+    EXPECT_TRUE(far > 0u);
+    EXPECT_EQ(far, blended(Fx(16400), Fx(-1000), Fx(1000), Fx(4000), 0, Fx(32767)));
 }
 
 double Coverage(double distance)
@@ -383,19 +495,24 @@ double EstimatedDistance(double qx, double qy, double rx, double ry)
 //    of the estimate, and one further away has that or none (full ink inside a
 //    filled shape).
 //  - Where the estimate is good, the picture is the true one within 1.5 pixels
-//    (the slack of gwd_d2d1's flat ellipses): every filled shape, and outlines
+//    (the slack of gwd_d2d1's flat ellipses) or, for a small radius above 50,
+//    within 3 % of it: every filled shape, and outlines
 //    up to 3:1 with a stroke up to half the small radius. The GAP at
 //    EllipseDistance names what lies beyond; this test printed its numbers.
 void TestEllipsesLoseNothingAndFollowTheirEdge()
 {
-    const double radii[][2] = {{60, 40}, {80, 40}, {90, 30}, {200, 20}, {350, 30}, {300, 8}, {40, 4}, {33.3, 20.1}};
-    for (u32 n = 0; n < 2u * 8u + 2u; ++n)
+    const double radii[][2] = {{60, 40}, {80, 40}, {90, 30},     {200, 20}, {350, 30},
+                               {300, 8}, {40, 4},  {33.3, 20.1}, {450, 150}};
+    constexpr u32 kPairs = sizeof(radii) / sizeof(radii[0]);
+    for (u32 n = 0; n < 2u * kPairs + 2u; ++n)
     {
         // Each pair of radii lying and upright as an ellipse, then two boxes with such corners.
-        const double rx = (n >= 16u) ? (n == 16u ? 90.0 : 12.5) : radii[n / 2u][n % 2u];
-        const double ry = (n >= 16u) ? (n == 16u ? 30.0 : 40.0) : radii[n / 2u][1u - n % 2u];
-        const double inner_x = (n >= 16u) ? 55.25 : 0.0, inner_y = (n >= 16u) ? 20.0 : 0.0;
+        const bool box = n >= 2u * kPairs;
+        const double rx = box ? (n == 2u * kPairs ? 90.0 : 12.5) : radii[n / 2u][n % 2u];
+        const double ry = box ? (n == 2u * kPairs ? 30.0 : 40.0) : radii[n / 2u][1u - n % 2u];
+        const double inner_x = box ? 55.25 : 0.0, inner_y = box ? 20.0 : 0.0;
         const double lesser = std::fmin(rx, ry);
+        const double slack = std::fmax(1.5, 0.03 * lesser); // the error grows with the shape
         for (const double share : {0.0, 0.1, 0.25, 0.5, 1.0, 3.0})
         {
             const double stroke = share * lesser, half = stroke / 2;
@@ -436,7 +553,7 @@ void TestEllipsesLoseNothingAndFollowTheirEdge()
 
                     // How far the pixel is into the ink, or (negative) away from it.
                     const double depth = share > 0 ? half - std::fabs(truth) : -truth;
-                    if ((depth > 1.5 && ink < 0.99) || (depth < -1.5 && ink > 0.01))
+                    if ((depth > slack && ink < 0.99) || (depth < -slack && ink > 0.01))
                     {
                         ++wrong;
                         worst = std::fmax(worst, std::fabs(depth));
@@ -446,8 +563,8 @@ void TestEllipsesLoseNothingAndFollowTheirEdge()
             if (lost != 0u || (good && wrong != 0u))
             {
                 std::printf("box %.1f %.1f radii %.1f %.1f stroke %.2f: FAIL: %u pixels not as estimated, %u more "
-                            "than 1.5 from the true edge (up to %.2f)\n",
-                            inner_x, inner_y, rx, ry, stroke, lost, wrong, worst);
+                            "than %.2f from the true edge (up to %.2f)\n",
+                            inner_x, inner_y, rx, ry, stroke, lost, wrong, slack, worst);
             }
             EXPECT_EQ(lost, 0u);
             EXPECT_TRUE(!good || wrong == 0u);
@@ -615,6 +732,9 @@ int main()
 {
     TestShapesCostTheirEdge();
     TestLinesCostTheirLength();
+    TestNoCommandCostsMoreThanTheClip();
+    TestHairThinCornersAreSquare();
+    TestAShapePastTheRangeStaysThere();
     TestRoundShapesPixelByPixel();
     TestFlatFilledEllipseHasSharpTips();
     TestOneCommandCanBeStopped();

@@ -242,13 +242,16 @@ case "${PROFILE}" in
         ;;
 esac
 
-banner=$(grep -aF '[boot] DuetOS build flavor:' "${SERIAL_LOG}" | head -1 || true)
-selftests_on=0
-if [[ "${banner}" == *"+selftests"* ]]; then
-    selftests_on=1
+# shellcheck source=tools/test/boot-flavor.sh
+source "${REPO_ROOT}/tools/test/boot-flavor.sh"
+read_boot_flavor "${SERIAL_LOG}"
+banner="${FLAVOR_BANNER}"
+selftests_on=1
+if [[ "${SELFTESTS}" == off ]]; then
+    selftests_on=0
 fi
-echo "bochs-smoke: profile=${PROFILE} banner=${banner:-<missing>}"
-echo "bochs-smoke: selftests_on=${selftests_on}"
+echo "bochs-smoke: profile=${PROFILE} banner=${banner:-<missing or torn>}"
+echo "bochs-smoke: selftests=${SELFTESTS}"
 
 selftest_sigs=(
     "[string-selftest] PASS"
@@ -258,6 +261,11 @@ selftest_sigs=(
 
 fail=0
 missing=()
+if [[ "${SELFTESTS}" == unknown ]]; then
+    missing+=("a whole '[boot] DuetOS build flavor:' line (without it nothing says whether the self-tests were built in)")
+    grep -aF '[boot] DuetOS build flavor:' "${SERIAL_LOG}" | head -3 || true
+    fail=1
+fi
 for sig in "${expected[@]}"; do
     if [[ ${selftests_on} -eq 0 ]]; then
         is_selftest_sig=0

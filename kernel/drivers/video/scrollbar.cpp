@@ -67,7 +67,7 @@ void ScrollbarPaintThumb(u32 x, u32 y, u32 w, u32 h, u32 thumb_offset, u32 thumb
     }
     // Ink over whatever the app painted there, so the thumb reads on a
     // list, a page or a wash alike.
-    const u32 alpha = (visual == ScrollbarVisual::Hover) ? kUiMutedAlpha : kUiBorderStrongAlpha;
+    const u32 alpha = (visual == ScrollbarVisual::Hover) ? kUiMutedAlpha : kUiScrollThumbAlpha;
     FramebufferBlendRoundRect(tx, ty, tw, th, radius, (alpha << 24) | UiInk(theme));
 }
 

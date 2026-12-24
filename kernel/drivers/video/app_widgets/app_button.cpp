@@ -88,7 +88,10 @@ void AppButton::PaintSelf(Compose& /*c*/) const
         ChromeTextRole role = ChromeTextRole::Body;
         u32 lw = ChromeTextMeasure(role, label, weight);
         const bool ttf = ChromeTextUsesTtf();
-        const u32 room = align_left ? (bounds.w > pad_left ? bounds.w - pad_left : 0U) : bounds.w;
+        // A grid step stays free on each side: 55 px of text on a 58 px key
+        // "fits" and looks cut off.
+        const u32 inset = align_left ? pad_left : 2U * UiMetrics().grid;
+        const u32 room = (bounds.w > inset) ? bounds.w - inset : 0U;
         if (ttf && lw > room)
         {
             // Many keys were sized for 8 px cells and only just held their
@@ -119,6 +122,12 @@ void AppButton::PaintSelf(Compose& /*c*/) const
         ChromeTextDrawClippedTo(role, tx, ty, label, ink, bg, weight,
                                 ChromeTextClip{bounds.x, bounds.y, bounds.w, bounds.h});
     }
+}
+
+u32 AppButtonWidthFor(const char* label, ChromeTextWeight weight, u32 min_w)
+{
+    const u32 want = ChromeTextMeasure(ChromeTextRole::Body, label, weight) + 2U * UiMetrics().pad_control_x;
+    return (want > min_w) ? want : min_w;
 }
 
 EventResult AppButton::OnEventSelf(const Event& e)

@@ -160,8 +160,10 @@ Sharer counts (`mm/page_ref`) sit in 128 KiB heap chunks, one per 128 MiB of
 physical memory, allocated when a frame in that range is first shared.
 
 Proof: host tests `test_mm_high_alias` and `test_mm_high_frames`;
-`tools/test/high-memory-smoke.sh` boots 512 MiB to 8 GiB, commits up to 1.5 GiB
-over eight address spaces, reads it back and checks that every frame returns.
+`tools/test/high-memory-smoke.sh` can boot 512 MiB to 8 GiB, commits up to
+1.5 GiB over eight address spaces, reads it back and checks that every frame
+returns. Only its 2 GiB leg has been run on this code (2026-12-24, TCG): no boot
+has yet used frames above 4 GiB, 1 GiB leaves or KPTI with the high map.
 
 ## Memory reclaim
 
@@ -177,8 +179,9 @@ over eight address spaces, reads it back and checks that every frame returns.
 After them, empty kernel heap memory returns to the frame allocator. Reclaim
 runs at three points:
 
-- The `kreclaim` thread checks every 250 ms. When free memory, low or total,
-  is under 1/12 of low memory it reclaims until 1/8 is free.
+- The `kreclaim` thread checks once a second, or every 250 ms while less than
+  1/8 of low memory is free. When free memory, low or total, is under 1/12 of
+  low memory it reclaims until 1/8 is free.
 - `AllocateUserFrame()` reclaims before it reports that no frame is left. This
   covers user commit, `mmap` and page-cache fills.
 - Page-table allocation, DLL loads and program loads (`KMallocReclaim`) do the

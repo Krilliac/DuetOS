@@ -24,4 +24,9 @@ struct AppButton : Widget<AppButton>
     EventResult OnEventSelf(const Event& e);
 };
 
+/// Width of a key that holds `label` at body size with the control padding on
+/// both sides, on the active theme; at least `min_w`. Caller holds the
+/// compositor lock (it measures with the live font).
+u32 AppButtonWidthFor(const char* label, ChromeTextWeight weight, u32 min_w);
+
 } // namespace duetos::drivers::video::app_widgets

@@ -156,10 +156,14 @@ struct ShellPipePrepareContext
 void ShellUserLaunchInit(duetos::core::UserLaunchContext* launch, const char* fat_path, u64 mount_incarnation)
 {
     char user[duetos::core::kAuthNameMax] = {};
+    // Read before the name: this line does not hold the desktop still, and a
+    // grant for an account that left in between must not count as current.
+    const u64 epoch = duetos::core::PathGrantEpochNow();
     const duetos::core::AuthSessionSnapshot session = duetos::core::AuthCurrentSessionUser(user, sizeof(user));
     const bool own = duetos::core::AuthSnapshotOwnedByLine(session, ShellLineChannel());
     duetos::core::UserLaunchContextInit(launch, duetos::core::UserLaunchImage::Pe, own ? user : nullptr, 0, fat_path,
                                         mount_incarnation);
+    launch->grants.epoch = epoch;
 }
 
 bool ShellPreparePipeChild(duetos::core::Process* child, void* raw_context)
@@ -516,6 +520,8 @@ void CmdLinuxexec(u32 argc, char** argv)
     for (u32 i = 2; i < argc && child_argc < 32; ++i)
         child_argv[child_argc++] = argv[i];
 
+    // GAP: no path grants, because `caps` holds kCapFsWrite, so the program reads none of the files beside it -
+    // revisit when grants can stand beside that cap (ProcessSetPathGrantsBeforePublish).
     const u64 pid = duetos::core::SpawnElfLinux(exec_path, elf_buf, elf_len, caps, duetos::fs::RamfsSandboxRoot(),
                                                 duetos::mm::kFrameBudgetTrusted, duetos::core::kTickBudgetSandbox, caps,
                                                 exec_path, child_argv, child_argc, nullptr, 0);

@@ -161,6 +161,10 @@ bool WindowKeyIsDown(u16)
         g_desk.login = true;
     return g_desk.key_down;
 }
+bool WindowKeyIsOverlays(u16)
+{
+    return false; // test_dp_sec_win32_cfg_input has the overlay's keys
+}
 OverlaySurface OverlayKeyboardOwner()
 {
     return g_desk.keys;

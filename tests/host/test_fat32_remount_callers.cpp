@@ -7,6 +7,9 @@
 // (spawn.cpp), VfsLsDir and FindFat32Mount (shell_filesystem.cpp). The FAT32
 // driver is a fake with one slot whose contents follow g_mount.
 
+#if __has_include("apps/desktop_launch.h")
+#include "apps/desktop_launch.h"
+#endif
 #include "apps/files_path.h"
 #include "apps/user_scope.h"
 #include "arch/x86_64/serial.h"
@@ -44,7 +47,9 @@ i32 g_exit = 0; // what the shell command reported
 std::string g_console;
 std::string g_started; // first byte of the image a process was started from
 u64 g_started_mount = 0;
-u64 g_grants_for_mount = 0; // the mount Files asked the launch grants for
+u64 g_grants_for_mount = 0;       // the mount Files asked the launch grants for
+bool g_switch_after_name = false; // another account signs in once Files has read the name
+bool g_started_current = false;   // the started program's grants were current at the spawn
 } // namespace
 
 namespace duetos::arch
@@ -177,8 +182,9 @@ namespace duetos::core
 void Log(LogLevel, const char*, const char*, const char*, u32) {}
 void LogAWithValue(LogLevel, LogArea, const char*, const char*, u64, const char*, u32) {}
 u64 SpawnElfFile(const char*, const u8* bytes, u64, CapSet, const fs::RamfsNode*, u64, u64, CapSet,
-                 SpawnPrepareCallback, void*)
+                 SpawnPrepareCallback, void* context)
 {
+    g_started_current = PathGrantsCurrent(static_cast<UserLaunchContext*>(context)->grants);
     g_started = static_cast<char>(bytes[0]);
     return 11;
 }
@@ -188,6 +194,7 @@ void UserLaunchContextInit(UserLaunchContext* context, UserLaunchImage, const ch
                            u64 mount_incarnation)
 {
     *context = UserLaunchContext{};
+    context->grants.epoch = PathGrantEpochNow();
     g_grants_for_mount = mount_incarnation;
 }
 bool UserLaunchPrepareChild(Process*, void*)
@@ -205,9 +212,10 @@ LaunchTiming StartLaunchTiming()
     return LaunchTiming(&TestClockNs);
 }
 u64 SpawnPeCommon(const char*, const u8* pe_bytes, u64, const PeByteSource*, CapSet, const fs::RamfsNode*, u64, u64,
-                  CapSet, u32, const char*, u64 origin_incarnation, SpawnPrepareCallback, void*, const char*, u64*,
-                  LaunchTiming&)
+                  CapSet, u32, const char*, u64 origin_incarnation, SpawnPrepareCallback, void* context, const char*,
+                  u64*, LaunchTiming&)
 {
+    g_started_current = PathGrantsCurrent(static_cast<UserLaunchContext*>(context)->grants);
     g_started = static_cast<char>(pe_bytes[0]);
     g_started_mount = origin_incarnation;
     return 12;
@@ -250,9 +258,12 @@ bool ShellStopRequested()
 
 namespace duetos::apps::user_scope
 {
-bool DesktopSessionUser(char*, u32)
+bool DesktopSessionUser(char* out, u32 cap)
 {
-    return false;
+    std::strncpy(out, "alice", cap);
+    if (g_switch_after_name)
+        core::PathGrantEpochAdvance(); // `su bob` in the Terminal, which holds no compositor lock
+    return true;
 }
 } // namespace duetos::apps::user_scope
 
@@ -323,6 +334,27 @@ void LaunchFromFiles()
     EXPECT_EQ(g_mount, 6u);
 }
 
+// A sign-in between reading the name and working out the grants: the program
+// has the folder of the account before, so its grants must not be current.
+void LaunchDuringAccountChange()
+{
+    g_mount = 5;
+    for (const char* name : {"APP.EXE", "HUGE.EXE", "APP.ELF"})
+    {
+        fs::fat32::DirEntry e = Listed(std::strcmp(name, "APP.ELF") == 0 ? "APP.EXE" : name);
+        std::strcpy(e.name, name);
+        for (const bool change : {false, true})
+        {
+            g_switch_after_name = change;
+            g_started.clear();
+            EXPECT_TRUE(apps::files::MaybeLaunchFat32Entry(e));
+            EXPECT_STREQ(g_started.c_str(), "A");
+            EXPECT_EQ(g_started_current, !change);
+        }
+    }
+    g_switch_after_name = false;
+}
+
 const char* Ls(const fs::VfsNode& n)
 {
     g_console.clear();
@@ -382,6 +414,7 @@ int main()
 {
     fs::fat32::g_volume.root_cluster = 2;
     LaunchFromFiles();
+    LaunchDuringAccountChange();
     ListInShell();
     return ::duetos_host_test::finish_main("fat32_remount_callers");
 }

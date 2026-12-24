@@ -11,6 +11,7 @@
 #include "drivers/video/app_widgets/widget_group.h"
 #include "drivers/video/blend_math.h"
 #include "drivers/video/chrome_text.h"
+#include "drivers/video/contrast.h"
 #include "drivers/video/framebuffer.h"
 #include "drivers/video/dialog.h"
 #include "drivers/video/notify.h"
@@ -624,7 +625,7 @@ void ApplyHexviewPalette()
     const u32 bg = p.aurora ? p.body : 0x00101828U;
     const u32 fg = p.aurora ? p.ink : th.console_fg;
     const u32 dim = p.aurora ? p.ink_3 : th.banner_fg;
-    const u32 ink_addr = p.aurora ? p.accent : 0x00808FA0U;
+    const u32 ink_addr = p.aurora ? duetos::drivers::video::ReadableTint(p.accent, bg) : 0x00808FA0U;
 
     auto& toolbar = g_hexview.chain.head;
     toolbar.bg_rgb = p.aurora ? p.wash : 0U;
@@ -851,7 +852,7 @@ void PaintByteGrid(u32 cx, u32 cy, u32 cw, u32 ch)
     const u32 bg = p.aurora ? p.body : 0x00101828U;
     const u32 fg = p.aurora ? p.ink : th.console_fg;
     const u32 dim = p.aurora ? p.ink_3 : th.banner_fg;
-    const u32 ink_addr = p.aurora ? p.accent : 0x00808FA0U;
+    const u32 ink_addr = p.aurora ? duetos::drivers::video::ReadableTint(p.accent, bg) : 0x00808FA0U;
     const u32 ink_hex = fg;
     const u32 ink_ascii = p.aurora ? p.ink_2 : 0x00B0B8C8U;
 
@@ -899,7 +900,7 @@ void PaintByteGrid(u32 cx, u32 cy, u32 cw, u32 ch)
             row_bg = duetos::drivers::video::BlendOver(bg, ink_addr, 24U);
             FramebufferFillRect(cx, row_y, row_w, kRowH, row_bg);
         }
-        FramebufferDrawString(cx + kPad, row_y, addr8, ink_addr, row_bg);
+        FramebufferDrawString(cx + kPad, row_y, addr8, duetos::drivers::video::ReadableTint(ink_addr, row_bg), row_bg);
 
         // 16 hex bytes split 8 / 8.
         u32 col_x = cx + kPad + 8 * 8 + 8; // after offset + 1 space

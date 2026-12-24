@@ -224,6 +224,7 @@ static DuetEtwState* adv_get_etw_state(void)
 #define ERROR_ACCESS_DENIED 5UL
 #define ERROR_REGISTRY_IO_FAILED 1016UL
 #define ERROR_KEY_DELETED 1018UL
+#define ERROR_GEN_FAILURE 31UL
 
 /* Narrow a registry key or value name. The kernel's names are ASCII, so a unit it
  * cannot carry, or a name that does not fit, is refused (0): masking or cutting would
@@ -284,7 +285,8 @@ static LSTATUS adv_ntstatus_to_win32(long long status, LSTATUS invalid_handle_er
         return ERROR_KEY_DELETED;
     if (st == 0xC000014Du) /* STATUS_REGISTRY_IO_FAILED: hive write failed */
         return ERROR_REGISTRY_IO_FAILED;
-    return ERROR_FILE_NOT_FOUND;
+    /* Never "not found": callers act on that answer. */
+    return ERROR_GEN_FAILURE;
 }
 
 #ifndef DUETOS_ADVAPI32_REG_HOST_TEST

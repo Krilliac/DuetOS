@@ -16,9 +16,14 @@
 
 #include "drivers/video/app_widgets/app_button.h"
 #include "drivers/video/app_widgets/app_palette.h"
+#include "drivers/video/ttf.h"
 #include "drivers/video/ui_metrics.h"
 
 #include <cstdio>
+#include <fstream>
+#include <iterator>
+#include <string>
+#include <vector>
 
 namespace duetos::drivers::video
 {
@@ -74,10 +79,84 @@ KeyPaint PaintKey(WidgetStateFlags flags, duetos::u32 bg_rgb, duetos::u32 fg_rgb
     return {fill, ui_theme_host::TextDraws().empty() ? fill : ui_theme_host::TextDraws().back().fg};
 }
 
+// First and last column with ink of a key 58 px wide at x = 100 with this
+// label. The key's fill is flat, so ink is every pixel that differs from it.
+struct InkColumns
+{
+    duetos::u32 first = 0xFFFFFFFFU;
+    duetos::u32 last = 0;
+};
+
+InkColumns LabelColumns(const char* label)
+{
+    constexpr duetos::u32 kFill = 0x00405060;
+    Canvas().Reset(400, 200, kFill); // the same outside the key, to see an overrun
+    AppButton key;
+    key.bounds = Rect{100, 50, 58, 22};
+    key.label = label;
+    key.bg_rgb = kFill;
+    key.fg_rgb = 0x00FFFFFF;
+    Compose compose;
+    key.Paint(compose);
+    InkColumns ink;
+    for (duetos::u32 y = 54; y < 68; ++y) // inside the bitmap themes' border
+        for (duetos::u32 x = 0; x < 400; ++x)
+            if (Canvas().At(x, y) != kFill && x != 100 && x != 157)
+            {
+                ink.first = (x < ink.first) ? x : ink.first;
+                ink.last = (x > ink.last) ? x : ink.last;
+            }
+    return ink;
+}
+
+// Notes put "Open File" on a 58 px key: 55 px of text at body size, 72 px in
+// 8x8 cells.
+void TestALongLabelStaysInsideItsKey()
+{
+    ThemeSet(ThemeId::Classic);
+    const InkColumns bitmap = LabelColumns("Open File");
+    EXPECT_TRUE(bitmap.first >= 100 && bitmap.first < 158);
+    EXPECT_TRUE(bitmap.last < 158);
+    // Seven cells fit; a word that fits is not cut.
+    const InkColumns whole = LabelColumns("REFRESH");
+    EXPECT_EQ(whole.last + 1 - whole.first, 56U);
+    // A key made for its word shows all of it, and is never under the minimum.
+    EXPECT_EQ(AppButtonWidthFor("Open File", ChromeTextWeight::Regular, 58), 72U + 2U * UiMetrics().pad_control_x);
+    EXPECT_EQ(AppButtonWidthFor("NEW", ChromeTextWeight::Regular, 58), 58U);
+    EXPECT_EQ(AppButtonWidthFor("", ChromeTextWeight::Regular, 58), 58U);
+
+    std::ifstream in(std::string(DUETOS_SOURCE_DIR) + "/userland/assets/fonts/duet-chrome.ttf", std::ios::binary);
+    const std::vector<duetos::u8> bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    EXPECT_FALSE(bytes.empty());
+    const auto font = TtfLoad(bytes.data(), static_cast<duetos::u32>(bytes.size()));
+    EXPECT_TRUE(font.has_value());
+    if (!font.has_value())
+        return;
+    const TtfFont face = font.value();
+    TtfChromeFontSet(&face);
+    ThemeSet(ThemeId::Duet);
+    const InkColumns ttf = LabelColumns("Open File");
+    std::fprintf(stderr, "Open File on a key at 100..157: ink %u..%u\n", ttf.first, ttf.last);
+    EXPECT_TRUE(ttf.first >= 100 + UiMetrics().grid && ttf.first < 158);
+    EXPECT_TRUE(ttf.last < 158 - UiMetrics().grid);
+    // The four Notes keys fit its 380 px window on both kinds of theme.
+    for (const ThemeId id : {ThemeId::Duet, ThemeId::Classic})
+    {
+        ThemeSet(id);
+        duetos::u32 total = 2U * 6U + 3U * 6U;
+        for (const char* label : {"NEW", "Open File", "Save File", "FIND"})
+            total += AppButtonWidthFor(label, ChromeTextWeight::Regular, 58);
+        EXPECT_TRUE(total <= 378U);
+    }
+    TtfChromeFontSet(nullptr);
+}
+
 } // namespace
 
 int main()
 {
+    TestALongLabelStaysInsideItsKey();
+
     struct ThemeCase
     {
         ThemeId id;

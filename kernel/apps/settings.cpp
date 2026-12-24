@@ -375,7 +375,8 @@ void ApplySettingsPalette()
         if (surf.aurora)
         {
             btn->bg_rgb = active ? surf.sel_bg : surf.surface_recess; // AppButton adds the hover wash
-            btn->fg_rgb = active ? surf.sel_fg : (hovered ? surf.fg : surf.fg_muted);
+            // Under the wash only the full ink reads, on the active tab too.
+            btn->fg_rgb = hovered ? surf.fg : (active ? surf.sel_fg : surf.fg_muted);
         }
         else
         {

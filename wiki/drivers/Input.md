@@ -166,6 +166,14 @@ NKRO, Bluetooth, virtio-input) remembers it in a `HeldKeys` table
 (`held_keys.h`). A PS/2 or virtio key that repeats as another character
 releases the first one before it presses the next.
 
+What a Windows program reads as held (`GetAsyncKeyState`,
+`SYS_WIN_GET_KEYSTATE`) is a bitmap that the keyboard reader keeps
+(`WindowInputTrackKey`). It answers only the program in front, and not while an
+overlay has the keyboard. A key that was pressed into an overlay (the launcher,
+the quake shell) stays the overlay's until it is released, also when the overlay
+closes first; a program with `kCapInput` sees it. The sign-in gate, the secure
+screen and the elevation prompt clear the bitmap.
+
 A keyboard that is unplugged, or whose controller is reset, with keys down
 cannot report their release. Its driver sends it, once per key: USB in the
 device teardown (`HidKeyboardReleaseAll`, after the last report was taken),

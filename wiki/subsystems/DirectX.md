@@ -257,7 +257,8 @@ rasteriser (`RasterRoundedBox`). A shape partly outside
 the target is sent as it is; only one that does not fit 16.16 is shortened,
 at edges whose corners are out of view.
 
-A shape costs what it draws, not the box around it. For every row the
+A shape on the scale of the target costs what it draws, not the box around
+it. For every row the
 rasteriser works out which columns can lie within half the stroke and half
 a pixel of the edge and computes the distance only there; the hole of an
 outline is skipped and the inside of a fill is written without a distance.
@@ -267,7 +268,11 @@ the row. `D2dRenderTarget::pixels_visited` counts the pixels looked at
 its box; a line across the window: its length, where it was all 2073600).
 Host test `gwd_d2d_cost` holds every shape to three times the pixels it
 blends plus sixteen per row, and compares circles, ellipses, lines and
-clipped shapes with their true distance pixel by pixel.
+clipped shapes with their true distance pixel by pixel. That ratio is no
+bound for every input: a 26000 pixel wide line that passes the corner of the
+target looks at millions of pixels and draws none. What always holds, and what
+the test checks on such inputs, is that a command looks at no pixel twice and
+at none outside the clip, so none costs more than filling the clip.
 
 Text comes from the outlines of the system font
 (`d2d_glyph.{h,cpp}`): exact area coverage at any size and fraction of a
@@ -290,6 +295,7 @@ letter. A letter or line whose layout position has reached the largest
 16.16 coordinate is not drawn: the layout can no longer tell such letters
 apart, and with an origin at the smallest coordinate they would all land on
 the target again (256 letters of a huge em size, each covering all of it).
+A corner radius under half a pixel is drawn as a square corner.
 `d2d1.dll` splits a frame into as many batches as it needs (62 commands,
 1024 characters each), reopening the clips in every batch, and cuts text
 of more than 256 characters or 32 lines where the kernel breaks its lines. Host

@@ -1752,7 +1752,8 @@ void DoWinGetKeyState(arch::TrapFrame* frame)
     CompositorLock();
     // Sample first, decide second: a login gate or secure screen that comes up
     // in between then hides the sample instead of leaking it.
-    const bool down = WindowKeyIsDown(code);
+    // A key pressed into an overlay stays the overlay's until it is released.
+    const bool down = WindowKeyIsDown(code) && (has_input || !WindowKeyIsOverlays(code));
     const bool allowed = CallerMayUseInputLocked(proc->pid, has_input, /*keys=*/true);
     CompositorUnlock();
     // Win32 layout: bit 15 = currently down, bit 0 = toggled.

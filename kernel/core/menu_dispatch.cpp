@@ -40,6 +40,7 @@
 
 #include "apps/browser.h"
 #include "apps/dbg.h"
+#include "apps/desktop_launch.h"
 #include "apps/devicemgr.h"
 #include "apps/files.h"
 #include "apps/firewall.h"
@@ -47,7 +48,6 @@
 #include "apps/screenshot.h"
 #include "apps/shortcut_table.h"
 #include "apps/terminal.h"
-#include "apps/user_scope.h"
 #include "arch/x86_64/serial.h"
 #include "core/init.h"
 #include "core/session_restore.h"
@@ -646,12 +646,10 @@ void DispatchMenuAction(duetos::u32 action, duetos::u32 ctx, duetos::u32 window_
                         // What the program may reach on disk: its own folder
                         // and its data folder.
                         const bool is_pe = sk == duetos::drivers::video::ShortcutKind::Pe;
-                        char session_user[duetos::core::kAuthNameMax] = {};
-                        (void)duetos::apps::user_scope::DesktopSessionUser(session_user, sizeof(session_user));
                         duetos::core::UserLaunchContext launch;
-                        duetos::core::UserLaunchContextInit(
+                        duetos::apps::DesktopUserLaunchInit(
                             &launch, is_pe ? duetos::core::UserLaunchImage::Pe : duetos::core::UserLaunchImage::Elf,
-                            session_user, 0, path_buf, ent.mount_incarnation);
+                            path_buf, ent.mount_incarnation);
                         duetos::u64 pid = 0;
                         if (is_pe)
                         {

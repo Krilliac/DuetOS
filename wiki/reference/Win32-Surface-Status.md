@@ -74,8 +74,11 @@ When a slice ADDS a new DLL or new method:
 
 **124** markers (30 `STUB`, 94 `GAP`) under `userland/libs/`, `kernel/subsystems/win32/`.
 
+**113** markers (30 `STUB`, 83 `GAP`) under `userland/libs/`, `kernel/subsystems/win32/`.
+
 | Area | STUB | GAP |
 |---|---:|---:|
+| `kernel/subsystems/win32/dir_syscall.cpp` | 0 | 1 |
 | `kernel/subsystems/win32/registry.cpp` | 0 | 1 |
 | `kernel/subsystems/win32/spawn_syscall.cpp` | 0 | 1 |
 | `kernel/subsystems/win32/thread_syscall.cpp` | 0 | 1 |
@@ -689,7 +692,9 @@ syscall routing shows up immediately.
   filesystem. A READONLY flip on a filesystem that stores no mode (FAT32, ramfs)
   fails with `ERROR_NOT_SUPPORTED`; a missing path is `ERROR_FILE_NOT_FOUND`.
   A caller without the right to read files gets `ERROR_ACCESS_DENIED` from
-  `GetFileAttributes{,Ex}A/W` and `SetFileAttributesA/W`, not "not found".
+  `GetFileAttributes{,Ex}A/W` and `SetFileAttributesA/W`, not "not found". That
+  is the 64-bit kernel32; the PE32 one sets no error code when
+  `GetFileAttributesA/W` fails and has no `SetFileAttributes`.
   A read-only DuetFS mapping or volume is `ERROR_ACCESS_DENIED`. The kernel
   expands symlinks inside the caller's root and DuetFS then follows none, so a
   name swapped for a symlink in between is refused (`ERROR_ACCESS_DENIED`).

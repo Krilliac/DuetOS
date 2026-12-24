@@ -25,6 +25,7 @@
 #include "drivers/video/app_widgets/widget_group.h"
 #include "drivers/video/blend_math.h"
 #include "drivers/video/chrome_text.h"
+#include "drivers/video/contrast.h"
 #include "drivers/video/framebuffer.h"
 #include "drivers/video/notify.h"
 #include "drivers/video/theme.h"
@@ -537,7 +538,7 @@ DmColors CurrentColors()
             p.body,
             p.ink,
             p.ink_3,
-            p.accent,
+            duetos::drivers::video::ReadableTint(p.accent, p.sel), // headings, on the body and on the selected row
             p.sel,
             duetos::drivers::video::BlendOver(p.body, p.accent, 20U),
             light ? 0x001E7E34U : 0x004CD964U,

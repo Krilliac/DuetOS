@@ -64,6 +64,7 @@ class ProfileBootVerdictIntegrationTests(unittest.TestCase):
 
         shutil.copy2(PROFILE_RUNNER, self.root / "tools/test/profile-boot-smoke.sh")
         shutil.copy2(VERIFIER, self.root / "tools/test/verify-boot-verdict.py")
+        shutil.copy2(ROOT / "tools/test/boot-flavor.sh", self.root / "tools/test/boot-flavor.sh")
         shutil.copy2(ROOT / "tools/test/lockdep-pairs.sh", self.root / "tools/test/lockdep-pairs.sh")
         shutil.copy2(ROOT / "tools/test/lockdep-allowlist.txt", self.root / "tools/test/lockdep-allowlist.txt")
         self._write_executable(self.root / "tools/qemu/run.sh", FAKE_RUNNER)

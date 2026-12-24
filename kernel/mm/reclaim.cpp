@@ -54,15 +54,11 @@ bool MaySleepHere()
     return cpu::CurrentCpu()->held_locks_count == 0;
 }
 
-constexpr u64 kPollTicks = 25;       // 250 ms
-constexpr u64 kIdlePollTicks = 1000; // short, but nothing left to give: look again in 10 s
-
 void ReclaimThread(void*)
 {
     for (;;)
     {
-        const bool useful = ReclaimToHighWatermark();
-        sched::SchedSleepTicks(useful ? kPollTicks : kIdlePollTicks);
+        sched::SchedSleepTicks(ReclaimNextLookTicks(ReclaimToHighWatermark()));
     }
 }
 #endif
@@ -192,6 +188,18 @@ bool ReclaimToHighWatermark()
             return false;
         }
     }
+}
+
+u64 ReclaimNextLookTicks(bool useful)
+{
+    constexpr u64 kNearTicks = 25;        // 250 ms
+    constexpr u64 kPlentyTicks = 100;     // 1 s; an allocation that finds nothing reclaims by itself
+    constexpr u64 kExhaustedTicks = 1000; // 10 s
+    if (!useful)
+    {
+        return kExhaustedTicks;
+    }
+    return (Shortage(kHighWatermarkDivisor).bytes == 0) ? kPlentyTicks : kNearTicks;
 }
 
 void ReclaimIfNoLowFrame()

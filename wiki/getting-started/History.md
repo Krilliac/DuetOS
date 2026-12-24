@@ -2257,6 +2257,10 @@ Four parallel slices landed together, retiring 5 `// STUB:` markers (36 → 31):
 
 - **32-bit programs catch C++ exceptions** (`userland/libs/common/duet_cxx_frame32.h`, `userland/libs/vcruntime140_32/`, `userland/apps/pe32_cxxeh/`, `tests/host/test_pe32_cxx_frame.cpp`) -- `__CxxFrameHandler3` for i386 with destructor unwinding, rethrow and nested catches; the fs:[0] dispatcher no longer stops at 64 frames and suits the C++ runtime linked into /MT programs.
 
+### Fleet 2026-12-23 (c-msi)
+
+- **Simple `.msi` packages install and uninstall** (`userland/libs/msi/`, `msiexec.exe`, `tests/host/test_msi_installer.cpp`): files, registry values and shortcuts of a package without custom actions, and an uninstall that never takes a failed lookup for "not there". See [Windows Installer](../subsystems/Windows-Installer.md).
+
 ### Fleet 2026-12-21 (b1-high-memory)
 
 - **All RAM is usable, and caches give memory back** — RAM above 1 GiB has its own kernel map and holds user pages and the page cache (MEM-02); `mm/reclaim` drops unused DLL copies, clean file pages and the old wallpaper before a program is refused memory (MEM-07).
