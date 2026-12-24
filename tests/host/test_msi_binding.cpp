@@ -41,11 +41,35 @@ std::map<std::string, std::string> g_files;
 std::set<std::string> g_dirs;
 std::set<std::string> g_keys;
 std::map<std::string, std::string> g_values; // "key|name" -> data
+std::map<std::string, DWORD> g_types;        // the same -> type
 DWORD g_error = 0;
 bool g_may_write = true;   // kCapFsWrite: files and registry
 std::string g_late_file;   // another program creates it right before our CREATE_NEW
 std::string g_write_limit; // writes to this file fail after the first byte
 std::string g_console;
+bool g_profile_known = true;
+std::string g_locked;   // DeleteFileA answers "sharing violation" for this file
+DWORD g_attr_error = 0; // GetFileAttributesA fails with it although the file is there
+
+// Lookups fail while the file or key may well be there: the kernel's table of 8
+// registry handles per process is full, the right to read is gone. Lookup number
+// g_fail_at fails, and every later one too when g_fail_all is set.
+int g_lookups = 0;
+int g_fail_at = -1;
+bool g_fail_all = false;
+
+bool LookupFails()
+{
+    const int n = g_lookups++;
+    return g_fail_at >= 0 && (n == g_fail_at || (g_fail_all && n > g_fail_at));
+}
+
+void FailLookups(int at, bool all)
+{
+    g_lookups = 0;
+    g_fail_at = at;
+    g_fail_all = all;
+}
 
 std::string Parent(const std::string& path)
 {
@@ -69,6 +93,11 @@ void Reset()
     g_dirs = {"X:"};
     g_keys = {"Software"};
     g_values.clear();
+    g_types.clear();
+    FailLookups(-1, false);
+    g_profile_known = true;
+    g_locked.clear();
+    g_attr_error = 0;
     g_error = 0;
     g_may_write = true;
     g_late_file.clear();
@@ -113,7 +142,13 @@ BOOL RemoveDirectoryA(const char*)
 }
 DWORD GetFileAttributesA(const char* path)
 {
-    return g_files.count(path) != 0 || g_dirs.count(path) != 0 ? 0x80u : 0xFFFFFFFFu;
+    if (g_attr_error != 0 || LookupFails())
+        g_error = g_attr_error != 0 ? g_attr_error : 5;
+    else if (g_files.count(path) == 0 && g_dirs.count(path) == 0)
+        g_error = 2;
+    else
+        return 0x80u;
+    return 0xFFFFFFFFu;
 }
 HANDLE CreateFileA(const char* path, DWORD, DWORD, void*, DWORD disposition, DWORD, HANDLE)
 {
@@ -169,6 +204,8 @@ BOOL DeleteFileA(const char* path)
 {
     if (!g_may_write)
         g_error = 5;
+    else if (g_locked == path)
+        g_error = 32;
     else if (g_files.erase(path) == 0)
         g_error = 2;
     else
@@ -181,6 +218,8 @@ HANDLE GetStdHandle(DWORD)
 }
 LSTATUS RegOpenKeyExA(HANDLE, const char* sub, DWORD, DWORD, HANDLE* out)
 {
+    if (LookupFails())
+        return 87; // what advapi32 makes of a full handle table
     if (g_keys.count(sub) == 0)
         return 2;
     *out = NewHandle(sub);
@@ -199,16 +238,31 @@ LSTATUS RegCloseKey(HANDLE key)
 {
     return CloseHandle(key) ? 0 : 6;
 }
-LSTATUS RegSetValueExA(HANDLE key, const char* name, DWORD, DWORD, const unsigned char* data, DWORD len)
+LSTATUS RegSetValueExA(HANDLE key, const char* name, DWORD, DWORD type, const unsigned char* data, DWORD len)
 {
     if (!g_may_write)
         return 5;
     g_values[At(key).path + "|" + name] = std::string(reinterpret_cast<const char*>(data), len);
+    g_types[At(key).path + "|" + name] = type;
     return 0;
 }
-LSTATUS RegQueryValueExA(HANDLE key, const char* name, DWORD*, DWORD*, unsigned char*, DWORD*)
+LSTATUS RegQueryValueExA(HANDLE key, const char* name, DWORD*, DWORD* type, unsigned char* data, DWORD* len)
 {
-    return g_values.count(At(key).path + "|" + name) != 0 ? 0 : 2;
+    if (LookupFails())
+        return 87;
+    const auto value = g_values.find(At(key).path + "|" + name);
+    if (value == g_values.end())
+        return 2;
+    const DWORD cap = *len;
+    *len = static_cast<DWORD>(value->second.size());
+    if (type != nullptr)
+        *type = g_types[value->first];
+    if (data == nullptr)
+        return 0;
+    if (cap < *len)
+        return 234;
+    std::memcpy(data, value->second.data(), *len);
+    return 0;
 }
 LSTATUS RegDeleteValueA(HANDLE key, const char* name)
 {
@@ -236,13 +290,28 @@ LSTATUS RegDeleteTreeW(HANDLE, const WCHAR* sub)
                   [&](const auto& v) { return v.first.rfind(key + "|", 0) == 0 || v.first.rfind(key + "\\", 0) == 0; });
     return 0;
 }
-LSTATUS RegEnumKeyExA(HANDLE, DWORD, char*, DWORD*, DWORD*, char*, DWORD*, void*)
+LSTATUS RegEnumKeyExA(HANDLE key, DWORD index, char* name, DWORD* len, DWORD*, char*, DWORD*, void*)
 {
+    if (LookupFails())
+        return 87;
+    for (const std::string& other : g_keys)
+    {
+        if (Parent(other) != At(key).path || other == At(key).path || index-- != 0)
+            continue;
+        const std::string leaf = other.substr(At(key).path.size() + 1);
+        if (*len <= leaf.size())
+            return 234;
+        *len = static_cast<DWORD>(leaf.size());
+        std::strcpy(name, leaf.c_str());
+        return 0;
+    }
     return 259;
 }
 LSTATUS RegQueryInfoKeyA(HANDLE key, char*, DWORD*, DWORD*, DWORD* subkeys, DWORD*, DWORD*, DWORD* values, DWORD*,
                          DWORD*, DWORD*, void*)
 {
+    if (LookupFails())
+        return 87;
     *subkeys = 0;
     *values = 0;
     for (const std::string& other : g_keys)
@@ -253,9 +322,203 @@ LSTATUS RegQueryInfoKeyA(HANDLE key, char*, DWORD*, DWORD*, DWORD* subkeys, DWOR
 }
 long SHGetFolderPathA(HANDLE, int, HANDLE, DWORD, char* path)
 {
+    if (!g_profile_known)
+        return -1;
     std::strcpy(path, kProfile.c_str());
     return 0;
 }
+
+namespace
+{
+
+const std::string kEntry = std::string(MSI_UNINSTALL_KEY) + MSI_FIXTURE_PRODUCT;
+const std::string kCache = kProfile + "\\AppData\\Local\\Microsoft\\Installer\\" + MSI_FIXTURE_PRODUCT + ".msi";
+
+struct Snapshot
+{
+    std::map<std::string, std::string> files, values;
+    std::set<std::string> keys;
+    bool operator==(const Snapshot&) const = default;
+};
+
+Snapshot Now()
+{
+    return {g_files, g_values, g_keys};
+}
+
+void Restore(const Snapshot& state)
+{
+    Reset();
+    g_dirs = {"X:"};
+    g_files = state.files;
+    g_values = state.values;
+    g_keys = state.keys;
+}
+
+UINT Install()
+{
+    return MsiInstallProductA(kPackage.c_str(), "");
+}
+
+UINT Remove()
+{
+    return MsiConfigureProductA(MSI_FIXTURE_PRODUCT, 0, INSTALLSTATE_ABSENT);
+}
+
+// The product is installed and the caller holds every registry handle it may
+// have. That is not "not installed": nothing goes, and it can be removed later.
+void AFailedLookupIsNotAnAbsentProduct()
+{
+    Reset();
+    EXPECT_EQ(Install(), 0u);
+    const Snapshot installed = Now();
+    EXPECT_EQ(installed.files.count(kCache), 1u);
+
+    FailLookups(0, true);
+    const UINT removed = Remove();
+    EXPECT_TRUE(removed != 0 && removed != MSI_ERR_UNKNOWN_PRODUCT);
+    EXPECT_TRUE(Now() == installed);
+    FailLookups(0, true);
+    const UINT again = Install();
+    EXPECT_TRUE(again != 0);
+    EXPECT_TRUE(Now() == installed);
+
+    FailLookups(-1, false);
+    EXPECT_EQ(Remove(), 0u);
+    EXPECT_EQ(g_files.size(), 1u);
+    EXPECT_TRUE(g_values.empty());
+}
+
+// The same for every single lookup on the way, failing alone or with all that
+// follow, whatever state the product is in: an installed product keeps its
+// cached package until it is gone, and once lookups work again it can always be
+// removed and installed.
+void AnyLookupMayFail()
+{
+    Reset();
+    const Snapshot absent = Now();
+    EXPECT_EQ(Install(), 0u);
+    const Snapshot installed = Now();
+    Snapshot half = installed; // an install that stopped before its last value
+    half.values.erase(kEntry + "|WindowsInstaller");
+    Snapshot leftover = absent; // and one that stopped before the entry's first value
+    leftover.files[kCache] = installed.files.at(kCache);
+    leftover.keys = installed.keys;
+
+    int failed = 0;
+    for (const Snapshot* state : std::initializer_list<const Snapshot*>{&absent, &installed, &half, &leftover})
+    {
+        for (const bool install : {true, false})
+        {
+            for (const bool all : {true, false})
+            {
+                for (int at = 0;; ++at)
+                {
+                    Restore(*state);
+                    FailLookups(at, all);
+                    const UINT rc = install ? Install() : Remove();
+                    const bool reached = g_lookups > at;
+                    FailLookups(-1, false);
+                    if (!reached)
+                        break;
+                    failed += rc != 0;
+                    if (state == &installed && install)
+                    {
+                        EXPECT_TRUE(rc != 0);
+                        EXPECT_TRUE(Now() == installed);
+                    }
+                    if (state == &installed || state == &half)
+                    {
+                        EXPECT_TRUE(rc != MSI_ERR_UNKNOWN_PRODUCT);
+                        // As long as the entry is there, so is what removes the product.
+                        EXPECT_TRUE(g_keys.count(kEntry) == 0 || g_files.count(kCache) != 0);
+                    }
+                    if (rc == 0)
+                        EXPECT_EQ(g_files.count(kHello), install ? size_t{1} : size_t{0});
+                    const UINT later = Remove();
+                    EXPECT_TRUE(later == 0 || later == MSI_ERR_UNKNOWN_PRODUCT);
+                    EXPECT_EQ(g_files.size(), 1u);
+                    EXPECT_EQ(g_keys.count(kEntry), 0u);
+                    EXPECT_TRUE(g_values.empty());
+                    EXPECT_EQ(Install(), 0u);
+                }
+            }
+        }
+    }
+    EXPECT_TRUE(failed > 100);
+}
+
+// Listing: a product that could not be looked up is not "unknown", and a list
+// that broke off is not at its end.
+void ListingReportsWhatItCouldNotRead()
+{
+    Reset();
+    char code[39] = "";
+    EXPECT_EQ(MsiEnumProductsA(0, code), 259u); // no Uninstall key at all
+    EXPECT_EQ(MsiQueryProductStateA(MSI_FIXTURE_PRODUCT), INSTALLSTATE_UNKNOWN);
+    EXPECT_EQ(Install(), 0u);
+    EXPECT_EQ(MsiEnumProductsA(0, code), 0u);
+    EXPECT_EQ(std::string(code), std::string(MSI_FIXTURE_PRODUCT));
+    EXPECT_EQ(MsiEnumProductsA(1, code), 259u);
+    EXPECT_EQ(MsiQueryProductStateA(MSI_FIXTURE_PRODUCT), INSTALLSTATE_DEFAULT);
+
+    for (int at = 0;; ++at)
+    {
+        FailLookups(at, false);
+        const UINT listed = MsiEnumProductsA(0, code);
+        const bool reached = g_lookups > at;
+        if (!reached)
+            break;
+        EXPECT_EQ(listed, 1610u); // ERROR_BAD_CONFIGURATION
+    }
+    char name[64];
+    for (int at = 0; at < 3; ++at) // the key, the mark, the value
+    {
+        DWORD len = sizeof(name);
+        FailLookups(at, false);
+        EXPECT_EQ(MsiGetProductInfoA(MSI_FIXTURE_PRODUCT, "ProductName", name, &len), 1610u);
+        FailLookups(at, false);
+        EXPECT_EQ(MsiQueryProductStateA(MSI_FIXTURE_PRODUCT), -6); // INSTALLSTATE_BADCONFIG
+    }
+}
+
+// A file that could be neither deleted nor looked at is still there.
+void ARefusedDeleteIsNotAMissingFile()
+{
+    for (const DWORD query : {5u, 2u}) // 2: a lower layer may call any failure that
+    {
+        Reset();
+        EXPECT_EQ(Install(), 0u);
+        g_locked = kHello;
+        g_attr_error = query;
+        EXPECT_TRUE(Remove() != 0);
+        g_attr_error = 0;
+        EXPECT_EQ(g_files.count(kHello), 1u);
+        EXPECT_EQ(g_files.count(kCache), 1u);
+        EXPECT_EQ(g_keys.count(kEntry), 1u);
+        g_locked.clear();
+        EXPECT_EQ(Remove(), 0u);
+        EXPECT_EQ(g_files.size(), 1u);
+    }
+}
+
+// Without the profile the cached package cannot be found; that says nothing
+// about the product.
+void AnUnknownProfileIsNotAnAbsentProduct()
+{
+    Reset();
+    EXPECT_EQ(Install(), 0u);
+    g_values.erase(kEntry + "|WindowsInstaller"); // an uninstall that stopped part way
+    const Snapshot before = Now();
+    g_profile_known = false;
+    const UINT rc = Remove();
+    EXPECT_TRUE(rc != 0 && rc != MSI_ERR_UNKNOWN_PRODUCT);
+    EXPECT_TRUE(Now() == before);
+    g_profile_known = true;
+    EXPECT_EQ(Remove(), 0u);
+}
+
+} // namespace
 
 int main()
 {
@@ -307,5 +570,11 @@ int main()
     EXPECT_EQ(MsiInstallProductA(kPackage.c_str(), ""), 1603u);
     EXPECT_EQ(g_files.size(), 1u);
     EXPECT_EQ(g_keys.size(), 1u);
+
+    AFailedLookupIsNotAnAbsentProduct();
+    AnyLookupMayFail();
+    ListingReportsWhatItCouldNotRead();
+    ARefusedDeleteIsNotAMissingFile();
+    AnUnknownProfileIsNotAnAbsentProduct();
     return ::duetos_host_test::finish_main("msi_binding");
 }

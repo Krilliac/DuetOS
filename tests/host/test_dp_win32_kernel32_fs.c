@@ -15,6 +15,7 @@ static int g_rename_calls = 0;
 static int g_mkdir_calls = 0;
 static long long g_mkdir_rv = 0;
 static int g_qattr_calls = 0;
+static long long g_qattr_rv = 0; /* != 0: every query answers it */
 static int g_setmode_calls = 0;
 static int g_spawn_calls = 0;
 static int g_qattr_truncated_hits = 0;
@@ -74,7 +75,7 @@ static long long QueryAttrsSyscall(const char* kpath, int len, unsigned char* in
             *(unsigned*)(info56 + 48) = 0x10u; /* FILE_ATTRIBUTE_DIRECTORY */
         return 0;
     }
-    return -1;
+    return g_qattr_rv != 0 ? g_qattr_rv : -1;
 }
 static long long SetModeSyscall(const char* kpath, int len, unsigned clear_bits, unsigned set_bits)
 {
@@ -247,6 +248,7 @@ static void reset_fs_mock(void)
     g_mkdir_calls = 0;
     g_mkdir_rv = 0;
     g_qattr_calls = 0;
+    g_qattr_rv = 0;
     g_setmode_calls = 0;
     g_spawn_calls = 0;
     g_qattr_truncated_hits = 0;
@@ -272,6 +274,25 @@ static void test_create_directory_reports_denied(void)
     g_mkdir_rv = (long long)0xC0000035ULL; /* the handler's own failure status */
     W2A_EXPECT(CreateDirectoryA("X:\\none\\new", (void*)0) == 0);
     W2A_EXPECT(g_w2a_last_error == 3u);
+}
+
+/* A caller without kCapFsRead gets -EACCES from the central syscall gate. "Not
+ * found" would tell it that the file is not there. */
+static void test_file_attributes_report_denied(void)
+{
+    unsigned char data[36];
+
+    reset_fs_mock();
+    W2A_EXPECT(GetFileAttributesA("X:\\d\\there.txt") == 0xFFFFFFFFu);
+    W2A_EXPECT(g_w2a_last_error == 2u);
+
+    g_qattr_rv = -13; /* -EACCES */
+    W2A_EXPECT(GetFileAttributesA("X:\\d\\there.txt") == 0xFFFFFFFFu);
+    W2A_EXPECT(g_w2a_last_error == 5u);
+    g_w2a_last_error = 0u;
+    W2A_EXPECT(GetFileAttributesExA("X:\\d\\there.txt", 0, data) == 0);
+    W2A_EXPECT(g_w2a_last_error == 5u);
+    W2A_EXPECT(GetFileAttributesA("X:\\") == 0x10u); /* a drive root needs no lookup */
 }
 
 static void test_overlong_a_paths_fail_closed(void)
@@ -470,6 +491,7 @@ int main(void)
     test_flush_waits_for_the_reader();
     test_createprocess_returns_process_handle();
     test_create_directory_reports_denied();
+    test_file_attributes_report_denied();
     test_overlong_a_paths_fail_closed();
     test_wide_paths_reject_non_latin1_and_overflow();
     test_createprocess_w_and_long_cwd_query();

@@ -749,6 +749,33 @@ void AdditionsToTheEntryGoWithTheProduct()
     EXPECT_EQ(back.keys[kUninstall].size(), 1u);
 }
 
+// An uninstall that stops while the entry's tree goes, its subkey already gone:
+// the product is no longer listed, so the next install heals it instead of
+// answering "already installed".
+void AStopInsideTheEntryUnlistsTheProduct()
+{
+    FakeSystem installed;
+    EXPECT_EQ(Install(installed, kMsiFixture_good), 0u);
+    installed.AddKey(kUninstall + "\\Extra");
+    int inside = 0;
+    for (int n = 0; n < 200; ++n)
+    {
+        FakeSystem dying = installed;
+        dying.fuel = n;
+        (void)Uninstall(dying);
+        if (!dying.Dead())
+            break;
+        if (dying.keys.count(kUninstall + "\\Extra") != 0 || dying.keys.count(kUninstall) == 0)
+            continue;
+        ++inside;
+        EXPECT_FALSE(Listed(dying));
+        dying.fuel = -1;
+        EXPECT_EQ(Install(dying, kMsiFixture_good), 0u);
+        EXPECT_TRUE(Listed(dying));
+    }
+    EXPECT_EQ(inside, 1);
+}
+
 // Another program creates a destination after the installer looked: the install
 // fails and that program's file and value stay as they are.
 void LateFilesAndValuesSurvive()
@@ -902,6 +929,42 @@ void ChainsStayInsideTheFile()
     ExpectRefusedBytes(bad);
 }
 
+// A directory tree that loops: the walk for a name gives up before it reaches
+// the entry behind the loop. That must not read as "no CustomAction rows".
+void ALoopInTheDirectoryHidesNoTable()
+{
+    std::vector<u8> bad(kMsiFixture_custom, kMsiFixture_custom + sizeof(kMsiFixture_custom));
+    MsiCfb cfb;
+    EXPECT_TRUE(MsiCfbOpen(&cfb, bad.data(), static_cast<u32>(bad.size())) != 0);
+    u16 name[32];
+    const u32 hidden = MsiCfbFind(&cfb, name, MsiStreamName("CustomAction", 1, name));
+    EXPECT_TRUE(hidden != MSI_CFB_NONE);
+    const std::vector<u8> dir(cfb.dir, cfb.dir + static_cast<size_t>(cfb.dir_count) * 128);
+    MsiCfbClose(&cfb);
+    if (hidden == MSI_CFB_NONE)
+        return;
+
+    // Every other stream in one chain of right siblings; the last one is its own
+    // right sibling and has the hidden one on its left.
+    std::vector<u32> chain;
+    for (u32 id = 1; id * 128 < dir.size(); ++id)
+        if (dir[id * 128 + 0x42] == 2 && id != hidden)
+            chain.push_back(id);
+    const auto raw = [&](u32 id)
+    { return std::search(bad.begin() + 512, bad.end(), &dir[id * 128], &dir[id * 128] + 128) - bad.begin(); };
+    std::map<u32, size_t> at;
+    for (u32 id = 0; id * 128 < dir.size(); ++id)
+        at[id] = static_cast<size_t>(raw(id));
+    MsiPut32(bad.data() + at[0] + 0x4C, chain.front());
+    for (size_t i = 0; i < chain.size(); ++i)
+    {
+        const bool last = i + 1 == chain.size();
+        MsiPut32(bad.data() + at[chain[i]] + 0x44, last ? hidden : MSI_CFB_NONE);
+        MsiPut32(bad.data() + at[chain[i]] + 0x48, last ? chain[i] : chain[i + 1]);
+    }
+    ExpectRefusedBytes(bad);
+}
+
 // A cabinet block that claims more bytes than the cabinet has left. The stream
 // would decompress all the same, so only the bound can refuse it.
 void CabinetBlocksStayInsideTheCabinet()
@@ -1013,6 +1076,7 @@ int main()
     ForeignUninstallEntrySurvives();
     PackagesCannotWriteUninstallEntries();
     AdditionsToTheEntryGoWithTheProduct();
+    AStopInsideTheEntryUnlistsTheProduct();
     LateFilesAndValuesSurvive();
     KeysAreRemovedAtAnyDepth();
     PropertiesThatMoveDirectoriesAreRefused();
@@ -1021,6 +1085,7 @@ int main()
     ShortcutsCarryTheirColumns();
     MalformedPackagesAreRefused();
     ChainsStayInsideTheFile();
+    ALoopInTheDirectoryHidesNoTable();
     CabinetBlocksStayInsideTheCabinet();
     CacheOfAnotherProductRemovesNothing();
     InterruptedInstallRecovers();
