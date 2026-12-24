@@ -441,7 +441,8 @@ CI is wired in `.github/workflows/`:
   set; `filter_canonical` in `tools/test/diff-boot-smoke.sh` normalises the
   values that legitimately differ between configs (phase timing and units,
   heap/frame metrics, the canary entropy source, the legacy-only long-mode
-  line, COM1 lines torn by another CPU). The Bochs row D is advisory inside the
+  line, COM1 lines torn by another CPU, a line that stands behind a shell
+  prompt). The Bochs row D is advisory inside the
   script: its failure, skip or divergence never changes the exit code (rc 0 pass,
   1 a QEMU row failed, 2 divergence, 3 skip, which CI treats as a failure). A
   step summary lists each row's rc. `DUETOS_DIFF_PROFILE_SCRIPT` and
