@@ -1,5 +1,6 @@
 #pragma once
 
+#include "mm/high_map.h"
 #include "util/result.h"
 #include "util/types.h"
 
@@ -16,7 +17,11 @@
  *   - Linear-scan allocation. Fine for boot + initial kernel plumbing;
  *     a buddy / freelist allocator lands when page-table construction
  *     starts hammering it.
- *   - Single pool. No NUMA zones, no "DMA vs normal" split.
+ *
+ * Two kinds of memory: "low" is the first 1 GiB, "high" is all RAM above it.
+ * Low frames are what devices, page tables, stacks and the kernel heap use, so
+ * every entry point returns low frames except AllocateUserFrame, whose callers
+ * only ever touch the frame through PhysToVirt or a user mapping.
  *
  * Context: kernel. Init() runs exactly once, after GDT + IDT are online
  * and before anything else asks for physical memory.
@@ -88,6 +93,27 @@ void FrameAllocatorBuildNumaRanges();
 /// global linear-scan path verbatim.
 core::Result<PhysAddr> AllocateFrame();
 
+/// Allocate a zeroed 4 KiB frame for a user page or a cache. Prefers memory
+/// above 1 GiB and falls back to low memory, but leaves the kernel its last
+/// 1/16 of that. On a machine without high memory it is AllocateFrame.
+/// The frame may lie above 4 GiB: never give its physical address to a device
+/// and never use it as a page table. Free it with FreeFrame / PageRefRelease.
+/// When no frame is left it first calls the function set below, if the caller
+/// may sleep.
+core::Result<PhysAddr> AllocateUserFrame();
+
+/// Set the function AllocateUserFrame calls, without the allocator lock, when
+/// it has no frame left. mm/reclaim sets it once at boot.
+void FrameAllocatorSetUserReclaim(void (*reclaim)());
+
+/// RAM above the low map that FrameAllocatorInit found, as runs the high map
+/// can cover. Nothing in them is handed out before the call below.
+const HighMapRuns& FrameAllocatorHighRam();
+
+/// Add the frames of FrameAllocatorHighRam() to the pool. Call once, after
+/// PhysToVirt can reach them (PagingMapHighMemory does both).
+void FrameAllocatorEnableHighMemory();
+
 /// Allocate a 4 KiB frame from a specific NUMA node, falling back
 /// to the global pool when the node is exhausted or unknown.
 /// `node` is a dense node index in the same namespace as
@@ -142,14 +168,23 @@ void FreeContiguousFrames(PhysAddr base, u64 count);
 /// `TotalFrames()` is the RAM this allocator manages and `FreeFramesCount()`
 /// the part of it an allocation can get right now, so total - free is memory
 /// in use and free / total is a true pressure figure. Neither counts holes in
-/// the physical address space (the PCI hole) nor RAM above the 1 GiB direct
-/// map, which the allocator cannot hand out.
+/// the physical address space (the PCI hole) nor RAM no kernel map reaches.
+///
+/// `LowTotalFrames()` / `LowFreeFramesCount()` are the part of both below
+/// 1 GiB. The kernel can run out of low memory while high memory is free, so
+/// a pressure check has to look at them too.
+///
+/// `UserFramesLeft()` is what AllocateUserFrame may still take: all high frames
+/// plus the low ones above the share it leaves to the kernel.
 ///
 /// `InstalledFrames()` is all RAM in the machine, reachable or not. Use it
 /// only to tell the user what is fitted, never as a budget.
 u64 TotalFrames();
 u64 FreeFramesCount();
 u64 InstalledFrames();
+u64 LowTotalFrames();
+u64 LowFreeFramesCount();
+u64 UserFramesLeft();
 /// Boot-time frame-breakdown counters captured by `FrameAllocatorInit`.
 /// `HwReservedFrames()` covers firmware/ACPI/low-1MiB/bitmap/MBI RAM
 /// reservations; `KernelImageFrames()` covers the kernel ELF image
@@ -158,8 +193,8 @@ u64 HwReservedFrames();
 u64 KernelImageFrames();
 /// Count free 4 KiB frames in the bitmap whose physical address is strictly
 /// less than `max_phys` (`max_phys == 0` returns `FreeFramesCount()`).
-/// Frames above the direct-map ceiling are never free, so a `max_phys` above
-/// it counts the same frames as `AllocateFrameInRange` could return.
+/// With `max_phys` above 1 GiB that includes high frames, which only
+/// `AllocateUserFrame` returns.
 u64 FreeFramesInRange(PhysAddr max_phys);
 u64 PeakUsedFrames();
 

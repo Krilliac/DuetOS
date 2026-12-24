@@ -82,21 +82,30 @@ using arch::SerialWriteHex;
 constinit u8* g_bitmap = nullptr;
 constinit u64 g_bitmap_frames = 0; // number of frames covered
 constinit u64 g_bitmap_bytes = 0;
-// Highest frame index the allocator will HAND OUT (exclusive). The
-// bitmap is sized to the top of RAM so reserved-region bits exist for
-// MMIO holes the bootloader didn't describe (e.g. the LAPIC window on
-// a >4 GiB box), but every frame actually returned must be reachable
-// through the 1 GiB kernel direct map: AllocateFrame* zeroes each
-// frame via PhysToVirt before handout, and PhysToVirt panics above
-// the direct map. Set once in FrameAllocatorInit; see the init-site
-// comment for why this is a clean OOM rather than the old panic.
+// End (exclusive) of the frames every entry point but AllocateUserFrame hands
+// out: the 1 GiB low map, or less on a small machine. Set once in
+// FrameAllocatorInit. The bitmap itself is sized to the top of RAM.
 constinit u64 g_alloc_ceiling_frames = 0;
 constinit u64 g_next_hint = 0; // search hint for AllocateFrame
 constinit u64 g_free_count = 0;
-// RAM the allocator manages: RAM frames below g_alloc_ceiling_frames. Holes in
-// the physical address space and RAM above the ceiling are not in it, so
+// RAM the allocator manages: RAM frames below g_alloc_ceiling_frames plus, once
+// FrameAllocatorEnableHighMemory has run, the frames of g_high_ram. Holes in
+// the physical address space and RAM no map reaches are not in it, so
 // total - free is always memory something is really using.
 constinit u64 g_total_frames = 0;
+
+// High memory: RAM above the low map, reachable through the high map
+// (mm/high_map.h). Its frames are marked free only by
+// FrameAllocatorEnableHighMemory, and only AllocateUserFrame hands them out;
+// every other entry point stays below g_alloc_ceiling_frames, because its
+// callers give the frame to 32-bit devices or use it as a page table.
+constinit HighMapRuns g_high_ram = {};
+constinit u64 g_high_total_frames = 0;        // 0 until high memory is enabled
+constinit u64 g_high_free_count = 0;          // part of g_free_count
+constinit u64 g_high_end_frame = 0;           // exclusive end of the search range
+constinit u64 g_high_hint = 0;                // search hint for AllocateUserFrame
+constinit void (*g_user_reclaim)() = nullptr; // see FrameAllocatorSetUserReclaim
+constexpr u64 kFirstHighFrame = kHighMapFirstPhys >> kPageSizeLog2;
 // All RAM in the machine, including what lies above the ceiling.
 constinit u64 g_installed_frames = 0;
 constinit u64 g_peak_used_frames = 0;
@@ -158,6 +167,7 @@ constinit sync::SpinLock g_frame_lock{};
 constinit u64 g_node_start_frame[acpi::srat::kMaxNumaNodes] = {};
 constinit u64 g_node_end_frame[acpi::srat::kMaxNumaNodes] = {};
 constinit u64 g_node_hint[acpi::srat::kMaxNumaNodes] = {};
+constinit u64 g_node_high_hint[acpi::srat::kMaxNumaNodes] = {};
 constinit u8 g_numa_node_count = 0;
 
 // Test-only OOM injection. Set via FrameAllocatorSetFailAfter; each
@@ -240,14 +250,21 @@ inline void AccountFrames(u64 frames, bool allocated)
 // bitmap=USED for their entire pool lifetime so a peer CPU walking
 // the bitmap can never hand the same frame out twice.
 //
-// Trade: a fixed memory cap (kFramePoolDepth * acpi::kMaxCpus * 8 B
-// = 2 KiB worst case for 32-CPU box) plus up to 8 frames per CPU
+// Low and high frames have separate pools, so that a parked high frame never
+// reaches a caller that needs a low one.
+//
+// Trade: a fixed memory cap (2 * kFramePoolDepth * acpi::kMaxCpus * 8 B
+// = 4 KiB worst case for 32-CPU box) plus up to 16 frames per CPU
 // of "cached" memory that doesn't show up in FreeFramesCount() in
 // exchange for O(1) alloc/free on the size class that dominates
 // kheap and slab churn. The pool can be drained explicitly via
 // FrameAllocatorDrainPools when the bitmap-accurate count matters
 // (boot self-test, memory-pressure responses).
 inline constexpr u32 kFramePoolDepth = 8;
+
+// AllocateUserFrame leaves the kernel 1/16 of low memory (64 MiB) on a machine
+// that has high memory.
+inline constexpr u64 kLowReserveDivisor = 16;
 
 struct FramePool
 {
@@ -256,7 +273,10 @@ struct FramePool
     PhysAddr frames[kFramePoolDepth];
 };
 
-constinit FramePool g_frame_pools[acpi::kMaxCpus] = {};
+using FramePools = FramePool[acpi::kMaxCpus];
+constinit FramePools g_frame_pools = {};
+constinit FramePools g_high_frame_pools = {};
+constexpr FramePools* kAllFramePools[] = {&g_frame_pools, &g_high_frame_pools};
 // Frame-pool hit counters — saturating per class BB (wrap → defense
 // gap in long-running boots). Read by inspect / shell health command;
 // never used for arithmetic that depends on modular wrap.
@@ -299,6 +319,10 @@ inline void BitmapMarkUsed(u64 frame)
     {
         byte = static_cast<u8>(byte | mask);
         --g_free_count;
+        if (frame >= kFirstHighFrame)
+        {
+            --g_high_free_count;
+        }
         const u64 used = g_total_frames - g_free_count;
         if (used > g_peak_used_frames)
         {
@@ -319,6 +343,10 @@ inline void BitmapMarkFree(u64 frame)
     {
         byte = static_cast<u8>(byte & ~mask);
         ++g_free_count;
+        if (frame >= kFirstHighFrame)
+        {
+            ++g_high_free_count;
+        }
     }
 }
 
@@ -817,16 +845,9 @@ void FrameAllocatorInit(uptr multiboot_info_phys, const FrameAllocatorBootLayout
     g_bitmap_frames = FrameCountCeil(highest);
     g_bitmap_bytes = (g_bitmap_frames >> 3) + (((g_bitmap_frames & 7ULL) != 0) ? 1ULL : 0ULL);
 
-    // Clamp the allocation ceiling to the direct map. A box with more
-    // than 1 GiB of RAM (every non-trivial VirtualBox/VMware VM, real
-    // hardware) would otherwise: fill the first GiB during boot, have
-    // a scan pick the first free frame above it, then hard-panic in
-    // PhysToVirt the instant the allocator tried to zero it. The
-    // single-frame path already enforced this contract by *panicking*
-    // (AllocateFrameAtIndex "frame past direct map, cannot zero"); we
-    // now enforce it by *not scanning there*, so the over-1-GiB case
-    // degrades to a clean kNullFrame the existing callers already
-    // handle instead of taking down the box.
+    // Clamp the ordinary allocation ceiling to the low map. The callers of
+    // AllocateFrame* use the frame as a page table or hand it to a device,
+    // which may only reach 32 bits. RAM above it goes to AllocateUserFrame.
     constexpr u64 kDirectMapFrames = kDirectMapBytes >> kPageSizeLog2;
     g_alloc_ceiling_frames = (g_bitmap_frames < kDirectMapFrames) ? g_bitmap_frames : kDirectMapFrames;
 
@@ -1033,6 +1054,31 @@ void FrameAllocatorInit(uptr multiboot_info_phys, const FrameAllocatorBootLayout
         charge_delta(fb, &hw_reserved);
     }
 
+    // RAM above the low map. Collected here, while the memory map is fresh;
+    // the frames stay "used" until the high map exists.
+    g_high_ram = HighMapCollect(
+        [&](auto&& cb)
+        {
+            ForEachMmapEntry(multiboot_info_phys,
+                             [&](const MultibootMmapEntry& entry)
+                             {
+                                 const bool wraps = entry.length > (~0ULL - entry.base_addr);
+                                 const u64 end = wraps ? ~0ULL : entry.base_addr + entry.length;
+                                 const bool usable = entry.type == kMmapTypeAvailable && !wraps;
+                                 if (entry.length != 0)
+                                 {
+                                     cb(entry.base_addr, end, usable);
+                                 }
+                             });
+            // What the reservations above keep out of the low bitmap must stay
+            // out of the high map too, wherever the loader put it.
+            cb(multiboot_info_phys, multiboot_info_phys + info_size, false);
+            cb(0xFEC00000ull, 0xFEF00000ull, false);
+            cb(g_slid_kernel_start_phys, g_slid_kernel_end_phys, false);
+            cb(g_slid_blob_start_phys, g_slid_blob_end_phys, false);
+            cb(g_uefi_reserved_start_phys, g_uefi_reserved_end_phys, false);
+        });
+
     g_hw_reserved_frames = hw_reserved;
     g_kernel_image_frames = kernel_image;
     g_peak_used_frames = g_total_frames - g_free_count;
@@ -1076,10 +1122,21 @@ u64 BitmapFindFreeLinear(u64 lo, u64 hi)
         }
         ++byte_idx;
     }
-    // Bulk: byte at a time. Stop at the byte containing hi-1.
+    // Bulk: byte at a time, and 64 frames at a time over a fully used stretch
+    // (32 GiB of RAM is a 1 MiB bitmap). Stop at the byte containing hi-1.
     const u64 end_byte = hi >> 3; // exclusive upper for full-byte loop
     while (byte_idx < end_byte)
     {
+        if ((byte_idx & 7u) == 0 && end_byte - byte_idx >= sizeof(u64))
+        {
+            u64 word = 0;
+            memcpy(&word, &g_bitmap[byte_idx], sizeof(word));
+            if (word == ~0ULL)
+            {
+                byte_idx += sizeof(word);
+                continue;
+            }
+        }
         const u8 byte = g_bitmap[byte_idx];
         if (byte != 0xFFu)
         {
@@ -1126,14 +1183,9 @@ u64 BitmapFindFreeBelow(u64 max_frames)
 }
 
 // Search a [lo, hi) bitmap subrange starting at `hint` and wrapping
-// inside the subrange. Returns g_bitmap_frames on miss. Used by the
-// NUMA-biased path so the calling CPU's local node gets first dibs.
-u64 BitmapFindFreeInRange(u64 lo, u64 hi, u64 hint)
+// inside the subrange. Returns g_bitmap_frames on miss.
+u64 BitmapFindFreeWrapped(u64 lo, u64 hi, u64 hint)
 {
-    if (lo >= g_alloc_ceiling_frames)
-        return g_bitmap_frames;
-    if (hi > g_alloc_ceiling_frames)
-        hi = g_alloc_ceiling_frames;
     if (hi <= lo)
         return g_bitmap_frames;
     if (hint < lo || hint >= hi)
@@ -1150,6 +1202,13 @@ u64 BitmapFindFreeInRange(u64 lo, u64 hi, u64 hint)
             return second;
     }
     return g_bitmap_frames;
+}
+
+// The same for the low frames of [lo, hi) only. Used by the NUMA-biased path so
+// the calling CPU's local node gets first dibs.
+u64 BitmapFindFreeInRange(u64 lo, u64 hi, u64 hint)
+{
+    return BitmapFindFreeWrapped(lo, (hi < g_alloc_ceiling_frames) ? hi : g_alloc_ceiling_frames, hint);
 }
 
 // Map an APIC-derived NUMA node index to the [start, end) bitmap
@@ -1202,17 +1261,18 @@ PhysAddr TakeFrame(u64 frame, u8 node)
         core::PanicWithValue("mm/frame_allocator",
                              "AllocateFrame returning a registered kernel-PT frame (stale free upstream)", phys);
     }
-    // Unreachable today: no frame past the direct map is ever marked free. It
-    // could not be zeroed, and handing it out dirty would leak its contents.
-    if (phys >= kDirectMapBytes)
-    {
-        PanicFrame("AllocateFrame: frame past direct map, cannot zero");
-    }
     BitmapMarkUsed(frame);
-    g_next_hint = frame + 1;
+    const bool high = frame >= kFirstHighFrame;
+    // Unreachable: only frames of g_high_ram are ever marked free up there. A
+    // frame no map reaches could not be zeroed, and would leak its contents.
+    if (high && !HighMapContains(g_high_ram, phys))
+    {
+        PanicFrame("AllocateUserFrame: frame outside the high map, cannot zero");
+    }
+    (high ? g_high_hint : g_next_hint) = frame + 1;
     if (node < acpi::srat::kMaxNumaNodes)
     {
-        g_node_hint[node] = frame + 1;
+        (high ? g_node_high_hint : g_node_hint)[node] = frame + 1;
     }
     return phys;
 }
@@ -1448,6 +1508,40 @@ PhysAddr TakeFrameNear(u8 node)
     return (frame < g_bitmap_frames) ? TakeFrame(frame, acpi::srat::kNoNode) : kNullFrame;
 }
 
+// Take a high frame, on this CPU's NUMA node if it has one. kNullFrame when
+// there is no high memory or none is free.
+PhysAddr TakeHighFrameNear(u8 node)
+{
+    if (g_high_free_count == 0)
+    {
+        return kNullFrame;
+    }
+    u64 lo = 0;
+    u64 hi = 0;
+    if (NumaNodeRange(node, &lo, &hi, nullptr))
+    {
+        lo = (lo > kFirstHighFrame) ? lo : kFirstHighFrame;
+        hi = (hi < g_high_end_frame) ? hi : g_high_end_frame;
+        const u64 local = BitmapFindFreeWrapped(lo, hi, g_node_high_hint[node]);
+        if (local < g_bitmap_frames)
+        {
+            return TakeFrame(local, node);
+        }
+    }
+    const u64 frame = BitmapFindFreeWrapped(kFirstHighFrame, g_high_end_frame, g_high_hint);
+    return (frame < g_bitmap_frames) ? TakeFrame(frame, acpi::srat::kNoNode) : kNullFrame;
+}
+
+// Let the next search start no later than a frame that was just marked free.
+void LowerSearchHint(u64 index)
+{
+    u64& hint = (index >= kFirstHighFrame) ? g_high_hint : g_next_hint;
+    if (index < hint)
+    {
+        hint = index;
+    }
+}
+
 } // namespace
 
 static core::Result<PhysAddr> AllocateFrameNodeUnaccounted(u8 node)
@@ -1484,25 +1578,26 @@ static core::Result<PhysAddr> AllocateFrameNodeUnaccounted(u8 node)
     return core::Err{core::ErrorCode::OutOfMemory};
 }
 
+// Pop a parked frame from this CPU's pool, or kNullFrame. The frame is already
+// bitmap=USED: FreeFrame's pool push keeps the bit set. An armed OOM injection
+// goes past the pools, so that its counter still picks the failing call.
+static PhysAddr PopPooledFrame(FramePools& pools)
+{
+    const u32 cpu = cpu::CurrentCpuIdOrBsp();
+    if (OomInjectionAppliesHere() || cpu >= acpi::kMaxCpus || pools[cpu].count == 0)
+    {
+        return kNullFrame;
+    }
+    ++g_pool_alloc_hits;
+    return pools[cpu].frames[--pools[cpu].count];
+}
+
 static core::Result<PhysAddr> AllocateFrameUnaccounted()
 {
     // Caller (the public wrapper below) holds g_frame_lock.
-    // ---- Per-CPU warm pool fast path ------------------------------
-    // Skip when OOM injection is active so the test counter still
-    // drives the failing leg the slow path is meant to exercise.
-    if (!OomInjectionAppliesHere())
+    if (const PhysAddr pooled = PopPooledFrame(g_frame_pools); pooled != kNullFrame)
     {
-        const u32 cpu = cpu::CurrentCpuIdOrBsp();
-        if (cpu < acpi::kMaxCpus)
-        {
-            FramePool& p = g_frame_pools[cpu];
-            if (p.count > 0)
-            {
-                // Already bitmap=USED: FreeFrame's pool push keeps the bit set.
-                ++g_pool_alloc_hits;
-                return p.frames[--p.count];
-            }
-        }
+        return pooled;
     }
     if (OomInjectionFires())
     {
@@ -1522,6 +1617,55 @@ static core::Result<PhysAddr> AllocateFrameUnaccounted()
     KLOG_ONCE_WARN("mm/frame", "out of physical frames (AllocateFrame)");
     KLOG_CRITICAL_A(::duetos::core::LogArea::Memory, "mm/frame", "AllocateFrame: physical OOM");
     KDBG(Mm, "mm/frame", "AllocateFrame OOM");
+    KBP_PROBE(::duetos::debug::ProbeId::kPhysAllocFail);
+    return core::Err{core::ErrorCode::OutOfMemory};
+}
+
+namespace
+{
+
+// Free frames AllocateUserFrame may take. Caller holds g_frame_lock.
+u64 UserFramesLeftLocked()
+{
+    if (g_high_total_frames == 0)
+    {
+        return g_free_count;
+    }
+    const u64 low_free = g_free_count - g_high_free_count;
+    const u64 low_reserve = (g_total_frames - g_high_total_frames) / kLowReserveDivisor;
+    return g_high_free_count + ((low_free > low_reserve) ? low_free - low_reserve : 0);
+}
+
+} // namespace
+
+// High memory first. When it is used up, take low frames too, but leave the
+// kernel its share: the heap, page tables and drivers can live nowhere else.
+// Without high memory this is exactly AllocateFrame.
+static core::Result<PhysAddr> AllocateUserFrameUnaccounted()
+{
+    // Caller (the public wrapper below) holds g_frame_lock.
+    if (g_high_total_frames == 0)
+    {
+        return AllocateFrameUnaccounted();
+    }
+    if (const PhysAddr pooled = PopPooledFrame(g_high_frame_pools); pooled != kNullFrame)
+    {
+        return pooled;
+    }
+    if (g_high_free_count == 0 && UserFramesLeftLocked() != 0)
+    {
+        return AllocateFrameUnaccounted();
+    }
+    if (OomInjectionFires())
+    {
+        return core::Err{core::ErrorCode::OutOfMemory};
+    }
+    const u8 node = (g_numa_node_count > 0) ? CurrentCpuNumaNode() : acpi::srat::kNoNode;
+    if (const PhysAddr phys = TakeHighFrameNear(node); phys != kNullFrame)
+    {
+        return phys;
+    }
+    KLOG_ONCE_WARN("mm/frame", "out of physical frames (AllocateUserFrame)");
     KBP_PROBE(::duetos::debug::ProbeId::kPhysAllocFail);
     return core::Err{core::ErrorCode::OutOfMemory};
 }
@@ -1549,15 +1693,18 @@ void CheckRunNotFree(u64 first, u64 count)
             }
         }
     }
-    for (const FramePool& p : g_frame_pools)
+    for (const FramePools* pools : kAllFramePools)
     {
-        for (u32 j = 0; j < p.count; ++j)
+        for (const FramePool& p : *pools)
         {
-            const u64 frame = p.frames[j] >> kPageSizeLog2;
-            if (frame >= first && frame - first < count)
+            for (u32 j = 0; j < p.count; ++j)
             {
-                core::PanicWithValue("mm/frame_allocator", "FreeFrame on frame already in per-CPU pool (double-free?)",
-                                     p.frames[j]);
+                const u64 frame = p.frames[j] >> kPageSizeLog2;
+                if (frame >= first && frame - first < count)
+                {
+                    core::PanicWithValue("mm/frame_allocator",
+                                         "FreeFrame on frame already in per-CPU pool (double-free?)", p.frames[j]);
+                }
             }
         }
     }
@@ -1669,7 +1816,7 @@ static void FreeFrameUnaccounted(PhysAddr frame)
     const u32 cpu = cpu::CurrentCpuIdOrBsp();
     if (cpu < acpi::kMaxCpus)
     {
-        FramePool& p = g_frame_pools[cpu];
+        FramePool& p = (index >= kFirstHighFrame) ? g_high_frame_pools[cpu] : g_frame_pools[cpu];
         if (p.count < kFramePoolDepth)
         {
             p.frames[p.count++] = frame;
@@ -1679,10 +1826,7 @@ static void FreeFrameUnaccounted(PhysAddr frame)
     }
 
     BitmapMarkFree(index);
-    if (index < g_next_hint)
-    {
-        g_next_hint = index;
-    }
+    LowerSearchHint(index);
 }
 
 void FrameAllocatorDrainPools()
@@ -1693,17 +1837,15 @@ void FrameAllocatorDrainPools()
     // walking peer pools without IPI/lock is fine. Once SMP makes
     // FreeFrame concurrent, this becomes "drain MY pool" + a broadcast
     // IPI that asks each peer to drain its own.
-    for (u32 cpu = 0; cpu < acpi::kMaxCpus; ++cpu)
+    for (FramePools* pools : kAllFramePools)
     {
-        FramePool& p = g_frame_pools[cpu];
-        while (p.count > 0)
+        for (FramePool& p : *pools)
         {
-            const PhysAddr frame = p.frames[--p.count];
-            const u64 index = frame >> kPageSizeLog2;
-            BitmapMarkFree(index);
-            if (index < g_next_hint)
+            while (p.count > 0)
             {
-                g_next_hint = index;
+                const u64 index = p.frames[--p.count] >> kPageSizeLog2;
+                BitmapMarkFree(index);
+                LowerSearchHint(index);
             }
         }
     }
@@ -1833,10 +1975,7 @@ static void FreeContiguousFramesUnaccounted(PhysAddr base, u64 count)
             BitmapMarkFree(index);
         }
     }
-    if (first < g_next_hint)
-    {
-        g_next_hint = first;
-    }
+    LowerSearchHint(first);
 }
 
 // ---- Public Allocate*/Free* entry points ------------------------------
@@ -1909,6 +2048,74 @@ core::Result<PhysAddr> AllocateFrame()
         ZeroFrame(r.value());
     }
     return r;
+}
+
+void FrameAllocatorSetUserReclaim(void (*reclaim)())
+{
+    __atomic_store_n(&g_user_reclaim, reclaim, __ATOMIC_RELEASE);
+}
+
+core::Result<PhysAddr> AllocateUserFrame()
+{
+    core::Result<PhysAddr> r = core::Err{core::ErrorCode::OutOfMemory};
+    void (*reclaim)() = __atomic_load_n(&g_user_reclaim, __ATOMIC_ACQUIRE);
+    for (;;)
+    {
+        // Look before trying: a shortage that reclaim solves is not an
+        // out-of-memory event and must not be logged as one.
+        bool none_left = false;
+        {
+            sync::SpinLockRecursiveGuard g_lock(g_frame_lock);
+            none_left = reclaim != nullptr && UserFramesLeftLocked() == 0;
+            if (!none_left)
+            {
+                r = AllocateUserFrameUnaccounted();
+                if (r)
+                {
+                    AccountFrames(1, /*allocated=*/true);
+                }
+            }
+        }
+        if (!none_left)
+        {
+            break;
+        }
+        reclaim(); // without the lock: it takes sleeping locks and frees frames
+        reclaim = nullptr;
+    }
+    if (r)
+    {
+        ZeroFrame(r.value());
+    }
+    return r;
+}
+
+const HighMapRuns& FrameAllocatorHighRam()
+{
+    return g_high_ram;
+}
+
+void FrameAllocatorEnableHighMemory()
+{
+    sync::SpinLockRecursiveGuard g_lock(g_frame_lock);
+    if (g_high_total_frames != 0)
+    {
+        core::Panic("mm/frame_allocator", "high memory enabled twice");
+    }
+    for (u32 i = 0; i < g_high_ram.count; ++i)
+    {
+        // Runs are whole 2 MiB pieces, so they cover whole bitmap bytes, and
+        // nothing in them has been handed out yet.
+        const u64 first = g_high_ram.run[i].base >> kPageSizeLog2;
+        const u64 count = (g_high_ram.run[i].end >> kPageSizeLog2) - first;
+        memset(&g_bitmap[first >> 3], 0, count >> 3);
+        g_high_total_frames += count;
+        g_high_end_frame = first + count;
+    }
+    g_high_free_count = g_high_total_frames;
+    g_total_frames += g_high_total_frames;
+    g_free_count += g_high_total_frames;
+    g_high_hint = kFirstHighFrame;
 }
 
 // Give a checked and poisoned run back and charge it. Caller holds g_frame_lock.
@@ -2076,6 +2283,23 @@ u64 FreeFramesCount()
     return g_free_count;
 }
 
+u64 LowTotalFrames()
+{
+    return g_total_frames - g_high_total_frames;
+}
+
+u64 LowFreeFramesCount()
+{
+    sync::SpinLockRecursiveGuard g_lock(g_frame_lock); // the two counts move together
+    return g_free_count - g_high_free_count;
+}
+
+u64 UserFramesLeft()
+{
+    sync::SpinLockRecursiveGuard g_lock(g_frame_lock);
+    return UserFramesLeftLocked();
+}
+
 u64 HwReservedFrames()
 {
     return g_hw_reserved_frames;
@@ -2086,8 +2310,7 @@ u64 KernelImageFrames()
     return g_kernel_image_frames;
 }
 
-// Counts free bitmap bits strictly below `max_phys`. Frames above
-// `g_alloc_ceiling_frames` are never marked free, so none are counted.
+// Counts free bitmap bits strictly below `max_phys`.
 u64 FreeFramesInRange(PhysAddr max_phys)
 {
     sync::SpinLockRecursiveGuard g_lock(g_frame_lock);

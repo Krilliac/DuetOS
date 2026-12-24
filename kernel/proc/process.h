@@ -2989,6 +2989,21 @@ bool ShouldLogDenial(u64 denial_index);
 /// lifetime.
 bool ProcessRegisterDllImage(Process* proc, const DllImage& image);
 
+/// Empty the DLL table and drop each image's reference on a side-by-side file
+/// copy (loader/sxs_dll.h). Process teardown only: it does not unmap anything.
+/// Task context.
+void ProcessReleaseDllImages(Process* proc);
+
+/// The export name of a DLL, cut to what fits; empty if it has none.
+struct DllImageName
+{
+    char text[64];
+};
+
+/// Copy an image's export name out of its file bytes. For a row of
+/// `proc->dll_images` call it under `dll_image_lock`, which keeps the bytes.
+DllImageName DllImageNameCopy(const DllImage& image);
+
 /// Resolve an export name against every DLL registered on
 /// `proc`. Returns the absolute VA on the first hit, or 0 on
 /// miss. When `dll_name` is non-null, only the matching DLL's
@@ -3100,7 +3115,11 @@ u64 ProcessFindModuleBaseByVa(const Process* proc, u64 va);
 /// count exceeds `Process::kDllImageCap`. Copies up to `capacity` entries into
 /// `out_images` and writes the copied count to `*out_count`. Safe from panic
 /// and crash-dump paths (no allocation, no blocking, no logging, no panic).
-bool ProcessTrySnapshotDllImagesForPanic(const Process* proc, DllImage* out_images, u64 capacity, u64* out_count);
+/// After it returns another thread may unload a DLL and its file bytes may be
+/// freed, so never follow a copied row's `file` or `exports`: take the names
+/// from `out_names` (same capacity; may be null).
+bool ProcessTrySnapshotDllImagesForPanic(const Process* proc, DllImage* out_images, DllImageName* out_names,
+                                         u64 capacity, u64* out_count);
 
 /// Current count of live Process objects. Diagnostic-only; the
 /// scheduler's task counters remain the source of truth for thread

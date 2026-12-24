@@ -235,6 +235,10 @@ core::Result<PhysAddr> AllocateFrame()
     g_frames[phys] = page;
     return PhysAddr{phys};
 }
+core::Result<PhysAddr> AllocateUserFrame()
+{
+    return AllocateFrame();
+}
 void FreeFrame(PhysAddr frame)
 {
     auto it = g_frames.find(frame);

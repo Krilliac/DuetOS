@@ -131,6 +131,10 @@ struct DllImage
     PeExports exports;
     bool has_exports;
 };
+struct DllImageName
+{
+    char text[64];
+};
 struct Process
 {
 };
@@ -138,7 +142,7 @@ Process* CurrentProcess()
 {
     return nullptr;
 }
-bool ProcessTrySnapshotDllImagesForPanic(const Process*, DllImage*, u64, u64*)
+bool ProcessTrySnapshotDllImagesForPanic(const Process*, DllImage*, DllImageName*, u64, u64*)
 {
     return false;
 }

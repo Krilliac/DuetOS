@@ -1,6 +1,7 @@
 #pragma once
 
 #include "mm/frame_allocator.h"
+#include "mm/reclaim.h"
 #include "util/types.h"
 
 /*
@@ -216,5 +217,10 @@ struct PageCacheStats
     u64 truncate_revocations; // per-owner past-EOF revoke callbacks invoked by shrinking truncates
 };
 PageCacheStats PageCacheStatsRead();
+
+/// Shrinker for mm/reclaim: pages that are clean, not being written back and
+/// mapped nowhere. Everything else stays, dirty pages above all.
+u64 PageCacheReclaimableBytes();
+u64 PageCacheShrink(const ReclaimRequest& request);
 
 } // namespace duetos::mm

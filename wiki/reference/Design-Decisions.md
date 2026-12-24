@@ -21139,3 +21139,25 @@ Rejected:
 - One lock for all targets, given up between commands: a single text command can cover the target 256 times, and a process that exits would still queue behind every other program's drawing.
 - A larger static slab: 63 MiB of BSS for a feature most boots do not use.
 - Mapping the target into the process: the kernel draws into it while the program could change its pixels, and the mapping must outlive every handle error path. Reading back the changed rectangle is enough.
+
+### RAM above 1 GiB gets a second map and one opt-in allocator call (2026-12-21, b1-high-memory)
+
+Everything above the 1 GiB boot map was unusable. High RAM now has its own map in one PML4 slot, and only `AllocateUserFrame()` returns it. All other callers keep getting low frames.
+
+Rejected:
+- Making `AllocateFrame()` return any frame: page tables, kernel stacks and drivers all call it, and one missed driver would hand a 32-bit device a truncated address. An opt-in call fails safe: a caller nobody converted keeps working.
+- Moving the whole direct map to the new slot: every low address in the kernel image, boot code and drivers would change for no gain.
+- Mapping partly usable 2 MiB pieces with 4 KiB pages: it would recover about 4 MiB on a PC, at the price of page tables to build and a third leaf size to test.
+- One sharer-count table sized for all RAM: it costs 1 MiB of low memory per GiB at boot, though most frames are never shared.
+
+### Reclaim runs before an allocation fails, never inside a lock (2026-12-21, b1-high-memory)
+
+Unused DLL copies and clean file pages stayed in memory while program loads failed. `mm/reclaim` now drops them when free memory is low, and once more at the point where a user page would be refused.
+
+Rejected:
+- Calling the caches from inside `AllocateFrame()` or `KMalloc()`: both are called under spinlocks and from interrupts, and the page cache has a sleeping lock.
+- Reclaiming on the falling edge only, as the autonomic rule did: one pass may not free enough, and nothing ran again until memory had recovered by itself.
+- Writing dirty pages back to free them: the write itself needs memory and can fail. They become clean through the normal flush and can go then.
+- Dropping the wallpaper that is on the screen: the next frame would build it again at once.
+- Stopping when enough bytes were freed: they may sit in a heap run that is still partly used, so no frame comes free while clean file pages could still go. The caller's own need is asked again after every cache.
+- Releasing a DLL's file copy when the load ends: `DllUnload`, `GetProcAddress` and crash dumps read headers and exports from it for as long as the image is loaded.

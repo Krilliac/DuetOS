@@ -1337,11 +1337,9 @@ __attribute__((no_stack_protector, noinline)) void BootBringupEarly(duetos::u32 
     SerialWrite("\n");
     if (InstalledFrames() > TotalFrames())
     {
-        // GAP: RAM above the 1 GiB direct map is not used; revisit with the
-        // full physical map (MEM-02).
         SerialWrite("  installed    : ");
         SerialWriteHex(InstalledFrames());
-        SerialWrite(" (only the total above is usable)\n");
+        SerialWrite(" (RAM above 1 GiB joins once paging is up)\n");
     }
     SerialWrite("  free frames  : ");
     SerialWriteHex(FreeFramesCount());
@@ -1466,6 +1464,10 @@ void BootBringupMemPaging()
 
     SerialWrite("[boot] Bringing up paging.\n");
     PagingInit();
+    PagingMapHighMemory();
+    SerialWrite("  total frames : ");
+    SerialWriteHex(TotalFrames());
+    SerialWrite(" with high memory\n");
     if constexpr (duetos::core::kBootSelfTests)
     {
         duetos::core::InitcallRegisterOrPanic(duetos::core::Phase::Paging, "paging-selftest",

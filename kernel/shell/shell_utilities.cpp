@@ -162,8 +162,11 @@ void CmdMem()
     ConsoleWrite(" FRAMES (");
     WriteU64Dec(total * kPageKiB);
     ConsoleWriteln(" KIB)");
+    // Firmware ranges and alignment always cost a few MiB. Only a larger gap
+    // means that RAM is out of the kernel's reach.
+    constexpr u64 kUsualGapDivisor = 64;
     const u64 installed = duetos::mm::InstalledFrames();
-    if (installed > total)
+    if (installed > total && installed - total > installed / kUsualGapDivisor)
     {
         ConsoleWrite("FITTED ");
         WriteU64Dec(installed);

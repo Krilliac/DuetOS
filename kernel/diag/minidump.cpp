@@ -107,6 +107,7 @@ constinit u8 g_rip_scratch[4096] = {};
 // panic-safe try-lock snapshot so the module stream never reads
 // dll_images[] while a sibling thread's LoadLibrary is rewriting it.
 constinit ::duetos::core::DllImage g_module_snapshot[kMaxModulesEmitted] = {};
+constinit ::duetos::core::DllImageName g_module_names[kMaxModulesEmitted] = {};
 
 // Serialises dump bytes into g_buf. The write position is private to each
 // Cursor (not a shared global), and every store is bounds-checked against
@@ -676,7 +677,8 @@ u64 BuildMinidumpInto(const ContextRegs& regs, u32 exception_code)
     if (auto* proc = duetos::core::CurrentProcess(); proc != nullptr)
     {
         u64 limit = 0;
-        if (!::duetos::core::ProcessTrySnapshotDllImagesForPanic(proc, g_module_snapshot, kMaxModulesEmitted, &limit))
+        if (!::duetos::core::ProcessTrySnapshotDllImagesForPanic(proc, g_module_snapshot, g_module_names,
+                                                                 kMaxModulesEmitted, &limit))
         {
             arch::SerialWrite("[minidump] module list omitted: DLL ledger busy\n");
             limit = 0;
@@ -684,10 +686,10 @@ u64 BuildMinidumpInto(const ContextRegs& regs, u32 exception_code)
         for (u64 i = 0; i < limit; ++i)
         {
             const auto& dll = g_module_snapshot[i];
-            const char* name = dll.has_exports ? duetos::core::PeExportsDllName(dll.exports) : nullptr;
+            const char* name = g_module_names[i].text;
             mods[mod_count].base = dll.base_va;
             mods[mod_count].size = static_cast<u32>(dll.size);
-            mods[mod_count].name_rva = WriteString(c, name != nullptr ? name : "<unnamed>");
+            mods[mod_count].name_rva = WriteString(c, name[0] != '\0' ? name : "<unnamed>");
             ++mod_count;
         }
     }

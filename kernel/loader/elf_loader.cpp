@@ -386,7 +386,7 @@ void LoadSegment(LoadCtx& ctx, const ElfSegment& seg)
 
         if (!reusing)
         {
-            auto frame_r = AllocateFrame();
+            auto frame_r = AllocateUserFrame();
             if (!frame_r)
             {
                 KBP_PROBE_V(::duetos::debug::ProbeId::kElfLoaderOom, page_va);
@@ -734,7 +734,7 @@ ElfLoadResult ElfLoadEx(const u8* file, u64 file_len, duetos::mm::AddressSpace* 
     for (u64 i = 0; i < opts.stack_pages; ++i)
     {
         const u64 page_va = stack_va + i * kPageSize;
-        auto stack_frame_r = AllocateFrame();
+        auto stack_frame_r = AllocateUserFrame();
         if (!stack_frame_r)
         {
             KLOG_ERROR("elf-loader", "stack frame allocation failed (OOM)");

@@ -107,7 +107,7 @@ stubs:
 
 | Rule | If (real sensed) | Then (real action) |
 |------|------------------|--------------------|
-| 1 MemPressure | free frames < 10 % (`mm::FreeFramesCount`/`TotalFrames`) | `KernelHeapDrainBins` + `FrameAllocatorDrainPools` |
+| 1 MemPressure | free frames < 10 %, of all RAM or of the first 1 GiB, whichever is scarcer | `mm::ReclaimToHighWatermark` ([memory reclaim](Memory-Management.md#memory-reclaim)) |
 | 2 ThermalPower | `thermal_throttle` rising edge | `FrameAllocatorDrainPools` + forced health scan |
 | 3 SecurityIntegrity | `RuntimeCheckerStatusRead().issues_found_total` rose | `SetGuardMode(Enforce)` + `PolicySet(Production)` |
 | 4 CpuSaturation | 1-min loadavg > online-CPU count (rising) | `RuntimeCheckerScan()` + `SchedRebalanceNow` |

@@ -1273,6 +1273,10 @@ jobs:
     #     secure screen (desktop), a notice (TTY), a gate repaint (gate up).
     #   gpu-restart-stress-smoke.sh: gpu-restart-stress=1; drivers/gpu domain
     #     restarts raced against scanout flush, modeset and DPMS (-smp 4).
+    #   high-memory-smoke.sh: high-memory-probe=<MiB>; boots 512 MiB to 8 GiB,
+    #     commits up to 1.5 GiB of user pages and checks the KPTI user root.
+    #   reclaim-smoke.sh: reclaim-probe=1; a program starts on a 512 MiB machine
+    #     whose free memory is all page cache.
     #   virtio-gpu-multihead-smoke.sh: virtio-vga,max_outputs=2; both scanouts
     #     reach the display-connector topology.
     #   svga2-smoke.sh: -vga vmware; the SVGA II driver comes up, the host reads
@@ -1330,6 +1334,8 @@ jobs:
           - top-page-syscall-smoke.sh
           - sak-smoke.sh
           - gpu-restart-stress-smoke.sh
+          - high-memory-smoke.sh
+          - reclaim-smoke.sh
           - virtio-gpu-multihead-smoke.sh
           - svga2-smoke.sh
           - usb-msc-smoke.sh

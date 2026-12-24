@@ -5,11 +5,13 @@
 #include "log/klog.h"
 #include "loader/image_patch.h"
 #include "loader/pe_reloc_block.h"
+#include "loader/sxs_dll.h"
 #include "mm/address_space.h"
 #include "mm/frame_allocator.h"
 #include "mm/page.h"
 #include "mm/paging.h"
 #include "mm/uaccess_bounds.h"
+#include "util/defer.h"
 
 namespace duetos::core
 {
@@ -390,7 +392,7 @@ bool MapHeadersPage(const u8* file, u64 sizeof_headers, u64 base_va, DllMappingT
         return false;
     for (u64 page_va = start; page_va < end; page_va += kPageSize)
     {
-        const PhysAddr frame = AllocateFrame().value_or(kNullFrame);
+        const PhysAddr frame = AllocateUserFrame().value_or(kNullFrame);
         if (frame == kNullFrame)
             return false;
         auto* direct = static_cast<u8*>(PhysToVirt(frame));
@@ -443,7 +445,7 @@ bool MapSection(const u8* file, const u8* sec, u64 base_va, u64 image_size, DllM
     {
         // This page is still private frame-builder state. It becomes visible
         // only through this section's exact range receipt below.
-        const PhysAddr frame = AllocateFrame().value_or(kNullFrame);
+        const PhysAddr frame = AllocateUserFrame().value_or(kNullFrame);
         if (frame == kNullFrame)
             return false;
         auto* frame_direct = static_cast<u8*>(PhysToVirt(frame));
@@ -758,6 +760,8 @@ DllLoadResult DllLoad(const u8* file, u64 file_len, duetos::mm::AddressSpace* as
 
 bool DllUnload(duetos::mm::AddressSpace* as, const DllImage& img)
 {
+    // The headers are read again below, so the file bytes go last.
+    DUETOS_DEFER(loader::SxsCacheRelease(img.file));
     if (as == nullptr || img.base_va == 0 || img.size == 0 || (img.base_va & kPageMask) != 0)
     {
         return false;

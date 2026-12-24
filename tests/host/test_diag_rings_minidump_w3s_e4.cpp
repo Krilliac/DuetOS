@@ -121,7 +121,12 @@ Process* CurrentProcess()
 }
 // Production: proc/process.cpp — one SpinLockTryGuard attempt; false when
 // the ledger lock is busy (here: g_snapshot_busy).
-bool ProcessTrySnapshotDllImagesForPanic(const Process* proc, DllImage* out, u64 capacity, u64* out_count)
+struct DllImageName
+{
+    char text[64];
+};
+bool ProcessTrySnapshotDllImagesForPanic(const Process* proc, DllImage* out, DllImageName* out_names, u64 capacity,
+                                         u64* out_count)
 {
     ++g_snapshot_calls;
     *out_count = 0;
@@ -129,7 +134,13 @@ bool ProcessTrySnapshotDllImagesForPanic(const Process* proc, DllImage* out, u64
         return false;
     const u64 n = proc->dll_image_count < capacity ? proc->dll_image_count : capacity;
     for (u64 i = 0; i < n; ++i)
+    {
         out[i] = proc->dll_images[i];
+        out_names[i] = DllImageName{};
+        if (out[i].has_exports)
+            std::strncpy(out_names[i].text, PeExportsDllName(out[i].exports), sizeof(out_names[i].text) - 1);
+        out[i].exports.name = nullptr; // the module may be gone: its bytes are off limits
+    }
     *out_count = n;
     return true;
 }

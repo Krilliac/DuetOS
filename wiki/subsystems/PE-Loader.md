@@ -398,6 +398,11 @@ false` because it dies by design).
   with guard pages and an unmapped gap between slots.
 - **Exceptions.** A fault is delivered to `ntdll`; the process is killed
   only when no handler takes it or `ntdll` is not mapped.
+- **Side-by-side DLL bytes stay while an image uses them.** `DllImage`
+  borrows its `file` pointer and the parsed export table points into that
+  buffer, so each image holds one reference on the cached copy. `DllUnload`,
+  a failed spawn or process teardown drops it. An unused copy stays as a
+  warm hit until the cache needs room or memory reclaim takes it.
 - **TLS callbacks on DETACH**: `DLL_PROCESS_ATTACH` and
   `DLL_THREAD_ATTACH` are both delivered for the executable's TLS callback
   array (see

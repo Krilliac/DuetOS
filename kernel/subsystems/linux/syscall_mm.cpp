@@ -279,7 +279,7 @@ i64 TryMmapMemfd(core::Process* p, u32 fd, u64 base, u64 aligned, u64 pte_flags,
     for (u64 page_idx = 0; page_idx * mm::kPageSize < aligned; ++page_idx)
     {
         const u64 va = base + page_idx * mm::kPageSize;
-        const mm::PhysAddr frame = mm::AllocateFrame().value_or(mm::kNullFrame);
+        const mm::PhysAddr frame = mm::AllocateUserFrame().value_or(mm::kNullFrame);
         if (frame == mm::kNullFrame)
             return kENOMEM;
         const u64 page_off = off + page_idx * mm::kPageSize;
@@ -756,7 +756,7 @@ i64 DoBrk(u64 new_brk)
                            LinuxCgroupReconcilePidMemory(cg_pid, precharge, 0ULL, mapped_pages, mm::kPageSize));
         for (u64 va = cur_aligned; va < new_aligned; va += mm::kPageSize)
         {
-            const mm::PhysAddr frame = mm::AllocateFrame().value_or(mm::kNullFrame);
+            const mm::PhysAddr frame = mm::AllocateUserFrame().value_or(mm::kNullFrame);
             if (frame == mm::kNullFrame)
             {
                 // Partial-brk contract: report the page-aligned
@@ -975,7 +975,7 @@ i64 DoMmap(u64 addr, u64 len, u64 prot, u64 flags, u64 fd, u64 off)
                                                           p->as, anonymous_reservation, base, anonymous_end));
         for (u64 va = base; va < base + aligned; va += mm::kPageSize)
         {
-            const mm::PhysAddr frame = mm::AllocateFrame().value_or(mm::kNullFrame);
+            const mm::PhysAddr frame = mm::AllocateUserFrame().value_or(mm::kNullFrame);
             if (frame == mm::kNullFrame)
             {
                 KLOG_ERROR_AV(::duetos::core::LogArea::Linux, "linux/mm", "mmap anon: AllocateFrame OOM at va", va);
@@ -1130,7 +1130,7 @@ i64 DoMmap(u64 addr, u64 len, u64 prot, u64 flags, u64 fd, u64 off)
     for (u64 page_idx = 0; page_idx * mm::kPageSize < aligned; ++page_idx)
     {
         const u64 va = base + page_idx * mm::kPageSize;
-        const mm::PhysAddr frame = mm::AllocateFrame().value_or(mm::kNullFrame);
+        const mm::PhysAddr frame = mm::AllocateUserFrame().value_or(mm::kNullFrame);
         if (frame == mm::kNullFrame)
         {
             // The reservation cleanup retires every page already tagged by
@@ -1434,7 +1434,7 @@ i64 DoMremap(u64 old_addr, u64 old_len, u64 new_len, u64 flags, u64 new_addr)
     // Allocate new frames for the entire new range.
     for (u64 i = 0; i < new_pages; ++i)
     {
-        const mm::PhysAddr fr = mm::AllocateFrame().value_or(mm::kNullFrame);
+        const mm::PhysAddr fr = mm::AllocateUserFrame().value_or(mm::kNullFrame);
         if (fr == mm::kNullFrame)
         {
             // The reservation cleanup retires only pages tagged with this

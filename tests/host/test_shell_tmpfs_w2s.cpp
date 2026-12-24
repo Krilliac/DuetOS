@@ -165,6 +165,10 @@ core::Result<PhysAddr> AllocateFrame()
     g_frames[pa] = std::make_unique<u8[]>(kPageSize);
     return PhysAddr{pa};
 }
+core::Result<PhysAddr> AllocateUserFrame()
+{
+    return AllocateFrame();
+}
 void FreeFrame(PhysAddr frame)
 {
     std::lock_guard<std::mutex> g(g_frames_mu);

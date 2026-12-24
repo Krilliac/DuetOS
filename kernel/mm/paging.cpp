@@ -502,6 +502,45 @@ void PagingInit()
     SerialWrite("\n");
 }
 
+void PagingMapHighMemory()
+{
+    KLOG_TRACE_SCOPE("mm/paging", "PagingMapHighMemory");
+    const HighMapRuns& runs = FrameAllocatorHighRam();
+    if (runs.count == 0)
+    {
+        SerialWrite("[mm] high map: no RAM above 1 GiB\n");
+        return;
+    }
+    // Address spaces copy the kernel half of the boot PML4 when they are made.
+    if (AddressSpaceCreatedTotal() != 0)
+    {
+        PanicPaging("high map built after an address space exists", AddressSpaceCreatedTotal());
+    }
+    const bool gib_pages = arch::CpuHas(arch::kCpuFeatPdpe1Gb);
+    HighMapLeaves leaves[HighMapRuns::kMax] = {};
+    {
+        sync::SpinLockGuard guard(g_paging_lock);
+        // AllocateTable panics when memory is out, so the build cannot fail.
+        (void)HighMapBuild(
+            g_pml4, runs, gib_pages, []() { return VirtToPhys(AllocateTable()); },
+            [](u64 phys) { return static_cast<u64*>(PhysToVirt(phys)); }, leaves);
+    }
+    PublishHighPhysMap(runs);
+    FrameAllocatorEnableHighMemory();
+    for (u32 i = 0; i < runs.count; ++i)
+    {
+        SerialWrite("[mm] high map: phys ");
+        SerialWriteHex(runs.run[i].base);
+        SerialWrite(" .. ");
+        SerialWriteHex(runs.run[i].end);
+        SerialWrite(" pages-1g=");
+        SerialWriteHex(leaves[i].gib);
+        SerialWrite(" pages-2m=");
+        SerialWriteHex(leaves[i].mib2);
+        SerialWrite("\n");
+    }
+}
+
 // ---------------------------------------------------------------------------
 // User-pointer copy helpers
 //
@@ -1417,7 +1456,7 @@ PageWalkSnapshot SnapshotPageWalk(u64 virt)
     auto safe_table_ptr = [](u64 phys) -> u64*
     {
         // Equivalent to PhysToVirt but returns nullptr instead of
-        // panicking when phys is outside the 1 GiB direct map.
+        // panicking. Page tables only ever live in the low map.
         if (phys >= kDirectMapBytes)
             return nullptr;
         return reinterpret_cast<u64*>(static_cast<uptr>(phys) + kKernelVirtualBase);

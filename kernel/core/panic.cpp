@@ -606,6 +606,7 @@ void DumpTask()
 // Single-CPU panic-serialized snapshot buffer so DumpProcessVmInfo never
 // places Process::kDllImageCap * sizeof(DllImage) on a tight panic stack.
 constinit DllImage g_panic_dll_snapshot[Process::kDllImageCap] = {};
+constinit DllImageName g_panic_dll_names[Process::kDllImageCap] = {};
 
 void DumpProcessVmInfo()
 {
@@ -669,8 +670,8 @@ void DumpProcessVmInfo()
     // is corrupt), print an explicit unavailable marker instead of deadlocking
     // or reading partially-published rows.
     u64 dll_image_count = 0;
-    const bool dll_snapshot_available =
-        ProcessTrySnapshotDllImagesForPanic(proc, g_panic_dll_snapshot, Process::kDllImageCap, &dll_image_count);
+    const bool dll_snapshot_available = ProcessTrySnapshotDllImagesForPanic(
+        proc, g_panic_dll_snapshot, g_panic_dll_names, Process::kDllImageCap, &dll_image_count);
     if (!dll_snapshot_available)
     {
         arch::SerialWrite("  loaded modules: <DLL ledger unavailable>\n");
@@ -683,7 +684,7 @@ void DumpProcessVmInfo()
         for (u64 i = 0; i < dll_image_count; ++i)
         {
             const DllImage& dll = g_panic_dll_snapshot[i];
-            const char* name = dll.has_exports ? PeExportsDllName(dll.exports) : nullptr;
+            const char* name = g_panic_dll_names[i].text;
             arch::SerialWrite("    [");
             arch::SerialWriteHex(dll.base_va);
             arch::SerialWrite(" .. ");
@@ -691,7 +692,7 @@ void DumpProcessVmInfo()
             arch::SerialWrite(")  size=");
             arch::SerialWriteHex(dll.size);
             arch::SerialWrite("  ");
-            arch::SerialWrite(name != nullptr ? name : "<no export name>");
+            arch::SerialWrite(name[0] != '\0' ? name : "<no export name>");
             arch::SerialWrite("\n");
         }
     }

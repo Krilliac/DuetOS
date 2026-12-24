@@ -48,6 +48,10 @@ void* KMalloc(u64 bytes)
 {
     return std::malloc(bytes);
 }
+void* KMallocReclaim(u64 bytes)
+{
+    return std::malloc(bytes);
+}
 void KFree(void* p)
 {
     std::free(p);
@@ -188,7 +192,7 @@ struct Program
     {
         while (count > 0)
             loader::SxsCacheRelease(images[--count].file);
-        (void)loader::SxsCacheEvictUnused();
+        (void)loader::SxsCacheEvictUnused({~0ULL, false});
     }
 };
 

@@ -476,7 +476,7 @@ i64 ShmAlloc(i32 key, u64 size, u64 owner_pid, const ipc::NamedKObjectScope& sco
     {
         for (; allocated < page_count; ++allocated)
         {
-            const mm::PhysAddr frame = mm::AllocateFrame().value_or(mm::kNullFrame);
+            const mm::PhysAddr frame = mm::AllocateUserFrame().value_or(mm::kNullFrame);
             if (frame == mm::kNullFrame)
                 break;
             volatile u8* page = reinterpret_cast<u8*>(mm::PhysToVirt(frame));

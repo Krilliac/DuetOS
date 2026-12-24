@@ -304,6 +304,8 @@ hand or from a lane; they are not part of `ctest-boot-smoke.sh`.
 | `tools/test/gpu-restart-stress-smoke.sh` | cmdline `gpu-restart-stress=1`: 16 `drivers/gpu` domain restarts while one task flushes under `CompositorLock` and another switches mode and DPMS. Expects `[gpu-domain-selftest] PASS (... DPMS replayed ...)` and `[gpu-restart-stress] PASS ... scanout=virtio`; fails on `controlq poisoned`, a panic, or a FAIL / SKIP line. |
 | `tools/test/virtio-gpu-multihead-smoke.sh` | `-device virtio-vga,max_outputs=2`: expects `[display] heads=2 connected=1 primary=virtio-0`. A headless QEMU enables one output, so the second head's connect / mirror path is host-tested only. |
 | `tools/test/svga2-smoke.sh` | `-vga vmware` with `gpu-restart-stress=1`: the VMware SVGA II driver comes up and the host reads its command FIFO (`first-update=done`), a mode switch goes through it, and `[gpu-restart-stress] PASS ... scanout=svga2`. |
+| `tools/test/high-memory-smoke.sh` | cmdline `high-memory-probe=<MiB>` on 512 MiB, 1, 4, 4 with `kpti=on`, and 8 GiB: the desktop comes up, the RAM total is within 5 % of `-m`, and the probe commits, reads back and returns up to 1.5 GiB of user pages. |
+| `tools/test/reclaim-smoke.sh` | cmdline `reclaim-probe=1` on 512 MiB: with 24 MiB of page cache, one unused 2 MiB DLL copy, `kreclaim` paused and at most 32 KiB free, a PE program still starts. The probe fails if more was free (`free-before-launch`), if the launch freed nothing (`freed-by-launch`), or if the DLL copy of an ended program still counts as used (`unused-dll-bytes`). It does not test the thread. |
 
 ## Adding a New Smoke
 

@@ -63,11 +63,12 @@ u64 FindInSet(const DllSet& set, const char* dll_name)
 // ---------------------------------------------------------------
 // Refcounted LRU file cache. DllImage borrows its `file` bytes while
 // a process holds the module mapped, so entries with `ref_count > 0`
-// stay pinned in the cache. Callers drop their reference via
-// `SxsCacheRelease` on failed loads or unload/teardown; once an
-// entry's `ref_count` reaches 0 it stays cached as a warm hit until
-// slot pressure, budget pressure (`kSxsCacheBudgetBytes`), or an
-// explicit `SxsCacheEvictUnused()` reclaims the least-recently-used
+// stay pinned in the cache. The reference is dropped through
+// `SxsCacheRelease` by a failed load, `DllUnload`, a failed spawn or
+// process teardown (`ProcessReleaseDllImages`); once an entry's
+// `ref_count` reaches 0 it stays cached as a warm hit until slot
+// pressure, budget pressure (`kSxsCacheBudgetBytes`) or memory reclaim
+// (`SxsCacheEvictUnused`, mm/reclaim) drops the least-recently-used
 // unused entries.
 //
 // SMP locking: `g_sxs_cache_lock` serializes all `g_cache[]`,
@@ -244,13 +245,7 @@ bool ReadCached(u32 volume, u64 incarnation, const char* path, const u8** out_by
         }
     }
 
-    auto* buf = static_cast<u8*>(mm::KMalloc(entry.size_bytes));
-    if (buf == nullptr && SxsCacheEvictUnused() != 0)
-    {
-        // The heap needs one contiguous run for the file. Cached files no
-        // program uses any more may be what is in the way.
-        buf = static_cast<u8*>(mm::KMalloc(entry.size_bytes));
-    }
+    auto* buf = static_cast<u8*>(mm::KMallocReclaim(entry.size_bytes));
     if (buf == nullptr)
     {
         KLOG_WARN("sxs", "KMalloc for side-by-side DLL failed (OOM)");
@@ -854,21 +849,34 @@ void SxsCacheRelease(const u8* bytes)
     }
 }
 
-u32 SxsCacheEvictUnused()
+u64 SxsCacheUnusedBytes()
+{
+    sync::SpinLockGuard guard(g_sxs_cache_lock);
+    u64 bytes = 0;
+    for (const auto& e : g_cache)
+    {
+        if (e.bytes != nullptr && e.ref_count == 0)
+            bytes += e.len;
+    }
+    return bytes;
+}
+
+u64 SxsCacheEvictUnused(const mm::ReclaimRequest& request)
 {
     u8* to_free[kCacheSlots] = {};
     u32 evicted = 0;
+    u64 freed = 0;
     {
         sync::SpinLockGuard guard(g_sxs_cache_lock);
-        u8* detached = nullptr;
-        while (evicted < kCacheSlots && CacheDetachOneLruUnusedLocked(&detached))
+        const u64 before = g_cache_bytes;
+        while (evicted < kCacheSlots && freed < request.bytes && CacheDetachOneLruUnusedLocked(&to_free[evicted]))
         {
-            to_free[evicted++] = detached;
-            detached = nullptr;
+            ++evicted;
+            freed = before - g_cache_bytes;
         }
     }
     FreeDetachedBuffers(to_free, evicted);
-    return evicted;
+    return freed;
 }
 
 void SxsSelfTest()

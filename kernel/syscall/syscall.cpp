@@ -2397,7 +2397,7 @@ void SyscallDispatch(arch::TrapFrame* frame)
         }
         for (u64 va = base_va; va < base_va + aligned_size; va += page_size)
         {
-            const mm::PhysAddr fp = mm::AllocateFrame().value_or(mm::kNullFrame);
+            const mm::PhysAddr fp = mm::AllocateUserFrame().value_or(mm::kNullFrame);
             if (fp == mm::kNullFrame)
             {
                 const bool released = mm::AddressSpaceReleaseUserReservation(target->as, allocation_token, base_va,
@@ -6604,7 +6604,8 @@ void SyscallDispatch(arch::TrapFrame* frame)
         }
         sched::MutexLock(&proc->dll_load_lock);
         u64 va = ProcessResolveDllExportByBase(proc, frame->rdi, name_buf);
-        const char* module_name = nullptr;
+        // A copy: once the locks are gone, the DLL and its file bytes may go too.
+        DllImageName module_name{};
         if (va == 0 && frame->rdi != 0 && !proc->user_is_pe32)
         {
             sync::SpinLockGuard dll_guard(proc->dll_image_lock);
@@ -6613,7 +6614,7 @@ void SyscallDispatch(arch::TrapFrame* frame)
                 const auto& img = proc->dll_images[j];
                 if (img.base_va == frame->rdi && img.has_exports)
                 {
-                    module_name = ::duetos::core::PeExportsDllName(img.exports);
+                    module_name = DllImageNameCopy(img);
                     break;
                 }
             }
@@ -6643,19 +6644,19 @@ void SyscallDispatch(arch::TrapFrame* frame)
             // PE32 images never get the thunk page mapped (see spawn.cpp),
             // so offering them a thunk VA would hand back an unmapped
             // address — worse than the miss.
-            if (module_name != nullptr)
+            if (module_name.text[0] != '\0')
             {
                 u64 thunk_va = 0;
                 bool is_noop = true;
-                bool hit = ::duetos::win32::Win32ThunksLookupKind(module_name, name_buf, &thunk_va, &is_noop);
+                bool hit = ::duetos::win32::Win32ThunksLookupKind(module_name.text, name_buf, &thunk_va, &is_noop);
                 // kernelbase.dll is a declared pure forwarder to kernel32
                 // (see its .def — every entry forwards). Consulting
                 // kernel32's thunks for a kernelbase handle is exactly that
                 // forwarding relationship, extended to the thunk-provided
                 // subset, and matters because the api-set contracts resolve
                 // to kernelbase.
-                if (!hit && (::duetos::win32::ThunkRetirementDllEqual(module_name, "kernelbase.dll") ||
-                             ::duetos::win32::ThunkRetirementDllEqual(module_name, "kernelbase")))
+                if (!hit && (::duetos::win32::ThunkRetirementDllEqual(module_name.text, "kernelbase.dll") ||
+                             ::duetos::win32::ThunkRetirementDllEqual(module_name.text, "kernelbase")))
                 {
                     hit = ::duetos::win32::Win32ThunksLookupKind("kernel32.dll", name_buf, &thunk_va, &is_noop);
                 }

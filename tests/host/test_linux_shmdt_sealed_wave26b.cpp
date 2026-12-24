@@ -136,6 +136,10 @@ core::Result<PhysAddr> AllocateFrame()
 {
     return core::Err{core::ErrorCode::OutOfMemory};
 }
+core::Result<PhysAddr> AllocateUserFrame()
+{
+    return AllocateFrame();
+}
 void* PhysToVirt(PhysAddr)
 {
     return nullptr;

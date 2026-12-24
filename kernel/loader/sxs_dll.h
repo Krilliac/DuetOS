@@ -1,6 +1,7 @@
 #pragma once
 
 #include "loader/dll_loader.h"
+#include "mm/reclaim.h"
 #include "util/types.h"
 
 namespace duetos::mm
@@ -195,15 +196,17 @@ u64 SxsCacheBytes();
 /// Active entries currently held by the SxS file cache.
 u32 SxsCacheEntryCount();
 
-/// Decrement the refcount for a previously cached SxS DLL buffer.
+/// Decrement the refcount for a previously cached SxS DLL buffer. Images a
+/// load handed out are released by core::DllUnload / ProcessReleaseDllImages.
 /// Safe to call with pointers not owned by the SxS cache (no-op).
 /// Entries whose refcount reaches zero become eligible for LRU eviction.
 void SxsCacheRelease(const u8* bytes);
 
-/// Evict all currently unreferenced (`ref_count == 0`) entries from the
-/// SxS file cache, freeing their backing buffers and returning the number
-/// of entries evicted.
-u32 SxsCacheEvictUnused();
+/// Shrinker for mm/reclaim: bytes held by entries no process has mapped, and
+/// the call that frees them, least recently used first, until `request.bytes`
+/// are free. Returns the bytes freed. Entries in use are never touched.
+u64 SxsCacheUnusedBytes();
+u64 SxsCacheEvictUnused(const mm::ReclaimRequest& request);
 
 /// Derive the plain DOS 8.3 short name for `name` (e.g. "UnityPlayer.dll"
 /// -> "UNITYPLA.DLL").

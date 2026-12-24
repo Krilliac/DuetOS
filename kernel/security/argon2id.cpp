@@ -128,7 +128,7 @@ class BlockMatrix
         block_count_ = block_count;
         for (u32 i = 0; i < page_count; ++i)
         {
-            auto fr = duetos::mm::AllocateFrame();
+            auto fr = duetos::mm::AllocateUserFrame();
             if (!fr.has_value())
             {
                 Release();

@@ -192,6 +192,10 @@ core::Result<PhysAddr> AllocateFrame()
 {
     return AllocateContiguousFramesInRange(1, ~0ULL);
 }
+core::Result<PhysAddr> AllocateUserFrame()
+{
+    return AllocateFrame();
+}
 void FreeFrame(PhysAddr frame)
 {
     FreePoolPage(frame);
@@ -614,7 +618,7 @@ void TestVirtioClassSourceContract()
     EXPECT_EQ(Count(rng, "mm::AllocateFrame("), 0u);
     EXPECT_EQ(Count(rng, "mm::FreeFrame("), 0u);
     // Balloon: the inflate path is the only raw allocation (never mapped).
-    EXPECT_EQ(Count(ReadSource("kernel/drivers/virtio/virtio_balloon.cpp"), "mm::AllocateFrame("), 1u);
+    EXPECT_EQ(Count(ReadSource("kernel/drivers/virtio/virtio_balloon.cpp"), "mm::AllocateUserFrame("), 1u);
 }
 
 } // namespace

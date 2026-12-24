@@ -153,7 +153,10 @@ constexpr u32 kFramePoolDepth = 8;
 #include "ubsan_kat_frame_pool.inc"
 #include "ubsan_kat_freeing_run.inc"
 
-FramePool g_frame_pools[2] = {};
+using FramePools = FramePool[2];
+FramePools g_frame_pools = {};
+FramePools g_high_frame_pools = {}; // frames above 1 GiB park here
+constexpr FramePools* kAllFramePools[] = {&g_frame_pools, &g_high_frame_pools};
 FreeingRun g_freeing_runs[2] = {};
 u32 g_freeing_run_count = 0;
 
@@ -535,6 +538,22 @@ void TestCheckRunNotFree()
             });
         const bool returned = status != -1 && WIFEXITED(status) && WEXITSTATUS(status) == 0;
         std::printf("pool frame %llu: %s\n", static_cast<unsigned long long>(frame), returned ? "accepted" : "refused");
+        EXPECT_EQ(returned, !inside);
+    }
+    // The same for a frame above 1 GiB, which parks in the pools of its own.
+    constexpr u64 kHigh = 0x40000; // frame number of 1 GiB
+    for (const u64 frame : {kHigh + 99, kHigh + 100, kHigh + 103, kHigh + 104})
+    {
+        const bool inside = frame >= kHigh + 100 && frame < kHigh + 104;
+        const int status = StatusOf(
+            [frame]
+            {
+                frame_fake::g_high_frame_pools[1].count = 1;
+                frame_fake::g_high_frame_pools[1].frames[0] = frame * 4096;
+                frame_fake::CheckRunNotFree(kHigh + 100, 4);
+                return true;
+            });
+        const bool returned = status != -1 && WIFEXITED(status) && WEXITSTATUS(status) == 0;
         EXPECT_EQ(returned, !inside);
     }
 }

@@ -70,7 +70,7 @@ void DoVmap(arch::TrapFrame* frame)
     }
     for (u64 i = 0; i < pages; ++i)
     {
-        const mm::PhysAddr f = mm::AllocateFrame().value_or(mm::kNullFrame);
+        const mm::PhysAddr f = mm::AllocateUserFrame().value_or(mm::kNullFrame);
         if (f == mm::kNullFrame)
         {
             // OOM partway through — unwind mapped prefix and return the VA
@@ -506,7 +506,7 @@ bool CommitPages(::duetos::core::Process* proc, ::duetos::core::Process::Win32Vm
         if ((r.committed_bits & (1u << i)) != 0)
             continue; // already committed — handled after all new allocations succeed
         const u64 va = r.base_va + static_cast<u64>(i) * kPageSize;
-        auto f_r = AllocateFrame();
+        auto f_r = AllocateUserFrame();
         if (!f_r)
         {
             unwind_new_pages(mapped_mask);
@@ -737,7 +737,7 @@ bool CommitLargeRange(::duetos::core::Process* proc, ::duetos::core::Process::Wi
             had_existing = true;
             continue;
         }
-        auto f_r = AllocateFrame();
+        auto f_r = AllocateUserFrame();
         if (!f_r)
         {
             unwind_new_pages();

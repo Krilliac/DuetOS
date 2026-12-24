@@ -117,6 +117,11 @@ Process* CurrentProcess()
 }
 } // namespace duetos::core
 
+namespace duetos::loader
+{
+void SxsCacheRelease(const u8*) {} // the images here are not from the side-by-side cache
+} // namespace duetos::loader
+
 namespace duetos::debug
 {
 void ProbeFire(ProbeId, u64, u64) {}
@@ -170,6 +175,10 @@ core::Result<PhysAddr> AllocateFrame()
     g_frames[pa] = std::make_unique<u8[]>(kPageSize);
     std::memset(g_frames[pa].get(), 0, kPageSize);
     return PhysAddr{pa};
+}
+core::Result<PhysAddr> AllocateUserFrame()
+{
+    return AllocateFrame();
 }
 void FreeFrame(PhysAddr pa)
 {

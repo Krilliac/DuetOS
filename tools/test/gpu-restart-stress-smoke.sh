@@ -33,6 +33,7 @@
 #   DUETOS_KERNEL_CMDLINE    kernel cmdline (default: desktop boot + gpu-restart-stress=1)
 #   DUETOS_QEMU_DISPLAY_ARGS QEMU display device args (default "-vga virtio")
 #   DUETOS_QEMU_SMP          vCPU count (default 4: the race needs real parallelism)
+#   DUETOS_QEMU_RAM          guest RAM, QEMU -m syntax (default 512M)
 #   DUETOS_EXPECT            newline-separated fixed strings that must all appear
 #   DUETOS_FORBID            extended regex that must not appear
 #   DUETOS_FIRMWARE          uefi (default, OVMF) or bios (QEMU's own SeaBIOS)
@@ -55,6 +56,7 @@ SERIAL_LOG="${DUETOS_LOG:-${BUILD_DIR}/${TAG}.serial.log}"
 CMDLINE="${DUETOS_KERNEL_CMDLINE:-boot=desktop smoke=none autologin=1 motion=off gpu-restart-stress=1}"
 DISPLAY_ARGS="${DUETOS_QEMU_DISPLAY_ARGS:--vga virtio}"
 SMP="${DUETOS_QEMU_SMP:-4}"
+RAM="${DUETOS_QEMU_RAM:-512M}"
 EXPECT="${DUETOS_EXPECT:-[gpu-domain-selftest] PASS (snapshot, flush, modeset fail closed under a foreign owner; DPMS replayed
 [gpu-restart-stress] PASS
 scanout=virtio}"
@@ -98,25 +100,29 @@ if [[ "${FIRMWARE}" != bios ]]; then
 fi
 python3 "${SCRIPT_DIR}/../qemu/make-gpt-image.py" "${NVME_IMAGE}"
 python3 "${SCRIPT_DIR}/../qemu/make-gpt-image.py" "${SATA_IMAGE}"
-rm -f "${SERIAL_LOG}"
 
-# shellcheck disable=SC2086 # DISPLAY_ARGS is a deliberate word list
-qemu-system-x86_64 \
-    "${FIRMWARE_ARGS[@]}" \
-    -machine q35 -cpu max -m 512M -smp "${SMP}" \
-    ${DISPLAY_ARGS} \
-    -display none \
-    -serial "file:${SERIAL_LOG}" \
-    -monitor none \
-    -no-reboot -no-shutdown \
-    -drive "file=${NVME_IMAGE},if=none,id=nvme0,format=raw" \
-    -device "nvme,serial=cafebabe,drive=nvme0" \
-    -device "ahci,id=ahci1" \
-    -drive "file=${SATA_IMAGE},if=none,id=sata0,format=raw" \
-    -device "ide-hd,bus=ahci1.0,drive=sata0" \
-    -net none \
-    -cdrom "${SMOKE_ISO}" -boot d &
-QEMU_PID=$!
+start_qemu() {
+    rm -f "${SERIAL_LOG}"
+    # shellcheck disable=SC2086 # DISPLAY_ARGS is a deliberate word list
+    qemu-system-x86_64 \
+        "${FIRMWARE_ARGS[@]}" \
+        -machine q35 -cpu max -m "${RAM}" -smp "${SMP}" \
+        ${DISPLAY_ARGS} \
+        -display none \
+        -serial "file:${SERIAL_LOG}" \
+        -monitor none \
+        -no-reboot -no-shutdown \
+        -drive "file=${NVME_IMAGE},if=none,id=nvme0,format=raw" \
+        -device "nvme,serial=cafebabe,drive=nvme0" \
+        -device "ahci,id=ahci1" \
+        -drive "file=${SATA_IMAGE},if=none,id=sata0,format=raw" \
+        -device "ide-hd,bus=ahci1.0,drive=sata0" \
+        -net none \
+        -cdrom "${SMOKE_ISO}" -boot d &
+    QEMU_PID=$!
+    QEMU_STARTED=${SECONDS}
+}
+start_qemu
 trap 'kill "${QEMU_PID}" 2>/dev/null || true' EXIT
 
 all_seen() {
@@ -129,7 +135,20 @@ all_seen() {
 }
 
 RC=1
+boots=1
 for ((i = 0; i < TIMEOUT; i++)); do
+    # Under KVM, OVMF now and then spins before it looks at any boot device (4 of
+    # 20 boots on a busy host). It prints this line before it starts GRUB, so a
+    # restart here can never hide a fault in GRUB or the kernel.
+    if [[ "${FIRMWARE}" != bios ]] && ((boots < 4 && SECONDS - QEMU_STARTED > 60)) &&
+        ! grep -aqF "BdsDxe: starting Boot" "${SERIAL_LOG}" 2>/dev/null; then
+        echo "note: the firmware did not reach the boot loader in 60 s; restarting QEMU (${boots})"
+        kill "${QEMU_PID}" 2>/dev/null || true
+        wait "${QEMU_PID}" 2>/dev/null || true
+        boots=$((boots + 1))
+        start_qemu
+        i=0
+    fi
     if [[ -f "${SERIAL_LOG}" ]] && grep -aqE -- "${FORBID}" "${SERIAL_LOG}"; then
         RC=2
         break

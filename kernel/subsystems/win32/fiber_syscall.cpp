@@ -100,7 +100,7 @@ void DoFiberCreate(arch::TrapFrame* frame)
     // Map physical frames.
     for (u64 i = 0; i < pages; ++i)
     {
-        const mm::PhysAddr f = mm::AllocateFrame().value_or(mm::kNullFrame);
+        const mm::PhysAddr f = mm::AllocateUserFrame().value_or(mm::kNullFrame);
         if (f == mm::kNullFrame)
         {
             Win32VmapUnmapAndFreePages(proc, stack_base, pages);

@@ -346,6 +346,7 @@ void CompositorLock()
 #include "wtl_animate_step_all.inc"
 #include "wtl_any_animating.inc"
 #include "wtl_animate_advance.inc"
+#include "wtl_unlock_only.inc" // CompositorUnlock ends in it
 #include "wtl_unlock.inc"
 #include "wtl_caret_live_rect.inc"
 #include "wtl_caret_compose_paint.inc"

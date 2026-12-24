@@ -1452,8 +1452,12 @@ void CompositorLock();
 void CompositorUnlock();
 /// Take the lock only if it is free, for a caller that must not block.
 /// Release it with CompositorUnlock.
-bool CompositorTryLock();
+[[nodiscard]] bool CompositorTryLock();
 bool CompositorHeldByCurrentTask();
+/// CompositorUnlock without the work it does for others after dropping the lock
+/// (heap frees, waking message and redraw waiters, sound cues): that stays queued for the
+/// next CompositorUnlock. For a caller in the middle of a memory allocation.
+void CompositorUnlockOnly();
 
 // ---------------------------------------------------------------
 // Display mode — desktop (windows + taskbar + cursor) vs TTY

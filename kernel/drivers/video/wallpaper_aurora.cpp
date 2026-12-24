@@ -5,6 +5,7 @@
 #include "drivers/video/blend_math.h"
 #include "drivers/video/framebuffer.h"
 #include "drivers/video/theme.h"
+#include "drivers/video/widget.h"
 #include "mm/frame_allocator.h"
 #include "mm/page.h"
 
@@ -284,6 +285,23 @@ void BuildPreblurredCache(u32 w, u32 h)
     g_preblurred_valid = res.applied;
 }
 
+void FreeCaches()
+{
+    if (g_cache != nullptr)
+    {
+        mm::FreeContiguousFrames(mm::VirtToPhys(g_cache), g_cache_frames);
+        g_cache = nullptr;
+        g_cache_frames = 0;
+    }
+    if (g_preblurred_cache != nullptr)
+    {
+        mm::FreeContiguousFrames(mm::VirtToPhys(g_preblurred_cache), g_preblurred_frames);
+        g_preblurred_cache = nullptr;
+        g_preblurred_frames = 0;
+        g_preblurred_valid = false;
+    }
+}
+
 bool EnsureCache(u32 w, u32 h, u32 accent, u32 peer, bool light, bool aero_mode)
 {
     if (g_cache != nullptr && g_cache_w == w && g_cache_h == h && g_cache_accent == accent && g_cache_peer == peer &&
@@ -297,16 +315,7 @@ bool EnsureCache(u32 w, u32 h, u32 accent, u32 peer, bool light, bool aero_mode)
         // Geometry changed under us (framebuffer rebind). The frame
         // allocator has no partial-release path for a contiguous run
         // of a different size, so release and re-acquire.
-        mm::FreeContiguousFrames(mm::VirtToPhys(g_cache), g_cache_frames);
-        g_cache = nullptr;
-        g_cache_frames = 0;
-        if (g_preblurred_cache != nullptr)
-        {
-            mm::FreeContiguousFrames(mm::VirtToPhys(g_preblurred_cache), g_preblurred_frames);
-            g_preblurred_cache = nullptr;
-            g_preblurred_frames = 0;
-            g_preblurred_valid = false;
-        }
+        FreeCaches();
     }
 
     if (g_cache == nullptr)
@@ -462,6 +471,30 @@ void AuroraWallpaperRestoreCorners(u32 x, u32 y, u32 w, u32 h, u32 radius)
             }
         }
     }
+}
+
+u64 AuroraWallpaperUnusedBytes()
+{
+    // Unlocked estimate; the shrinker decides under the compositor lock.
+    return g_cache_valid ? 0 : (g_cache_frames + g_preblurred_frames) * mm::kPageSize;
+}
+
+u64 AuroraWallpaperShrink(const mm::ReclaimRequest&)
+{
+    // The compositor lock may be held by a task that is waiting for memory.
+    if (!CompositorTryLock())
+    {
+        return 0;
+    }
+    u64 freed = 0;
+    // A valid cache is on the screen and would be rebuilt at the next frame.
+    if (!g_cache_valid)
+    {
+        freed = AuroraWallpaperUnusedBytes();
+        FreeCaches();
+    }
+    CompositorUnlockOnly(); // this may run inside a page fault: no work for others here
+    return freed;
 }
 
 void AuroraWallpaperInvalidate()

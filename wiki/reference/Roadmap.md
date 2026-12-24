@@ -48,19 +48,6 @@ Remaining scalability/portability follow-ons:
   out of `arch::TimerInit` into `time::TimerConfigure(hz)` once an ARM64 /
   generic-timer backend justifies the abstraction.
 
-### RAM above 1 GiB (MEM-02)
-
-Only the first 1 GiB of physical memory can be handed out, because the boot
-direct map (`kDirectMapBytes`, `kernel/mm/page.h`) ends there. A 4 GiB machine
-reports 4091 MiB fitted and 1023 MiB usable. What the full map has to change:
-
-- `g_alloc_ceiling_frames` (`kernel/mm/frame_allocator.cpp`) is the only cap in
-  the allocator; `TotalFrames()` and `InstalledFrames()` then agree by themselves.
-- `g_heap_pages` and `InsidePool` (`kernel/mm/kheap.cpp`) are sized by
-  `kDirectMapBytes`. The heap limit follows `TotalFrames()`.
-- Heap memory is used for DMA through `VirtToPhys`; devices limited to 32-bit
-  addresses need a zone for heap growth once frames above 4 GiB exist.
-
 ### Win32 system information — memory figures from `NtQuerySystemInformation`
 
 `userland/libs/ntdll/ntdll_info.c`: `SystemBasicInformation` reports 0 physical

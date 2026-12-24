@@ -3727,6 +3727,12 @@ bool CompositorHeldByCurrentTask()
     return current != nullptr && __atomic_load_n(&g_compositor_mutex.owner, __ATOMIC_RELAXED) == current;
 }
 
+void CompositorUnlockOnly()
+{
+    duetos::i18n::UiLeaveAudioCueDefer();
+    duetos::sched::MutexUnlock(&g_compositor_mutex);
+}
+
 void CompositorUnlock()
 {
     const bool wake_messages = g_msg_wake_pending;
@@ -3741,8 +3747,7 @@ void CompositorUnlock()
         g_pending_present_free[i] = nullptr;
     }
     g_pending_present_free_count = 0;
-    duetos::i18n::UiLeaveAudioCueDefer();
-    duetos::sched::MutexUnlock(&g_compositor_mutex);
+    CompositorUnlockOnly();
     for (u32 i = 0; i < free_count; ++i)
     {
         duetos::mm::KFree(to_free[i]);

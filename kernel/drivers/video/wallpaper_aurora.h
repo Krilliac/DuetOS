@@ -1,5 +1,6 @@
 #pragma once
 
+#include "mm/reclaim.h"
 #include "util/types.h"
 
 /*
@@ -61,6 +62,12 @@ void AuroraWallpaperRestoreCorners(u32 x, u32 y, u32 w, u32 h, u32 radius);
 /// regenerates it. Called on framebuffer rebind; a palette change is
 /// detected automatically from the accent pair.
 void AuroraWallpaperInvalidate();
+
+/// Shrinker for mm/reclaim. An invalidated cache keeps its frames for the next
+/// paint, which never comes when the new theme has another wallpaper: those
+/// frames can be freed. A cache that is on the screen is kept.
+u64 AuroraWallpaperUnusedBytes();
+u64 AuroraWallpaperShrink(const mm::ReclaimRequest& request);
 
 /// True when the O(1) pre-blurred wallpaper surface cache is populated and
 /// valid for the current framebuffer geometry and theme palette.

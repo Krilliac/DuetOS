@@ -58,6 +58,7 @@
 #include "log/klog.h"
 #include "core/panic.h"
 #include "loader/pe_loader.h"
+#include "loader/sxs_dll.h"
 #include "security/event_ring.h"
 #include "security/ir_runbook.h"
 #include "time/tick.h"
@@ -3036,6 +3037,10 @@ void TeardownProcessRuntimeResources(Process* p, bool observable_exit)
             (void)fs::routing::CloseForProcess(p, handle);
     }
 
+    // Side-by-side DLLs: let go of the cached file copies the images borrow.
+    // The mappings went with the address space.
+    ProcessReleaseDllImages(p);
+
     // L08: the main image's GuardCF target table (published by PeLoad, owned by the Process).
     if (p->eg_cfg_rvas != nullptr)
     {
@@ -4478,7 +4483,8 @@ u64 ProcessFindModuleBaseByVa(const Process* proc, u64 va)
     return 0;
 }
 
-bool ProcessTrySnapshotDllImagesForPanic(const Process* proc, DllImage* out_images, u64 capacity, u64* out_count)
+bool ProcessTrySnapshotDllImagesForPanic(const Process* proc, DllImage* out_images, DllImageName* out_names,
+                                         u64 capacity, u64* out_count)
 {
     if (out_count != nullptr)
     {
@@ -4508,9 +4514,46 @@ bool ProcessTrySnapshotDllImagesForPanic(const Process* proc, DllImage* out_imag
     for (u64 i = 0; i < copy_count; ++i)
     {
         out_images[i] = proc->dll_images[i];
+        if (out_names != nullptr)
+        {
+            out_names[i] = DllImageNameCopy(proc->dll_images[i]);
+        }
     }
     *out_count = copy_count;
     return true;
+}
+
+DllImageName DllImageNameCopy(const DllImage& image)
+{
+    DllImageName out{};
+    const char* name = image.has_exports ? PeExportsDllName(image.exports) : nullptr;
+    for (u64 i = 0; name != nullptr && name[i] != '\0' && i + 1 < sizeof(out.text); ++i)
+    {
+        out.text[i] = name[i];
+    }
+    return out;
+}
+
+void ProcessReleaseDllImages(Process* proc)
+{
+    if (proc == nullptr)
+        return;
+    for (;;)
+    {
+        const u8* file = nullptr;
+        {
+            // Row first, bytes second: a reader under the lock never sees an
+            // image whose file bytes may be gone.
+            sync::SpinLockGuard guard(proc->dll_image_lock);
+            if (proc->dll_image_count == 0)
+                return;
+            DllImage& last = proc->dll_images[--proc->dll_image_count];
+            file = last.file;
+            last = DllImage{};
+            last.tls_slot = -1;
+        }
+        loader::SxsCacheRelease(file);
+    }
 }
 
 bool ProcessRegisterDllImage(Process* proc, const DllImage& image)
@@ -5577,9 +5620,9 @@ void ProcessHandleLifetimeSelfTest()
     {
         DllImage snap[2]{};
         u64 snap_count = 99;
-        Expect(!ProcessTrySnapshotDllImagesForPanic(nullptr, snap, 2, &snap_count) && snap_count == 0,
+        Expect(!ProcessTrySnapshotDllImagesForPanic(nullptr, snap, nullptr, 2, &snap_count) && snap_count == 0,
                "panic DLL snapshot rejects null proc");
-        Expect(!ProcessTrySnapshotDllImagesForPanic(owner, nullptr, 1, &snap_count) && snap_count == 0,
+        Expect(!ProcessTrySnapshotDllImagesForPanic(owner, nullptr, nullptr, 1, &snap_count) && snap_count == 0,
                "panic DLL snapshot rejects null buffer with non-zero cap");
 
         DllImage img0{};
@@ -5591,12 +5634,12 @@ void ProcessHandleLifetimeSelfTest()
         Expect(ProcessRegisterDllImage(owner, img0) && ProcessRegisterDllImage(owner, img1),
                "panic DLL snapshot fixture images registered");
 
-        Expect(ProcessTrySnapshotDllImagesForPanic(owner, snap, 2, &snap_count) && snap_count == 2 &&
+        Expect(ProcessTrySnapshotDllImagesForPanic(owner, snap, nullptr, 2, &snap_count) && snap_count == 2 &&
                    snap[0].base_va == 0x10000000ULL && snap[1].base_va == 0x20000000ULL,
                "panic DLL snapshot copies published rows");
 
         snap_count = 99;
-        Expect(ProcessTrySnapshotDllImagesForPanic(owner, snap, 1, &snap_count) && snap_count == 1 &&
+        Expect(ProcessTrySnapshotDllImagesForPanic(owner, snap, nullptr, 1, &snap_count) && snap_count == 1 &&
                    snap[0].base_va == 0x10000000ULL,
                "panic DLL snapshot respects caller capacity");
 
@@ -5604,13 +5647,13 @@ void ProcessHandleLifetimeSelfTest()
         u64 held_count = 99;
         {
             sync::SpinLockGuard hold_dll(owner->dll_image_lock);
-            held_result = ProcessTrySnapshotDllImagesForPanic(owner, snap, 2, &held_count);
+            held_result = ProcessTrySnapshotDllImagesForPanic(owner, snap, nullptr, 2, &held_count);
         }
         Expect(!held_result && held_count == 0, "panic DLL snapshot fails fast when dll_image_lock is held");
 
         owner->dll_image_count = Process::kDllImageCap + 1;
         snap_count = 99;
-        Expect(!ProcessTrySnapshotDllImagesForPanic(owner, snap, 2, &snap_count) && snap_count == 0,
+        Expect(!ProcessTrySnapshotDllImagesForPanic(owner, snap, nullptr, 2, &snap_count) && snap_count == 0,
                "panic DLL snapshot fails fast on corrupt dll_image_count");
         owner->dll_image_count = 0;
     }

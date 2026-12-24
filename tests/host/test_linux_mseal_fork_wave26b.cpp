@@ -367,6 +367,12 @@ u64 EncodeWin32FileHandle(const Process::Win32FileHandleIdentity&)
 {
     return 0;
 }
+int g_dll_release_calls = 0;
+void ProcessReleaseDllImages(Process* p)
+{
+    EXPECT_TRUE(p->as == nullptr); // the mapped images go first
+    ++g_dll_release_calls;
+}
 
 namespace
 {
@@ -915,10 +921,12 @@ void TestPrivateVsExitingTeardownNullAs()
     proc.pid = 77;
     proc.lifecycle_state = duetos::core::ProcessLifecycleState::Private;
     proc.as = nullptr;
+    duetos::core::g_dll_release_calls = 0;
     duetos::core::RunTeardownRuntimeResourcesChecked(&proc, false);
     EXPECT_EQ(g_panic_calls, 0);
     EXPECT_EQ(g_teardown_completed_calls, 1);
     EXPECT_EQ(g_as_release_calls, 0);
+    EXPECT_EQ(duetos::core::g_dll_release_calls, 1);
 
     // 2. Exiting + observable_exit == true + p->as == nullptr: MUST still trip KASSERT.
     ResetWorld();

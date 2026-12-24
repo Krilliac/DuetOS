@@ -685,7 +685,7 @@ void KernelHeapInit()
                   "Heap sizes must be multiples of the page size");
 
     g_direct_map = static_cast<const u8*>(PhysToVirt(0));
-    const u64 quarter = TotalFrames() / 4 * kPageSize;
+    const u64 quarter = LowTotalFrames() / 4 * kPageSize; // the heap lives in the low map
     g_limit_bytes = (quarter > kKernelHeapMinLimitBytes) ? quarter : kKernelHeapMinLimitBytes;
     g_alloc_count = 0;
     g_free_count = 0;

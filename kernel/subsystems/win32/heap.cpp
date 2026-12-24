@@ -509,7 +509,7 @@ bool MapHeapPages(duetos::core::Process* proc, u64 base_va, u64 pages)
     u64 mapped = 0;
     for (; mapped < pages; ++mapped)
     {
-        auto frame_result = AllocateFrame();
+        auto frame_result = AllocateUserFrame();
         if (!frame_result)
             break;
         const PhysAddr frame = frame_result.value();

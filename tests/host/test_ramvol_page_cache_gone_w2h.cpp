@@ -194,6 +194,10 @@ core::Result<PhysAddr> AllocateFrame()
     g_sharers[pa] = 0;
     return PhysAddr{pa};
 }
+core::Result<PhysAddr> AllocateUserFrame()
+{
+    return AllocateFrame();
+}
 void FreeFrame(PhysAddr frame)
 {
     std::lock_guard<std::mutex> g(g_frames_mu);

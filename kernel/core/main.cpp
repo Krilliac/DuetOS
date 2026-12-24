@@ -207,6 +207,7 @@
 #include "drivers/video/ttf.h"
 #include "drivers/video/ttf_raster.h"
 #include "drivers/video/wallpaper.h"
+#include "drivers/video/wallpaper_aurora.h"
 #include "generated_chrome_font.h"
 #include "drivers/video/calendar.h"
 #include "drivers/video/magnifier.h"
@@ -226,6 +227,7 @@
 #include "fs/tmpfs.h"
 #include "fs/mount.h"
 #include "fs/vfs.h"
+#include "loader/sxs_dll.h"
 #include "mm/address_space.h"
 #include "mm/dma.h"
 #include "mm/frame_allocator.h"
@@ -276,6 +278,8 @@
 #include "loader/firmware_loader.h"
 #include "loader/firmware_package.h"
 #include "diag/heartbeat.h"
+#include "diag/high_memory_probe.h"
+#include "diag/reclaim_probe.h"
 #include "diag/selfthink.h"
 #include "diag/smp_sync_stress.h"
 #include "diag/stress_driver.h"
@@ -328,7 +332,9 @@
 #include "mm/slab.h"
 #include "mm/kstack.h"
 #include "mm/multiboot2.h"
+#include "mm/page_cache.h"
 #include "mm/paging.h"
+#include "mm/reclaim.h"
 #include "sched/idle.h"
 #include "sched/sched.h"
 #include "sched/workpool.h"
@@ -1045,6 +1051,15 @@ extern "C" void kernel_main(duetos::u32 multiboot_magic, duetos::uptr multiboot_
     // caps (ServiceBootstrapLiveCompatibilityRowV1).
     duetos::core::ServiceBootstrapLiveActivateAllV1();
 
+    // Caches that give memory back when it runs out, cheapest to rebuild
+    // first. Before the first user workload.
+    duetos::mm::ReclaimRegister({"wallpaper", &duetos::drivers::video::AuroraWallpaperUnusedBytes,
+                                 &duetos::drivers::video::AuroraWallpaperShrink});
+    duetos::mm::ReclaimRegister(
+        {"dll-cache", &duetos::loader::SxsCacheUnusedBytes, &duetos::loader::SxsCacheEvictUnused});
+    duetos::mm::ReclaimRegister({"page-cache", &duetos::mm::PageCacheReclaimableBytes, &duetos::mm::PageCacheShrink});
+    duetos::mm::ReclaimStart();
+
     // The managed ELF/PE service set is the first user workload admitted
     // after every scheduler and Userland initcall has completed. Starting it
     // in BootBringupDesktop is too early for the address-space transaction
@@ -1087,6 +1102,14 @@ extern "C" void kernel_main(duetos::u32 multiboot_magic, duetos::uptr multiboot_
     duetos::arch::VaCeilingProbeRunIfRequested();
     // Opt-in (`simd_probe=1`) stress run of the kernel vector sections.
     duetos::arch::KernelSimdProbeRunIfRequested();
+
+    // Opt-in proof that RAM above 1 GiB is usable (`high-memory-probe=<MiB>`).
+    // After the boot self-tests: it needs the one frame-accounting window.
+    duetos::diag::HighMemoryProbeStartIfRequested();
+
+    // Opt-in proof that cached memory is given back when a program needs it
+    // (`reclaim-probe=1`).
+    duetos::diag::ReclaimProbeStartIfRequested();
 
     SerialWrite("[boot] >>> SmokeProfileSleepAndExit\n");
     duetos::test::SmokeProfileSleepAndExit();

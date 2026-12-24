@@ -40,8 +40,10 @@
  *     them (KLOG_DEBUG: expected, not a loss).
  *
  * Hot path (fault hit): one mutex acquire, one hash probe sequence, one
- * PageRefShare CAS. No allocation. Miss: one AllocateFrame + one file read
- * with no lock held.
+ * PageRefShare CAS. No allocation. Miss: one AllocateUserFrame + one file read,
+ * both with no lock held. When no frame is left, AllocateUserFrame runs
+ * mm/reclaim, which comes back here (PageCacheShrink) and takes the mutex: never
+ * call it with the mutex held.
  */
 
 #include "mm/page_cache.h"
@@ -951,7 +953,7 @@ PageCacheGetStatus GetPageAttempt(PageCacheFile* file, u64 index, bool require_c
     // Miss: fill a fresh frame with no lock held.
     PhysAddr frame = kNullFrame;
     i64 got = 0;
-    auto frame_r = AllocateFrame();
+    auto frame_r = AllocateUserFrame();
     if (frame_r)
     {
         frame = frame_r.value();
@@ -1686,6 +1688,58 @@ PageCacheStats PageCacheStatsRead()
 {
     CacheLock lock;
     return g_stats;
+}
+
+u64 PageCacheReclaimableBytes()
+{
+    CacheLock lock;
+    u64 pages = 0;
+    for (u32 i = 0; g_core_ready && i < g_core.capacity; ++i)
+    {
+        pages += pagecache::CoreIsEvictable(g_core.slots[i], FrameIsMapped) ? 1 : 0;
+    }
+    return pages * kPageSize;
+}
+
+u64 PageCacheShrink(const ReclaimRequest& request)
+{
+    const auto is_kept = [&request](u64 frame)
+    { return FrameIsMapped(frame) || (request.low_only && frame >= kDirectMapBytes); };
+    constexpr u32 kBatch = 64; // bounds the lock hold time and the stack array
+    u64 freed = 0;
+    while (freed < request.bytes)
+    {
+        PhysAddr victims[kBatch] = {};
+        u32 count = 0;
+        {
+            CacheLock lock;
+            while (g_core_ready && count < kBatch && freed + count * kPageSize < request.bytes)
+            {
+                const u32 slot = pagecache::CorePickVictimWindowed(g_core, is_kept, kVictimWindow, nullptr);
+                if (slot == pagecache::kNone)
+                {
+                    break;
+                }
+                victims[count++] = g_core.slots[slot].frame;
+                pagecache::CoreRemove(g_core, slot);
+                ++g_stats.evictions;
+                if (g_stats.pages != 0)
+                {
+                    --g_stats.pages;
+                }
+            }
+        }
+        if (count == 0)
+        {
+            break;
+        }
+        for (u32 i = 0; i < count; ++i)
+        {
+            PageRefRelease(victims[i]); // the slot's reference, the last one
+        }
+        freed += count * kPageSize;
+    }
+    return freed;
 }
 
 } // namespace duetos::mm

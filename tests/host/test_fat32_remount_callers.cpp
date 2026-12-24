@@ -55,6 +55,10 @@ void* KMalloc(u64 bytes)
 {
     return std::malloc(bytes);
 }
+void* KMallocReclaim(u64 bytes) // mm/reclaim.cpp: no cache to give memory back here
+{
+    return KMalloc(bytes);
+}
 void KFree(void* p)
 {
     std::free(p);

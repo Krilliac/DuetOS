@@ -616,7 +616,7 @@ bool MapSection(const u8* file, const u8* sec, u64 image_base, u64 image_size, d
         const u64 copy_hi = (raw_mem_end < page_end) ? raw_mem_end : page_end;
         if (!reusing)
         {
-            const PhysAddr frame = AllocateFrame().value_or(kNullFrame);
+            const PhysAddr frame = AllocateUserFrame().value_or(kNullFrame);
             if (frame == kNullFrame)
                 return false;
             auto* frame_direct = static_cast<u8*>(PhysToVirt(frame));
@@ -718,7 +718,7 @@ bool MapHeaders(const u8* file, u64 sizeof_headers, u64 image_base, duetos::mm::
         const u64 n = remain < kPageSize ? remain : kPageSize;
         if (!reusing)
         {
-            const PhysAddr frame = AllocateFrame().value_or(kNullFrame);
+            const PhysAddr frame = AllocateUserFrame().value_or(kNullFrame);
             if (frame == kNullFrame)
                 return false;
             auto* direct = static_cast<u8*>(PhysToVirt(frame));
@@ -1155,7 +1155,7 @@ bool ReserveAndPopulateTlsBlock(duetos::mm::AddressSpace* as, u64 block_va, cons
     constexpr u64 rw = kPagePresent | kPageUser | kPageWritable | kPageNoExecute;
     for (u64 p = 0; p < npages; ++p)
     {
-        const PhysAddr frame = AllocateFrame().value_or(kNullFrame);
+        const PhysAddr frame = AllocateUserFrame().value_or(kNullFrame);
         if (frame == kNullFrame)
         {
             (void)AddressSpaceReleaseUserReservation(as, token, block_va, block_end);
@@ -1208,7 +1208,7 @@ bool EnsureTlsArraySlotMapped(duetos::mm::AddressSpace* as, u64 teb_va, u64 defa
             AddressSpaceReservationToken token{};
             if (!AddressSpaceReserveUserRange(as, arr_va, arr_va + kPageSize, &token))
                 return false;
-            const PhysAddr frame = AllocateFrame().value_or(kNullFrame);
+            const PhysAddr frame = AllocateUserFrame().value_or(kNullFrame);
             if (frame == kNullFrame)
             {
                 (void)AddressSpaceReleaseUserReservation(as, token, arr_va, arr_va + kPageSize);
@@ -1285,7 +1285,7 @@ TlsSetupResult SetupStaticTls(const u8* file, u64 file_len, const PeHeaders& h, 
         const u64 npages = total == 0 ? 1 : ((total + duetos::mm::kPageSize - 1) / duetos::mm::kPageSize);
         for (u64 p = 0; p < npages; ++p)
         {
-            const mm::PhysAddr f = mm::AllocateFrame().value_or(mm::kNullFrame);
+            const mm::PhysAddr f = mm::AllocateUserFrame().value_or(mm::kNullFrame);
             if (f == mm::kNullFrame)
             {
                 arch::SerialWrite("[pe-tls] FAIL block frame alloc\n");
@@ -1432,7 +1432,7 @@ TlsSetupResult SetupStaticTls(const u8* file, u64 file_len, const PeHeaders& h, 
     // 3 & 4. Map kV0TlsArrayVa and wire TEB+0x58 iff any module has static TLS.
     if (res.module_count != 0)
     {
-        const mm::PhysAddr f = mm::AllocateFrame().value_or(mm::kNullFrame);
+        const mm::PhysAddr f = mm::AllocateUserFrame().value_or(mm::kNullFrame);
         if (f == mm::kNullFrame)
         {
             arch::SerialWrite("[pe-tls] FAIL array frame alloc\n");
@@ -1611,7 +1611,7 @@ TlsSetupResult SetupStaticTls(const u8* file, u64 file_len, const PeHeaders& h, 
         total_cbs += res.modules[m].cb_count;
     if (total_cbs != 0 || init_count != 0)
     {
-        const mm::PhysAddr f = mm::AllocateFrame().value_or(mm::kNullFrame);
+        const mm::PhysAddr f = mm::AllocateUserFrame().value_or(mm::kNullFrame);
         if (f == mm::kNullFrame)
         {
             arch::SerialWrite("[pe-tls] FAIL trampoline frame alloc\n");
@@ -3411,7 +3411,7 @@ bool MapSectionsStream(const PeByteSource& src, const u8* hdr, u64 hdr_len, cons
             const PhysAddr existing = AddressSpaceProbePte(as, page_va);
             if (existing == kNullFrame)
             {
-                const PhysAddr frame = AllocateFrame().value_or(kNullFrame);
+                const PhysAddr frame = AllocateUserFrame().value_or(kNullFrame);
                 if (frame == kNullFrame)
                     return false;
                 (void)AddressSpaceMapUserPage(as, page_va, frame, flags);
@@ -5088,7 +5088,7 @@ PeLoadResult PeLoadInternal(const u8* file, u64 file_len, const PeByteSource* st
 
     for (u64 page_va = plan.commit_lo; page_va < plan.top; page_va += kPageSize)
     {
-        auto stack_frame_r = AllocateFrame();
+        auto stack_frame_r = AllocateUserFrame();
         if (!stack_frame_r)
         {
             SerialWrite("[pe-load] FAIL stack frame alloc va=");
@@ -5136,7 +5136,7 @@ PeLoadResult PeLoadInternal(const u8* file, u64 file_len, const PeByteSource* st
     u64 teb_va = 0;
     if (has_imports)
     {
-        auto teb_frame_r = AllocateFrame();
+        auto teb_frame_r = AllocateUserFrame();
         if (!teb_frame_r)
         {
             SerialWrite("[pe-load] FAIL teb frame alloc\n");
@@ -5330,7 +5330,7 @@ PeLoadResult PeLoadInternal(const u8* file, u64 file_len, const PeByteSource* st
     //     cwd / KUSER_SHARED_DATA fields as 64-bit tasks.
     if (has_imports)
     {
-        auto env_frame_r = AllocateFrame();
+        auto env_frame_r = AllocateUserFrame();
         if (!env_frame_r)
         {
             SerialWrite("[pe-load] FAIL proc-env frame alloc\n");
@@ -5368,7 +5368,7 @@ PeLoadResult PeLoadInternal(const u8* file, u64 file_len, const PeByteSource* st
         //     access-violation re-fault loop). Map a zero-filled R/O,
         //     NX page and seed the few fields a CRT timing fast-path
         //     reads so the values are sane rather than just non-faulting.
-        auto kusd_frame_r = AllocateFrame();
+        auto kusd_frame_r = AllocateUserFrame();
         if (!kusd_frame_r)
         {
             SerialWrite("[pe-load] FAIL KUSER_SHARED_DATA frame alloc\n");
@@ -5488,7 +5488,7 @@ PeLoadResult PeLoadInternal(const u8* file, u64 file_len, const PeByteSource* st
         // stub at kWin32Thunks32Va, so calling an unresolved
         // import cleanly terminates the process instead of #PFing
         // at the 64-bit catch-all VA (which isn't mapped for PE32).
-        auto thunks32_frame_r = AllocateFrame();
+        auto thunks32_frame_r = AllocateUserFrame();
         if (!thunks32_frame_r)
         {
             SerialWrite("[pe-load] FAIL pe32 thunks page alloc\n");

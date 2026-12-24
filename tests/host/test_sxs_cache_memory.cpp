@@ -10,8 +10,10 @@
 #include "loader/sxs_dll.h"
 #include "log/klog.h"
 #include "mm/kheap.h"
+#include "mm/reclaim.h"
 #include "sync/spinlock.h"
 
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <map>
@@ -61,6 +63,12 @@ namespace duetos::core
 {
 void Log(LogLevel, const char*, const char*, const char*, u32) {}
 void LogWithString(LogLevel, const char*, const char*, const char*, const char*, const char*, u32) {}
+void LogWithValue(LogLevel, const char*, const char*, u64, const char*, u32) {}
+[[noreturn]] void Panic(const char*, const char* message)
+{
+    std::fprintf(stderr, "panic: %s\n", message);
+    std::abort();
+}
 } // namespace duetos::core
 
 namespace duetos::fs::fat32
@@ -121,7 +129,43 @@ u64 g_cache_seq = 0;
 
 #include "sxs_cache_evict_unused.inc"
 #include "sxs_cache_release.inc"
+#include "sxs_cache_unused_bytes.inc"
 } // namespace duetos::loader
+
+// What the kernel's own KMallocReclaim (mm/reclaim.cpp, linked in) asks of the
+// heap and the frame allocator. The DLL cache is the only cache here.
+namespace duetos::mm
+{
+void KernelHeapDrainBins() {}
+void FrameAllocatorDrainPools() {}
+KernelHeapStats KernelHeapStatsRead()
+{
+    KernelHeapStats stats{};
+    stats.pool_bytes = g_heap_used;
+    return stats;
+}
+u64 KernelHeapLimitBytes()
+{
+    return g_heap_limit;
+}
+u64 LowTotalFrames()
+{
+    return 0;
+}
+u64 LowFreeFramesCount()
+{
+    return 0;
+}
+u64 FreeFramesCount()
+{
+    return 0;
+}
+u64 UserFramesLeft()
+{
+    return 0;
+}
+void FrameAllocatorSetUserReclaim(void (*)()) {}
+} // namespace duetos::mm
 
 namespace
 {
@@ -139,6 +183,8 @@ int main()
 {
     using loader::SxsCacheEvictUnused;
     using loader::SxsCacheRelease;
+
+    mm::ReclaimRegister({"dll-cache", &loader::SxsCacheUnusedBytes, &loader::SxsCacheEvictUnused});
 
     // 40 KiB of heap, 30 KiB of it files no program uses any more.
     g_heap_limit = 40u * 1024u;
@@ -161,7 +207,7 @@ int main()
 
     SxsCacheRelease(c);
     SxsCacheRelease(c);
-    (void)SxsCacheEvictUnused();
+    (void)SxsCacheEvictUnused({~0ULL, false});
     EXPECT_EQ(g_heap_used, 0u);
 
     // Another disk takes the slot; it has a DLL of the same name.
@@ -177,7 +223,7 @@ int main()
     EXPECT_TRUE(Load("/11F.DLL", 0) == nullptr);
     SxsCacheRelease(new_disk);
     SxsCacheRelease(old_disk);
-    (void)SxsCacheEvictUnused();
+    (void)SxsCacheEvictUnused({~0ULL, false});
     EXPECT_EQ(g_heap_used, 0u);
     return ::duetos_host_test::finish_main("sxs_cache_memory");
 }

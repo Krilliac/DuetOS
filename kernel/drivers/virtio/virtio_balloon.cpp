@@ -246,7 +246,7 @@ u32 VirtioBalloonReconcile()
         {
             // Plain frame, never mapped in the device's DMA domain: the host
             // takes it by PFN, the device does not DMA into it.
-            auto frame_r = mm::AllocateFrame();
+            auto frame_r = mm::AllocateUserFrame();
             if (!frame_r)
                 break;
             const mm::PhysAddr phys = frame_r.value();

@@ -1138,7 +1138,7 @@ bool RamFramePool::Refill()
     }
     while (m_count < m_charged)
     {
-        const mm::PhysAddr p = mm::AllocateFrame().value_or(mm::kNullFrame);
+        const mm::PhysAddr p = mm::AllocateUserFrame().value_or(mm::kNullFrame);
         if (p == mm::kNullFrame)
         {
             return false; // the destructor gives back what was taken

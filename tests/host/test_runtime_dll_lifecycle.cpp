@@ -5,27 +5,35 @@
 //   - kernel/proc/process.cpp (batch attach, foreign-TID isolation, rollback,
 //     dep edges, cascade unload order, pinning, DisableThreadLibraryCalls,
 //     GetModuleHandleEx PIN/FROM_ADDRESS/UNCHANGED, 120-cycle >cap stress)
+//   - kernel/loader/sxs_dll.cpp (a side-by-side DLL's cached file bytes become
+//     evictable when its last image goes away)
 
 #include "host_test_helper.h"
 
 #include "arch/x86_64/serial.h"
 #include "core/panic.h"
+#include "fs/fat32.h"
 #include "loader/dll_loader.h"
 #include "loader/pe_loader.h"
+#include "loader/sxs_dll.h"
 #include "log/klog.h"
 #include "mm/address_space.h"
 #include "mm/frame_allocator.h"
+#include "mm/kheap.h"
 #include "mm/page.h"
 #include "mm/paging.h"
 #include "mm/uaccess_bounds.h"
 #include "proc/process.h"
 #include "proc/tls_layout_gate.h"
 #include "sched/sched.h"
+#include "security/guard.h"
 #include "sync/spinlock.h"
+#include "util/random.h"
 
 #include <array>
 #include <atomic>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <functional>
 #include <map>
@@ -327,6 +335,75 @@ bool SpinLockTryAcquire(SpinLock& lock, IrqFlags& out)
 }
 } // namespace duetos::sync
 
+// ---- what kernel/loader/sxs_dll.cpp needs: one volume whose files are g_files ----
+namespace
+{
+std::map<std::string, std::vector<duetos::u8>> g_files;
+} // namespace
+
+namespace duetos::fs::fat32
+{
+const Volume* Fat32Volume(u32)
+{
+    static int volume = 0;
+    return reinterpret_cast<const Volume*>(&volume); // only its address is used
+}
+bool Fat32LookupPath(const Volume*, const char* path, DirEntry* out)
+{
+    const auto it = g_files.find(path);
+    if (it == g_files.end())
+        return false;
+    *out = DirEntry{};
+    out->attributes = 0x20;
+    out->mount_incarnation = 1;
+    out->first_cluster = static_cast<u32>(std::distance(g_files.begin(), it));
+    out->size_bytes = static_cast<u32>(it->second.size());
+    return true;
+}
+i64 Fat32ReadFile(const Volume*, const DirEntry* e, void* out, u64 max)
+{
+    std::memcpy(out, std::next(g_files.begin(), e->first_cluster)->second.data(), max);
+    return static_cast<i64>(max);
+}
+Fat32PinnedVolumeGuard::Fat32PinnedVolumeGuard(const Volume*, u32, u32, u64) : m_slot(0), m_owns(false), m_valid(true)
+{
+}
+Fat32PinnedVolumeGuard::~Fat32PinnedVolumeGuard() {}
+bool Fat32ListDirByClusterChecked(const Volume*, u32, DirEntry*, u32, u32*)
+{
+    return false;
+}
+} // namespace duetos::fs::fat32
+
+namespace duetos::mm
+{
+// The host heap, so that ASan reports any read of file bytes after eviction.
+void* KMalloc(u64 bytes)
+{
+    return std::malloc(bytes);
+}
+void* KMallocReclaim(u64 bytes)
+{
+    return std::malloc(bytes);
+}
+void KFree(void* ptr)
+{
+    std::free(ptr);
+}
+} // namespace duetos::mm
+
+namespace duetos::security
+{
+bool Gate(const ImageDescriptor&)
+{
+    return true;
+}
+bool GuardAdmitDllImage(const ExploitGuardHostId&, const char*, const u8*, u64)
+{
+    return true;
+}
+} // namespace duetos::security
+
 namespace duetos::sched
 {
 void MutexLock(Mutex*) {}
@@ -356,6 +433,10 @@ core::Result<PhysAddr> AllocateFrame()
     g_vm.next_frame_paddr += 0x1000ULL;
     g_vm.frames[paddr].fill(0);
     return paddr;
+}
+core::Result<PhysAddr> AllocateUserFrame()
+{
+    return AllocateFrame();
 }
 
 void FreeFrame(PhysAddr frame)
@@ -411,6 +492,26 @@ bool AddressSpaceReserveUserRange(AddressSpace* as, u64 lo, u64 hi, AddressSpace
     res_list.push_back(HostVmState::Reservation{as, lo, hi, tok, true});
     *out_token = AddressSpaceReservationToken(as, tok);
     return true;
+}
+
+// What DllLoadAtFreeBase (loader/dll_place.cpp) asks before it picks a base:
+// mapped pages and live reservations are in the way, as in the kernel.
+u64 AddressSpaceUserOccupantEnd(AddressSpace* as, u64 lo, u64 hi)
+{
+    std::lock_guard<std::mutex> lock(g_vm.mutex);
+    u64 end = 0;
+    for (const auto& r : g_vm.reservations[as])
+    {
+        if (r.active && lo < r.hi && hi > r.lo && r.hi > end)
+            end = r.hi;
+    }
+    for (const auto& [va, frame] : g_vm.mapped_pages[as])
+    {
+        (void)frame;
+        if (va >= lo && va < hi && va + 0x1000ULL > end)
+            end = va + 0x1000ULL;
+    }
+    return end;
 }
 
 bool AddressSpaceMapReservedUserPage(AddressSpace* as, const AddressSpaceReservationToken& token, u64 virt,
@@ -539,6 +640,36 @@ bool PeResolveViaDlls(const char*, const char*, const DllImage*, u64, u64*)
 {
     return false;
 }
+bool PeResolveImportsForLoadedImage(const u8*, u64, duetos::mm::AddressSpace*, u64, const DllImage*, u64)
+{
+    return true;
+}
+bool PeIsDynamicBase(const u8*, u64)
+{
+    return false; // map at the preferred base
+}
+bool PeIsPe32(const u8*, u64)
+{
+    return false;
+}
+u64 PePreferredBaseOf(const u8* file, u64)
+{
+    u64 base = 0;
+    std::memcpy(&base, file + 0x98u + 24u, sizeof(base));
+    return base;
+}
+u64 PeImageSizeOf(const u8*, u64)
+{
+    return 0x3000u; // BuildSyntheticDll
+}
+bool IsApiSetContract(const char*)
+{
+    return false;
+}
+u64 RandomU64()
+{
+    return 0;
+}
 
 u32 PeEnumImportDlls(const u8* file, u64 file_len, PeImportDllFn fn, void* ctx)
 {
@@ -662,6 +793,7 @@ void PatchModuleTlsIndex(duetos::mm::AddressSpace*, u64, u64, u64, u32) {}
 #include "dlc_disable_thread_calls.inc"
 #include "dlc_begin_unload.inc"
 #include "dlc_complete_unload.inc"
+#include "dlc_release_images.inc"
 
 } // namespace duetos::core
 
@@ -1217,6 +1349,83 @@ void TestPinPreloadAnd120CycleStress()
     EXPECT_EQ(ProcessFindDllBaseByNameForTid(proc.get(), "cycledll.dll", 101), pinned_img.base_va);
 }
 
+// Load `name` from the volume as LoadLibrary does and publish it in `proc`.
+DllImage LoadSideBySide(Process& proc, const char* name, u64 batch_id)
+{
+    DllImage images[4]{};
+    u64 count = 0;
+    loader::SxsSource src{};
+    src.valid = true;
+    src.mount_incarnation = 1;
+    src.dir[0] = '/';
+    const u64 base = loader::SxsLoadNamed(src, name, proc.as, loader::DllSet{images, &count, 4});
+    EXPECT_TRUE(base != 0);
+    EXPECT_EQ(count, 1u);
+    images[0].runtime_loaded = true;
+    images[0].state = (batch_id != 0) ? DllLifecycleState::PendingAttach : DllLifecycleState::Attached;
+    images[0].load_batch_id = batch_id;
+    images[0].owner_tid = (batch_id != 0) ? 101 : 0;
+    images[0].ref_count = 1;
+    EXPECT_TRUE(ProcessRegisterDllImage(&proc, images[0]));
+    return images[0];
+}
+
+// The cached file bytes of a side-by-side DLL stay while an image uses them and
+// can be reclaimed as soon as the last one is gone, whichever way it goes.
+void TestSideBySideFileBytesAreGivenBack()
+{
+    g_vm.Reset();
+    g_files["/one.dll"] = BuildSyntheticDll("one.dll", 0x30000000ULL, 0x1010u, {});
+    g_files["/two.dll"] = BuildSyntheticDll("two.dll", 0x30100000ULL, 0x1010u, {});
+    const u64 one = g_files["/one.dll"].size();
+    const u64 two = g_files["/two.dll"].size();
+    constexpr mm::ReclaimRequest kAll{~0ULL, false};
+    mm::AddressSpace as_a{};
+    mm::AddressSpace as_b{};
+    auto a = MakeTestProcess(&as_a);
+    auto b = MakeTestProcess(&as_b);
+
+    // Two processes share one copy; it stays until both are done with it.
+    const DllImage in_a = LoadSideBySide(*a, "one.dll", 0);
+    const DllImage in_b = LoadSideBySide(*b, "one.dll", 0);
+    EXPECT_TRUE(in_a.file == in_b.file);
+    EXPECT_EQ(loader::SxsCacheUnusedBytes(), 0u);
+
+    // FreeLibrary.
+    DllLifecycleEntry u[4]{};
+    u64 uc = 0;
+    EXPECT_TRUE(ProcessBeginDllUnload(a.get(), in_a.base_va, 101, u, 4, &uc));
+    EXPECT_TRUE(ProcessCompleteDllUnload(a.get(), in_a.base_va, 101));
+    EXPECT_EQ(g_vm.MappedPageCount(&as_a), 0u);
+    EXPECT_EQ(loader::SxsCacheEvictUnused(kAll), 0u);
+    EXPECT_EQ(ProcessFindDllBaseByNameForTid(b.get(), "one.dll", 101), in_b.base_va);
+    EXPECT_TRUE(ProcessBeginDllUnload(b.get(), in_b.base_va, 101, u, 4, &uc));
+    EXPECT_TRUE(ProcessCompleteDllUnload(b.get(), in_b.base_va, 101));
+    EXPECT_EQ(loader::SxsCacheUnusedBytes(), one);
+
+    // DllMain refused the load.
+    const u64 batch = ProcessBeginDllLoadBatch(a.get(), 101);
+    const DllImage refused = LoadSideBySide(*a, "two.dll", batch);
+    EXPECT_EQ(loader::SxsCacheUnusedBytes(), one);
+    EXPECT_TRUE(ProcessRollbackDllBatch(a.get(), batch, refused.base_va, 101));
+    EXPECT_EQ(loader::SxsCacheUnusedBytes(), one + two);
+    EXPECT_EQ(loader::SxsCacheEvictUnused(kAll), one + two);
+    EXPECT_EQ(loader::SxsCacheEntryCount(), 0u);
+
+    // The process ended with its DLLs loaded.
+    (void)LoadSideBySide(*a, "one.dll", 0);
+    (void)LoadSideBySide(*a, "two.dll", 0);
+    (void)LoadSideBySide(*b, "two.dll", 0);
+    ProcessReleaseDllImages(a.get());
+    EXPECT_EQ(a->dll_image_count, 0u);
+    ProcessReleaseDllImages(a.get()); // nothing left: no second release
+    EXPECT_EQ(loader::SxsCacheEvictUnused(kAll), one);
+    EXPECT_EQ(ProcessFindDllBaseByNameForTid(b.get(), "two.dll", 101), 0x30100000ULL);
+    ProcessReleaseDllImages(b.get());
+    EXPECT_EQ(loader::SxsCacheEvictUnused(kAll), two);
+    EXPECT_EQ(loader::SxsCacheBytes(), 0u);
+}
+
 bool BytesContainLeU64(const u8* buf, std::size_t len, u64 needle)
 {
     if (len < 8u)
@@ -1560,5 +1769,6 @@ int main()
     TestPinPreloadAnd120CycleStress();
     TestSlot0RollbackPreservesSlot1AndSkipsHole();
     TestConcurrentTlsSetupVsRuntimeInstallRollback();
+    TestSideBySideFileBytesAreGivenBack();
     return ::duetos_host_test::finish_main("runtime_dll_lifecycle");
 }

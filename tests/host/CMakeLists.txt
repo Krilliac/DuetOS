@@ -2229,7 +2229,10 @@ host_kernel_function(sxs_cache_memory loader/sxs_dll.cpp "CacheEntry* CacheFindL
 host_kernel_function(sxs_cache_memory loader/sxs_dll.cpp "bool CachePlaceLocked" sxs_cache_place)
 host_kernel_function(sxs_cache_memory loader/sxs_dll.cpp "void FreeDetachedBuffers" sxs_cache_free_detached)
 host_kernel_function(sxs_cache_memory loader/sxs_dll.cpp "bool ReadCached" sxs_cache_read_cached)
-host_kernel_function(sxs_cache_memory loader/sxs_dll.cpp "u32 SxsCacheEvictUnused" sxs_cache_evict_unused)
+host_kernel_function(sxs_cache_memory loader/sxs_dll.cpp "u64 SxsCacheEvictUnused" sxs_cache_evict_unused)
+host_kernel_function(sxs_cache_memory loader/sxs_dll.cpp "u64 SxsCacheUnusedBytes" sxs_cache_unused_bytes)
+target_sources(test_sxs_cache_memory PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../../kernel/mm/reclaim.cpp")
+target_compile_definitions(test_sxs_cache_memory PRIVATE DUETOS_HOST_TEST=1)
 host_kernel_function(sxs_cache_memory loader/sxs_dll.cpp "void SxsCacheRelease" sxs_cache_release)
 add_host_test(fat32_write_bounds)
 add_host_test(fat32_geometry)
@@ -12191,6 +12194,7 @@ host_kernel_function(win_timer_loop drivers/video/widget.cpp "bool WindowAnimate
 host_kernel_function(win_timer_loop drivers/video/widget.cpp "bool AnyWindowAnimating" wtl_any_animating)
 host_kernel_function(win_timer_loop drivers/video/widget.cpp "bool WindowAnimateAdvance" wtl_animate_advance)
 host_kernel_function(win_timer_loop drivers/video/widget.cpp "void CompositorUnlock" wtl_unlock)
+host_kernel_function(win_timer_loop drivers/video/widget.cpp "void CompositorUnlockOnly" wtl_unlock_only)
 host_kernel_function(win_timer_loop drivers/video/widget.cpp "bool CaretLiveRect" wtl_caret_live_rect)
 host_kernel_function(win_timer_loop drivers/video/widget.cpp "void CaretComposePaint" wtl_caret_compose_paint)
 host_kernel_function(win_timer_loop drivers/video/widget.cpp "bool CaretFlipDirect" wtl_caret_flip_direct)
@@ -13356,7 +13360,8 @@ fuvm_extract_span(
 )
 # The production address_space.cpp on the hosted frame allocator and heap (host_mm_world above).
 function(host_as_world name)
-    host_mm_world(${name} frame_allocator.cpp kheap.cpp slab.cpp address_space.cpp)
+    # reclaim.cpp: page tables reclaim before they give up (AllocateTable).
+    host_mm_world(${name} frame_allocator.cpp kheap.cpp slab.cpp address_space.cpp reclaim.cpp)
     target_sources(test_${name} PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/sched/task_irq_window.cpp")
     target_compile_options(test_${name} PRIVATE "SHELL:-include ${CMAKE_CURRENT_SOURCE_DIR}/mm_as_cpu_shim.h")
 endfunction()
@@ -15323,3 +15328,38 @@ add_host_test(gwd_page_budget)
 host_kernel_function(gwd_page_budget mm/address_space.cpp "bool AddressSpaceChargeKernelPages" gwd_charge_kernel_pages)
 host_kernel_function(gwd_page_budget mm/address_space.cpp "void AddressSpaceUnchargeKernelPages" gwd_uncharge_kernel_pages)
 host_kernel_function(gwd_page_budget mm/address_space.cpp "u64 AddressSpaceFrameBudgetFree" gwd_frame_budget_free)
+
+# b1-high-memory (MEM-02): the second kernel map of RAM above 1 GiB.
+add_host_test(mm_high_alias)
+target_sources(test_mm_high_alias PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../../kernel/mm/page.cpp")
+target_compile_definitions(test_mm_high_alias PRIVATE DUETOS_HOST_TEST=1)
+if(UNIX AND NOT MSVC)
+    # MEM-02: high frames go to AllocateUserFrame only.
+    host_mm_world(mm_high_frames frame_allocator.cpp kheap.cpp slab.cpp page_ref.cpp)
+    # MEM-07: caches give memory back when frames or the heap run out.
+    host_mm_world(mm_reclaim frame_allocator.cpp kheap.cpp slab.cpp page_ref.cpp page_cache.cpp reclaim.cpp)
+    host_kernel_function(mm_reclaim loader/sxs_dll.cpp "CacheEntry* CacheFindLocked" mm_reclaim_find)
+    host_kernel_function(mm_reclaim loader/sxs_dll.cpp "bool CacheDetachOneLruUnusedLocked" mm_reclaim_detach_one)
+    host_kernel_function(mm_reclaim loader/sxs_dll.cpp "bool CacheDetachRoomLocked" mm_reclaim_detach_room)
+    host_kernel_function(mm_reclaim loader/sxs_dll.cpp "bool CachePlaceLocked" mm_reclaim_place)
+    host_kernel_function(mm_reclaim loader/sxs_dll.cpp "void FreeDetachedBuffers" mm_reclaim_free_detached)
+    host_kernel_function(mm_reclaim loader/sxs_dll.cpp "bool ReadCached" mm_reclaim_read_cached)
+    host_kernel_function(mm_reclaim loader/sxs_dll.cpp "void SxsCacheRelease" mm_reclaim_release)
+    host_kernel_function(mm_reclaim loader/sxs_dll.cpp "u64 SxsCacheUnusedBytes" mm_reclaim_unused_bytes)
+    host_kernel_function(mm_reclaim loader/sxs_dll.cpp "u64 SxsCacheEvictUnused" mm_reclaim_evict_unused)
+endif()
+
+# MEM-07: the last image of a side-by-side DLL gives its cached file bytes back.
+target_sources(test_runtime_dll_lifecycle PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/../../kernel/loader/sxs_dll.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/../../kernel/loader/dll_place.cpp")
+host_kernel_function(runtime_dll_lifecycle proc/process.cpp "void ProcessReleaseDllImages" dlc_release_images)
+
+# MEM-07: the wallpaper shrinker leaves other people's deferred work alone.
+add_host_test(wallpaper_shrink_unlock)
+host_kernel_function(wallpaper_shrink_unlock drivers/video/widget.cpp "void CompositorLock" wsu_lock)
+host_kernel_function(wallpaper_shrink_unlock drivers/video/widget.cpp "bool CompositorTryLock" wsu_try_lock)
+host_kernel_function(wallpaper_shrink_unlock drivers/video/widget.cpp "void CompositorUnlock" wsu_unlock)
+host_kernel_function(wallpaper_shrink_unlock drivers/video/widget.cpp "void CompositorUnlockOnly" wsu_unlock_only)
+host_kernel_function(wallpaper_shrink_unlock drivers/video/wallpaper_aurora.cpp "u64 AuroraWallpaperUnusedBytes" wsu_unused_bytes)
+host_kernel_function(wallpaper_shrink_unlock drivers/video/wallpaper_aurora.cpp "u64 AuroraWallpaperShrink" wsu_shrink)

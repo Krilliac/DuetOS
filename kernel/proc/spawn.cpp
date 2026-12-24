@@ -46,6 +46,7 @@
 #include "mm/frame_allocator.h"
 #include "mm/page.h"
 #include "mm/paging.h"
+#include "mm/reclaim.h"
 #include "mm/uaccess_bounds.h"
 #include "mm/vdso_vvar.h"
 #include "proc/process.h"
@@ -304,7 +305,7 @@ bool ReadResolvedVfsFile(const fs::VfsNode& v, u8** out_buf, u64* out_len, u64 m
     const u64 sz = fs::VfsNodeSize(v);
     if (sz == 0 || sz > max_bytes)
         return false;
-    u8* buf = static_cast<u8*>(mm::KMalloc(sz));
+    u8* buf = static_cast<u8*>(mm::KMallocReclaim(sz));
     if (buf == nullptr)
         return false;
 
@@ -422,7 +423,7 @@ bool MapLinuxVdso(::duetos::mm::AddressSpace* as, Process* proc, u64 base_va)
 
     static_assert(sizeof(kBinLinuxVdsoBytes) <= kPageSize, "Linux vDSO blob must fit in one 4 KiB page");
 
-    auto frame_r = AllocateFrame();
+    auto frame_r = AllocateUserFrame();
     if (!frame_r)
         return false;
     const PhysAddr frame = frame_r.value();
@@ -442,7 +443,7 @@ bool MapLinuxVdso(::duetos::mm::AddressSpace* as, Process* proc, u64 base_va)
     bool vvar_mapped = AddressSpaceMapSharedUserFrame(as, vvar_va, VvarFrame(), kVvarFlags);
     if (!vvar_mapped)
     {
-        auto zero_r = AllocateFrame();
+        auto zero_r = AllocateUserFrame();
         if (zero_r)
         {
             auto* z = static_cast<u8*>(PhysToVirt(zero_r.value()));
@@ -1525,13 +1526,23 @@ u64 SpawnPeCommon(const char* name, const u8* pe_bytes, u64 pe_len, const PeByte
 
     // Heap-allocate the preload ledger so raising kPreloadSlotCap to 96
     // (~11.5 KiB) does not eat into the kernel boot/syscall stack.
+    // Rows from `handed_over` on still belong to this function: on every way
+    // out they give back their reference on a side-by-side file copy.
     struct ScopedPreloadArray
     {
         DllImage* ptr;
+        u64 count = 0;
+        u64 handed_over = 0;
+        explicit ScopedPreloadArray(DllImage* images) : ptr(images) {}
+        ScopedPreloadArray(const ScopedPreloadArray&) = delete;
+        ScopedPreloadArray& operator=(const ScopedPreloadArray&) = delete;
         ~ScopedPreloadArray()
         {
-            if (ptr != nullptr)
-                mm::KFree(ptr);
+            if (ptr == nullptr)
+                return;
+            for (u64 i = handed_over; i < count; ++i)
+                ::duetos::loader::SxsCacheRelease(ptr[i].file);
+            mm::KFree(ptr);
         }
     };
     ScopedPreloadArray preloaded_guard{static_cast<DllImage*>(mm::KMalloc(sizeof(DllImage) * kPreloadSlotCap))};
@@ -1541,7 +1552,7 @@ u64 SpawnPeCommon(const char* name, const u8* pe_bytes, u64 pe_len, const PeByte
         return 0;
     }
     DllImage* preloaded_dlls = preloaded_guard.ptr;
-    u64 preloaded_count = 0;
+    u64& preloaded_count = preloaded_guard.count;
 
     auto ci_eq = [](const char* a, const char* b) -> bool
     {
@@ -2125,6 +2136,7 @@ u64 SpawnPeCommon(const char* name, const u8* pe_bytes, u64 pe_len, const PeByte
                 SerialWrite("\" (table full?)\n");
                 break;
             }
+            preloaded_guard.handed_over = i + 1;
         }
         if (preloaded_count > 0)
         {
@@ -2226,7 +2238,7 @@ u64 SpawnPeFromFat32(const char* name, u32 origin_volume, const char* origin_pat
     // if kheap is pressured.
     if (!ShouldStreamPeFromFat32(file_bytes))
     {
-        auto* buf = static_cast<u8*>(mm::KMalloc(file_bytes));
+        auto* buf = static_cast<u8*>(mm::KMallocReclaim(file_bytes));
         if (buf != nullptr)
         {
             const i64 got = fat::Fat32ReadFile(vol, &entry, buf, file_bytes);

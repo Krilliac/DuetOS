@@ -44,6 +44,7 @@
 #include "mm/page.h"
 #include "mm/page_cache.h"
 #include "mm/page_ref.h"
+#include "mm/reclaim.h"
 #include "mm/sparse_pte_walk.h"
 #include "mm/uaccess_bounds.h"
 #include "sched/task_irq_window.h"
@@ -365,6 +366,7 @@ void ConfirmedUserTlbFlushAll(AddressSpace* as)
 // halt the kernel.
 u64* AllocateTable()
 {
+    ReclaimIfNoLowFrame();
     auto frame_r = AllocateFrame();
     if (!frame_r)
     {
@@ -1084,6 +1086,7 @@ core::Result<AddressSpace*> AddressSpaceCreate(u64 frame_budget)
     }
 
     const bool kpti = arch::KptiActive();
+    ReclaimIfNoLowFrame();
     auto pml4_frame_r = kpti ? AllocateKptiRootPair() : AllocateFrame();
     if (!pml4_frame_r)
     {
@@ -2461,7 +2464,7 @@ UserFaultResult BreakCowMutationLocked(AddressSpace* as, u64 page)
         break;
     }
 
-    auto copy_r = AllocateFrame();
+    auto copy_r = AllocateUserFrame();
     if (!copy_r)
     {
         return UserFaultResult::OutOfMemory;
@@ -3554,7 +3557,7 @@ core::Result<AddressSpace*> AddressSpaceForkMutationLocked(const AddressSpace* p
         PhysAddr child_frame = parent_frame;
         if (kind == CowForkKind::DeepCopy || kind == CowForkKind::WipeZero)
         {
-            auto child_frame_r = AllocateFrame();
+            auto child_frame_r = AllocateUserFrame();
             if (!child_frame_r)
             {
                 AddressSpaceRelease(child);
