@@ -204,6 +204,7 @@ declare -A APPS=(
     [console4_smoke]="-lkernel32"
     [guard_smoke]="-lkernel32 -lntdll"
     [dpi_smoke]="-lkernel32"
+    [msi_smoke]="-lkernel32 -ladvapi32 -lmsi"
 )
 
 # The one source of a program; a row that does not match the sources is an error.
@@ -226,13 +227,20 @@ image_of() {
 }
 
 build_app() {
-    local app="$1" src out new
+    local app="$1" src out new gen fixture extra=()
     src="$(source_of "$app")"
     out="${OUT_DIR:-$SCRIPT_DIR}/$(image_of "$app")"
     new="${out%.exe}.new.exe"
     mkdir -p "${out%/*}"
+    # msi_smoke compiles its packages in, from the generator the host tests use too.
+    if [[ "$app" == "msi_smoke" ]]; then
+        gen="${SCRIPT_DIR%/userland/apps}/tools/build/make-msi-fixture.py"
+        fixture="${out%/*}/msi_fixture.h"
+        python3 -B "$gen" --header "$fixture"
+        extra=(-I"${out%/*}")
+    fi
     # shellcheck disable=SC2086  # a row holds several words
-    if ! "$CC" "${COMMON_FLAGS[@]}" -MMD -MF "$new.d" -MT "$out" -o "$new" "$src" ${APPS[$app]}; then
+    if ! "$CC" "${COMMON_FLAGS[@]}" -MMD -MF "$new.d" -MT "$out" "${extra[@]}" -o "$new" "$src" ${APPS[$app]}; then
         rm -f -- "$new" "$new.d"
         echo "error: smoke program $app failed to build" >&2
         return 1
@@ -240,6 +248,8 @@ build_app() {
     if [[ -n "$OUT_DIR" ]]; then
         # The compiler ran in the source folder: make its relative names absolute.
         sed -E "s#(^|[^\\]) +([^/ \\])#\\1 ${SCRIPT_DIR}/\\2#g" "$new.d" > "$out.d"
+        # The generated header is an output of this step; what it depends on is the generator.
+        if [[ -n "${fixture:-}" ]]; then sed -i "s#${fixture}#${gen}#g" "$out.d"; fi
     fi
     rm -f -- "$new.d"
     # Keep the old file, and its time, if nothing changed.

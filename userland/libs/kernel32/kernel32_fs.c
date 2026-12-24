@@ -1880,15 +1880,18 @@ static int CreateDirectoryNormalized(const char* path)
         SetLastError(183 /* ERROR_ALREADY_EXISTS */);
         return 0;
     }
+    /* The syscall gate answers -EACCES to a caller without the right to write
+     * files; another spelling of the path would be refused as well. */
+    const long long kDenied = -13;
     long long st = k32_fs_sys_mkdir(kpath, len);
-    if (st != 0 && has_disk_fallback)
+    if (st != 0 && st != kDenied && has_disk_fallback)
         st = k32_fs_sys_mkdir(disk_kpath, disk_len);
     if (st == 0)
     {
         SetLastError(0);
         return 1;
     }
-    SetLastError(3 /* ERROR_PATH_NOT_FOUND */);
+    SetLastError(st == kDenied ? 5 /* ERROR_ACCESS_DENIED */ : 3 /* ERROR_PATH_NOT_FOUND */);
     return 0;
 }
 

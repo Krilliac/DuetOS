@@ -13,6 +13,7 @@ static int g_dir_open_calls = 0;
 static int g_unlink_calls = 0;
 static int g_rename_calls = 0;
 static int g_mkdir_calls = 0;
+static long long g_mkdir_rv = 0;
 static int g_qattr_calls = 0;
 static int g_setmode_calls = 0;
 static int g_spawn_calls = 0;
@@ -57,7 +58,7 @@ static long long k32_fs_sys_mkdir(const char* kpath, int len)
     (void)kpath;
     (void)len;
     ++g_mkdir_calls;
-    return 0;
+    return g_mkdir_rv;
 }
 static long long QueryAttrsSyscall(const char* kpath, int len, unsigned char* info56)
 {
@@ -244,12 +245,33 @@ static void reset_fs_mock(void)
     g_unlink_calls = 0;
     g_rename_calls = 0;
     g_mkdir_calls = 0;
+    g_mkdir_rv = 0;
     g_qattr_calls = 0;
     g_setmode_calls = 0;
     g_spawn_calls = 0;
     g_qattr_truncated_hits = 0;
     g_allow_dir_kpath[0] = '\0';
     g_w2a_last_error = 0u;
+}
+
+/* A caller without kCapFsWrite is stopped by the central syscall gate, which
+ * returns -EACCES: that is "access denied", not a missing parent directory. */
+static void test_create_directory_reports_denied(void)
+{
+    static const wchar_t16 kWide[] = {'X', ':', '\\', 'n', 'e', 'w', 0};
+
+    reset_fs_mock();
+    g_mkdir_rv = -13; /* -EACCES */
+    W2A_EXPECT(CreateDirectoryA("X:\\new", (void*)0) == 0);
+    W2A_EXPECT(g_mkdir_calls == 1); /* the fallback path would only be refused again */
+    W2A_EXPECT(g_w2a_last_error == 5u);
+    W2A_EXPECT(CreateDirectoryW(kWide, (void*)0) == 0);
+    W2A_EXPECT(g_w2a_last_error == 5u);
+
+    reset_fs_mock();
+    g_mkdir_rv = (long long)0xC0000035ULL; /* the handler's own failure status */
+    W2A_EXPECT(CreateDirectoryA("X:\\none\\new", (void*)0) == 0);
+    W2A_EXPECT(g_w2a_last_error == 3u);
 }
 
 static void test_overlong_a_paths_fail_closed(void)
@@ -447,6 +469,7 @@ int main(void)
 {
     test_flush_waits_for_the_reader();
     test_createprocess_returns_process_handle();
+    test_create_directory_reports_denied();
     test_overlong_a_paths_fail_closed();
     test_wide_paths_reject_non_latin1_and_overflow();
     test_createprocess_w_and_long_cwd_query();

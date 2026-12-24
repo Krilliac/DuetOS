@@ -15153,3 +15153,23 @@ host_kernel_function(shell_wget_transfer shell/shell_wget.cpp "void CmdWget" wge
 foreach(interrupt_test shell_local_interrupt serial_input_interrupt shell_pipeline_interrupt w3s_e2_shell)
     target_sources(test_${interrupt_test} PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/shell/shell_depth.cpp")
 endforeach()
+
+# c-msi: msi.dll's portable core against packages generated at build time.
+set(_msi_fixture_dir "${CMAKE_CURRENT_BINARY_DIR}/msi_fixture")
+add_custom_command(
+    OUTPUT "${_msi_fixture_dir}/msi_fixture.h"
+    COMMAND Python3::Interpreter -B "${CMAKE_SOURCE_DIR}/../../tools/build/make-msi-fixture.py"
+            --header "${_msi_fixture_dir}/msi_fixture.h"
+    DEPENDS "${CMAKE_SOURCE_DIR}/../../tools/build/make-msi-fixture.py"
+    VERBATIM)
+add_custom_target(msi_fixture_header DEPENDS "${_msi_fixture_dir}/msi_fixture.h")
+# msi_installer: the engine; msi_binding: msi.c over an in-memory Win32.
+foreach(_t msi_installer msi_binding)
+    add_host_test(${_t})
+    add_dependencies(test_${_t} msi_fixture_header)
+    target_include_directories(test_${_t} PRIVATE "${_msi_fixture_dir}")
+endforeach()
+# msi.c writes for Win32, where DWORD (unsigned long) has 32 bits.
+target_compile_options(test_msi_binding PRIVATE $<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-Wno-conversion -Wno-shorten-64-to-32>)
+# msiexec's argument handling, its source compiled against stub imports.
+add_host_test(msiexec_cmdline)

@@ -91,7 +91,7 @@ IMG_META_RUST := $(UTIL)/img_meta_rust
 HARNESSES := $(BIN)/fuzz_iwl_fw $(BIN)/fuzz_rtl_fw $(BIN)/fuzz_bcm_fw $(BIN)/fuzz_eapol \
              $(BIN)/fuzz_pe $(BIN)/fuzz_elf $(BIN)/fuzz_gpt $(BIN)/fuzz_fat32 \
              $(BIN)/fuzz_exfat $(BIN)/fuzz_ntfs $(BIN)/fuzz_ext4 $(BIN)/fuzz_net \
-             $(BIN)/fuzz_deflate $(BIN)/fuzz_gzip $(BIN)/fuzz_zip \
+             $(BIN)/fuzz_deflate $(BIN)/fuzz_gzip $(BIN)/fuzz_zip $(BIN)/fuzz_msi \
              $(BIN)/fuzz_bmp $(BIN)/fuzz_tga $(BIN)/fuzz_jpeg $(BIN)/fuzz_png \
              $(BIN)/fuzz_webimg $(BIN)/fuzz_fwtables $(BIN)/fuzz_aml_eval \
              $(BIN)/fuzz_duetfs \
@@ -301,6 +301,13 @@ $(BIN)/fuzz_gzip: fuzz_gzip.cpp $(UTIL)/gzip.cpp $(UTIL)/deflate.cpp \
 
 $(BIN)/fuzz_zip: fuzz_zip.cpp $(UTIL)/zip.cpp $(UTIL)/deflate.cpp $(UTIL)/crc32.cpp | $(BIN)
 	$(CXX) $(CXXFLAGS) $^ -o $@
+
+# msi.dll's parsers are userland headers: no kernel shim.
+$(BIN)/fuzz_msi: fuzz_msi.cpp ../../userland/libs/msi/msi_util.h \
+		../../userland/libs/msi/msi_cfb.h ../../userland/libs/msi/msi_db.h \
+		../../userland/libs/msi/msi_cab.h ../../userland/libs/msi/msi_plan.h \
+		../../userland/libs/msi/msi_install.h | $(BIN)
+	$(CXX) $(CXXFLAGS_NO_SHIM) fuzz_msi.cpp -o $@
 
 # --- image decoders ----------------------------------------------
 #

@@ -919,10 +919,10 @@ not done.
   Win32-Surface-Status flip from STUB to REAL.
 - **Depends on:** SEH/unwind (landed); nothing else.
 
-### Large registry payloads, and `msi.dll` for real installers
+### Large registry payloads, and installer launch rights
 
 - **Status:** sidecar value store grown to 512 slots with per-spawn-tree
-  quota; large payloads, >64 dynamic keys and MSI remain.
+  quota; large payloads and >64 dynamic keys remain.
 - **Today:** runtime value writes land in a **bounded growable 512-slot**
   sidecar store (32-slot static inline chunk + up to 15 on-demand `KMalloc`
   chunks, **128-value per-spawn-tree quota** `kSidecarValuesPerProcess`);
@@ -932,22 +932,18 @@ not done.
   `STATUS_INSUFFICIENT_RESOURCES`
   ([Win32 Registry](../subsystems/Win32-Registry.md); implementation
   `kernel/subsystems/win32/registry.cpp`, `registry_hive.cpp`, reached through
-  `userland/libs/advapi32/advapi32.c`). There is no `msi` directory under
-  `userland/libs/` and no `msiexec`. (backlog: `win32-subsystem:registry-volatile-no-fat`)
+  `userland/libs/advapi32/advapi32.c`). [`msi.dll`](../subsystems/Windows-Installer.md) installs simple per-user
+  packages, but `peexec` / Files launches hold no `kCapFsWrite`, so `msiexec`
+  started by a user ends in "access denied". (backlog: `win32-subsystem:registry-volatile-no-fat`)
 - **Scope:** (1) scale dynamic keys past 64 with hashed path lookup and a
   byte-level quota, raise the 256-byte payload cap (installers write long
   `REG_MULTI_SZ` / blobs), and keep the persisted hive format versioned;
-  (2) `msi.dll` + `msiexec.exe` implementing the installer-visible
-  `MsiOpenDatabase`, `MsiInstallProduct`, `MsiEnumProducts` family over a
-  table/cabinet reader, with file writes going through `SYS_FILE_WRITE`
-  (cap-gated, per the subsystem-isolation rules).
+  (2) an owner decision on how a user grants an installer write access
+  (elevation broker prompt, not a wider default launch profile).
 - **Acceptance:** a host test inserting >1000 keys and >256-byte payloads
-  then reading all back and surviving a hive save/load; a boot smoke that
-  installs a small `.msi` fixture and finds its files and `Uninstall`
-  registry key.
-- **Depends on:** remaining registry scale work before `msi.dll`; the
-  [RBAC + elevation broker](#rbac--elevation-broker--v1-follow-ups) for
-  per-machine installs.
+  then reading all back and surviving a hive save/load; `msiexec /i` from the
+  shell installs a package after the user approves it.
+- **Depends on:** the [RBAC + elevation broker](#rbac--elevation-broker--v1-follow-ups).
 
 ### Native Linux gcc / clang on DuetOS (self-hosting)
 

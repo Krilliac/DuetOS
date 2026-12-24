@@ -53,6 +53,8 @@ static int g_create_pipe_ok = 0;
 static int g_io_fail_writes = 0;
 static int g_io_fail_reads = 0;
 static int g_io_write_at_calls = 0;
+static int g_io_create_denied = 0;
+static int g_io_bad_closes = 0; /* NtClose of something that is no handle */
 static char g_last_open_path[256];
 static unsigned int g_last_open_access = 0;
 static unsigned int g_last_open_share = 0;
@@ -72,6 +74,8 @@ static void reset_io_vfs(void)
     g_io_open_calls = 0;
     g_io_fail_trunc_on_readonly = 0;
     g_io_fail_all_trunc = 0;
+    g_io_create_denied = 0;
+    g_io_bad_closes = 0;
     g_last_open_path[0] = '\0';
     g_last_open_access = 0;
     g_last_open_share = 0;
@@ -211,6 +215,8 @@ static __attribute__((unused)) long long k32_io_sys_file_unlink(const char* path
 static long long k32_io_sys_file_create(const char* path, int path_len)
 {
     ++g_io_create_calls;
+    if (g_io_create_denied)
+        return -13; /* -EACCES, as the central syscall gate answers */
     if (ifind(path, path_len) >= 0)
         return -1;
     for (int i = 0; i < 16; ++i)
@@ -514,6 +520,8 @@ NTSTATUS NtClose(HANDLE h)
     int s = ih_slot((long long)h);
     if (s >= 0)
         g_ihandles[s].open = 0;
+    else
+        ++g_io_bad_closes;
     return STATUS_SUCCESS;
 }
 NTSTATUS NtCreateJobObject(HANDLE* j, ULONG a, void* oa)
@@ -681,6 +689,25 @@ static void test_createfile_fallback_no_unlink_access_and_drive_d(void)
     W2A_EXPECT(g_last_open_access == 0x80000000u && g_last_open_share == 0x0u);
     if (hnew != (HANDLE)(long long)-1)
         NtClose(hnew);
+}
+
+/* Without kCapFsWrite the syscall gate answers -EACCES. That is not a handle:
+ * it must not be closed or re-opened, and the caller must see "access denied". */
+static void test_createfile_new_reports_denied(void)
+{
+    for (DWORD disposition = 1u; disposition <= 4u; ++disposition)
+    {
+        if (disposition == 3u) /* OPEN_EXISTING creates nothing */
+            continue;
+        reset_io_vfs();
+        g_io_create_denied = 1;
+        g_w2a_last_error = 0u;
+        W2A_EXPECT(CreateFileA("X:\\new.bin", 0x40000000u, 0u, (void*)0, disposition, 0u, (HANDLE)0) ==
+                   (HANDLE)(long long)-1);
+        W2A_EXPECT(g_w2a_last_error == 5u);
+        W2A_EXPECT(g_io_create_calls == 1);
+        W2A_EXPECT(g_io_bad_closes == 0);
+    }
 }
 
 static void test_open_process_and_thread_fail_closed(void)
@@ -1156,6 +1183,7 @@ int main(void)
     test_expand_env_a_over_768_no_oob();
     test_lcmapstring_sortkey_int_max_guard();
     test_createfile_fallback_no_unlink_access_and_drive_d();
+    test_createfile_new_reports_denied();
     test_open_process_and_thread_fail_closed();
 
     test_file_type_of_a_pipe();

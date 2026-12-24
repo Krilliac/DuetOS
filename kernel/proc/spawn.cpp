@@ -70,6 +70,7 @@
 // CMake.
 #include "generated_advapi32_dll.h"
 #include "generated_advapi32_32_dll.h"
+#include "generated_msi_dll.h"
 #include "generated_avrt_dll.h"
 #include "generated_bcrypt_dll.h"
 #include "generated_bcrypt_32_dll.h"
@@ -1185,6 +1186,8 @@ const PreloadEntry kPreloadTable[] = {
     // UI Automation accessibility). Demand-loaded when imported directly or via
     // api-ms-win-shcore-scaling-l1*.
     {"shcore.dll", fs::generated::kBinShcoreDllBytes, fs::generated::kBinShcoreDllBytes_len,
+     /*essential=*/false},
+    {"msi.dll", fs::generated::kBinMsiDllBytes, fs::generated::kBinMsiDllBytes_len,
      /*essential=*/false},
     {"avrt.dll", fs::generated::kBinAvrtDllBytes, fs::generated::kBinAvrtDllBytes_len,
      /*essential=*/false},
