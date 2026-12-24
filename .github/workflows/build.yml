@@ -19,6 +19,10 @@
 # fully cold build catches stale-object bugs. release.yml never uses them.
 # Pinned by tools/test/test-ci-build-cache-contract.py.
 #
+# Packages: every apt step calls tools/build/ci-apt-install.sh, which installs
+# without recommendations and tries again when a mirror fails. Name what a job
+# needs. Pinned by tools/test/test-ci-apt-install-contract.py.
+#
 # Inspired by SparkEngine's build.yml structure (multi-stage jobs,
 # dependency-cached artifacts) but massively trimmed. The kernel itself
 # carries in-kernel sanitizers (UBSan/KASAN-equivalent in the debug preset);
@@ -59,17 +63,7 @@ jobs:
       - uses: actions/checkout@v4
       - name: Install clang-format
         run: |
-          # Retry-with-backoff against transient mirror flakes
-          # (pattern lifted from SparkEngine's build.yml).
-          for attempt in 1 2 3 4; do
-            if sudo apt-get update; then break; fi
-            sleep $((attempt * 5))
-          done
-          for attempt in 1 2 3 4; do
-            if sudo timeout 600 apt-get install -y clang-format-18; then break; fi
-            if [ "$attempt" = 4 ]; then echo 'apt-get install failed after 4 attempts' >&2; exit 1; fi
-            sleep $((attempt * 5))
-          done
+          tools/build/ci-apt-install.sh clang-format-18
           sudo ln -sf /usr/bin/clang-format-18 /usr/local/bin/clang-format
       - name: Check format
         run: |
@@ -130,17 +124,9 @@ jobs:
           key: x86_64-debug
       - name: Install toolchain
         run: |
-          for attempt in 1 2 3 4; do
-            if sudo apt-get update; then break; fi
-            sleep $((attempt * 5))
-          done
-          for attempt in 1 2 3 4; do
-            if sudo timeout 600 apt-get install -y clang-18 lld-18 llvm-18 cmake ccache ninja-build python3 \
-                grub-common grub-pc-bin grub-efi-amd64-bin xorriso mtools \
-                gcc-mingw-w64-x86-64 gcc-mingw-w64-i686; then break; fi
-            if [ "$attempt" = 4 ]; then echo 'apt-get install failed after 4 attempts' >&2; exit 1; fi
-            sleep $((attempt * 5))
-          done
+          tools/build/ci-apt-install.sh clang-18 lld-18 llvm-18 cmake ccache ninja-build python3 grub-common grub-pc-bin \
+            grub-efi-amd64-bin xorriso mtools gcc-mingw-w64-x86-64-win32 \
+            gcc-mingw-w64-i686-win32
           sudo ln -sf /usr/bin/clang-18 /usr/local/bin/clang
           sudo ln -sf /usr/bin/clang++-18 /usr/local/bin/clang++
           sudo ln -sf /usr/bin/lld-link-18 /usr/local/bin/lld-link
@@ -360,6 +346,7 @@ jobs:
           python3 tools/test/test-smoke-repro-loop-contract.py
           python3 tools/test/test-check-local-ctest-contract.py
           python3 tools/test/test-gfx-clean-smoke-contract.py
+          python3 tools/test/test-ci-apt-install-contract.py
           python3 tools/test/test-ci-build-cache-contract.py
           python3 tools/test/test-ci-preset-coverage-contract.py
           python3 tools/test/test-publish-rolling-gate-contract.py
@@ -404,17 +391,9 @@ jobs:
           key: x86_64-release
       - name: Install toolchain
         run: |
-          for attempt in 1 2 3 4; do
-            if sudo apt-get update; then break; fi
-            sleep $((attempt * 5))
-          done
-          for attempt in 1 2 3 4; do
-            if sudo timeout 600 apt-get install -y clang-18 lld-18 llvm-18 cmake ccache ninja-build python3 \
-                grub-common grub-pc-bin grub-efi-amd64-bin xorriso mtools \
-                gcc-mingw-w64-x86-64 gcc-mingw-w64-i686; then break; fi
-            if [ "$attempt" = 4 ]; then echo 'apt-get install failed after 4 attempts' >&2; exit 1; fi
-            sleep $((attempt * 5))
-          done
+          tools/build/ci-apt-install.sh clang-18 lld-18 llvm-18 cmake ccache ninja-build python3 grub-common grub-pc-bin \
+            grub-efi-amd64-bin xorriso mtools gcc-mingw-w64-x86-64-win32 \
+            gcc-mingw-w64-i686-win32
           sudo ln -sf /usr/bin/clang-18 /usr/local/bin/clang
           sudo ln -sf /usr/bin/clang++-18 /usr/local/bin/clang++
           sudo ln -sf /usr/bin/lld-link-18 /usr/local/bin/lld-link
@@ -467,16 +446,8 @@ jobs:
       - uses: actions/checkout@v4
       - name: Install runtime tooling
         run: |
-          for attempt in 1 2 3 4; do
-            if sudo apt-get update; then break; fi
-            sleep $((attempt * 5))
-          done
-          for attempt in 1 2 3 4; do
-            if sudo timeout 600 apt-get install -y qemu-system-x86 grub-common grub-pc-bin \
-                grub-efi-amd64-bin xorriso mtools ovmf python3; then break; fi
-            if [ "$attempt" = 4 ]; then echo 'apt-get install failed after 4 attempts' >&2; exit 1; fi
-            sleep $((attempt * 5))
-          done
+          tools/build/ci-apt-install.sh qemu-system-x86 grub-common grub-pc-bin grub-efi-amd64-bin xorriso mtools ovmf \
+            python3
       - name: Download release kernel artifact
         uses: actions/download-artifact@v4
         with:
@@ -508,16 +479,8 @@ jobs:
       - uses: actions/checkout@v4
       - name: Install runtime tooling
         run: |
-          for attempt in 1 2 3 4; do
-            if sudo apt-get update; then break; fi
-            sleep $((attempt * 5))
-          done
-          for attempt in 1 2 3 4; do
-            if sudo timeout 600 apt-get install -y qemu-system-x86 grub-common grub-pc-bin \
-                grub-efi-amd64-bin xorriso mtools ovmf python3; then break; fi
-            if [ "$attempt" = 4 ]; then echo 'apt-get install failed after 4 attempts' >&2; exit 1; fi
-            sleep $((attempt * 5))
-          done
+          tools/build/ci-apt-install.sh qemu-system-x86 grub-common grub-pc-bin grub-efi-amd64-bin xorriso mtools ovmf \
+            python3
       - name: Download kernel artifact
         uses: actions/download-artifact@v4
         with:
@@ -552,16 +515,10 @@ jobs:
           key: aarch64
       - name: Install toolchain + QEMU
         run: |
-          for attempt in 1 2 3 4; do
-            if sudo apt-get update; then break; fi
-            sleep $((attempt * 5))
-          done
-          for attempt in 1 2 3 4; do
-            if sudo timeout 600 apt-get install -y clang-18 lld-18 llvm-18 cmake ccache ninja-build python3 \
-                qemu-system-arm; then break; fi
-            if [ "$attempt" = 4 ]; then echo 'apt-get install failed after 4 attempts' >&2; exit 1; fi
-            sleep $((attempt * 5))
-          done
+          # ipxe-qemu: the virt machine's default network card needs efi-virtio.rom,
+          # and only qemu-system-x86 depends on the package that has it.
+          tools/build/ci-apt-install.sh clang-18 lld-18 llvm-18 cmake ccache ninja-build python3 qemu-system-arm \
+            ipxe-qemu
           sudo ln -sf /usr/bin/clang-18 /usr/local/bin/clang
           sudo ln -sf /usr/bin/clang++-18 /usr/local/bin/clang++
           sudo ln -sf /usr/bin/llvm-objcopy-18 /usr/local/bin/llvm-objcopy
@@ -656,12 +613,7 @@ jobs:
           ccache: 'false'  # no CMake in this job
       - name: Install toolchain
         run: |
-          for attempt in 1 2 3 4; do sudo apt-get update && break; sleep $((attempt*5)); done
-          for attempt in 1 2 3 4; do
-            if sudo timeout 600 apt-get install -y clang-18 lld-18 llvm-18 libclang-rt-18-dev python3 e2fsprogs; then break; fi
-            if [ "$attempt" = 4 ]; then echo 'apt-get install failed after 4 attempts' >&2; exit 1; fi
-            sleep $((attempt * 5))
-          done
+          tools/build/ci-apt-install.sh clang-18 lld-18 llvm-18 libclang-rt-18-dev python3 e2fsprogs
           sudo ln -sf /usr/bin/clang-18 /usr/local/bin/clang
           sudo ln -sf /usr/bin/clang++-18 /usr/local/bin/clang++
       - name: Install Rust toolchain
@@ -780,18 +732,9 @@ jobs:
           key: flavor-${{ matrix.preset }}
       - name: Install toolchain + QEMU
         run: |
-          for attempt in 1 2 3 4; do
-            if sudo apt-get update; then break; fi
-            sleep $((attempt * 5))
-          done
-          for attempt in 1 2 3 4; do
-            if sudo timeout 600 apt-get install -y clang-18 lld-18 llvm-18 cmake ccache ninja-build python3 \
-                qemu-system-x86 grub-common grub-pc-bin \
-                grub-efi-amd64-bin xorriso mtools ovmf \
-                gcc-mingw-w64-x86-64 gcc-mingw-w64-i686; then break; fi
-            if [ "$attempt" = 4 ]; then echo 'apt-get install failed after 4 attempts' >&2; exit 1; fi
-            sleep $((attempt * 5))
-          done
+          tools/build/ci-apt-install.sh clang-18 lld-18 llvm-18 cmake ccache ninja-build python3 qemu-system-x86 grub-common \
+            grub-pc-bin grub-efi-amd64-bin xorriso mtools ovmf gcc-mingw-w64-x86-64-win32 \
+            gcc-mingw-w64-i686-win32
           sudo ln -sf /usr/bin/clang-18 /usr/local/bin/clang
           sudo ln -sf /usr/bin/clang++-18 /usr/local/bin/clang++
           sudo ln -sf /usr/bin/lld-link-18 /usr/local/bin/lld-link
@@ -908,18 +851,9 @@ jobs:
           key: x86_64-debug-inject
       - name: Install toolchain + QEMU
         run: |
-          for attempt in 1 2 3 4; do
-            if sudo apt-get update; then break; fi
-            sleep $((attempt * 5))
-          done
-          for attempt in 1 2 3 4; do
-            if sudo timeout 600 apt-get install -y clang-18 lld-18 llvm-18 cmake ccache ninja-build python3 \
-                qemu-system-x86 grub-common grub-pc-bin \
-                grub-efi-amd64-bin xorriso mtools ovmf \
-                gcc-mingw-w64-x86-64 gcc-mingw-w64-i686; then break; fi
-            if [ "$attempt" = 4 ]; then echo 'apt-get install failed after 4 attempts' >&2; exit 1; fi
-            sleep $((attempt * 5))
-          done
+          tools/build/ci-apt-install.sh clang-18 lld-18 llvm-18 cmake ccache ninja-build python3 qemu-system-x86 grub-common \
+            grub-pc-bin grub-efi-amd64-bin xorriso mtools ovmf gcc-mingw-w64-x86-64-win32 \
+            gcc-mingw-w64-i686-win32
           sudo ln -sf /usr/bin/clang-18 /usr/local/bin/clang
           sudo ln -sf /usr/bin/clang++-18 /usr/local/bin/clang++
           sudo ln -sf /usr/bin/lld-link-18 /usr/local/bin/lld-link
@@ -1016,17 +950,8 @@ jobs:
       - uses: actions/checkout@v4
       - name: Install QEMU + grub
         run: |
-          for attempt in 1 2 3 4; do
-            if sudo apt-get update; then break; fi
-            sleep $((attempt * 5))
-          done
-          for attempt in 1 2 3 4; do
-            if sudo timeout 600 apt-get install -y qemu-system-x86 grub-common grub-pc-bin \
-                grub-efi-amd64-bin xorriso mtools ovmf \
-                clang-18 lld-18 llvm-18 cmake ninja-build python3; then break; fi
-            if [ "$attempt" = 4 ]; then echo 'apt-get install failed after 4 attempts' >&2; exit 1; fi
-            sleep $((attempt * 5))
-          done
+          tools/build/ci-apt-install.sh qemu-system-x86 grub-common grub-pc-bin grub-efi-amd64-bin xorriso mtools ovmf \
+            clang-18 lld-18 llvm-18 cmake ninja-build python3
           # cmake --preset x86_64-debug below pulls in
           # boot/uefi/CMakeLists.txt's `find_program(... lld-link
           # REQUIRED)`, so even on a smoke job that only re-runs
@@ -1206,18 +1131,9 @@ jobs:
       - uses: actions/checkout@v4
       - name: Install QEMU + grub + bochs
         run: |
-          for attempt in 1 2 3 4; do
-            if sudo apt-get update; then break; fi
-            sleep $((attempt * 5))
-          done
-          for attempt in 1 2 3 4; do
-            if sudo timeout 600 apt-get install -y qemu-system-x86 grub-common grub-pc-bin \
-                grub-efi-amd64-bin xorriso mtools ovmf \
-                bochs bochs-x bochs-term bochsbios vgabios \
-                clang-18 lld-18 llvm-18 cmake ninja-build python3; then break; fi
-            if [ "$attempt" = 4 ]; then echo 'apt-get install failed after 4 attempts' >&2; exit 1; fi
-            sleep $((attempt * 5))
-          done
+          tools/build/ci-apt-install.sh qemu-system-x86 grub-common grub-pc-bin grub-efi-amd64-bin xorriso mtools ovmf bochs \
+            bochs-x bochs-term bochsbios vgabios clang-18 lld-18 llvm-18 cmake ninja-build \
+            python3
           # Same toolchain symlinks the qemu-smoke job needs — cmake
           # configure below pulls in lld-link via boot/uefi/.
           sudo ln -sf /usr/bin/clang-18 /usr/local/bin/clang
@@ -1296,15 +1212,7 @@ jobs:
       - uses: actions/checkout@v4
       - name: Install tidy
         run: |
-          for attempt in 1 2 3 4; do
-            if sudo apt-get update; then break; fi
-            sleep $((attempt * 5))
-          done
-          for attempt in 1 2 3 4; do
-            if sudo timeout 600 apt-get install -y clang-tidy-18 clang-18 lld-18 cmake ninja-build; then break; fi
-            if [ "$attempt" = 4 ]; then echo 'apt-get install failed after 4 attempts' >&2; exit 1; fi
-            sleep $((attempt * 5))
-          done
+          tools/build/ci-apt-install.sh clang-tidy-18 clang-18 lld-18 cmake ninja-build
           sudo ln -sf /usr/bin/clang-tidy-18 /usr/local/bin/clang-tidy
           sudo ln -sf /usr/bin/clang-18 /usr/local/bin/clang
           sudo ln -sf /usr/bin/clang++-18 /usr/local/bin/clang++
@@ -1448,16 +1356,8 @@ jobs:
           path: build/x86_64-debug
       - name: Install runtime tooling
         run: |
-          for attempt in 1 2 3 4; do
-            if sudo apt-get update; then break; fi
-            sleep $((attempt * 5))
-          done
-          for attempt in 1 2 3 4; do
-            if sudo timeout 600 apt-get install -y qemu-system-x86 ovmf grub-common grub-pc-bin \
-                 grub-efi-amd64-bin xorriso mtools dosfstools parted gdisk musl musl-tools musl-dev; then break; fi
-            if [ "$attempt" = 4 ]; then echo 'apt-get install failed after 4 attempts' >&2; exit 1; fi
-            sleep $((attempt * 5))
-          done
+          tools/build/ci-apt-install.sh qemu-system-x86 ovmf grub-common grub-pc-bin grub-efi-amd64-bin xorriso mtools \
+            dosfstools parted gdisk musl musl-tools musl-dev
       - name: Enable KVM access
         run: |
           if [[ -e /dev/kvm ]]; then
@@ -1472,11 +1372,7 @@ jobs:
         # generator: the test_w2k_boot_slot_accounting host binary.
         if: matrix.smoke == 'bootslot-grubenv-smoke.sh'
         run: |
-          for attempt in 1 2 3 4; do
-            if sudo timeout 600 apt-get install -y clang-18 lld-18 cmake ccache ninja-build; then break; fi
-            if [ "$attempt" = 4 ]; then echo 'apt-get install failed after 4 attempts' >&2; exit 1; fi
-            sleep $((attempt * 5))
-          done
+          tools/build/ci-apt-install.sh clang-18 lld-18 libclang-rt-18-dev cmake ccache ninja-build
           sudo ln -sf /usr/bin/clang-18 /usr/local/bin/clang
           sudo ln -sf /usr/bin/clang++-18 /usr/local/bin/clang++
           sudo ln -sf /usr/bin/ld.lld-18 /usr/local/bin/ld.lld
@@ -1572,17 +1468,9 @@ jobs:
           key: installer-uefi-smoke
       - name: Install toolchain and runtime tooling
         run: |
-          for attempt in 1 2 3 4; do
-            if sudo apt-get update; then break; fi
-            sleep $((attempt * 5))
-          done
-          for attempt in 1 2 3 4; do
-            if sudo timeout 600 apt-get install -y clang-18 lld-18 llvm-18 cmake ccache ninja-build python3 \
-                grub-common grub-pc-bin grub-efi-amd64-bin xorriso mtools dosfstools gdisk \
-                gcc-mingw-w64-x86-64 gcc-mingw-w64-i686 qemu-system-x86 ovmf; then break; fi
-            if [ "$attempt" = 4 ]; then echo 'apt-get install failed after 4 attempts' >&2; exit 1; fi
-            sleep $((attempt * 5))
-          done
+          tools/build/ci-apt-install.sh clang-18 lld-18 llvm-18 cmake ccache ninja-build python3 grub-common grub-pc-bin \
+            grub-efi-amd64-bin xorriso mtools dosfstools gdisk gcc-mingw-w64-x86-64-win32 \
+            gcc-mingw-w64-i686-win32 qemu-system-x86 ovmf
           sudo ln -sf /usr/bin/clang-18 /usr/local/bin/clang
           sudo ln -sf /usr/bin/clang++-18 /usr/local/bin/clang++
           sudo ln -sf /usr/bin/lld-link-18 /usr/local/bin/lld-link
@@ -1663,15 +1551,7 @@ jobs:
           key: host-tests-${{ matrix.sanitizer }}
       - name: Install host toolchain
         run: |
-          for attempt in 1 2 3 4; do
-            if sudo apt-get update; then break; fi
-            sleep $((attempt * 5))
-          done
-          for attempt in 1 2 3 4; do
-            if sudo timeout 600 apt-get install -y clang-18 lld-18 cmake ccache ninja-build; then break; fi
-            if [ "$attempt" = 4 ]; then echo 'apt-get install failed after 4 attempts' >&2; exit 1; fi
-            sleep $((attempt * 5))
-          done
+          tools/build/ci-apt-install.sh clang-18 lld-18 libclang-rt-18-dev cmake ccache ninja-build
           sudo ln -sf /usr/bin/clang-18 /usr/local/bin/clang
           sudo ln -sf /usr/bin/clang++-18 /usr/local/bin/clang++
           # tests/host generates the real linux-vdso.so.1 image
@@ -1727,15 +1607,7 @@ jobs:
       - uses: actions/checkout@v4
       - name: Install python3-yaml
         run: |
-          for attempt in 1 2 3 4; do
-            if sudo apt-get update; then break; fi
-            sleep $((attempt * 5))
-          done
-          for attempt in 1 2 3 4; do
-            if sudo timeout 600 apt-get install -y python3 python3-yaml; then break; fi
-            if [ "$attempt" = 4 ]; then echo 'apt-get install failed after 4 attempts' >&2; exit 1; fi
-            sleep $((attempt * 5))
-          done
+          tools/build/ci-apt-install.sh python3 python3-yaml
       - name: CI guard wiring contract
         run: |
           python3 tools/test/test-ci-guard-wiring-contract.py
@@ -1817,15 +1689,8 @@ jobs:
           key: pkg-host-tests
       - name: Install build dependencies
         run: |
-          for attempt in 1 2 3 4; do
-            if sudo apt-get update; then break; fi
-            sleep $((attempt * 5))
-          done
-          for attempt in 1 2 3 4; do
-            if sudo timeout 600 apt-get install -y cmake ccache ninja-build g++ pkg-config python3 tar libsodium-dev libcurl4-openssl-dev; then break; fi
-            if [ "$attempt" = 4 ]; then echo 'apt-get install failed after 4 attempts' >&2; exit 1; fi
-            sleep $((attempt * 5))
-          done
+          tools/build/ci-apt-install.sh cmake ccache ninja-build g++ pkg-config python3 tar libsodium-dev \
+            libcurl4-openssl-dev
       - name: Configure
         run: cmake -S tools/pkg -B build/duet-pkg -G Ninja -DCMAKE_BUILD_TYPE=Debug -DCMAKE_CXX_COMPILER=g++
       - name: Build
@@ -1880,17 +1745,9 @@ jobs:
           key: x86_64-debug
       - name: Install toolchain
         run: |
-          for attempt in 1 2 3 4; do
-            if sudo apt-get update; then break; fi
-            sleep $((attempt * 5))
-          done
-          for attempt in 1 2 3 4; do
-            if sudo timeout 600 apt-get install -y clang-18 lld-18 llvm-18 cmake ccache ninja-build python3 \
-                grub-common grub-pc-bin grub-efi-amd64-bin xorriso mtools \
-                gcc-mingw-w64-x86-64 gcc-mingw-w64-i686; then break; fi
-            if [ "$attempt" = 4 ]; then echo 'apt-get install failed after 4 attempts' >&2; exit 1; fi
-            sleep $((attempt * 5))
-          done
+          tools/build/ci-apt-install.sh clang-18 lld-18 llvm-18 cmake ccache ninja-build python3 grub-common grub-pc-bin \
+            grub-efi-amd64-bin xorriso mtools gcc-mingw-w64-x86-64-win32 \
+            gcc-mingw-w64-i686-win32
           sudo ln -sf /usr/bin/clang-18 /usr/local/bin/clang
           sudo ln -sf /usr/bin/clang++-18 /usr/local/bin/clang++
           sudo ln -sf /usr/bin/lld-link-18 /usr/local/bin/lld-link
@@ -1931,9 +1788,9 @@ jobs:
           retention-days: 7
 
   pre-publish-lifetime-snapshot:
-    # Gates (here and on publish-rolling) include build-aarch64, fuzz and
-    # build-flavor-matrix: a rolling channel must not publish a main that a
-    # sibling job already shows red. Pinned by
+    # Gates (here and on publish-rolling) include build-aarch64, fuzz,
+    # build-flavor-matrix and gfx-clean-smoke: a rolling channel must not
+    # publish a main that a sibling job already shows red. Pinned by
     # tools/test/test-publish-rolling-gate-contract.py.
     # Snapshot current asset download counts into the persisted
     # lifetime tally BEFORE the rolling assets get deleted by
@@ -1942,7 +1799,7 @@ jobs:
     # would be silently lost when the asset object is replaced.
     name: snapshot lifetime downloads
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-    needs: [check-format, check-rust, build-debug, build-debug-publish, build-release, build-aarch64, build-flavor-matrix, fuzz, qemu-smoke, host-tests, ci-guards, rust-host-tests, msvc-configure, pkg-host-tests, autologin-release-gate]
+    needs: [check-format, check-rust, build-debug, build-debug-publish, build-release, build-aarch64, build-flavor-matrix, fuzz, qemu-smoke, host-tests, ci-guards, rust-host-tests, msvc-configure, pkg-host-tests, autologin-release-gate, gfx-clean-smoke]
     uses: ./.github/workflows/lifetime-downloads.yml
     permissions:
       contents: write
@@ -1956,7 +1813,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-    needs: [check-format, check-rust, build-debug, build-debug-publish, build-release, build-aarch64, build-flavor-matrix, fuzz, qemu-smoke, host-tests, ci-guards, rust-host-tests, msvc-configure, pkg-host-tests, autologin-release-gate, pre-publish-lifetime-snapshot]
+    needs: [check-format, check-rust, build-debug, build-debug-publish, build-release, build-aarch64, build-flavor-matrix, fuzz, qemu-smoke, host-tests, ci-guards, rust-host-tests, msvc-configure, pkg-host-tests, autologin-release-gate, gfx-clean-smoke, pre-publish-lifetime-snapshot]
     permissions:
       contents: write
     steps:

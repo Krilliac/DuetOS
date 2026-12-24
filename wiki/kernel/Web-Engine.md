@@ -83,7 +83,8 @@ stack slot, starting at every depth, and fails when a run passes the end. It
 uses the debug kernel's `-O2 -fstack-protector-all`, but the host compiler's
 frames differ from the kernel's, so its spare bytes are no kernel figure.
 `tools/debug/native-recursion-report.py` lists the call cycles without a check
-and the measured frame sizes of a build.
+and the measured frame sizes of a build. Functions that share a name (one per
+source, in an anonymous namespace) are listed apart, each with its file.
 
 The step budget also pays for work on text whose size the script chose, one
 step per 64 characters (`Interp::ChargeBulk`; what is left over counts towards

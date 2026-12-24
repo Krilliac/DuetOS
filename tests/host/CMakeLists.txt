@@ -13920,6 +13920,9 @@ host_kernel_function(sched_enumerate sched/sched.cpp "void SchedEnumerate" sched
 # A JS String value never wraps a failed allocation (kernel/web).
 add_test(NAME js_string_producer_contract COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/../../tools/test/test-js-string-producer-contract.py")
 
+# CI installs packages through one script, without the recommendations that a slow mirror turned into killed jobs.
+add_test(NAME ci_apt_install_contract COMMAND ${Python3_EXECUTABLE} "${CMAKE_SOURCE_DIR}/../../tools/test/test-ci-apt-install-contract.py")
+
 # n-usb-smokes: the QEMU smokes take values only out of finished log lines.
 add_test(NAME guest_log_reading_contract COMMAND ${Python3_EXECUTABLE} "${CMAKE_SOURCE_DIR}/../../tools/test/test-guest-log-reading-contract.py")
 
@@ -14703,6 +14706,8 @@ if(UNIX)
     target_link_libraries(test_web_js_native_stack PRIVATE Threads::Threads)
 endif()
 add_test(NAME js_engine_stack_contract COMMAND ${Python3_EXECUTABLE} "${CMAKE_SOURCE_DIR}/../../tools/test/test-js-engine-stack-contract.py")
+# v-ci: the report that those margins cite keeps two functions of one name apart.
+add_test(NAME native_recursion_report_contract COMMAND ${Python3_EXECUTABLE} "${CMAKE_SOURCE_DIR}/../../tools/test/test-native-recursion-report-contract.py")
 # What indexing a non-ASCII string costs a page script.
 add_host_test(web_js_string_index)
 target_sources(test_web_js_string_index PRIVATE ${DUETOS_HOST_WEB_JS_SOURCES})

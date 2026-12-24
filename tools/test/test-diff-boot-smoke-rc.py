@@ -111,6 +111,8 @@ BLOCK_WHOLE = "[block] registered name=raid_st0 handle=0x4 gen=0x1 writable=yes"
 KLOG = "[t=76281.421ms] [D] arch/timer : tick   val=0x1ce8 (7400)"
 MARKER = "[boot] >>> SmokeProfileSleepAndExit"
 SPAWN = '[ring3] elf spawn name="/bin/netd_probe" pid=0xb entry=0x400080 stack_top=0x7ffff000'
+PE_SPAWN = '[ring3] pe spawn name="ring3-hello-pe" pid=0xc entry=0x140001000 image_base=0x140000000 stack_top=0x7ffff000'
+HELLO = "Hello from ring 3!"
 
 CASES = [
     ("all rows agree", {}, 0),
@@ -147,6 +149,35 @@ CASES = [
       "STUB_EXTRA_C": "[duet-pkg] writing " + SPAWN + "\\n/tmp/selftest.toml.part" + KLOG + "\\n"}, 0),
     ("spawn line really missing on C -> 2",
      {"STUB_EXTRA_A": SPAWN, "STUB_EXTRA_B": SPAWN, "STUB_EXTRA_C": "[duet-pkg] writing /tmp/selftest.toml.part"}, 2),
+    # The PE spawn line is one guarded write like the ELF one (kernel/proc/spawn.cpp).
+    ("PE spawn line behind a fragment that ends in a blank -> 0",
+     {"STUB_EXTRA_A": PE_SPAWN, "STUB_EXTRA_B": PE_SPAWN,
+      "STUB_EXTRA_C": "[duet-pkg] writing " + PE_SPAWN + "\\n/tmp/selftest.toml.part" + KLOG + "\\n"}, 0),
+    ("PE spawn line really missing on C -> 2",
+     {"STUB_EXTRA_A": PE_SPAWN, "STUB_EXTRA_B": PE_SPAWN, "STUB_EXTRA_C": "[duet-pkg] writing /tmp/selftest.toml.part"}, 2),
+    # A shell prompt has no newline, so the next writer's line stands behind it: the user
+    # shell's `duet$ `, the kernel shell's `$ `. Also when a klog line landed in between.
+    ("program text behind a shell prompt -> 0",
+     {"STUB_EXTRA_A": HELLO, "STUB_EXTRA_B": "duet$ " + HELLO, "STUB_EXTRA_C": "$ " + HELLO}, 0),
+    ("program text behind a prompt and a klog line -> 0",
+     {"STUB_EXTRA_A": HELLO, "STUB_EXTRA_B": "duet$ " + KLOG + "\\n" + HELLO,
+      "STUB_EXTRA_C": "duet$ duet$ " + HELLO}, 0),
+    ("sentinel behind a shell prompt -> 0",
+     {"STUB_EXTRA_A": MARKER + "\\n" + SLEEP, "STUB_EXTRA_B": "duet$ " + MARKER + "\\nduet$ " + SLEEP,
+      "STUB_EXTRA_C": "$ " + MARKER + "\\n" + SLEEP}, 0),
+    # A klog line and the prompt that the shell draws again after it, inside a sentinel.
+    ("rest of a sentinel behind a redrawn prompt -> 0",
+     {"STUB_EXTRA_A": BLOCK_WHOLE, "STUB_EXTRA_B": BLOCK_WHOLE,
+      "STUB_EXTRA_C": "[block] registered name=" + KLOG + "\\n$ raid_st0 handle=0x4 gen=0x1 writable=yes"}, 0),
+    ("program line after a sentinel that lost its end -> 2",
+     {"STUB_EXTRA_A": BLOCK_WHOLE + "\\n" + HELLO, "STUB_EXTRA_B": BLOCK_WHOLE + "\\n" + HELLO,
+      "STUB_EXTRA_C": "[block] registered name=" + KLOG + "\\n" + HELLO}, 2),
+    ("only the prompt on B, no program text -> 2",
+     {"STUB_EXTRA_A": HELLO, "STUB_EXTRA_B": "duet$ ", "STUB_EXTRA_C": "$ " + HELLO}, 2),
+    ("other text behind the prompt on B -> 2",
+     {"STUB_EXTRA_A": HELLO, "STUB_EXTRA_B": "duet$ " + HELLO[:-1], "STUB_EXTRA_C": HELLO}, 2),
+    ("a prompt alone changes nothing -> 0",
+     {"STUB_EXTRA_A": "duet$ ", "STUB_EXTRA_B": "$ ", "STUB_EXTRA_C": "duet$ ls\\n$"}, 0),
     ("boot marker really missing on A -> 2",
      {"STUB_EXTRA_A": "[guard] ALLOW kind=pe",
       "STUB_EXTRA_B": MARKER, "STUB_EXTRA_C": MARKER}, 2),

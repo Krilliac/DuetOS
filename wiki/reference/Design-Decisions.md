@@ -17364,7 +17364,7 @@ Rejected:
 
 **CI builds every preset flag.** `tools/test/test-ci-preset-coverage-contract.py` fails when any (cache variable, value) set by a CMake preset is compiled by no preset a workflow names. The flavor matrix gained `x86_64-debug-ubsan-trap`, `x86_64-debug-san` and `x86_64-release-karl` (build and bringup smoke) plus `x86_64-debug-redteam` and `x86_64-debug-conv` (build only). `DUETOS_KARL_SEED` is `github.run_id` at job scope, so a red KARL run is reproducible. Rejected: a weekly-only schedule for flavor coverage (a flag compiled weekly can sit broken for six days of PRs).
 
-**Rolling publish waits for aarch64, fuzz and the flavor matrix.** Owner decision 16: `publish-rolling` and `pre-publish-lifetime-snapshot` need `build-aarch64`, `fuzz` and `build-flavor-matrix` as well as the earlier gates. The brief recommended leaving fuzz out because a fixed 90 s libFuzzer budget can find pre-existing bugs nondeterministically; the owner decision includes it, so it is gated. `gfx-clean-smoke` is not gated until it has green main runs. Pinned by `tools/test/test-publish-rolling-gate-contract.py`.
+**Rolling publish waits for aarch64, fuzz and the flavor matrix.** Owner decision 16: `publish-rolling` and `pre-publish-lifetime-snapshot` need `build-aarch64`, `fuzz` and `build-flavor-matrix` as well as the earlier gates. The brief recommended leaving fuzz out because a fixed 90 s libFuzzer budget can find pre-existing bugs nondeterministically; the owner decision includes it, so it is gated. `gfx-clean-smoke` was not gated until it had green main runs (gated on 2026-12-23, see that entry). Pinned by `tools/test/test-publish-rolling-gate-contract.py`.
 
 **diff-boot-smoke is blocking on the QEMU rows (owner decision 16).** The matrix did not converge on main for three reasons, all fixed in `filter_canonical` of `tools/test/diff-boot-smoke.sh`: values that legitimately differ between healthy configs (`phase=... t=... dur=...ms|cyc(pre-clock)`, `heap_used/heap_free/frames_free`, `stack canary randomized (source=rdseed|tsc-mixed)`), the legacy-only `[boot] DuetOS kernel reached long mode.` line, and COM1 lines torn by another CPU (`[smoke] sched stats at entry:` / `entered SleepAndExit` followed by a klog stamp). A real divergence is still a changed, missing or extra sentinel. Evidence on Node1: the old filter diverged A vs B and A vs C (rc 2, run `b2-db1`); the new filter converges A-C. An advisory row (Bochs D) no longer feeds the rc=3 skip mapping, so a missing Bochs cannot turn the matrix into a skip. `DUETOS_DIFF_PROFILE_SCRIPT` / `DUETOS_DIFF_BOCHS_SCRIPT` replace the row runners, and `tools/test/test-diff-boot-smoke-rc.py` pins the rc mapping with stubs (Bochs fail or diff gives 0, QEMU row failure 1, QEMU A/B diff 2, QEMU skip 3). The job dropped `continue-on-error`; any non-zero verdict is `exit 1` (a skip is a failure there, the job installs every prerequisite). Rejected: keeping the job advisory until Bochs logs (a Bochs fix is not needed for the QEMU rows to gate), and normalising whole sentinel families away (that would hide real divergences). Bochs row D stays advisory; its exit row is in the Roadmap. `clang-tidy` stays advisory.
 
@@ -21070,3 +21070,32 @@ Rejected:
 ### Task dialog: refuse what cannot be shown (2026-12-21, b1-win32-gui-basics)
 
 `TaskDialog` waits for the user without a limit and returns `E_FAIL` when the prompt could not be shown. `TaskDialogIndirect` returns `E_NOTIMPL` for custom or radio buttons and for a config with a callback, which could veto a button. Rejected: a default answer, or a timeout like `MessageBox` has for headless smokes. A program reads either as consent the user never gave.
+
+## 2026-12-23: CI installs packages through one script, without recommendations
+
+Jobs ran into their 30 minute limit while a runner's mirror delivered 80 to
+160 kB/s. `tools/build/ci-apt-install.sh` replaces 24 copies of the apt loop; see
+the Packages entry in [Build System](../tooling/Build-System.md).
+
+Ruled out:
+
+- Raising the job limits: the download was the fault, and a limit that fits a
+  slow mirror hides a job that hangs.
+- `gcc-mingw-w64-x86-64` and `-i686`: they add the posix-threads compilers
+  (98 MB). The alternatives system picks the win32 one with or without them, so
+  the fixtures are built by the same compiler as before.
+- A cache of the `.deb` files: it would share the 10 GB of the repository's
+  cache with ccache. Take it up if 157 MB is still too much for a bad mirror.
+
+## 2026-12-23: The rolling publish waits for the gfx clean-frame smoke
+
+`gfx-clean-smoke` is in the `needs:` of `publish-rolling` and
+`pre-publish-lifetime-snapshot`. The entry "Rolling publish waits for aarch64,
+fuzz and the flavor matrix" left it out until it had green main runs; it passed
+in all ten main runs that have it (13 executions with the re-runs of other
+jobs), which was the condition of the Roadmap item.
+
+Ruled out:
+
+- Gating the tool smokes and the installer smoke too: `env-powerbtn-smoke.sh`
+  failed in two of those ten runs and passed on a re-run.

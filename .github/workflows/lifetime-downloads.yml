@@ -132,7 +132,7 @@ jobs:
           ')
           git commit -q -m "stats: lifetime downloads -> ${NEW_TOTAL}"
           # Retry-with-backoff on transient push flakes, mirroring the
-          # apt-get retry loop in build.yml.
+          # apt-get retry loop in tools/build/ci-apt-install.sh.
           for attempt in 1 2 3 4; do
             if git push origin stats; then
               exit 0

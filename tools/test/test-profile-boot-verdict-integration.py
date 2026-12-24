@@ -22,7 +22,7 @@ BASH = Path(r"C:\Program Files\Git\bin\bash.exe") if os.name == "nt" else Path("
 FAKE_RUNNER = r"""#!/usr/bin/env bash
 set -eo pipefail
 printf '%s\n' "${DUETOS_SMP}" > "${FAKE_SMP_CAPTURE}"
-printf '%s\n' "[boot] DuetOS build flavor: ${FAKE_FLAVOR:-Debug}"
+printf '%s\n' "${FAKE_BANNER-[boot] DuetOS build flavor: ${FAKE_FLAVOR:-Debug}}"
 printf '%s\n' 'boot : metrics bringup-complete'
 case "${FAKE_MODE:-pass}" in
     wrong-order)
@@ -176,13 +176,13 @@ class ProfileBootVerdictIntegrationTests(unittest.TestCase):
 
     SCRATCH_DISK_WRITTEN = "[virtio-blk-selftest] PASS (irq-completion, 48 requests, read-write)"
 
-    def run_selftest_build(self, *serial_lines: str) -> subprocess.CompletedProcess[str]:
+    def run_selftest_build(self, *serial_lines: str, **banner: str) -> subprocess.CompletedProcess[str]:
         lines = ["lockdep : inversion detected newly-acquired=selftest-A vs already-held=selftest-B", *serial_lines]
         serial = self.root / "serial-lines.txt"
         serial.write_text("\n".join(lines) + "\n", encoding="utf-8", newline="\n")
         return self.run_profile(
             expected_cpus=2,
-            extra_env={"FAKE_FLAVOR": "Debug +selftests", "FAKE_SERIAL_LINES": self._bash_path(serial)},
+            extra_env={"FAKE_SERIAL_LINES": self._bash_path(serial), **(banner or {"FAKE_FLAVOR": "Debug +selftests"})},
         )
 
     def test_bringup_requires_the_virtio_blk_write_lanes(self) -> None:
@@ -194,6 +194,46 @@ class ProfileBootVerdictIntegrationTests(unittest.TestCase):
                 completed = self.run_selftest_build(*lines)
                 self.assertEqual(1, completed.returncode, completed.stdout + completed.stderr)
                 self.assertIn("MISSING:  requests, read-write)", completed.stdout)
+
+    def test_a_lost_or_torn_flavor_banner_does_not_switch_requirements_off(self) -> None:
+        # Only the banner says whether the self-tests were built in. Without a whole one the
+        # write-lane requirement was dropped, and a self-test that only read passed.
+        read_only = self.SCRATCH_DISK_WRITTEN.replace("read-write", "read-only")
+        banner = "[boot] DuetOS build flavor: debug +asserts +selftests +lockaudit +kaslr"
+        # What a kernel with self-tests writes right before its banner.
+        klog = "[t~0ms] [C] core/klog : critical-level sanity line   at kernel/log/klog.cpp:1459"
+        unreadable = {
+            "missing": "",
+            "cut before +selftests": banner[:43],
+            "cut inside +selftests": banner[:51],
+            "another line inside it": banner[:43] + "[I] sched : created task id=3" + banner[43:],
+            "only the name is left": "[boot] DuetOS build flavor: ",
+            # These look like the whole banner of a build without self-tests.
+            "cut after a word, line ended": banner[:42],
+            "cut after the name, line ended": banner[:33],
+        }
+        for what, line in unreadable.items():
+            for lanes in (read_only, self.SCRATCH_DISK_WRITTEN):
+                with self.subTest(what=what, lanes=lanes[-11:]):
+                    completed = self.run_selftest_build(klog, lanes, FAKE_BANNER=line)
+                    self.assertEqual(1, completed.returncode, completed.stdout + completed.stderr)
+                    self.assertIn("MISSING: a whole '[boot] DuetOS build flavor:' line", completed.stdout)
+        # A whole banner still decides: with the self-tests the write lanes are required, without them not.
+        # What stands in front of it on the line does not matter: the end is what is read.
+        for line, lanes, status in (
+            (banner, (klog, self.SCRATCH_DISK_WRITTEN), 0),
+            (banner + "\r", (klog, self.SCRATCH_DISK_WRITTEN), 0),
+            ("\x1b[0m" + banner, (klog, self.SCRATCH_DISK_WRITTEN), 0),
+            (banner, (self.SCRATCH_DISK_WRITTEN,), 0),
+            (banner, (klog, read_only), 1),
+            ("\x1b[0m" + banner, (klog, read_only), 1),
+            (banner[:28] + "release +kaslr", (read_only,), 0),
+            (banner[:28] + "release", (), 0),
+        ):
+            with self.subTest(line=line, lanes=lanes[-1:]):
+                completed = self.run_selftest_build(*lanes, FAKE_BANNER=line)
+                self.assertEqual(status, completed.returncode, completed.stdout + completed.stderr)
+                self.assertNotIn("DuetOS build flavor:' line", completed.stdout)
 
     @staticmethod
     def _ring3_signatures() -> list[str]:

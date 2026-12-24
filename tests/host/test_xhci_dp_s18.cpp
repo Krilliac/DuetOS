@@ -753,7 +753,9 @@ void TestPollDetectsDeviceGenBumpDuringSleep()
              PhysOf(&int_out[3]));
 }
 
-void TestPollConcurrentRingLockTsan()
+// late_poller: the poller takes its first turn only after the writer's kIters
+// rounds, which is what a busy host does to this test now and then.
+void TestPollConcurrentRingLockTsan(bool late_poller)
 {
     (void)ResetRuntime();
     std::array<Trb, 16> bulk_in{}, bulk_out{}, evt_in{}, int_out{};
@@ -763,8 +765,12 @@ void TestPollConcurrentRingLockTsan()
     const u64 ei_trb = PhysOf(&evt_in[0]);
 
     constexpr u32 kIters = 4000;
+    // Polls of each ring that must have run next to the writer. One shared
+    // round shows the thread sanitizer next to nothing.
+    constexpr u32 kMinHits = 64;
     std::atomic<u32> ready{0};
     std::atomic<bool> stop{false};
+    std::atomic<bool> rounds_done{false};
     // Relaxed on purpose: no ordering here that could hide a race from TSan.
     std::atomic<u32> bulk_hits{0};
     std::atomic<u32> evt_hits{0};
@@ -779,12 +785,19 @@ void TestPollConcurrentRingLockTsan()
                 std::this_thread::yield();
 
             // On a busy host all rounds can pass before the poller first runs,
-            // so go on until it has polled both rings, for 20 s at most.
+            // so go on until it has polled both rings kMinHits times, for 20 s
+            // at most. Each hit takes a round of its own: a poll consumes the
+            // completion that one round stashed.
             const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(20);
             const auto overlapped = [&]()
-            { return bulk_hits.load(std::memory_order_relaxed) > 0u && evt_hits.load(std::memory_order_relaxed) > 0u; };
+            {
+                return bulk_hits.load(std::memory_order_relaxed) >= kMinHits &&
+                       evt_hits.load(std::memory_order_relaxed) >= kMinHits;
+            };
             for (u32 i = 0; i < kIters || (!overlapped() && std::chrono::steady_clock::now() < deadline); ++i)
             {
+                if (i == kIters)
+                    rounds_done.store(true, std::memory_order_release);
                 {
                     XhciSpinLockGuard g(dev.bulk_in_lock);
                     bulk_in[0].status = (i & 1u) ? 128u : 256u;
@@ -806,6 +819,8 @@ void TestPollConcurrentRingLockTsan()
             ready.fetch_add(1u, std::memory_order_release);
             while (ready.load(std::memory_order_acquire) < 2u)
                 std::this_thread::yield();
+            while (late_poller && !rounds_done.load(std::memory_order_acquire) && !stop.load(std::memory_order_acquire))
+                std::this_thread::yield();
 
             while (!stop.load(std::memory_order_acquire))
             {
@@ -825,8 +840,8 @@ void TestPollConcurrentRingLockTsan()
 
     writer.join();
     poller.join();
-    EXPECT_TRUE(bulk_hits.load() > 0u);
-    EXPECT_TRUE(evt_hits.load() > 0u);
+    EXPECT_TRUE(bulk_hits.load() >= kMinHits);
+    EXPECT_TRUE(evt_hits.load() >= kMinHits);
     (void)TrbEventCacheTake(bi_trb, nullptr, nullptr, nullptr);
     (void)TrbEventCacheTake(ei_trb, nullptr, nullptr, nullptr);
 }
@@ -855,7 +870,9 @@ int main(int argc, char** argv)
     if (want("poll_gen_bump"))
         TestPollDetectsDeviceGenBumpDuringSleep();
     if (want("poll_tsan_race"))
-        TestPollConcurrentRingLockTsan();
+        TestPollConcurrentRingLockTsan(false);
+    if (want("poll_tsan_race_late_poller"))
+        TestPollConcurrentRingLockTsan(true);
 
     return duetos_host_test::finish_main("xhci_dp_s18");
 }

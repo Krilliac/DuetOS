@@ -82,6 +82,7 @@ class ReleasePublisherSingletonContract(unittest.TestCase):
                 "msvc-configure",
                 "pkg-host-tests",
                 "autologin-release-gate",
+                "gfx-clean-smoke",
                 "pre-publish-lifetime-snapshot",
             },
         )
