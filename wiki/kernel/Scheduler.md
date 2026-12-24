@@ -473,6 +473,10 @@ functions of `kernel/sched/idle_policy.h`.
 
 `idle-wake-selftest` plays 10,000 rounds of ping-pong between two pinned
 tasks. It passes when:
+A guest without MWAIT polls the line and cannot miss a store, so when a busy
+host lets it finish only part of the rounds in 20 s, the test judges the rounds
+that ran (300 at least) and its line ends with `out-of-time`. With MWAIT every
+round is still asked for, because there a missed store costs a tick.
 
 - every round finished and every stored wake was consumed (`unconsumed=no`);
 - wakes by store ended the wait under test at least once in ten rounds;

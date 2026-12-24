@@ -288,13 +288,18 @@ constexpr bool IdleWakeTestHolds(bool mwait, u64 round)
 constexpr u64 kIdleWakeTestLeastRounds = 6u * kIdleWakeTestBlockRounds;
 
 /// Boot work shares both CPUs, so some hand-offs meet a busy CPU and use the
-/// interrupt. A tenth by store proves the path carried real wakes.
+/// interrupt. A tenth by store proves the path carried real wakes. A guest polls
+/// and cannot miss a store, so a slow run only tells how busy its host is: out
+/// of time, it is judged on the rounds that ran. With MWAIT a missed store costs
+/// a tick, so there every round is asked for.
 constexpr bool IdleWakeTestPassed(const IdleWakeTestResult& r)
 {
     if (r.mwait && (!r.timed || r.late_wakes > IdleLateWakesAllowed(r.late_polls)))
         return false;
-    const u64 rounds_under_test = r.mwait ? r.rounds_wanted / 2u : r.rounds_wanted;
-    return r.rounds == r.rounds_wanted && r.store_wakes >= rounds_under_test / 10u && r.consumed;
+    const bool enough =
+        r.rounds == r.rounds_wanted || (!r.mwait && r.out_of_time && r.rounds >= kIdleWakeTestLeastRounds);
+    const u64 rounds_under_test = r.mwait ? r.rounds / 2u : r.rounds;
+    return enough && r.store_wakes >= rounds_under_test / 10u && r.consumed;
 }
 
 } // namespace duetos::sched

@@ -443,6 +443,8 @@ void IdleWakeSelfTest()
         arch::SerialWriteHex(pp.slow_rounds);
         arch::SerialWrite(" ticks=");
         arch::SerialWriteHex(arch::TimerTicks() - begin);
+        if (r.out_of_time)
+            arch::SerialWrite(" out-of-time");
         arch::SerialWrite("\n");
     }
     if (!ok)
