@@ -418,8 +418,20 @@ CI is wired in `.github/workflows/`:
   (run on Node1, `x86_64-release`: identical sha256 for all three, 2026-12-19;
   it pins `SOURCE_DATE_EPOCH` because the build time in the image otherwise
   differs per build). The action takes `enabled` and `ccache` inputs; a job that
-  uses it must apt-install ccache or pass `ccache: 'false'`. Pinned by
+  uses it must install ccache or pass `ccache: 'false'`. Pinned by
   `tools/test/test-ci-build-cache-contract.py`.
+- Packages: every apt step calls `tools/build/ci-apt-install.sh PACKAGE...`. It
+  installs without recommendations, leaves alone what the runner image already
+  has (when that is all, it does not even fetch the package lists), and tries
+  four times when a mirror fails. Jobs had been killed at their time limit
+  because the mirror delivered 80 to 160 kB/s. A job names what it needs of the
+  recommended packages: `ovmf`, `libclang-rt-18-dev` for sanitizers and
+  libFuzzer, and `gcc-mingw-w64-<arch>-win32` (the package without the suffix
+  adds a second compiler that is never the default). Download per job, before
+  and after: kernel builds 234 to 135 MB, flavor matrix, domain-fault and
+  installer 280 to 157 MB, tool smokes 49 to 24 MB, QEMU smokes 53 to 36 MB,
+  aarch64 60 to 29 MB. Pinned by `tools/test/test-ci-apt-install-contract.py`,
+  which fails on a step that runs apt itself.
 - `diff-boot-smoke` (differential boot matrix) is a blocking gate (owner
   decision 16). QEMU rows A-C must pass and produce the same canonical sentinel
   set; `filter_canonical` in `tools/test/diff-boot-smoke.sh` normalises the
@@ -467,7 +479,7 @@ CI is wired in `.github/workflows/`:
   with g++ and runs its ctest suite (at least 9 tests registered). The job
   fails on any skipped test not named in `ALLOWED_SKIPS` (empty), on any ctest
   `DISABLED` property, and on fewer than 9 registered tests; the apt step
-  installs `python3` and `tar` so no exit-77 skip is expected.
+  names `python3` and `tar` so no exit-77 skip is expected.
 - The `fuzz` job also runs `tools/test/fuzz-rust-wifi80211.sh`: it builds the
   four `duetos_wifi80211` cargo-fuzz targets from a scratch copy (the repo-root
   `build-std` pin cannot be cleared by a nested cargo config), replays the

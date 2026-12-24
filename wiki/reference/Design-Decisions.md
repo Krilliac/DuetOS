@@ -21034,3 +21034,19 @@ Ruled out:
 - Ending a drsh command on the client's FIN: a half-closed client still reads,
   so the command's result would be lost. Only a reset or a connection closed in
   both directions stops it (`SocketConnectionGone`).
+
+## 2026-12-23: CI installs packages through one script, without recommendations
+
+Jobs ran into their 30 minute limit while a runner's mirror delivered 80 to
+160 kB/s. `tools/build/ci-apt-install.sh` replaces 24 copies of the apt loop; see
+the Packages entry in [Build System](../tooling/Build-System.md).
+
+Ruled out:
+
+- Raising the job limits: the download was the fault, and a limit that fits a
+  slow mirror hides a job that hangs.
+- `gcc-mingw-w64-x86-64` and `-i686`: they add the posix-threads compilers
+  (98 MB). The alternatives system picks the win32 one with or without them, so
+  the fixtures are built by the same compiler as before.
+- A cache of the `.deb` files: it would share the 10 GB of the repository's
+  cache with ccache. Take it up if 157 MB is still too much for a bad mirror.
