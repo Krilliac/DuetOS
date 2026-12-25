@@ -345,7 +345,8 @@ gets no help from the balancer. `sched_load_policy.h` compares period
 numbers instead of testing for one exact tick, because an AP samples
 the boot CPU's tick count and may see a value twice or miss one. A
 pass asked for by `SchedRequestActiveBalance` runs at the CPU's next
-tick and leaves the period alone.
+tick and leaves the period alone; if the peer's queue lock is taken at
+that moment, the request stays for the following tick.
 
 The pass migrates one Ready task from the peer with the highest
 distance-weighted excess load, if that excess reaches
