@@ -317,9 +317,9 @@ class EpollFdIdentityProductionTests(unittest.TestCase):
             ("kfile_ref", "control identity omits the exact retained KFile"),
         ):
             require_token(self, identity, token, gap)
-        self.assertNotIn(
-            "LinuxFdAcquiredRelease",
+        self.assertNotRegex(
             locked,
+            r"LinuxFd(Acquired|Watch)Release",
             "PRODUCTION RED: epoll_ctl releases a KFile/OFD receipt while holding g_async_lock",
         )
         self.assertNotRegex(
@@ -426,9 +426,9 @@ class EpollFdIdentityProductionTests(unittest.TestCase):
         )
         locked = guarded_block_regex(release_body, r"SpinLockGuard\s+\w+\s*\(\s*g_async_lock\s*\)")
         require_token(self, locked, ".acquired", "epoll final close does not detach watch identities")
-        self.assertNotIn(
-            "LinuxFdAcquiredRelease",
+        self.assertNotRegex(
             locked,
+            r"LinuxFd(Acquired|Watch)Release",
             "PRODUCTION RED: epoll final close releases KFile/OFD refs while holding g_async_lock",
         )
         self.assertNotRegex(
@@ -440,7 +440,7 @@ class EpollFdIdentityProductionTests(unittest.TestCase):
         require_token(
             self,
             outside,
-            "LinuxFdAcquiredRelease",
+            "LinuxFdWatchRelease",
             "epoll final close does not release detached watch identities after unlocking",
         )
         self.assertNotRegex(

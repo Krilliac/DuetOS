@@ -12,15 +12,20 @@
 #include "net/stack.h"
 #include "proc/process.h"
 #include "subsystems/linux/syscall_internal.h"
+#include "subsystems/linux/syscall_socket.h"
 
 #include <cstring>
 #include <initializer_list>
+#include <vector>
 
 namespace
 {
 duetos::u16 g_type = 0;
 duetos::u16 g_family = 0;
 duetos::i64 g_result = 0;
+duetos::u32 g_send_cap = 0; // CheckKernelSend
+duetos::u32 g_sends_left = 0;
+std::vector<duetos::u8> g_stream;
 } // namespace
 
 namespace duetos::mm
@@ -63,8 +68,18 @@ i64 SocketSendUnixDgram(u32, const char*, u32, const u8*, u32)
 {
     return g_result;
 }
-i64 SocketSendStream(u32, const u8*, u32)
+i64 SocketSendStream(u32, const u8* data, u32 len)
 {
+    if (g_send_cap != 0)
+    {
+        // Takes `g_send_cap` bytes a call and then answers g_result.
+        if (g_sends_left == 0)
+            return g_result;
+        --g_sends_left;
+        const u32 taken = len < g_send_cap ? len : g_send_cap;
+        g_stream.insert(g_stream.end(), data, data + taken);
+        return taken;
+    }
     return g_result;
 }
 i64 SocketSendStreamNonblocking(u32, const u8*, u32)
@@ -94,6 +109,7 @@ bool ReadSockaddrUn(u64, u64, char*, u32*)
 } // namespace
 #include "lst_fd_write.inc"
 #include "lst_send_buffer.inc"
+#include "lst_send_kernel.inc"
 
 namespace
 {
@@ -123,8 +139,34 @@ void Check(u16 family)
 }
 } // namespace
 
+// sendfile hands over a kernel buffer; a blocking send goes on until it is gone.
+void CheckKernelSend()
+{
+    const u8 data[7] = {1, 2, 3, 4, 5, 6, 7};
+    const auto send = [&](u32 calls, i64 result)
+    {
+        g_type = static_cast<u16>(::duetos::net::kSocketTypeStream);
+        g_send_cap = 3;
+        g_sends_left = calls;
+        g_result = result;
+        g_stream.clear();
+        const i64 sent = SocketFdSendKernel(1, data, sizeof(data), false);
+        g_send_cap = 0;
+        return sent;
+    };
+    EXPECT_EQ(send(9, -32), 7);
+    EXPECT_TRUE(g_stream == std::vector<u8>(data, data + 7));
+    EXPECT_EQ(send(2, -32), 6);
+    EXPECT_EQ(send(2, 0), 6);
+    EXPECT_EQ(send(0, -32), -32);
+    EXPECT_EQ(send(0, -110), -11);
+    g_result = 5; // a non-blocking send is asked once
+    EXPECT_EQ(SocketFdSendKernel(1, data, sizeof(data), true), 5);
+}
+
 void CheckAll()
 {
+    CheckKernelSend();
     using namespace ::duetos::net;
     for (const u16 family : {kAfInet, kAfInet6, kAfUnix})
         Check(family);

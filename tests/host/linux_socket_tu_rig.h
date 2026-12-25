@@ -147,7 +147,7 @@ void LinuxFdClearSnapshot(Process::LinuxFd* snapshot)
     std::memset(static_cast<void*>(snapshot), 0, sizeof(*snapshot));
     snapshot->kf_handle = ::duetos::ipc::kHandleInvalid;
 }
-void LinuxFdReleaseOfd(u16 ofd)
+void LinuxFdReleaseOfd(u16 ofd, const Process::LinuxFd* = nullptr, const Process* = nullptr)
 {
     if (ofd != 0)
         --linux_socket_rig::g_ofd_refs[ofd];

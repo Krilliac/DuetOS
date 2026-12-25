@@ -22031,3 +22031,17 @@ Ruled out:
   values with an open and a close each would still save 100 times.
 - A journal of single changes beside the hive: another file format to recover,
   for a loss that Windows programs already have to expect.
+
+### An epoll watch does not keep a description open (2026-12-25, w-linux-io)
+
+- **The description counts its watch references apart** (`OpenFileDescription::watch_refs`).
+  When only those are left, the release funnel takes the description out of every
+  epoll set, with no lock held. The lock order elsewhere is `g_async_lock`, then `g_ofd_lock`.
+- **`EPOLL_CTL_ADD` keeps an ordinary receipt until the watch is in the list.** A close
+  that runs in between takes effect when that receipt is released.
+
+Ruled out:
+
+- A look at the epoll sets in `close`: dup2, exec, exit, `close_range`, a dropped
+  `SCM_RIGHTS` message and an I/O call that outlives the close end a description too.
+- A watch without references: a poll in progress would read an object that is freed.

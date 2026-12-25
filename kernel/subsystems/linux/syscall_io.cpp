@@ -906,7 +906,9 @@ i64 WriteRegularAcquired(core::Process* process, u32 fd, core::LinuxFdAcquired* 
     return FinishRegularWrite(process, &guard, acquired, written, static_cast<i64>(written));
 }
 
-i64 ReadMemfdAcquired(core::LinuxFdAcquired* acquired, u64 user_buf, u64 len, bool positioned, u64 position)
+// `kernel_dst`, when set, takes the bytes (at most kLinuxIoMax) instead of `user_buf`.
+i64 ReadMemfdAcquired(core::LinuxFdAcquired* acquired, u64 user_buf, u64 len, bool positioned, u64 position,
+                      void* kernel_dst = nullptr)
 {
     core::LinuxFdIoGuard guard{};
     if (!core::LinuxFdIoGuardEnter(acquired, &guard))
@@ -921,10 +923,11 @@ i64 ReadMemfdAcquired(core::LinuxFdAcquired* acquired, u64 user_buf, u64 len, bo
         return FinishRegularIo(&guard, acquired, kEBADF);
     const u64 to_read = (len > kLinuxIoMax) ? kLinuxIoMax : len;
     u8 scratch[kLinuxIoMax];
-    const i64 got = MemfdRead(acquired->snapshot.first_cluster, offset, scratch, to_read);
+    const i64 got =
+        MemfdRead(acquired->snapshot.first_cluster, offset, kernel_dst != nullptr ? kernel_dst : scratch, to_read);
     if (got <= 0)
         return FinishRegularIo(&guard, acquired, got);
-    if (!mm::CopyToUser(reinterpret_cast<void*>(user_buf), scratch, static_cast<u64>(got)))
+    if (kernel_dst == nullptr && !mm::CopyToUser(reinterpret_cast<void*>(user_buf), scratch, static_cast<u64>(got)))
         return FinishRegularIo(&guard, acquired, kEFAULT);
     if (!positioned && !core::LinuxFdIoGuardSetOffset(&guard, offset + static_cast<u64>(got)))
         return FinishRegularIo(&guard, acquired, kEBADF);
@@ -1119,10 +1122,14 @@ i64 DoWrite(u64 fd, u64 user_buf, u64 len)
     // Eventfd → dispatch to eventfd pool (counter add).
     if (state == 5)
     {
-        const i64 result = EventfdWrite(acquired.snapshot.first_cluster, user_buf, len);
+        bool nonblocking = false;
+        if (!SnapshotAcquiredNonblocking(acquired, &nonblocking))
+        {
+            core::LinuxFdAcquiredRelease(&acquired);
+            return kEBADF;
+        }
+        const i64 result = EventfdWrite(acquired.snapshot.first_cluster, user_buf, len, nonblocking);
         core::LinuxFdAcquiredRelease(&acquired);
-        if (result > 0)
-            LinuxPollEventWake();
         return result;
     }
     // Socket → dispatch to socket layer, behind the kCapNet gate.
@@ -1223,10 +1230,14 @@ i64 DoRead(u64 fd, u64 user_buf, u64 len)
     // Eventfd → dispatch to eventfd pool (counter read).
     if (state == 5)
     {
-        const i64 result = EventfdRead(acquired.snapshot.first_cluster, user_buf, len);
+        bool nonblocking = false;
+        if (!SnapshotAcquiredNonblocking(acquired, &nonblocking))
+        {
+            core::LinuxFdAcquiredRelease(&acquired);
+            return kEBADF;
+        }
+        const i64 result = EventfdRead(acquired.snapshot.first_cluster, user_buf, len, nonblocking);
         core::LinuxFdAcquiredRelease(&acquired);
-        if (result > 0)
-            LinuxPollEventWake();
         return result;
     }
     // Socket → dispatch to socket layer, behind the kCapNet gate.
@@ -2214,6 +2225,8 @@ i64 SendfileReadRegular(core::Process* process, u64 fd, u8* kernel_dst, u64 len,
         core::LinuxFdAcquiredRelease(&acquired);
         return kEISDIR;
     }
+    if (acquired.snapshot.state == 14)
+        return ReadMemfdAcquired(&acquired, 0, len, positioned, position, kernel_dst);
     if (acquired.snapshot.state != 2)
     {
         core::LinuxFdAcquiredRelease(&acquired);
@@ -2288,6 +2301,28 @@ i64 SendfileWriteChunk(core::Process* process, u64 fd, const u8* kernel_src, u64
         core::LinuxFdAcquiredRelease(&acquired);
         return kEISDIR;
     }
+    // A connection: the same gate and O_NONBLOCK as write(2).
+    if (acquired.snapshot.state == 6)
+    {
+        if (!LinuxSocketFdIoAllowed(process))
+        {
+            core::LinuxFdAcquiredRelease(&acquired);
+            return kEACCES;
+        }
+        bool nonblocking = false;
+        if (!SnapshotAcquiredNonblocking(acquired, &nonblocking))
+        {
+            core::LinuxFdAcquiredRelease(&acquired);
+            return kEBADF;
+        }
+        const i64 result = SocketFdSendKernel(acquired.snapshot.first_cluster, kernel_src, len, nonblocking);
+        core::LinuxFdAcquiredRelease(&acquired);
+        if (result > 0)
+            LinuxPollEventWake();
+        return result;
+    }
+    if (acquired.snapshot.state == 14)
+        return WriteMemfdAcquired(&acquired, 0, len, false, 0, false, kernel_src);
     if (acquired.snapshot.state != 2)
     {
         core::LinuxFdAcquiredRelease(&acquired);

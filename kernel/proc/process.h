@@ -3421,6 +3421,14 @@ bool LinuxFdBindPairLowest(Process* p, u32 lo, LinuxFdPrepared* first, LinuxFdPr
 bool LinuxFdAcquire(Process* p, u32 fd, u8 expected_state, LinuxFdAcquired* acquired);
 bool LinuxFdAcquiredClone(const LinuxFdAcquired* source, LinuxFdAcquired* clone_out);
 void LinuxFdAcquiredRelease(LinuxFdAcquired* acquired);
+/// The receipt an epoll interest list keeps. It pins the object like any
+/// other, but does not keep the description open: once every other reference
+/// is gone, EpollForgetDescription(*description_out) is called to drop it.
+/// `source` is an ordinary receipt that the caller releases AFTER the watch is
+/// in the list; a close that ran in between takes effect at that release.
+/// `*description_out` is 0 for a tty, which has no description.
+bool LinuxFdWatchAcquire(const LinuxFdAcquired* source, LinuxFdAcquired* watch, u64* description_out);
+void LinuxFdWatchRelease(LinuxFdAcquired* watch);
 /// Return the monotonic non-zero OFD incarnation id (used as flock owner key)
 /// for a retained receipt, or 0 for boot-time tty descriptors / invalid receipts.
 u64 LinuxFdOfdLockKey(const LinuxFdAcquired* acquired);
@@ -3458,7 +3466,8 @@ bool LinuxFdUnbind(Process* p, u32 fd, LinuxFdDetached* detached);
 bool LinuxFdUnbindAcquired(Process* p, u32 fd, const LinuxFdAcquired* acquired, LinuxFdDetached* detached);
 u32 LinuxFdDetachAll(Process* p, LinuxFdDetached* detached, u32 capacity);
 u32 LinuxFdDetachCloexec(Process* p, LinuxFdDetached* detached, u32 capacity);
-void LinuxFdDetachedRelease(LinuxFdDetached* detached);
+/// `owner` is the process the descriptor was in, for a caller that does not run in it (process teardown).
+void LinuxFdDetachedRelease(LinuxFdDetached* detached, const Process* owner = nullptr);
 
 /// CLOEXEC requires the exact descriptor generation. Regular metadata commits
 /// use the retained guarded OFD as authority after VFS mutation and touch the

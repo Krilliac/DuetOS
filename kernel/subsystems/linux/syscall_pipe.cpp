@@ -50,10 +50,16 @@ struct Eventfd
     // Producers publish the epoch before waking read_wq; consumers snapshot
     // it under g_eventfd_lock and revalidate under g_sched_lock.
     u64 read_sequence;
-    u32 flags; // EFD_SEMAPHORE etc.
-    u32 _pad2;
+    // The same for writers that wait for room: published by every read.
+    u64 write_sequence;
+    bool semaphore; // EFD_SEMAPHORE; O_NONBLOCK lives in the description
+    u8 _pad2[7];
     sched::WaitQueue read_wq;
+    sched::WaitQueue write_wq;
 };
+
+// The counter never holds ~0: a write that would reach it waits.
+constexpr u64 kEventfdMax = ~u64{0} - 1;
 
 Eventfd g_eventfd_pool[kEventfdPoolCap];
 constinit sync::SpinLock g_eventfd_lock = {
@@ -103,6 +109,7 @@ struct EventfdPin
             e.closing = false;
             e.counter = 0;
             e.read_sequence = 0;
+            e.write_sequence = 0;
         }
     }
 
@@ -125,7 +132,7 @@ bool EventfdWaitCancellable(sched::WaitQueue* wq, const u64* sequence, u64 obser
            sched::WaitQueueBlockResult::Cancelled;
 }
 
-i32 EventfdAlloc(u64 initval, u32 flags)
+i32 EventfdAlloc(u64 initval, bool semaphore)
 {
     sync::SpinLockGuard guard(g_eventfd_lock);
     for (u32 i = 0; i < kEventfdPoolCap; ++i)
@@ -139,9 +146,12 @@ i32 EventfdAlloc(u64 initval, u32 flags)
         e.pins = 0;
         e.counter = initval;
         e.read_sequence = 1;
-        e.flags = flags;
+        e.write_sequence = 1;
+        e.semaphore = semaphore;
         e.read_wq.head = nullptr;
         e.read_wq.tail = nullptr;
+        e.write_wq.head = nullptr;
+        e.write_wq.tail = nullptr;
         return static_cast<i32>(i);
     }
     return -1;
@@ -176,6 +186,7 @@ void EventfdRelease(u32 idx)
     {
         e.closing = true;
         WaitSequencePublishLocked(&e.read_sequence);
+        WaitSequencePublishLocked(&e.write_sequence);
         wake = true;
         if (e.pins == 0)
         {
@@ -183,25 +194,25 @@ void EventfdRelease(u32 idx)
             e.closing = false;
             e.counter = 0;
             e.read_sequence = 0;
+            e.write_sequence = 0;
         }
     }
     sync::SpinLockRelease(g_eventfd_lock, flags);
     if (wake)
     {
         sched::WaitQueueWakeAll(&e.read_wq);
+        sched::WaitQueueWakeAll(&e.write_wq);
         LinuxPollEventWake();
     }
 }
 
-i64 EventfdRead(u32 idx, u64 user_dst, u64 len)
+i64 EventfdRead(u32 idx, u64 user_dst, u64 len, bool nonblocking)
 {
     if (idx >= kEventfdPoolCap || len < 8)
         return kEINVAL;
     EventfdPin pin(idx);
     if (!pin)
         return 0;
-    constexpr u32 kEfdSemaphore = 0x1;
-    constexpr u32 kEfdNonblock = 0x800;
     while (true)
     {
         auto flags = sync::SpinLockAcquire(g_eventfd_lock);
@@ -213,7 +224,7 @@ i64 EventfdRead(u32 idx, u64 user_dst, u64 len)
         }
         if (e.counter == 0)
         {
-            if ((e.flags & kEfdNonblock) != 0)
+            if (nonblocking)
             {
                 sync::SpinLockRelease(g_eventfd_lock, flags);
                 return kEAGAIN;
@@ -226,7 +237,7 @@ i64 EventfdRead(u32 idx, u64 user_dst, u64 len)
             continue;
         }
         u64 out;
-        if ((e.flags & kEfdSemaphore) != 0)
+        if (e.semaphore)
         {
             out = 1;
             --e.counter;
@@ -236,7 +247,11 @@ i64 EventfdRead(u32 idx, u64 user_dst, u64 len)
             out = e.counter;
             e.counter = 0;
         }
+        WaitSequencePublishLocked(&e.write_sequence);
         sync::SpinLockRelease(g_eventfd_lock, flags);
+        // All of them: how many now fit depends on what each wants to add.
+        sched::WaitQueueWakeAll(&e.write_wq);
+        LinuxPollEventWake();
         if (!mm::CopyToUser(reinterpret_cast<void*>(user_dst), &out, sizeof(out)))
             return kEFAULT;
         return 8;
@@ -252,15 +267,27 @@ bool EventfdReady(u32 idx)
     return e.in_use && !e.closing && e.counter > 0;
 }
 
-u64 EventfdPollToken(u32 idx)
+bool EventfdWriteReady(u32 idx)
 {
     if (idx >= kEventfdPoolCap)
-        return 0;
+        return false;
     sync::SpinLockGuard guard(g_eventfd_lock);
-    return WaitSequenceSnapshotLocked(&g_eventfd_pool[idx].read_sequence);
+    const Eventfd& e = g_eventfd_pool[idx];
+    return e.in_use && !e.closing && e.counter < kEventfdMax;
 }
 
-i64 EventfdWrite(u32 idx, u64 user_src, u64 len)
+void EventfdPollTokens(u32 idx, u64* in, u64* out)
+{
+    *in = 0;
+    *out = 0;
+    if (idx >= kEventfdPoolCap)
+        return;
+    sync::SpinLockGuard guard(g_eventfd_lock);
+    *in = WaitSequenceSnapshotLocked(&g_eventfd_pool[idx].read_sequence);
+    *out = WaitSequenceSnapshotLocked(&g_eventfd_pool[idx].write_sequence);
+}
+
+i64 EventfdWrite(u32 idx, u64 user_src, u64 len, bool nonblocking)
 {
     if (idx >= kEventfdPoolCap || len < 8)
         return kEINVAL;
@@ -272,20 +299,36 @@ i64 EventfdWrite(u32 idx, u64 user_src, u64 len)
     EventfdPin pin(idx);
     if (!pin)
         return kEINVAL;
-    auto flags = sync::SpinLockAcquire(g_eventfd_lock);
-    Eventfd& e = *pin.eventfd;
-    if (!e.in_use || e.closing)
+    while (true)
     {
+        auto flags = sync::SpinLockAcquire(g_eventfd_lock);
+        Eventfd& e = *pin.eventfd;
+        if (!e.in_use || e.closing)
+        {
+            sync::SpinLockRelease(g_eventfd_lock, flags);
+            return kEINVAL;
+        }
+        if (in > kEventfdMax - e.counter)
+        {
+            if (nonblocking)
+            {
+                sync::SpinLockRelease(g_eventfd_lock, flags);
+                return kEAGAIN;
+            }
+            const u64 observed_sequence = WaitSequenceSnapshotLocked(&e.write_sequence);
+            sync::SpinLockRelease(g_eventfd_lock, flags);
+            if (!EventfdWaitCancellable(&e.write_wq, &e.write_sequence, observed_sequence))
+                return kEINTR;
+            continue;
+        }
+        e.counter += in;
+        WaitSequencePublishLocked(&e.read_sequence);
         sync::SpinLockRelease(g_eventfd_lock, flags);
-        return kEINVAL;
+        // All of them: a semaphore read takes one, so one write can serve many.
+        sched::WaitQueueWakeAll(&e.read_wq);
+        LinuxPollEventWake();
+        return 8;
     }
-    const u64 cap = static_cast<u64>(-1) - 1;
-    e.counter = (e.counter > cap - in) ? cap : e.counter + in;
-    WaitSequencePublishLocked(&e.read_sequence);
-    sync::SpinLockRelease(g_eventfd_lock, flags);
-    sched::WaitQueueWakeOne(&e.read_wq);
-    LinuxPollEventWake();
-    return 8;
 }
 
 i64 DoPipe(u64 user_fds)
@@ -422,7 +465,8 @@ i64 DoEventfd2(u64 initval, u64 flags)
     core::Process* p = core::CurrentProcess();
     if (p == nullptr)
         return kEPERM;
-    const i32 idx = EventfdAlloc(initval, static_cast<u32>(flags));
+    initval = static_cast<u32>(initval); // `unsigned int` in the ABI
+    const i32 idx = EventfdAlloc(initval, (flags & kEFD_SEMAPHORE) != 0);
     if (idx < 0)
         return kENFILE;
 

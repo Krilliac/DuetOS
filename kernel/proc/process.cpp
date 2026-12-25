@@ -42,7 +42,9 @@
 #include "subsystems/graphics/graphics.h"
 #include "subsystems/linux/cgroup_linux.h"
 #include "subsystems/linux/devpts_linux.h"
+#include "subsystems/linux/fs_modify_notify.h"
 #include "subsystems/linux/signal_deliver.h"
+#include "subsystems/linux/syscall_async_io.h"
 #include "subsystems/linux/syscall_internal.h"
 #include "subsystems/linux/syscall_socket.h"
 #include "subsystems/win32/custom.h"
@@ -6239,9 +6241,19 @@ namespace
 // Every fd / receipt / transfer release ends here. No spinlock may be held:
 // the last release of a FAT32 description reaps its volume (see
 // linux_ofd::OfdReleaseAndReap).
-void LinuxFdReleaseOfd(u16 ofd)
+//
+// `file` is the descriptor or receipt that ends: if it was the last and the
+// file was open for writing, watchers hear of it (IN_CLOSE_WRITE). `owner` is
+// the process whose names `file->path` uses, by default the current one.
+void LinuxFdReleaseOfd(u16 ofd, const Process::LinuxFd* file = nullptr, const Process* owner = nullptr)
 {
-    linux_ofd::OfdReleaseAndReap(g_ofd_pool, kOfdPoolCap, g_ofd_lock, ofd, &::duetos::fs::locks::ReleaseFlockOwner);
+    u32 status_flags = 0;
+    const bool last =
+        linux_ofd::OfdReleaseAndReap(g_ofd_pool, kOfdPoolCap, g_ofd_lock, ofd, &::duetos::fs::locks::ReleaseFlockOwner,
+                                     &::duetos::subsystems::linux::internal::EpollForgetDescription, &status_flags);
+    if (last && file != nullptr)
+        ::duetos::subsystems::linux::internal::PublishLinuxFileClosed(owner != nullptr ? owner : CurrentProcess(),
+                                                                      *file, status_flags);
 }
 
 void LinuxFdOverlayOfdSnapshotLocked(const OpenFileDescription& description, Process::LinuxFd* snapshot)
@@ -6837,26 +6849,30 @@ bool LinuxFdAcquiredClone(const LinuxFdAcquired* source, LinuxFdAcquired* clone_
 
     LinuxFdAcquired candidate = *source;
     candidate.snapshot.kf_handle = ::duetos::ipc::kHandleInvalid;
-    if (source->owns_ofd_ref)
-    {
-        sync::SpinLockGuard guard(g_ofd_lock);
-        if (!OfdRetainLocked(source->snapshot.ofd))
-            return false;
-    }
+    // The description comes last: epoll_wait clones under g_async_lock, and
+    // giving a description reference back may need that lock. The other two
+    // are never the last reference here, because the source holds one.
     if (source->kfile_ref != nullptr && !::duetos::ipc::KObjectAcquire(source->kfile_ref))
+        return false;
+    if (source->owns_devpts_ref && !::duetos::subsystems::linux::LinuxDevPtsOnFdDup(candidate.snapshot))
     {
-        LinuxFdReleaseOfd(source->owns_ofd_ref ? source->snapshot.ofd : 0);
+        ::duetos::ipc::KObjectRelease(source->kfile_ref);
         return false;
     }
-    if (source->owns_devpts_ref)
+    if (source->owns_ofd_ref)
     {
-        if (!::duetos::subsystems::linux::LinuxDevPtsOnFdDup(candidate.snapshot))
+        bool retained = false;
         {
+            sync::SpinLockGuard guard(g_ofd_lock);
+            retained = OfdRetainLocked(source->snapshot.ofd);
+        }
+        if (!retained)
+        {
+            if (source->owns_devpts_ref)
+                ::duetos::subsystems::linux::LinuxDevPtsOnFdClose(candidate.snapshot);
             ::duetos::ipc::KObjectRelease(source->kfile_ref);
-            LinuxFdReleaseOfd(source->owns_ofd_ref ? source->snapshot.ofd : 0);
             return false;
         }
-        candidate.owns_devpts_ref = true;
     }
     *clone_out = candidate;
     return true;
@@ -6873,11 +6889,51 @@ void LinuxFdAcquiredRelease(LinuxFdAcquired* acquired)
     *acquired = {};
     LinuxFdClearSnapshot(&acquired->snapshot);
     ::duetos::ipc::KObjectRelease(object);
-    LinuxFdReleaseOfd(ofd);
+    LinuxFdReleaseOfd(ofd, &snap);
     if (snap.state == 6)
         ::duetos::subsystems::linux::internal::SocketFdHolderDropped(snap.first_cluster);
     if (release_devpts)
         ::duetos::subsystems::linux::LinuxDevPtsOnFdClose(snap);
+}
+
+bool LinuxFdWatchAcquire(const LinuxFdAcquired* source, LinuxFdAcquired* watch, u64* description_out)
+{
+    if (description_out == nullptr || !LinuxFdAcquiredClone(source, watch))
+        return false;
+    *description_out = 0;
+    if (watch->owns_ofd_ref)
+    {
+        sync::SpinLockGuard guard(g_ofd_lock);
+        OpenFileDescription& description = g_ofd_pool[watch->snapshot.ofd - 1];
+        ++description.watch_refs;
+        *description_out = description.lock_gen;
+    }
+    return true;
+}
+
+void LinuxFdWatchRelease(LinuxFdAcquired* watch)
+{
+    if (watch == nullptr)
+        return;
+    if (watch->owns_ofd_ref)
+    {
+        // Both counts fall in one step, so a watch never looks like the last
+        // ordinary reference: the release funnel would call
+        // EpollForgetDescription, which called us, once more for every watch
+        // that is left, and up to 128 levels do not fit the kernel stack. The
+        // ordinary release that left only watches has started that search.
+        sync::SpinLockGuard guard(g_ofd_lock);
+        OpenFileDescription& description = g_ofd_pool[watch->snapshot.ofd - 1];
+        KASSERT(description.watch_refs != 0, "proc/linux-fd", "epoll watch released twice");
+        --description.watch_refs;
+        if (description.refcount > 1)
+        {
+            --description.refcount;
+            watch->owns_ofd_ref = false;
+        }
+        // Else it is the last reference of all, and the funnel below ends the description.
+    }
+    LinuxFdAcquiredRelease(watch);
 }
 
 u64 LinuxFdOfdLockKey(const LinuxFdAcquired* acquired)
@@ -7187,7 +7243,7 @@ u32 LinuxFdDetachCloexec(Process* p, LinuxFdDetached* detached, u32 capacity)
     return LinuxFdDetachMatching(p, detached, capacity, true);
 }
 
-void LinuxFdDetachedRelease(LinuxFdDetached* detached)
+void LinuxFdDetachedRelease(LinuxFdDetached* detached, const Process* owner)
 {
     if (detached == nullptr)
         return;
@@ -7203,7 +7259,7 @@ void LinuxFdDetachedRelease(LinuxFdDetached* detached)
     if (state == 13 && owner_pid != 0)
         ::duetos::subsystems::linux::internal::PosixMqClearNotifyForFd(owner_pid, source_fd, pool_idx);
     ::duetos::ipc::KObjectRelease(object);
-    LinuxFdReleaseOfd(ofd);
+    LinuxFdReleaseOfd(ofd, &snap, owner);
     if (state == 6)
         ::duetos::subsystems::linux::internal::SocketFdHolderDropped(pool_idx);
     if (::duetos::subsystems::linux::LinuxDevPtsIsFd(snap))
@@ -7240,7 +7296,7 @@ void LinuxFdTransferRelease(LinuxFdTransfer* transfer)
     const Process::LinuxFd snap = transfer->snapshot;
     LinuxFdConsumeTransfer(transfer);
     ::duetos::ipc::KObjectRelease(object);
-    LinuxFdReleaseOfd(ofd);
+    LinuxFdReleaseOfd(ofd, &snap);
     if (snap.state == 6)
         ::duetos::subsystems::linux::internal::SocketFdHolderDropped(snap.first_cluster);
     if (release_devpts)
@@ -7379,7 +7435,7 @@ bool LinuxFdImportExact(Process* destination, u32 destination_fd, LinuxFdTransfe
         ::duetos::subsystems::linux::internal::PosixMqClearNotifyForFd(destination->pid, destination_fd,
                                                                        displaced_snap.first_cluster);
     ::duetos::ipc::KObjectRelease(displaced_object);
-    LinuxFdReleaseOfd(displaced_ofd);
+    LinuxFdReleaseOfd(displaced_ofd, &displaced_snap, destination);
     if (displaced_snap.state == 6)
         ::duetos::subsystems::linux::internal::SocketFdHolderDropped(displaced_snap.first_cluster);
     if (::duetos::subsystems::linux::LinuxDevPtsIsFd(displaced_snap))
@@ -7693,7 +7749,7 @@ void LinuxFdClose(Process* p, u32 fd)
 {
     LinuxFdDetached detached{};
     if (LinuxFdUnbind(p, fd, &detached))
-        LinuxFdDetachedRelease(&detached);
+        LinuxFdDetachedRelease(&detached, p);
 }
 
 bool LinuxFdDup(Process* p, u32 oldfd, u32 newfd)
@@ -7958,7 +8014,7 @@ void LinuxFdCloseOnExec(Process* p)
     LinuxFdDetached detached[kLinuxFdHardCap]{};
     const u32 count = LinuxFdDetachCloexec(p, detached, kLinuxFdHardCap);
     for (u32 i = 0; i < count; ++i)
-        LinuxFdDetachedRelease(&detached[i]);
+        LinuxFdDetachedRelease(&detached[i], p);
 }
 
 // Side-channel for the self-test's synthetic per-pool release

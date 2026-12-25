@@ -1233,6 +1233,22 @@ i64 DoMqUnlink(u64 user_name)
     return 0;
 }
 
+void PosixMqPollState(u32 idx, bool* readable, bool* writable, u64* token)
+{
+    *readable = false;
+    *writable = false;
+    *token = 0;
+    if (idx >= kPosixMqPoolCap)
+        return;
+    sync::SpinLockGuard guard(g_posix_lock);
+    const PosixMq& q = g_posix_pool[idx];
+    *token = WaitSequenceSnapshotLocked(&q.wait_sequence);
+    if (!q.in_use || q.initializing || q.closing)
+        return;
+    *readable = q.count != 0;
+    *writable = q.count < q.max_msgs;
+}
+
 i64 DoMqTimedsend(u64 mqdes, u64 user_msg, u64 msg_len, u64 prio, u64 user_timeout)
 {
     core::Process* p = core::CurrentProcess();
@@ -1311,6 +1327,7 @@ i64 DoMqTimedsend(u64 mqdes, u64 user_msg, u64 msg_len, u64 prio, u64 user_timeo
             WaitSequencePublishLocked(&q.wait_sequence);
             sync::SpinLockRelease(g_posix_lock, lock_flags);
             sched::WaitQueueWakeOne(&q.read_wq);
+            LinuxPollEventWake();
             if (fire_notify.registered && fire_notify.sigev_notify == 0 && fire_notify.sigev_signo > 0 &&
                 fire_notify.sigev_signo <= 64)
             {
@@ -1420,6 +1437,7 @@ i64 DoMqTimedreceive(u64 mqdes, u64 user_msg, u64 msg_cap, u64 user_prio, u64 us
             WaitSequencePublishLocked(&q.wait_sequence);
             sync::SpinLockRelease(g_posix_lock, lock_flags);
             sched::WaitQueueWakeOne(&q.write_wq);
+            LinuxPollEventWake();
             break;
         }
         if (nonblock)

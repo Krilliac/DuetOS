@@ -751,6 +751,22 @@ static i64 SendBufferToSocket(u32 idx, const u8* stage, u32 len, u64 flags, u64 
                        : SocketTimeoutToEagain(::duetos::net::SocketSendStream(idx, stage, len));
 }
 
+i64 SocketFdSendKernel(u32 idx, const u8* data, u64 len, bool nonblocking)
+{
+    u64 sent = 0;
+    do
+    {
+        const i64 took =
+            SendBufferToSocket(idx, data + sent, static_cast<u32>(len - sent), 0, 0, 0, /*fd_nonblocking=*/nonblocking);
+        if (took < 0)
+            return sent > 0 ? static_cast<i64>(sent) : took;
+        if (took == 0)
+            break;
+        sent += static_cast<u64>(took);
+    } while (!nonblocking && sent < len);
+    return static_cast<i64>(sent);
+}
+
 static i64 SendToSocket(u32 idx, u64 user_buf, u64 len, u64 flags, u64 user_dest_addr, u64 addrlen, bool fd_nonblocking)
 {
     // An IP datagram socket may send more than one frame's payload (the stack fragments it); everything

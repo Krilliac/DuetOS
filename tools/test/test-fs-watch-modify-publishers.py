@@ -120,7 +120,8 @@ class ModifyPublisherTests(unittest.TestCase):
     def test_linux_fat32_modify_key_has_leading_slash(self) -> None:
         header = read("kernel/subsystems/linux/fs_modify_notify.h")
         self.assertIn("if (path[0] != '/')", header)
-        self.assertIn("PublishFat32FileEvent(snap.vfs_volume, snap.path, fs::FsWatchMask::kModify)", header)
+        self.assertIn("PublishFat32FileEvent(snap.vfs_volume, snap.path, mask)", header)
+        self.assertIn("PublishLinuxFdEvent(process, snap, fs::FsWatchMask::kModify)", header)
 
     def test_policy_checks_are_wired(self) -> None:
         dirsys = read("kernel/subsystems/win32/dir_syscall.cpp")
