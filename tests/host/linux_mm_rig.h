@@ -128,6 +128,7 @@ namespace duetos::core
 {
 void LogAWithValue(LogLevel, LogArea, const char*, const char*, u64, const char*, u32) {}
 void LogA(LogLevel, LogArea, const char*, const char*, const char*, u32) {}
+void LogWithValue(LogLevel, const char*, const char*, u64, const char*, u32) {}
 bool ProcessHasCap(const Process*, Cap)
 {
     return false;
