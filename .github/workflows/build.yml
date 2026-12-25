@@ -1565,7 +1565,8 @@ jobs:
     # smoke matrix; both are required before merge.
     name: host tests (${{ matrix.sanitizer }})
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    # Up to 12 min of build without a cache and 20 of tests on a slow runner.
+    timeout-minutes: 45
     needs: []
     strategy:
       fail-fast: false
