@@ -36,6 +36,7 @@ static inline int w2a_finish(const char* name)
         return 0;
     }
     printf("FAIL: %s (%d expectation(s) failed)\n", name, g_w2a_failures);
+    fflush(stdout); /* LeakSanitizer ends the process without it, and the lines above are lost */
     return 1;
 }
 

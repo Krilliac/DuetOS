@@ -248,14 +248,13 @@ static void test_drive_letters_pick_the_volume(void)
     g_use_fs = 0;
 }
 
-/* The kernel routes no relative name to a volume, so it is retried under
- * /disk/0; a name already on a volume is not prefixed again. */
+/* Every spelling of a name on the current drive is one file. */
 static void test_relative_and_volume_paths(void)
 {
     fk_reset();
     g_use_fs = 1;
     (void)fk_add("/disk/0/rel.txt", "relative", 0);
-    static const char* const kSpellings[] = {"rel.txt", ".\\rel.txt", "\\rel.txt", "/disk/0/rel.txt"};
+    static const char* const kSpellings[] = {"rel.txt", ".\\rel.txt", "\\rel.txt", "/rel.txt"};
     for (int i = 0; i < 4; ++i)
     {
         const int fd = dp_u32_open(kSpellings[i], 0);
@@ -440,6 +439,44 @@ static void test_string_precision(void)
     crtp_wide_cases(dp_u32_wformat, CRTP_STAR | CRTP_NUL_TEXT);
 }
 
+/* Every name means the file kernel32 takes it for. */
+extern char* dp_u32_directory_slot(void);
+static void name_open(const char* name)
+{
+    (void)dp_u32_open(name, 0);
+}
+static void name_create(const char* name)
+{
+    (void)dp_u32_close(dp_u32_open(name, 0x0102));
+}
+static void name_stat(const char* name)
+{
+    unsigned char st[56];
+    (void)dp_u32_stat64(name, st);
+}
+static void name_remove(const char* name)
+{
+    (void)dp_u32_remove(name);
+}
+static void name_rename(const char* name)
+{
+    (void)dp_u32_rename(name, name);
+}
+static void names_reset(void)
+{
+    fk_reset();
+    g_use_fs = 1;
+}
+static void test_names(void)
+{
+    static const RuntimeCall kCalls[] = {{"open", name_open, 0, 0, 0},
+                                         {"create", name_create, 0, 0, 0},
+                                         {"stat", name_stat, 1, 0, 0},
+                                         {"remove", name_remove, 0, 0, 0},
+                                         {"rename", name_rename, 0, 0, 0}};
+    check_runtime_names(kCalls, (int)(sizeof(kCalls) / sizeof(kCalls[0])), dp_u32_directory_slot(), names_reset);
+}
+
 int main(void)
 {
     /* Unbuffered so failed expectations survive a sanitizer abort. */
@@ -454,5 +491,6 @@ int main(void)
     test_wide_names_are_not_substituted();
     test_bounded_printf();
     test_string_precision();
+    test_names();
     return w2a_finish("dp_win32_ucrtbase_32");
 }

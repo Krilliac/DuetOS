@@ -323,21 +323,17 @@ static int test_compile_rejects_garbage()
     return 0;
 }
 
-static int test_d3dreflect_round_trip()
+static int test_d3dreflect_offers_no_interface()
 {
     static const char kSource[] = "float4 main(float4 p : POSITION) : SV_POSITION { return p; }\n";
     ID3DBlobImpl* blob = nullptr;
     EXPECT_EQ(compile_source(kSource, &blob), DX_S_OK);
     ASSERT_TRUE(blob != nullptr);
 
-    void* refl = nullptr;
-    HRESULT rc = D3DReflect(blob->data, blob->size, &kIID_IUnknown, &refl);
-    EXPECT_EQ(rc, DX_S_OK);
-    ASSERT_TRUE(refl != nullptr);
-    ID3DBlobImpl* refl_blob = (ID3DBlobImpl*)refl;
-    EXPECT_EQ(refl_blob->size, blob->size);
-    EXPECT_EQ(std::memcmp(refl_blob->data, blob->data, blob->size), 0);
-    refl_blob->lpVtbl->Release(refl_blob);
+    // An S_OK here hands the caller an object of another interface.
+    void* refl = (void*)1;
+    EXPECT_EQ(D3DReflect(blob->data, blob->size, &kIID_IUnknown, &refl), DX_E_NOINTERFACE);
+    EXPECT_TRUE(refl == nullptr);
     blob->lpVtbl->Release(blob);
     return 0;
 }
@@ -364,7 +360,7 @@ int main()
         return ::duetos_host_test::finish_main(__FILE__);
     if (test_compile_rejects_garbage())
         return ::duetos_host_test::finish_main(__FILE__);
-    if (test_d3dreflect_round_trip())
+    if (test_d3dreflect_offers_no_interface())
         return ::duetos_host_test::finish_main(__FILE__);
     if (test_d3dreflect_rejects_non_dxbc())
         return ::duetos_host_test::finish_main(__FILE__);

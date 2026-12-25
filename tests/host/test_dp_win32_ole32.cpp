@@ -184,6 +184,13 @@ static long long ole_sys_random_bytes(void* buf, unsigned long long len)
 #include "../../userland/libs/ole32/ole32.c"
 #undef __stdcall
 #undef __declspec
+
+static void EnterWorkDirectory()
+{
+#ifdef DUET_PROCESS_DIRECTORY_SLOT
+    std::strcpy(DUET_PROCESS_DIRECTORY_SLOT, "C:\\work");
+#endif
+}
 } // namespace host_ole32_dp
 
 static std::vector<host_ole32_dp::wchar_t16> ToUtf16(const char* s)
@@ -200,7 +207,7 @@ static void TestCommitExistingFileAndErrorPropagation()
     using namespace host_ole32_dp;
     ResetVfs();
 
-    auto fpath = ToUtf16("/disk/0/doc.ole");
+    auto fpath = ToUtf16("C:\\doc.ole");
     auto sname = ToUtf16("Payload");
 
     void* stg_raw = nullptr;
@@ -284,7 +291,7 @@ static void TestOver256Nodes()
     using namespace host_ole32_dp;
     ResetVfs();
 
-    auto fpath = ToUtf16("/disk/0/many.ole");
+    auto fpath = ToUtf16("C:\\many.ole");
     void* stg_raw = nullptr;
     EXPECT_EQ(StgCreateStorageEx(fpath.data(), 0x1012u, 0, 0, nullptr, nullptr, &kIID_IStorage, &stg_raw), S_OK);
     auto* stg = static_cast<OleStorageObj*>(stg_raw);
@@ -341,7 +348,7 @@ static void TestLargeStreamAndCorruptChainError()
     using namespace host_ole32_dp;
     ResetVfs();
 
-    auto fpath = ToUtf16("/disk/0/big.ole");
+    auto fpath = ToUtf16("C:\\big.ole");
     auto sname = ToUtf16("BigStream");
 
     // 2.2 MiB > 4096 sectors * 512 bytes (2 MiB old hardcoded limit).
@@ -385,7 +392,7 @@ static void TestLargeStreamAndCorruptChainError()
 
     // Now create a small doc with a 5 KiB stream (>= 4096 so it uses regular FAT)
     // and corrupt its FAT chain into a self-loop; StgOpenStorage MUST fail!
-    auto cpath = ToUtf16("/disk/0/corrupt.ole");
+    auto cpath = ToUtf16("C:\\corrupt.ole");
     void* c_stg_raw = nullptr;
     EXPECT_EQ(StgCreateStorageEx(cpath.data(), 0x1012u, 0, 0, nullptr, nullptr, &kIID_IStorage, &c_stg_raw), S_OK);
     auto* c_stg = static_cast<OleStorageObj*>(c_stg_raw);
@@ -533,8 +540,8 @@ static void TestNamesAreNotMaskedOrCut()
     const std::vector<uint8_t> victim = {'k', 'e', 'e', 'p'};
     g_vfs["/disk/0/A.doc"] = victim;
 
-    auto masked = ToUtf16("/disk/0/A.doc");
-    masked[8] = 0x0141; // & 0x7F is 'A'
+    auto masked = ToUtf16("C:\\A.doc");
+    masked[3] = 0x0141; // & 0x7F is 'A'
     void* stg_raw = nullptr;
     EXPECT_EQ(StgCreateDocfile(masked.data(), 0x1012u, 0, &stg_raw), STG_E_INVALIDNAME);
     EXPECT_TRUE(stg_raw == nullptr);
@@ -550,7 +557,7 @@ static void TestNamesAreNotMaskedOrCut()
     // 255 bytes is the longest name that fits; one more used to be cut to it.
     const std::string longest = "/disk/0/" + std::string(247, 'n');
     g_vfs[longest] = victim;
-    auto too_long = ToUtf16((longest + "x").c_str());
+    auto too_long = ToUtf16(("C:\\" + std::string(248, 'n')).c_str());
     stg_raw = nullptr;
     EXPECT_EQ(StgCreateStorageEx(too_long.data(), 0x1012u, 0, 0, nullptr, nullptr, &kIID_IStorage, &stg_raw),
               STG_E_INVALIDNAME);
@@ -563,7 +570,7 @@ static void TestNamesAreNotMaskedOrCut()
     EXPECT_TRUE(stg_raw == nullptr);
 
     // Latin-1 has a byte form: U+00E4 stays 0xE4 instead of becoming 'd'.
-    auto latin = ToUtf16("/disk/0/\xE4.doc");
+    auto latin = ToUtf16("C:\\\xE4.doc");
     stg_raw = nullptr;
     EXPECT_EQ(StgCreateDocfile(latin.data(), 0x1012u, 0, &stg_raw), S_OK);
     if (stg_raw)
@@ -576,8 +583,61 @@ static void TestNamesAreNotMaskedOrCut()
         static_cast<OleStorageObj*>(stg_raw)->lpVtbl->Release(static_cast<OleStorageObj*>(stg_raw));
 }
 
+// R3-I2: a name means the file CreateFile would take, with the drive and the
+// current directory of the process.
+static void TestNamesMeanWhatCreateFileMeans()
+{
+    using namespace host_ole32_dp;
+    const std::vector<uint8_t> victim = {'k', 'e', 'e', 'p'};
+    const struct
+    {
+        const char* name;
+        const char* path; // nullptr: refused with `error`
+        HRESULT error;
+    } kCases[] = {
+        {"C:\\x.doc", "/disk/0/x.doc", 0},
+        {"d:/sub/x.doc", "/disk/1/sub/x.doc", 0},
+        {"x.doc", "/disk/0/work/x.doc", 0},
+        {"..\\x.doc", "/disk/0/x.doc", 0},
+        {"\\x.doc", "/disk/0/x.doc", 0},
+        {"/disk/0/letter.doc", "/disk/0/disk/0/letter.doc", 0},
+        {"\\\\?\\C:\\x.doc", "/disk/0/x.doc", 0},
+        {"C:\\a*.doc", nullptr, 0x800300FCu},
+        {"C:\\sub\\", nullptr, 0x800300FCu},
+        {" ", nullptr, 0x800300FCu},
+        {"A:\\x.doc", nullptr, 0x80030003u},
+        {"\\\\server\\share\\x.doc", nullptr, 0x80030003u},
+        {"NUL", nullptr, 0x80030002u},
+    };
+    EnterWorkDirectory();
+    for (const auto& c : kCases)
+    {
+        ResetVfs();
+        g_vfs["/disk/0/letter.doc"] = victim;
+        const auto name = ToUtf16(c.name);
+        for (int call = 0; call < 3; ++call)
+        {
+            void* stg = nullptr;
+            const HRESULT hr =
+                call == 0   ? StgCreateDocfile(name.data(), 0x1012u, 0, &stg)
+                : call == 1 ? StgOpenStorage(name.data(), nullptr, 0x10u, nullptr, 0, &stg)
+                            : StgCreateStorageEx(name.data(), 0x1012u, 0, 0, nullptr, nullptr, &kIID_IStorage, &stg);
+            const bool right = hr == (c.path ? S_OK : c.error) && (stg != nullptr) == (c.path != nullptr);
+            if (!right)
+                std::printf("  call %d of \"%s\": 0x%08X\n", call, c.name, static_cast<unsigned>(hr));
+            EXPECT_TRUE(right);
+            if (stg)
+                static_cast<OleStorageObj*>(stg)->lpVtbl->Release(static_cast<OleStorageObj*>(stg));
+        }
+        EXPECT_EQ(g_vfs["/disk/0/letter.doc"], victim);
+        EXPECT_EQ(g_vfs.size(), c.path ? 2u : 1u);
+        EXPECT_TRUE(c.path == nullptr || g_vfs.count(c.path) == 1);
+    }
+}
+
 int main()
 {
+    TestNamesMeanWhatCreateFileMeans();
     TestRegisteredFactoryIsReferenced();
     TestCommitExistingFileAndErrorPropagation();
     TestOver256Nodes();

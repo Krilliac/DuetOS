@@ -246,3 +246,14 @@ int dp_u32_wformat(unsigned short* out, int cap, const unsigned short* fmt, ...)
     va_end(ap);
     return n;
 }
+
+/* The current directory the DLL reads; a buffer of no use when it reads none. */
+char* dp_u32_directory_slot(void)
+{
+#ifdef DUET_PROCESS_DIRECTORY_SLOT
+    return DUET_PROCESS_DIRECTORY_SLOT;
+#else
+    static char none[128];
+    return none;
+#endif
+}

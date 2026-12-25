@@ -44,7 +44,7 @@ void DoPerfCounter(arch::TrapFrame* frame)
     // high-resolution time stamps": QPC includes standby / hibernate time),
     // and this one handler serves GetTickCount*, the 32-bit QPC and
     // NtQueryPerformanceCounter, so all of them include the sleep.
-    // GAP: sleep is added at 1 s RTC grain (BoottimeOffsetNs), and 64-bit kernel32 QueryPerformanceCounter reads SYS_NOW_NS = MonotonicNs, which leaves S3 sleep out (Windows includes it) -- revisit by adding BoottimeOffsetNs to the SYS_NOW_NS QPC path. See wiki/kernel/Time.md "Known Limits".
+    // GAP: sleep is added at 1 s RTC grain (BoottimeOffsetNs) -- revisit with a finer clock that runs in S3. See wiki/kernel/Time.md "Known Limits".
     if (frame == nullptr)
     {
         KLOG_ONCE_WARN("syscall/time", "DoPerfCounter: null trap frame");
@@ -62,14 +62,17 @@ void DoNowNs(arch::TrapFrame* frame)
     // clocksource (HPET in v0; TSC will register at a higher rating
     // once its calibration lands). The conversion math used to live
     // here as `counter * period_fs / 1e6`; now it's owned by
-    // `time::MonotonicNs()` so every consumer reads the same source.
+    // `time::BoottimeNs()`: MonotonicNs plus the S3 sleep total.
+    // Windows counts sleep in QueryPerformanceCounter, and the 32-bit
+    // one extends the low word of this value with SYS_PERF_COUNTER,
+    // which counts sleep too.
     if (frame == nullptr)
     {
         KLOG_ONCE_WARN("syscall/time", "DoNowNs: null trap frame");
         return;
     }
-    KLOG_TRACE("syscall/time", "DoNowNs: sample monotonic clocksource");
-    frame->rax = ::duetos::time::MonotonicNs();
+    KLOG_TRACE("syscall/time", "DoNowNs: sample BoottimeNs");
+    frame->rax = ::duetos::time::BoottimeNs();
 }
 
 void DoGetTimeFt(arch::TrapFrame* frame)

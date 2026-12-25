@@ -59,6 +59,7 @@
 #include "log/klog.h"
 #include "core/panic.h"
 #include "loader/apiset_static.h"
+#include "loader/builtin_image.h"
 #include "loader/pe_loader.h"
 #include "loader/sxs_dll.h"
 #include "security/event_ring.h"
@@ -4476,6 +4477,17 @@ u64 ProcessFindDllBaseByNameForTid(const Process* proc, const char* dll_name, u6
 u64 ProcessFindDllBaseByName(const Process* proc, const char* dll_name)
 {
     return ProcessFindDllBaseByNameForTid(proc, dll_name, sched::CurrentTaskId());
+}
+
+u64 ProcessFindBuiltinDllBaseByName(const Process* proc, const char* dll_name)
+{
+    if (proc == nullptr)
+        return 0;
+    sync::SpinLockGuard guard(proc->dll_image_lock);
+    const u64 idx = FindMatchingDllIndexByNameLocked(proc, dll_name, sched::CurrentTaskId());
+    if (idx >= proc->dll_image_count || !IsBuiltinImage(proc->dll_images[idx].file, proc->dll_images[idx].file_len))
+        return 0;
+    return proc->dll_images[idx].base_va;
 }
 
 u64 ProcessFindModuleBaseByVa(const Process* proc, u64 va)

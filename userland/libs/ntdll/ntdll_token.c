@@ -1,4 +1,5 @@
 #include "ntdll_internal.h"
+#include "ntdll_file_name.h"
 
 /* ------------------------------------------------------------------
  * NT Job-object surface.
@@ -764,7 +765,8 @@ __declspec(dllexport) NTSTATUS ZwEnumerateKey(HANDLE KeyHandle, ULONG Index, ULO
  * NtQueryAttributesFile thunks. The helper is shared between the
  * path-based file-stat surface and the NtCreateFile / NtOpenFile
  * adapter family. */
-static int ExtractAsciiPathFromObjectAttributes(void* ObjectAttributes, char* out, unsigned cap, unsigned* out_len);
+static NTSTATUS ntdll_object_path(const void* ObjectAttributes, char path[DUET_KERNEL_PATH_CAP], unsigned* path_length,
+                                  int* ends_in_sep);
 
 __declspec(dllexport) NTSTATUS NtCreateFile(HANDLE* FileHandle, ULONG DesiredAccess, void* ObjectAttributes,
                                             void* IoStatusBlock, void* AllocationSize, ULONG FileAttributes,
@@ -781,8 +783,12 @@ __declspec(dllexport) NTSTATUS NtCreateFile(HANDLE* FileHandle, ULONG DesiredAcc
         return NTSTATUS_INVALID_PARAMETER;
     char path[256];
     unsigned path_len = 0;
-    if (!ExtractAsciiPathFromObjectAttributes(ObjectAttributes, path, sizeof(path), &path_len))
-        return NTSTATUS_INVALID_PARAMETER;
+    int ends_in_sep = 0;
+    const NTSTATUS named = ntdll_object_path(ObjectAttributes, path, &path_len, &ends_in_sep);
+    if (named != NTSTATUS_SUCCESS)
+        return named;
+    if (ends_in_sep && (CreateOptions & 0x1u /* FILE_DIRECTORY_FILE */) == 0u)
+        return (NTSTATUS)0xC0000033; /* STATUS_OBJECT_NAME_INVALID */
     /* CreateOptions:
      *   FILE_DIRECTORY_FILE     = 0x00000001 — caller wants a dir
      *                             handle for NtQueryDirectoryFile
@@ -885,13 +891,16 @@ __declspec(dllexport) NTSTATUS NtOpenFile(HANDLE* FileHandle, ULONG DesiredAcces
 {
     (void)DesiredAccess;
     (void)ShareAccess;
-    (void)OpenOptions;
     if (FileHandle == (HANDLE*)0)
         return NTSTATUS_INVALID_PARAMETER;
     char path[256];
     unsigned path_len = 0;
-    if (!ExtractAsciiPathFromObjectAttributes(ObjectAttributes, path, sizeof(path), &path_len))
-        return NTSTATUS_INVALID_PARAMETER;
+    int ends_in_sep = 0;
+    const NTSTATUS named = ntdll_object_path(ObjectAttributes, path, &path_len, &ends_in_sep);
+    if (named != NTSTATUS_SUCCESS)
+        return named;
+    if (ends_in_sep && (OpenOptions & 0x1u /* FILE_DIRECTORY_FILE */) == 0u)
+        return (NTSTATUS)0xC0000033; /* STATUS_OBJECT_NAME_INVALID */
     long long handle;
     /* SYS_FILE_OPEN = 20. */
     __asm__ volatile("int $0x80"
@@ -1355,61 +1364,27 @@ __declspec(dllexport) NTSTATUS ZwDeviceIoControlFile(HANDLE FileHandle, HANDLE E
  * EndOfFile. The kernel writes the larger struct; the Basic
  * variant truncates locally.
  * ------------------------------------------------------------------ */
-static int ExtractAsciiPathFromObjectAttributes(void* ObjectAttributes, char* out, unsigned cap, unsigned* out_len)
+static NTSTATUS ntdll_object_path(const void* ObjectAttributes, char path[DUET_KERNEL_PATH_CAP], unsigned* path_length,
+                                  int* ends_in_sep)
 {
-    if (ObjectAttributes == (void*)0 || out == (char*)0 || cap < 9)
-        return 0;
-    unsigned char* base = (unsigned char*)ObjectAttributes;
-    UNICODE_STRING* name = *(UNICODE_STRING**)(base + 16);
-    if (name == (UNICODE_STRING*)0 || name->Buffer == (wchar_t16*)0)
-        return 0;
-    const unsigned chars = (unsigned)(name->Length / 2);
-    unsigned start = 0;
-    if (chars >= 4 && name->Buffer[0] == '\\' && name->Buffer[1] == '?' && name->Buffer[2] == '?' &&
-        name->Buffer[3] == '\\')
-        start = 4;
-    const unsigned rem = (chars >= start) ? (chars - start) : 0;
-    unsigned out_i = 0;
-    if (rem >= 2 &&
-        (name->Buffer[start] == 'C' || name->Buffer[start] == 'c' || name->Buffer[start] == 'X' ||
-         name->Buffer[start] == 'x') &&
-        name->Buffer[start + 1] == ':')
-    {
-        static const char kDiskPrefix[] = "/disk/0";
-        for (unsigned k = 0; k < 7; ++k)
-            out[out_i++] = kDiskPrefix[k];
-        start += 2;
-        if (start < chars && name->Buffer[start] != '\\' && name->Buffer[start] != '/')
-        {
-            if (out_i + 1 >= cap)
-                return 0;
-            out[out_i++] = '/';
-        }
-    }
-    if (out_i + (chars - start) + 1 > cap)
-        return 0;
-    for (unsigned i = start; i < chars; ++i)
-    {
-        unsigned short w = name->Buffer[i];
-        /* No byte form: '?' in its place would name another file. */
-        if (w == 0 || w > 0xFFu)
-            return 0;
-        out[out_i++] = (w == '\\') ? '/' : (char)(unsigned char)w;
-    }
-    if (out_i > 7 && out[out_i - 1] == '/' && out[0] == '/' && out[1] == 'd')
-        --out_i;
-    out[out_i] = 0;
-    if (out_len != (unsigned*)0)
-        *out_len = out_i;
-    return 1;
+    if (ObjectAttributes == (const void*)0)
+        return NTSTATUS_INVALID_PARAMETER;
+    const unsigned char* const base = (const unsigned char*)ObjectAttributes;
+    const UNICODE_STRING* const name = *(UNICODE_STRING* const*)(base + 16);
+    if (name == (const UNICODE_STRING*)0)
+        return NTSTATUS_INVALID_PARAMETER;
+    return (NTSTATUS)ntdll_file_name(*(void* const*)(base + 8) /* RootDirectory */, name->Buffer, name->Length, path,
+                                     path_length, ends_in_sep);
 }
 
 __declspec(dllexport) NTSTATUS NtQueryAttributesFile(void* ObjectAttributes, void* FileInformation)
 {
     char path[256];
     unsigned path_len = 0;
-    if (!ExtractAsciiPathFromObjectAttributes(ObjectAttributes, path, sizeof(path), &path_len))
-        return NTSTATUS_INVALID_PARAMETER;
+    int ends_in_sep = 0;
+    const NTSTATUS named = ntdll_object_path(ObjectAttributes, path, &path_len, &ends_in_sep);
+    if (named != NTSTATUS_SUCCESS)
+        return named;
     if (FileInformation == (void*)0)
         return NTSTATUS_INVALID_PARAMETER;
     unsigned char stage[56];
@@ -1445,8 +1420,10 @@ __declspec(dllexport) NTSTATUS NtQueryFullAttributesFile(void* ObjectAttributes,
 {
     char path[256];
     unsigned path_len = 0;
-    if (!ExtractAsciiPathFromObjectAttributes(ObjectAttributes, path, sizeof(path), &path_len))
-        return NTSTATUS_INVALID_PARAMETER;
+    int ends_in_sep = 0;
+    const NTSTATUS named = ntdll_object_path(ObjectAttributes, path, &path_len, &ends_in_sep);
+    if (named != NTSTATUS_SUCCESS)
+        return named;
     if (FileInformation == (void*)0)
         return NTSTATUS_INVALID_PARAMETER;
     long long status;

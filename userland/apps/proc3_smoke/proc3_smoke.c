@@ -37,8 +37,8 @@ static int StartSuspendedChild(PROCESS_INFORMATION* pi)
 {
     STARTUPINFOA si = {0};
     si.cb = sizeof(si);
-    return CreateProcessA("/bin/thread_stress.exe", NULL, NULL, NULL, FALSE, CREATE_SUSPENDED, NULL, NULL, &si, pi) !=
-           0;
+    return CreateProcessA("\\\\?\\GLOBALROOT\\bin\\thread_stress.exe", NULL, NULL, NULL, FALSE, CREATE_SUSPENDED, NULL,
+                          NULL, &si, pi) != 0;
 }
 
 /* "<label> 0x........" so a failed check shows what was actually returned. */
@@ -103,7 +103,8 @@ static void CheckPe32ExitWithSoundOpen(void)
     PROCESS_INFORMATION pi = {0};
     DWORD code = 0;
     si.cb = sizeof(si);
-    const BOOL started = CreateProcessA("/bin/pe32_exit.exe", NULL, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi);
+    const BOOL started =
+        CreateProcessA("\\\\?\\GLOBALROOT\\bin\\pe32_exit.exe", NULL, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi);
     const DWORD waited = started ? WaitForSingleObject(pi.hProcess, 10000) : WAIT_FAILED;
     if (started)
         GetExitCodeProcess(pi.hProcess, &code);

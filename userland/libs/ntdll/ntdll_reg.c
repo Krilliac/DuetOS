@@ -1,4 +1,5 @@
 #include "ntdll_internal.h"
+#include "ntdll_file_name.h"
 
 /* ------------------------------------------------------------------
  * Registry — NtOpenKey + NtQueryValueKey
@@ -366,11 +367,7 @@ __declspec(dllexport) NTSTATUS NtUnmapViewOfSection(HANDLE ProcessHandle, void* 
  * Win32 NT signature:
  *   NTSTATUS NtDeleteFile(POBJECT_ATTRIBUTES ObjectAttributes);
  *
- * v0 narrows the wide ObjectName to ASCII, drops the
- * "\??\" / "\DosDevices\" Win32 namespace prefix if present
- * (callers built on top of RtlDosPathNameToNtPathName_U
- * routinely emit it), and forwards the result to
- * SYS_FILE_UNLINK. Names exceeding 255 chars truncate.
+ * The name goes through ntdll_file_name.h to SYS_FILE_UNLINK.
  * ------------------------------------------------------------------ */
 #ifndef DUETOS_NTDLL_REG_HOST_TEST
 static long long ntdll_sys_file_unlink(const char* path, long long len)
@@ -385,27 +382,6 @@ static long long ntdll_sys_file_unlink(const char* path, long long len)
 }
 #endif /* !DUETOS_NTDLL_REG_HOST_TEST */
 
-static int ntdll_wprefix_eq_ci(const wchar_t16* buf, int len, const char* prefix, int plen)
-{
-    if (len < plen)
-        return 0;
-    for (int i = 0; i < plen; ++i)
-    {
-        wchar_t16 wc = buf[i];
-        if (wc > 0x7Fu)
-            return 0;
-        char a = (char)wc;
-        char b = prefix[i];
-        if (a >= 'A' && a <= 'Z')
-            a = (char)(a - 'A' + 'a');
-        if (b >= 'A' && b <= 'Z')
-            b = (char)(b - 'A' + 'a');
-        if (a != b)
-            return 0;
-    }
-    return 1;
-}
-
 __declspec(dllexport) NTSTATUS NtDeleteFile(OBJECT_ATTRIBUTES* ObjectAttributes)
 {
     if (ObjectAttributes == (OBJECT_ATTRIBUTES*)0)
@@ -413,30 +389,16 @@ __declspec(dllexport) NTSTATUS NtDeleteFile(OBJECT_ATTRIBUTES* ObjectAttributes)
     UNICODE_STRING* name = ObjectAttributes->ObjectName;
     if (name == (UNICODE_STRING*)0 || name->Buffer == (wchar_t16*)0)
         return NTSTATUS_INVALID_PARAMETER;
-    if (name->Length == 0 || (name->Length & 1u) != 0u)
+    char path[DUET_KERNEL_PATH_CAP];
+    unsigned length = 0;
+    int ends_in_sep = 0;
+    const unsigned status =
+        ntdll_file_name(ObjectAttributes->RootDirectory, name->Buffer, name->Length, path, &length, &ends_in_sep);
+    if (status != 0u)
+        return (NTSTATUS)status;
+    if (ends_in_sep)
         return (NTSTATUS)0xC0000033UL; /* STATUS_OBJECT_NAME_INVALID */
-    const int wlen = (int)(name->Length / 2u);
-    int start = 0;
-    /* Strip "\??\" and "\DosDevices\" Win32-namespace prefixes. */
-    if (ntdll_wprefix_eq_ci(name->Buffer, wlen, "\\??\\", 4))
-        start = 4;
-    else if (ntdll_wprefix_eq_ci(name->Buffer, wlen, "\\DosDevices\\", 12))
-        start = 12;
-    const int rem = wlen - start;
-    if (rem <= 0)
-        return (NTSTATUS)0xC0000033UL; /* STATUS_OBJECT_NAME_INVALID */
-    if (rem > 255)
-        return (NTSTATUS)0xC0000106UL; /* STATUS_NAME_TOO_LONG */
-    char ascii[256];
-    for (int i = 0; i < rem; ++i)
-    {
-        const wchar_t16 c = name->Buffer[start + i];
-        if (c == 0 || c > 0xFFu)
-            return (NTSTATUS)0xC0000033UL; /* STATUS_OBJECT_NAME_INVALID */
-        ascii[i] = (char)(unsigned char)c;
-    }
-    ascii[rem] = '\0';
-    return (NTSTATUS)ntdll_sys_file_unlink(ascii, (long long)rem);
+    return (NTSTATUS)ntdll_sys_file_unlink(path, (long long)length);
 }
 
 /* ------------------------------------------------------------------

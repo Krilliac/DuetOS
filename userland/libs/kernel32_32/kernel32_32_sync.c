@@ -728,8 +728,12 @@ __declspec(dllexport) BOOL __stdcall GetExitCodeThread(HANDLE hThread, DWORD* lp
     return 1;
 }
 
+/* kernel32_32_startup.c: fiber-local-storage callbacks of the exiting thread. */
+extern void k32_32_fls_thread_exit(void);
+
 __declspec(dllexport) WIN32_NORETURN void __stdcall ExitThread(DWORD dwExitCode)
 {
+    k32_32_fls_thread_exit();
     duet_syscall1(0 /* SYS_EXIT */, dwExitCode);
     __asm__ volatile("ud2" ::: "memory");
     __builtin_unreachable();

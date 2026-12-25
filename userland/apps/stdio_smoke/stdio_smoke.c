@@ -19,7 +19,7 @@ void __cdecl mainCRTStartup(void)
 {
     SmokeOut("[stdio_smoke] starting\r\n");
 
-    FILE* f = fopen("/etc/version", "rb");
+    FILE* f = fopen("\\\\?\\GLOBALROOT\\etc\\version", "rb");
     SmokeOut("[stdio_smoke] fopen(/etc/version) = ");
     if (f == NULL)
     {
@@ -55,7 +55,7 @@ void __cdecl mainCRTStartup(void)
     SmokeOut("[stdio_smoke] fclose             = returned\r\n");
 
     /* fopen on missing file. */
-    FILE* nf = fopen("/does_not_exist.txt", "rb");
+    FILE* nf = fopen("\\\\?\\GLOBALROOT\\does_not_exist.txt", "rb");
     SmokeOut("[stdio_smoke] fopen(missing)     = ");
     SmokeExpect(nf == NULL, "PASS (NULL, as expected)\r\n", "FAIL\r\n");
     if (nf)

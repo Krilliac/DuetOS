@@ -354,6 +354,7 @@ case "${PROFILE}" in
             'queued task name="ring3-smoke-A"'
             'queued task name="ring3-smoke-B"'
             'queued task name="ring3-smoke-sandbox"'
+            "[pe32] Module names PASS"
             "[pe32] Registry create/set/query/delete PASS"
             "[pe32] Environment set/get/strings/delete PASS"
             "[pe32] COM class registry PASS"
@@ -386,6 +387,7 @@ case "${PROFILE}" in
             "[pe32_cxxeh] order omnab+BANMh5kK67H-8O"
             "[pe32_cxxeh] RESULT PASS"
             "[ring3-pe32-cxxeh] PASS"
+            "[ring3-answers-smoke] PASS"
             # PAGE_GUARD / PAGE_NOACCESS (T5-01, L09 C5). guard_smoke's
             # failure lines read "<case>: FAIL", which the forbidden
             # "] FAIL" pattern does not match, so the PASS lines are named.
@@ -632,7 +634,19 @@ case "${PROFILE}" in
             "[ring3-wait-smoke] PASS"
             'pe spawn name="ring3-pe32-wait"'
             "[pe32_wait] any-second-handle = PASS"
+            "[pe32_wait] startup-exports = PASS"
+            "[pe32_wait] pipe-short-read = PASS"
             "[ring3-pe32-wait] PASS"
+            'pe spawn name="ring3-pipe-smoke"'
+            "[pipe_smoke] ReadFile(partial)  = PASS"
+            "[pipe_smoke] GetFileType(pipe)  = PASS"
+            "[ring3-pipe-smoke] PASS"
+            'pe spawn name="ring3-fs-smoke"'
+            "[fs_smoke] RemoveDirectoryA = PASS"
+            "[fs_smoke] RemoveDirectoryA(rooted) = PASS"
+            "[fs_smoke] CopyFileA = PASS"
+            "[fs_smoke] mapped write-back = PASS"
+            "[ring3-fs-smoke] PASS"
             'pe spawn name="ring3-syscall-stress"'
             "[syscall-stress] main: FreeLibraryAndExitThread(childB)"
             "[syscall-stress] main: PASS"

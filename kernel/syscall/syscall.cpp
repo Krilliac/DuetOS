@@ -685,6 +685,26 @@ bool ThreadCreateCfgDenied(const Process* proc, const arch::TrapFrame* frame)
                                                      [proc](u64 va) { return ThreadStartCfgDenied(proc, va); });
 }
 
+// SYS_DLL_BASE_BY_NAME and SYS_DLL_LOAD_FROM_PATH: "/lib/<name>" asks for a
+// built-in DLL only, so that a program that names a DLL of the system directory
+// does not get the one beside itself. Cuts the prefix off `name` when it is there.
+constexpr char kBuiltinDllPrefix[] = "/lib/";
+constexpr u64 kBuiltinDllPrefixLen = sizeof(kBuiltinDllPrefix) - 1;
+bool TakeBuiltinDllPrefix(char* name)
+{
+    for (u64 i = 0; i < kBuiltinDllPrefixLen; ++i)
+    {
+        if (name[i] != kBuiltinDllPrefix[i])
+            return false;
+    }
+    u64 i = 0;
+    do
+    {
+        name[i] = name[i + kBuiltinDllPrefixLen];
+    } while (name[i++] != '\0');
+    return true;
+}
+
 // SYS_DLL_LOAD_FROM_PATH: map one built-in DLL into `proc` at a free base and
 // append it to `set`, unbound and not yet visible to the process. Returns its
 // base, or 0 after reporting why and setting the thread's last error. Task
@@ -5510,7 +5530,8 @@ void SyscallDispatch(arch::TrapFrame* frame)
         }
         const u64 user_name = frame->rdi;
         const u64 name_len = frame->rsi;
-        if (name_len >= 64)
+        constexpr u64 kMaxName = 64; // with the NUL
+        if (name_len >= kMaxName + kBuiltinDllPrefixLen)
         {
             frame->rax = 0;
             return;
@@ -5521,8 +5542,14 @@ void SyscallDispatch(arch::TrapFrame* frame)
             frame->rax = ProcessFindDllBaseByName(proc, "");
             return;
         }
-        char kname[64];
+        char kname[kMaxName + kBuiltinDllPrefixLen];
         if (!mm::CopyUserCString(kname, name_len + 1, reinterpret_cast<const void*>(user_name)).ok())
+        {
+            frame->rax = 0;
+            return;
+        }
+        const bool builtin_only = TakeBuiltinDllPrefix(kname);
+        if (builtin_only ? kname[0] == '\0' : name_len >= kMaxName)
         {
             frame->rax = 0;
             return;
@@ -5534,7 +5561,8 @@ void SyscallDispatch(arch::TrapFrame* frame)
             return;
         }
         sched::MutexLock(&proc->dll_load_lock);
-        const u64 base = ProcessFindDllBaseByName(proc, kname);
+        const u64 base =
+            builtin_only ? ProcessFindBuiltinDllBaseByName(proc, kname) : ProcessFindDllBaseByName(proc, kname);
         sched::MutexUnlock(&proc->dll_load_lock);
         frame->rax = base;
         return;
@@ -5639,6 +5667,7 @@ void SyscallDispatch(arch::TrapFrame* frame)
             frame->rax = 0;
             return;
         }
+        const bool builtin_only = TakeBuiltinDllPrefix(raw_path);
         // Accept either a bare DLL filename ("customdll.dll") or a
         // normalized relative subpath ("MonoBleedingEdge/EmbedRuntime/mono-2.0-bdwgc.dll")
         // for side-by-side resolution on the process's origin volume.
@@ -5678,7 +5707,7 @@ void SyscallDispatch(arch::TrapFrame* frame)
         }
         const bool leaf_is_dot = (seg_len == 1 && raw_path[seg_start] == '.');
         const bool leaf_is_dotdot = (seg_len == 2 && raw_path[seg_start] == '.' && raw_path[seg_start + 1] == '.');
-        if (seg_len == 0 || leaf_is_dot || leaf_is_dotdot || seg_len >= 64)
+        if (seg_len == 0 || leaf_is_dot || leaf_is_dotdot || seg_len >= 64 || (builtin_only && has_subdir))
         {
             frame->rax = 0;
             return;
@@ -5708,6 +5737,11 @@ void SyscallDispatch(arch::TrapFrame* frame)
         // the existing base. Mirrors Windows: a second
         // LoadLibrary("foo.dll") returns the same HMODULE.
         const u64 existing = ProcessFindDllBaseByName(proc, kname);
+        if (existing != 0 && builtin_only && ProcessFindBuiltinDllBaseByName(proc, kname) != existing)
+        {
+            frame->rax = 0; // another DLL has the name in this process
+            return;
+        }
         if (existing != 0)
         {
             if (active_batch_id == 0)
@@ -5813,7 +5847,7 @@ void SyscallDispatch(arch::TrapFrame* frame)
                 return;
             }
         }
-        if (base == 0 && proc->sxs_dir[0] != '\0')
+        if (base == 0 && !builtin_only && proc->sxs_dir[0] != '\0')
         {
             // Side-by-side: a DLL shipped beside the process's own
             // .exe (or in a safe normalized subdirectory beneath it).

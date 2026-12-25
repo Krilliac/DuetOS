@@ -1,6 +1,7 @@
 #include "../common/duet_handle_bands.h"
 #include "kernel32_internal.h"
 #include "kernel32_wpath.h"
+#include "../common/duet_view_sync.h"
 
 typedef unsigned long NTSTATUS;
 
@@ -80,16 +81,6 @@ static long long kernel32_raw_sys_file_fstat(unsigned long long raw, long long* 
                        "D"((long long)raw), "S"((long long)(UINT_PTR)size_out)
                      : "memory");
     return status;
-}
-
-static long long k32_io_sys_file_seek(unsigned long long h, long long offset, long long whence)
-{
-    long long rv;
-    __asm__ volatile("int $0x80"
-                     : "=a"(rv)
-                     : "a"((long long)23) /* SYS_FILE_SEEK */, "D"((long long)h), "S"(offset), "d"(whence)
-                     : "memory");
-    return rv;
 }
 
 static long long k32_io_sys_file_read(unsigned long long h, void* buf, unsigned long long n)
@@ -253,6 +244,19 @@ static void file_meta_record(HANDLE h, DWORD desired_access)
     }
 }
 
+/* Was `h` opened without any right to write? A handle that kernel32 did not
+ * open counts as writable; the kernel checks each write anyway. */
+static BOOL file_meta_read_only(HANDLE h)
+{
+    const int idx = file_meta_find(h);
+    /* GENERIC_WRITE (0x40000000) | GENERIC_ALL (0x10000000) |
+     * MAXIMUM_ALLOWED (0x02000000) | FILE_WRITE_DATA (0x0002). */
+    return idx >= 0 && (g_file_meta[idx].desired_access & 0x52000002u) == 0u;
+}
+
+void EnterCriticalSection(void* cs);
+void LeaveCriticalSection(void* cs);
+
 /* A process handle is one kernel row and DuplicateHandle hands the same value
  * back, so kernel32 counts the extra aliases and CloseHandle drops one of them
  * before it closes the row. Word per slot: (handle << 32) | extra aliases, so
@@ -298,103 +302,76 @@ typedef struct
     unsigned long long alloc_size;
     DWORD protect;
     void* base;
-    /* Set only for a PAGE_READWRITE mapping of a file: the kernel handle its
-     * changes are written through (the mapping's own, so the program may close
-     * its handle in any way), and one hash per page of the bytes the file is
-     * known to hold. */
-    HANDLE file;
-    unsigned long long* page_hash;
+    HANDLE hfile;   /* the mapping's own kernel handle to the file a PAGE_READWRITE mapping writes back to, else NULL */
+    void* seen;     /* `base` as last read from or written to the file; NULL until a FILE_MAP_WRITE view exists */
     char name[260]; /* MAX_PATH, including the NUL */
 } DUETOS_FILEMAPPING;
 
 #define DUETOS_FILEMAPPING_MAX 32
 static DUETOS_FILEMAPPING g_filemappings[DUETOS_FILEMAPPING_MAX];
 
-/* FILE_MAP_COPY views. All other views of a mapping share its one buffer; a
- * copy view has its own, so its changes stay private. */
+/* FILE_MAP_COPY views. Each is a copy of its own that never goes back to the
+ * file and needs nothing from its mapping any more. */
 typedef struct
 {
-    int slot; /* mapping index + 1; 0 = free entry */
-    void* base;
+    void* base; /* NULL: free entry */
     unsigned long long size;
 } DUETOS_COPY_VIEW;
 
-#define DUETOS_COPY_VIEW_MAX 32
+#define DUETOS_COPY_VIEW_MAX 64
 static DUETOS_COPY_VIEW g_copy_views[DUETOS_COPY_VIEW_MAX];
 
-#define DFM_PAGE_BYTES 4096ULL
+/* Zero-initialized CRITICAL_SECTION over both tables: which slots are taken,
+ * the counts that free a mapping, `seen` and the write-back. Held during file
+ * I/O; recursive. ExitProcess takes it from an owner that stands still: [2]
+ * counts what the owner does (kernel32_critsec_take_at_exit). */
+static long long g_dfm_cs[5];
+/* The thread in ExitProcess that wants the lock, or 0. It goes before every new
+ * owner for as long as it lives; if there are two, the later one. */
+static unsigned g_dfm_exit_thread = 0;
 
-static unsigned long long dfm_hash(const unsigned char* p, unsigned long long n)
+static void dfm_step(void)
 {
-    unsigned long long h = n;
-    while (n != 0)
-    {
-        unsigned long long word = 0;
-        const unsigned int take = n < sizeof(word) ? (unsigned int)n : (unsigned int)sizeof(word);
-        for (unsigned int i = 0; i < take; ++i)
-            word |= (unsigned long long)p[i] << (8u * i);
-        /* The shift spreads a change of the top bit; multiplying alone would
-         * let two sign flips in a row cancel out. */
-        h = (h ^ word) * 0x9E3779B97F4A7C15ULL;
-        h ^= h >> 32;
-        p += take;
-        n -= take;
-    }
-    return h;
+    (void)__atomic_add_fetch(&g_dfm_cs[2], 1, __ATOMIC_SEQ_CST);
 }
 
-/* Bytes of page `page` that belong to the file (the last page may be short). */
-static unsigned long long dfm_page_bytes(const DUETOS_FILEMAPPING* m, unsigned long long page)
+static void dfm_leave(void)
 {
-    const unsigned long long left = m->size - page * DFM_PAGE_BYTES;
-    return left < DFM_PAGE_BYTES ? left : DFM_PAGE_BYTES;
+    kernel32_critsec_leave_owned(g_dfm_cs);
 }
 
-/* Write the changed pages of [begin, end) back to the file. Unchanged pages
- * are left alone, so a WriteFile to another part of the file is not undone.
- * Returns 0 if a page could not be written; that page is tried again by the
- * next flush. */
-static int dfm_write_back(DUETOS_FILEMAPPING* m, unsigned long long begin, unsigned long long end)
+/* An exiting thread is done, or it was terminated on the way. */
+static void dfm_exit_over(unsigned thread)
 {
-    if (m->file == (HANDLE)0)
-        return 1;
-    if (end > m->size)
-        end = m->size;
-    int ok = 1;
-    for (unsigned long long page = begin / DFM_PAGE_BYTES; page * DFM_PAGE_BYTES < end; ++page)
+    (void)__atomic_compare_exchange_n(&g_dfm_exit_thread, &thread, 0u, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+}
+
+static void dfm_enter(void)
+{
+    for (;;)
     {
-        const unsigned long long off = page * DFM_PAGE_BYTES;
-        const unsigned long long len = dfm_page_bytes(m, page);
-        const unsigned char* src = (const unsigned char*)m->base + off;
-        /* Hashed before the write: a store that lands in between is seen as a
-         * change by the next flush. */
-        const unsigned long long now = dfm_hash(src, len);
-        if (now == m->page_hash[page])
-            continue;
-        unsigned long long done = 0;
-        while (done < len)
-        {
-            const long long put = win32_file_xfer_at(243 /* SYS_FILE_WRITE_AT */, (unsigned long long)(UINT_PTR)m->file,
-                                                     src + done, len - done, off + done);
-            if (put <= 0)
-                break;
-            done += (unsigned long long)put;
-        }
-        if (done == len)
-            m->page_hash[page] = now;
+        EnterCriticalSection(g_dfm_cs);
+        const unsigned exiting = __atomic_load_n(&g_dfm_exit_thread, __ATOMIC_SEQ_CST);
+        /* Nested: this thread has to finish, so that the exit gets its turn. */
+        if (g_dfm_cs[1] > 1 || exiting == 0u)
+            break;
+        dfm_leave();
+        if (kernel32_pipe_ext_op(9 /* kWin32ExtThreadAlive */, exiting, 0) == 0)
+            dfm_exit_over(exiting);
         else
-            ok = 0;
+            Sleep(10);
     }
-    return ok;
+    dfm_step();
 }
 
-/* ExitProcess: changes in views that are still mapped reach their files. */
-void kernel32_flush_mapped_views(void)
+/* A copy that others can see the progress of. */
+static void dfm_copy(unsigned char* to, const unsigned char* from, unsigned long long len)
 {
-    for (int i = 0; i < DUETOS_FILEMAPPING_MAX; ++i)
+    for (unsigned long long i = 0; i < len; ++i)
     {
-        if (g_filemappings[i].in_use && g_filemappings[i].view_refs > 0)
-            (void)dfm_write_back(&g_filemappings[i], 0, g_filemappings[i].size);
+        if ((i & (DUET_VIEW_PROGRESS - 1u)) == 0u)
+            dfm_step();
+        to[i] = from[i];
     }
 }
 
@@ -410,34 +387,69 @@ static int dfm_name_eq(const char* a, const char* b)
     return a[i] == 0 && b[i] == 0;
 }
 
-/* Give back what a mapping owns, or what a failed CreateFileMappingW got so
- * far; each may be NULL. */
-static void dfm_free(void* base, unsigned long long* page_hash, HANDLE file)
-{
-    if (base != (void*)0)
-        (void)VirtualFree(base, 0, 0x8000u /* MEM_RELEASE */);
-    if (page_hash != (unsigned long long*)0)
-        (void)VirtualFree(page_hash, 0, 0x8000u /* MEM_RELEASE */);
-    if (file != (HANDLE)0)
-        (void)NtClose(file);
-}
-
 static void dfm_maybe_release(int slot)
 {
-    if (slot < 0 || slot >= DUETOS_FILEMAPPING_MAX || !g_filemappings[slot].in_use)
+    if (slot < 0 || slot >= DUETOS_FILEMAPPING_MAX)
         return;
-    if (g_filemappings[slot].handle_refs <= 0 && g_filemappings[slot].view_refs <= 0)
+    dfm_enter();
+    if (g_filemappings[slot].in_use && g_filemappings[slot].handle_refs <= 0 && g_filemappings[slot].view_refs <= 0)
     {
-        dfm_free(g_filemappings[slot].base, g_filemappings[slot].page_hash, g_filemappings[slot].file);
-        g_filemappings[slot].page_hash = (unsigned long long*)0;
-        g_filemappings[slot].file = (HANDLE)0;
+        if (g_filemappings[slot].base != (void*)0)
+            (void)VirtualFree(g_filemappings[slot].base, 0, 0x8000u /* MEM_RELEASE */);
         g_filemappings[slot].base = (void*)0;
+        if (g_filemappings[slot].seen != (void*)0)
+            (void)VirtualFree(g_filemappings[slot].seen, 0, 0x8000u /* MEM_RELEASE */);
+        g_filemappings[slot].seen = (void*)0;
         g_filemappings[slot].size = 0;
         g_filemappings[slot].alloc_size = 0;
         g_filemappings[slot].name[0] = '\0';
+        const HANDLE hfile = g_filemappings[slot].hfile;
+        g_filemappings[slot].hfile = (HANDLE)0;
         g_filemappings[slot].in_use = 0;
+        if (hfile != (HANDLE)0)
+            (void)NtClose(hfile);
     }
+    dfm_leave();
 }
+
+/* Take a free slot before the slow work on it, so that no second
+ * CreateFileMapping gets the same one. `base` and the name stay empty until the
+ * mapping is complete, and nobody reaches the slot before that. -1: none free. */
+static int dfm_reserve(void)
+{
+    int slot = -1;
+    dfm_enter();
+    for (int i = 0; i < DUETOS_FILEMAPPING_MAX && slot < 0; ++i)
+    {
+        if (!g_filemappings[i].in_use)
+            slot = i;
+    }
+    if (slot >= 0)
+    {
+        g_filemappings[slot].in_use = 1;
+        g_filemappings[slot].handle_refs = 1;
+        g_filemappings[slot].view_refs = 0;
+    }
+    dfm_leave();
+    return slot;
+}
+
+/* Count one handle of mapping `slot` more or less. FALSE: no such open handle. */
+static BOOL dfm_count_handle(int slot, int delta)
+{
+    dfm_enter();
+    const BOOL open =
+        g_filemappings[slot].in_use && g_filemappings[slot].base != (void*)0 && g_filemappings[slot].handle_refs > 0;
+    if (open)
+    {
+        g_filemappings[slot].handle_refs += delta;
+        dfm_maybe_release(slot);
+    }
+    dfm_leave();
+    return open;
+}
+
+static BOOL dfm_build(int slot, HANDLE hFile, DWORD protect, unsigned long long total, const char* name);
 
 __declspec(dllexport) HANDLE CreateFileMappingW(HANDLE hFile, void* sec, DWORD protect, DWORD sizeHigh, DWORD sizeLow,
                                                 const WCHAR_t* name)
@@ -467,50 +479,48 @@ __declspec(dllexport) HANDLE CreateFileMappingW(HANDLE hFile, void* sec, DWORD p
         }
     }
 
-    int slot = -1;
-    for (int i = 0; i < DUETOS_FILEMAPPING_MAX; ++i)
-    {
-        if (!g_filemappings[i].in_use)
-        {
-            slot = i;
-            break;
-        }
-    }
+    const int slot = dfm_reserve();
     if (slot < 0)
     {
         SetLastError(8 /* ERROR_NOT_ENOUGH_MEMORY */);
         return (HANDLE)0;
     }
+    if (!dfm_build(slot, hFile, protect, ((unsigned long long)sizeHigh << 32) | sizeLow, nbuf))
+    {
+        dfm_enter();
+        g_filemappings[slot].handle_refs = 0;
+        dfm_maybe_release(slot); /* with the file handle, if it got that far */
+        dfm_leave();
+        return (HANDLE)0;
+    }
+    /* Sentinel handle: 0x6000 + slot. */
+    return (HANDLE)(unsigned long long)(0x6000 + slot);
+}
 
-    unsigned long long total = ((unsigned long long)sizeHigh << 32) | sizeLow;
-    const unsigned long long fh_raw = (unsigned long long)(UINT_PTR)hFile;
+/* Allocate and fill the mapping of a reserved slot, then make it reachable.
+ * FALSE with the last error set; the caller frees the slot. */
+static BOOL dfm_build(int slot, HANDLE hFile, DWORD protect, unsigned long long total, const char* name)
+{
+    const DWORD base_prot = protect & 0xFFu;
+    unsigned long long fh_raw = (unsigned long long)(UINT_PTR)hFile;
     const int is_file_backed =
         (hFile != (HANDLE)0 && hFile != (HANDLE)(long long)-1 && kernel32_is_file_handle(fh_raw));
+    const int writes_file = is_file_backed && base_prot == 0x04u /* PAGE_READWRITE */;
     unsigned long long file_bytes = 0;
 
     if (is_file_backed)
     {
         /* Reject PAGE_READWRITE on handles opened read-only. */
-        if (base_prot == 0x04u /* PAGE_READWRITE */)
+        if (writes_file && file_meta_read_only(hFile))
         {
-            int midx = file_meta_find(hFile);
-            if (midx >= 0)
-            {
-                const DWORD acc = g_file_meta[midx].desired_access;
-                /* GENERIC_WRITE (0x40000000) | GENERIC_ALL (0x10000000) |
-                 * MAXIMUM_ALLOWED (0x02000000) | FILE_WRITE_DATA (0x0002). */
-                if ((acc & 0x52000002u) == 0u)
-                {
-                    SetLastError(ERROR_ACCESS_DENIED);
-                    return (HANDLE)0;
-                }
-            }
+            SetLastError(ERROR_ACCESS_DENIED);
+            return 0;
         }
         long long fsize = 0;
         if (kernel32_raw_sys_file_fstat(fh_raw, &fsize) != 0 || fsize < 0)
         {
             SetLastError(ERROR_INVALID_HANDLE);
-            return (HANDLE)0;
+            return 0;
         }
         file_bytes = (unsigned long long)fsize;
         if (total == 0)
@@ -519,7 +529,7 @@ __declspec(dllexport) HANDLE CreateFileMappingW(HANDLE hFile, void* sec, DWORD p
             {
                 /* Windows refuses CreateFileMapping with size=0 on a 0-byte file. */
                 SetLastError(1006 /* ERROR_FILE_INVALID */);
-                return (HANDLE)0;
+                return 0;
             }
             total = file_bytes;
         }
@@ -535,100 +545,95 @@ __declspec(dllexport) HANDLE CreateFileMappingW(HANDLE hFile, void* sec, DWORD p
     if (total > kMappingMaxBytes)
     {
         SetLastError(8 /* ERROR_NOT_ENOUGH_MEMORY */);
-        return (HANDLE)0;
+        return 0;
+    }
+    if (writes_file)
+    {
+        /* Views are private copies, so the bytes go back to the file on flush
+         * and unmap. That needs a kernel handle of the mapping's own: programs
+         * close theirs as soon as the mapping exists, and not always through
+         * kernel32. GAP: it takes one of the 16 file handles of the process -
+         * revisit when that table grows. */
+        const long long own = kernel32_pipe_ext_op(21 /* FileDuplicate */, fh_raw, 0);
+        if (own <= 0)
+        {
+            SetLastError(8 /* ERROR_NOT_ENOUGH_MEMORY */);
+            return 0;
+        }
+        fh_raw = (unsigned long long)own;
+        g_filemappings[slot].hfile = (HANDLE)(UINT_PTR)fh_raw;
     }
     const unsigned long long alloc_size = (total + 0xFFFULL) & ~0xFFFULL;
     void* mem = VirtualAlloc((void*)0, alloc_size, 0x3000u /* MEM_COMMIT | MEM_RESERVE */, 0x04u /* PAGE_READWRITE */);
     if (mem == (void*)0)
     {
         SetLastError(8 /* ERROR_NOT_ENOUGH_MEMORY */);
-        return (HANDLE)0;
+        return 0;
     }
 
-    const int writes_back = is_file_backed && base_prot == 0x04u /* PAGE_READWRITE */;
-    unsigned long long* page_hash = (unsigned long long*)0;
-    HANDLE own_file = (HANDLE)0;
-    if (writes_back)
+    /* A writable mapping gives its file at least its own size, as on Windows.
+     * GAP: the kernel has no call that only ever grows a file. What another
+     * writer appends beyond `total` between these two calls is cut off -
+     * revisit with a grow-only SYS_FILE_TRUNCATE. */
+    if (writes_file && total > file_bytes)
     {
-        const unsigned long long pages = alloc_size / DFM_PAGE_BYTES;
-        page_hash = (unsigned long long*)VirtualAlloc((void*)0, pages * sizeof(*page_hash), 0x3000u, 0x04u);
-        /* Windows keeps the file open until the mapping is gone. The program
-         * may close its handle past kernel32, so a count here is not enough.
-         * GAP: this takes one of the 16 file handles of the process - revisit
-         * when that table grows. */
-        const long long dup =
-            page_hash != (unsigned long long*)0 ? kernel32_pipe_ext_op(21 /* kWin32ExtFileDuplicate */, fh_raw, 0) : -1;
-        if (dup <= 0)
-        {
-            dfm_free(mem, page_hash, (HANDLE)0);
-            SetLastError(8 /* ERROR_NOT_ENOUGH_MEMORY */);
-            return (HANDLE)0;
-        }
-        own_file = (HANDLE)(UINT_PTR)dup;
-        /* The file takes the size of the mapping at once: a positional write
-         * may not start past its end. */
+        long long now = 0;
+        if (kernel32_raw_sys_file_fstat(fh_raw, &now) == 0 && now >= 0)
+            file_bytes = (unsigned long long)now;
         if (total > file_bytes && k32_io_sys_file_truncate((long long)fh_raw, (long long)total) != 0)
         {
-            dfm_free(mem, page_hash, own_file);
-            SetLastError(112 /* ERROR_DISK_FULL */);
-            return (HANDLE)0;
+            /* The kernel gives no reason. A handle that may not even set the
+             * size the file already has cannot write at all; otherwise the new
+             * size was what it refused. */
+            const int may_write = k32_io_sys_file_truncate((long long)fh_raw, (long long)file_bytes) == 0;
+            (void)VirtualFree(mem, 0, 0x8000u /* MEM_RELEASE */);
+            SetLastError(may_write ? 112u /* ERROR_DISK_FULL */ : ERROR_ACCESS_DENIED);
+            return 0;
         }
     }
 
     if (is_file_backed && file_bytes > 0)
     {
-        const long long saved_pos = k32_io_sys_file_seek(fh_raw, 0, 1 /* SEEK_CUR */);
-        (void)k32_io_sys_file_seek(fh_raw, 0, 0 /* SEEK_SET */);
-        unsigned long long want = (file_bytes < total) ? file_bytes : total;
+        /* Positional, so the caller's file cursor stays where it is. */
+        const unsigned long long want = file_bytes < total ? file_bytes : total;
         unsigned long long got = 0;
-        unsigned char* dst = (unsigned char*)mem;
         while (got < want)
         {
-            unsigned long long chunk = want - got;
-            if (chunk > 0x10000ULL)
-                chunk = 0x10000ULL;
-            const long long rrv = k32_io_sys_file_read(fh_raw, dst + got, chunk);
+            const long long rrv =
+                win32_file_xfer_at(242 /* SYS_FILE_READ_AT */, fh_raw, (unsigned char*)mem + got, want - got, got);
             if (rrv <= 0)
                 break;
             got += (unsigned long long)rrv;
         }
-        if (saved_pos >= 0)
-            (void)k32_io_sys_file_seek(fh_raw, saved_pos, 0 /* SEEK_SET */);
-        if (writes_back && got < want)
+        if (writes_file && got < want)
         {
-            /* Zeros stand where the file could not be read; they must never
-             * be written over it. */
-            dfm_free(mem, page_hash, own_file);
+            /* Zeros stand where the file could not be read; a view of them
+             * must not exist, and they must never be written over the file. */
+            (void)VirtualFree(mem, 0, 0x8000u /* MEM_RELEASE */);
             SetLastError(30 /* ERROR_READ_FAULT */);
-            return (HANDLE)0;
+            return 0;
         }
     }
 
-    if ((protect & 0xFFu) == 0x02u /* PAGE_READONLY */)
+    if (base_prot == 0x02u /* PAGE_READONLY */)
     {
         DWORD old_prot = 0;
         (void)VirtualProtect(mem, alloc_size, 0x02u /* PAGE_READONLY */, &old_prot);
     }
 
-    g_filemappings[slot].in_use = 1;
-    g_filemappings[slot].handle_refs = 1;
-    g_filemappings[slot].view_refs = 0;
+    dfm_enter();
     g_filemappings[slot].size = total;
     g_filemappings[slot].alloc_size = alloc_size;
     g_filemappings[slot].protect = protect;
     g_filemappings[slot].base = mem;
-    g_filemappings[slot].page_hash = page_hash;
-    g_filemappings[slot].file = own_file;
-    if (writes_back)
+    for (int ni = 0; ni < (int)sizeof(g_filemappings[slot].name); ++ni)
     {
-        for (unsigned long long page = 0; page * DFM_PAGE_BYTES < total; ++page)
-            page_hash[page] = dfm_hash((const unsigned char*)mem + page * DFM_PAGE_BYTES,
-                                       dfm_page_bytes(&g_filemappings[slot], page));
+        g_filemappings[slot].name[ni] = name[ni];
+        if (name[ni] == 0)
+            break;
     }
-    for (int ni = 0; ni < (int)sizeof(nbuf); ++ni)
-        g_filemappings[slot].name[ni] = nbuf[ni];
-    /* Sentinel handle: 0x6000 + slot. */
-    return (HANDLE)(unsigned long long)(0x6000 + slot);
+    dfm_leave();
+    return 1;
 }
 
 __declspec(dllexport) HANDLE OpenFileMappingW(DWORD desired, BOOL inherit, const WCHAR_t* name)
@@ -648,15 +653,189 @@ __declspec(dllexport) HANDLE OpenFileMappingW(DWORD desired, BOOL inherit, const
     }
     if (abuf[0] == 0)
         return (HANDLE)0;
-    for (int s = 0; s < DUETOS_FILEMAPPING_MAX; ++s)
+    HANDLE found = (HANDLE)0;
+    dfm_enter();
+    for (int s = 0; s < DUETOS_FILEMAPPING_MAX && found == (HANDLE)0; ++s)
     {
         if (g_filemappings[s].in_use && dfm_name_eq(g_filemappings[s].name, abuf))
         {
             g_filemappings[s].handle_refs += 1;
-            return (HANDLE)(unsigned long long)(0x6000 + s);
+            found = (HANDLE)(unsigned long long)(0x6000 + s);
         }
     }
-    return (HANDLE)0;
+    dfm_leave();
+    return found;
+}
+
+/* A thread that lost the lock to ExitProcess stops here: what it holds is older
+ * than what the exit wrote. After the transfer it looks again, because the chunk
+ * must not count as written then. GAP: a transfer that was already in the kernel
+ * for the whole five seconds still lands, and can put an older byte back -
+ * revisit with a call that ends the other threads before the flush. */
+static long long dfm_view_io(void* file, int write, void* buf, unsigned int len, unsigned long long off)
+{
+    if (!kernel32_critsec_owned(g_dfm_cs))
+        return -1;
+    if (len == 0u) /* the comparison got on */
+    {
+        dfm_step();
+        return 0;
+    }
+    const long long moved = win32_file_xfer_at(write ? 243 /* SYS_FILE_WRITE_AT */ : 242 /* SYS_FILE_READ_AT */,
+                                               (unsigned long long)(UINT_PTR)file, buf, len, off);
+    if (!kernel32_critsec_owned(g_dfm_cs))
+        return -1;
+    dfm_step();
+    return moved;
+}
+
+/* Write what changed in bytes [from, from + len) of a mapping back to its file.
+ * TRUE when there is nothing to write: no file behind it, or no writable view
+ * so far. Call with g_dfm_cs held.
+ * GAP: a view never picks up what others write to the file, and unchanged bytes
+ * within DUET_VIEW_GAP of a changed one are read and written again, so another
+ * writer can lose a store to them in that moment - revisit with a kernel section
+ * that maps the page cache. */
+static BOOL dfm_write_back(int slot, unsigned long long from, unsigned long long len)
+{
+    const DUETOS_FILEMAPPING* m = &g_filemappings[slot];
+    if (m->hfile == (HANDLE)0 || m->seen == (void*)0 || from >= m->size)
+        return 1;
+    if (len > m->size - from)
+        len = m->size - from;
+    long long fsize = 0;
+    if (kernel32_raw_sys_file_fstat((unsigned long long)(UINT_PTR)m->hfile, &fsize) != 0 || fsize < 0)
+    {
+        SetLastError(ERROR_INVALID_HANDLE);
+        return 0;
+    }
+    if (!duet_view_write_back((const unsigned char*)m->base + from, (unsigned char*)m->seen + from, len, from,
+                              (unsigned long long)fsize, dfm_view_io, m->hfile))
+    {
+        SetLastError(29u /* ERROR_WRITE_FAULT */);
+        return 0;
+    }
+    return 1;
+}
+
+/* ExitProcess: changes in views that are still mapped reach their files. The
+ * lock's owner may have been terminated inside one of the functions here. That
+ * leaves the tables usable for this loop: a mapping loses its last view before
+ * its memory is freed, and an entry gets its first view when it is complete. */
+void kernel32_flush_mapped_views(void)
+{
+    const unsigned self = GetCurrentThreadId();
+    __atomic_store_n(&g_dfm_exit_thread, self, __ATOMIC_SEQ_CST);
+    kernel32_critsec_take_at_exit(g_dfm_cs);
+    for (int i = 0; i < DUETOS_FILEMAPPING_MAX; ++i)
+    {
+        if (g_filemappings[i].in_use && g_filemappings[i].view_refs > 0)
+            (void)dfm_write_back(i, 0, g_filemappings[i].size);
+    }
+    dfm_leave();
+    dfm_exit_over(self);
+}
+
+/* Before the first writable view exists the mapping still equals the file as it
+ * was read; keep that copy. Call with g_dfm_cs held. */
+static BOOL dfm_keep_seen(int slot)
+{
+    DUETOS_FILEMAPPING* m = &g_filemappings[slot];
+    if (m->hfile == (HANDLE)0 || m->seen != (void*)0)
+        return 1;
+    unsigned char* seen = (unsigned char*)VirtualAlloc((void*)0, m->alloc_size, 0x3000u /* MEM_COMMIT | MEM_RESERVE */,
+                                                       0x04u /* PAGE_READWRITE */);
+    if (seen == (unsigned char*)0)
+    {
+        SetLastError(8 /* ERROR_NOT_ENOUGH_MEMORY */);
+        return 0;
+    }
+    dfm_copy(seen, (const unsigned char*)m->base, m->size);
+    m->seen = seen;
+    return 1;
+}
+
+/* Slot of the mapping that holds `addr`, or -1. *off is the distance from the
+ * start of the mapping. */
+static int dfm_slot_of(const void* addr, unsigned long long* off)
+{
+    const unsigned long long a = (unsigned long long)(UINT_PTR)addr;
+    for (int s = 0; s < DUETOS_FILEMAPPING_MAX; ++s)
+    {
+        if (!g_filemappings[s].in_use || g_filemappings[s].base == (void*)0 || g_filemappings[s].view_refs <= 0)
+            continue;
+        const unsigned long long lo = (unsigned long long)(UINT_PTR)g_filemappings[s].base;
+        if (a >= lo && a - lo < g_filemappings[s].alloc_size)
+        {
+            *off = a - lo;
+            return s;
+        }
+    }
+    return -1;
+}
+
+/* The FILE_MAP_COPY view that holds `addr`, or NULL. Call with g_dfm_cs held. */
+static DUETOS_COPY_VIEW* dfm_copy_view_of(const void* addr)
+{
+    const unsigned long long a = (unsigned long long)(UINT_PTR)addr;
+    for (int i = 0; i < DUETOS_COPY_VIEW_MAX; ++i)
+    {
+        const unsigned long long lo = (unsigned long long)(UINT_PTR)g_copy_views[i].base;
+        if (lo != 0u && a >= lo && a - lo < g_copy_views[i].size)
+            return &g_copy_views[i];
+    }
+    return (DUETOS_COPY_VIEW*)0;
+}
+
+/* A copy of `bytes` bytes of mapping `slot` from `offset` on, in whole pages; 0
+ * or more than there is: all of the rest. NULL with the last error set. Call with
+ * g_dfm_cs held. */
+static void* dfm_make_copy_view(int slot, unsigned long long offset, unsigned long long bytes)
+{
+    DUETOS_COPY_VIEW* v = (DUETOS_COPY_VIEW*)0;
+    for (int i = 0; i < DUETOS_COPY_VIEW_MAX && v == (DUETOS_COPY_VIEW*)0; ++i)
+    {
+        if (g_copy_views[i].base == (void*)0)
+            v = &g_copy_views[i];
+    }
+    unsigned long long size = g_filemappings[slot].alloc_size - offset;
+    if (bytes != 0 && bytes < size)
+    {
+        const unsigned long long pages = (bytes + 0xFFFULL) & ~0xFFFULL;
+        size = pages < size ? pages : size;
+    }
+    unsigned char* mem = (unsigned char*)0;
+    if (v != (DUETOS_COPY_VIEW*)0)
+        mem = (unsigned char*)VirtualAlloc((void*)0, size, 0x3000u /* MEM_COMMIT | MEM_RESERVE */,
+                                           0x04u /* PAGE_READWRITE */);
+    if (mem == (unsigned char*)0)
+    {
+        SetLastError(8 /* ERROR_NOT_ENOUGH_MEMORY */);
+        return (void*)0;
+    }
+    const unsigned char* const from = (const unsigned char*)g_filemappings[slot].base + offset;
+    dfm_copy(mem, from, size);
+    v->base = mem;
+    v->size = size;
+    return mem;
+}
+
+__declspec(dllexport) BOOL FlushViewOfFile(const void* base, SIZE_T bytes)
+{
+    unsigned long long off = 0;
+    BOOL ok = 0;
+    dfm_enter();
+    const DUETOS_COPY_VIEW* const copy = dfm_copy_view_of(base);
+    const int slot = dfm_slot_of(base, &off);
+    if (copy != (const DUETOS_COPY_VIEW*)0 &&
+        bytes <= copy->size - ((unsigned long long)(UINT_PTR)base - (unsigned long long)(UINT_PTR)copy->base))
+        ok = 1; /* nothing of it belongs in the file */
+    else if (slot < 0 || bytes > g_filemappings[slot].alloc_size - off)
+        SetLastError(487u /* ERROR_INVALID_ADDRESS */);
+    else
+        ok = dfm_write_back(slot, off, bytes != 0 ? bytes : g_filemappings[slot].alloc_size - off);
+    dfm_leave();
+    return ok;
 }
 
 __declspec(dllexport) void* MapViewOfFile(HANDLE h, DWORD desired, DWORD offHigh, DWORD offLow,
@@ -666,118 +845,71 @@ __declspec(dllexport) void* MapViewOfFile(HANDLE h, DWORD desired, DWORD offHigh
     if (handle_v < 0x6000 || handle_v >= 0x6000 + DUETOS_FILEMAPPING_MAX)
         return (void*)0;
     int slot = (int)(handle_v - 0x6000);
-    if (!g_filemappings[slot].in_use || g_filemappings[slot].base == (void*)0)
-        return (void*)0;
-    unsigned long long offset = ((unsigned long long)offHigh << 32) | offLow;
-    if (offset >= g_filemappings[slot].alloc_size)
-        return (void*)0;
-    unsigned char* src = (unsigned char*)g_filemappings[slot].base + offset;
-    const int wants_write = (desired & 0x2u /* FILE_MAP_WRITE */) != 0;
-    if (wants_write && (g_filemappings[slot].protect & 0xFFu) != 0x04u /* PAGE_READWRITE */)
+    const unsigned long long offset = ((unsigned long long)offHigh << 32) | offLow;
+    /* As Windows: FILE_MAP_WRITE decides, and FILE_MAP_COPY counts only without
+     * it. FILE_MAP_ALL_ACCESS contains both bits and is a writable view. */
+    const int want_write = (desired & 0x0002u /* FILE_MAP_WRITE */) != 0u;
+    const int want_copy = !want_write && (desired & 0x0001u /* FILE_MAP_COPY */) != 0u;
+    void* view = (void*)0;
+    dfm_enter();
+    if (g_filemappings[slot].in_use && g_filemappings[slot].base != (void*)0 &&
+        offset < g_filemappings[slot].alloc_size)
     {
-        SetLastError(ERROR_ACCESS_DENIED);
-        return (void*)0;
-    }
-    if (!wants_write && (desired & 0x1u /* FILE_MAP_COPY */) != 0)
-    {
-        const unsigned long long rest = g_filemappings[slot].alloc_size - offset;
-        const unsigned long long size = bytes != 0 && bytes < rest ? bytes : rest;
-        for (int i = 0; i < DUETOS_COPY_VIEW_MAX; ++i)
+        const DWORD prot = g_filemappings[slot].protect & 0xFFu;
+        if (want_write && (prot == 0x02u /* PAGE_READONLY */ || prot == 0x08u /* PAGE_WRITECOPY */))
         {
-            if (g_copy_views[i].slot != 0)
-                continue;
-            unsigned char* copy = (unsigned char*)VirtualAlloc((void*)0, size, 0x3000u, 0x04u);
-            if (copy == (unsigned char*)0)
-                break;
-            for (unsigned long long b = 0; b < size; ++b)
-                copy[b] = src[b];
-            g_copy_views[i].slot = slot + 1;
-            g_copy_views[i].base = copy;
-            g_copy_views[i].size = size;
-            g_filemappings[slot].view_refs += 1;
-            return copy;
+            SetLastError(ERROR_ACCESS_DENIED);
         }
-        SetLastError(8 /* ERROR_NOT_ENOUGH_MEMORY */);
-        return (void*)0;
+        else if (want_copy)
+        {
+            view = dfm_make_copy_view(slot, offset, bytes);
+        }
+        else if (!want_write || dfm_keep_seen(slot))
+        {
+            g_filemappings[slot].view_refs += 1;
+            view = (unsigned char*)g_filemappings[slot].base + offset;
+        }
     }
-    g_filemappings[slot].view_refs += 1;
-    return src;
-}
-
-/* Index of the mapping whose shared buffer holds `base`, or -1. */
-static int dfm_slot_of_view(const void* base)
-{
-    const unsigned long long addr = (unsigned long long)(UINT_PTR)base;
-    for (int s = 0; s < DUETOS_FILEMAPPING_MAX; ++s)
-    {
-        if (!g_filemappings[s].in_use || g_filemappings[s].base == (void*)0)
-            continue;
-        const unsigned long long lo = (unsigned long long)(UINT_PTR)g_filemappings[s].base;
-        if (addr >= lo && addr < lo + g_filemappings[s].alloc_size)
-            return s;
-    }
-    return -1;
-}
-
-static int dfm_copy_view_of(const void* base)
-{
-    const unsigned long long addr = (unsigned long long)(UINT_PTR)base;
-    for (int i = 0; i < DUETOS_COPY_VIEW_MAX; ++i)
-    {
-        const unsigned long long lo = (unsigned long long)(UINT_PTR)g_copy_views[i].base;
-        if (g_copy_views[i].slot != 0 && addr >= lo && addr < lo + g_copy_views[i].size)
-            return i;
-    }
-    return -1;
-}
-
-__declspec(dllexport) BOOL FlushViewOfFile(const void* base, SIZE_T bytes)
-{
-    if (dfm_copy_view_of(base) >= 0)
-        return 1; /* private data: nothing goes to the file */
-    const int s = dfm_slot_of_view(base);
-    if (s < 0)
-    {
-        SetLastError(487 /* ERROR_INVALID_ADDRESS */);
-        return 0;
-    }
-    const unsigned long long begin =
-        (unsigned long long)(UINT_PTR)base - (unsigned long long)(UINT_PTR)g_filemappings[s].base;
-    const unsigned long long rest = g_filemappings[s].alloc_size - begin;
-    const unsigned long long len = bytes != 0 && (unsigned long long)bytes < rest ? (unsigned long long)bytes : rest;
-    if (!dfm_write_back(&g_filemappings[s], begin, begin + len))
-    {
-        SetLastError(29 /* ERROR_WRITE_FAULT */);
-        return 0;
-    }
-    return 1;
+    dfm_leave();
+    return view;
 }
 
 __declspec(dllexport) BOOL UnmapViewOfFile(const void* base)
 {
     if (base == (const void*)0)
         return 0;
-    const int copy = dfm_copy_view_of(base);
-    const int s = copy >= 0 ? g_copy_views[copy].slot - 1 : dfm_slot_of_view(base);
-    if (s < 0)
+    unsigned long long addr = (unsigned long long)(UINT_PTR)base;
+    BOOL written = 1;
+    dfm_enter();
+    DUETOS_COPY_VIEW* const copy = dfm_copy_view_of(base);
+    if (copy != (DUETOS_COPY_VIEW*)0)
+    {
+        (void)VirtualFree(copy->base, 0, 0x8000u /* MEM_RELEASE */);
+        copy->base = (void*)0;
+        dfm_leave();
         return 1;
-    if (copy >= 0)
-    {
-        (void)VirtualFree(g_copy_views[copy].base, 0, 0x8000u /* MEM_RELEASE */);
-        g_copy_views[copy].slot = 0;
-        g_copy_views[copy].base = (void*)0;
-        g_copy_views[copy].size = 0;
     }
-    if (g_filemappings[s].view_refs > 0)
-        g_filemappings[s].view_refs -= 1;
-    const int saved = g_filemappings[s].view_refs > 0 || dfm_write_back(&g_filemappings[s], 0, g_filemappings[s].size);
-    dfm_maybe_release(s);
-    if (!saved)
+    for (int s = 0; s < DUETOS_FILEMAPPING_MAX; ++s)
     {
-        SetLastError(29 /* ERROR_WRITE_FAULT */);
-        return 0;
+        if (!g_filemappings[s].in_use || g_filemappings[s].base == (void*)0)
+            continue;
+        unsigned long long lo = (unsigned long long)(UINT_PTR)g_filemappings[s].base;
+        unsigned long long hi = lo + g_filemappings[s].alloc_size;
+        if (addr >= lo && addr < hi)
+        {
+            written = dfm_write_back(s, addr - lo, hi - addr);
+            /* ExitProcess took the lock meanwhile: it still writes this view, so
+             * the view has to stay counted. */
+            if (!written && !kernel32_critsec_owned(g_dfm_cs))
+                break;
+            if (g_filemappings[s].view_refs > 0)
+                g_filemappings[s].view_refs -= 1;
+            dfm_maybe_release(s);
+            break;
+        }
     }
-    return 1;
+    dfm_leave();
+    return written;
 }
 
 /* Win32 Job APIs are last-error facades over ntdll's NTSTATUS
@@ -2436,17 +2568,23 @@ __declspec(dllexport) BOOL DuplicateHandle(HANDLE src_proc, HANDLE src, HANDLE d
     }
     const int close_source = (opts & 0x1u /* DUPLICATE_CLOSE_SOURCE */) != 0;
     const unsigned long long src_raw = (unsigned long long)(UINT_PTR)src;
+    /* A made-up value must not reach g_file_meta: with a high generation it would
+     * keep the entry of its slot, and no real file there would be counted. */
+    if (kernel32_is_file_handle(src_raw) && !kernel32_is_live_file_handle(src))
+    {
+        SetLastError(ERROR_INVALID_HANDLE);
+        return 0;
+    }
     if (!close_source)
     {
         if (src_raw >= 0x6000ULL && src_raw < 0x6000ULL + DUETOS_FILEMAPPING_MAX)
         {
             int slot = (int)(src_raw - 0x6000ULL);
-            if (!g_filemappings[slot].in_use)
+            if (!dfm_count_handle(slot, 1))
             {
                 SetLastError(ERROR_INVALID_HANDLE);
                 return 0;
             }
-            g_filemappings[slot].handle_refs += 1;
         }
         else if (src_raw >= 0x8000ULL && src_raw < 0x8000ULL + DUETOS_IOCP_MAX)
         {
@@ -2762,27 +2900,35 @@ __declspec(dllexport) BOOL CreatePipe(HANDLE* rd, HANDLE* wr, void* sa, DWORD sz
 #define DUETOS_PIPE_ACCESS_OUTBOUND 0x00000002UL
 #define DUETOS_PIPE_ACCESS_DUPLEX 0x00000003UL
 
-#define DUETOS_PIPE_NAME_PREFIX_LEN 9 /* "\\.\pipe\" or "//./pipe/" */
-
-static int duetos_named_pipe_strip_prefix_a(const char* in, char* out, int out_cap)
+/* The kernel's name of the pipe "\\.\pipe\<name>" (either separator, any case),
+ * which is the same for the server and its clients. Returns its length, 0 for an
+ * empty name or one that does not fit (a cut one could be another pipe), and -1
+ * for a name of something else. */
+static int duetos_named_pipe_name(const char* in, char* out, int out_cap)
 {
-    if (in == (const char*)0 || out == (char*)0 || out_cap <= 1)
-        return 0;
+    static const char kPrefix[] = "//./pipe/";
     int i = 0;
-    int j = 0;
-    /* Accept either "\\.\pipe\" or the slash-normalised form
-     * "//./pipe/". Anything else fails — the kernel registry holds
-     * bare names only. */
-    if (!((in[0] == '\\' && in[1] == '\\' && in[2] == '.' && in[3] == '\\' && in[4] == 'p' && in[5] == 'i' &&
-           in[6] == 'p' && in[7] == 'e' && in[8] == '\\') ||
-          (in[0] == '/' && in[1] == '/' && in[2] == '.' && in[3] == '/' && in[4] == 'p' && in[5] == 'i' &&
-           in[6] == 'p' && in[7] == 'e' && in[8] == '/')))
-        return 0;
-    i = DUETOS_PIPE_NAME_PREFIX_LEN;
-    while (j + 1 < out_cap && in[i] != '\0')
-        out[j++] = in[i++];
-    out[j] = '\0';
-    return j;
+    out[0] = '\0';
+    if (in == (const char*)0)
+        return -1;
+    for (; kPrefix[i] != '\0'; ++i)
+    {
+        const char c = in[i] == '\\' ? '/' : in[i] >= 'A' && in[i] <= 'Z' ? (char)(in[i] + 0x20) : in[i];
+        if (c != kPrefix[i])
+            return -1;
+    }
+    int n = 0;
+    for (; in[i] != '\0'; ++i)
+    {
+        if (n + 1 >= out_cap)
+        {
+            out[0] = '\0';
+            return 0;
+        }
+        out[n++] = in[i] == '/' ? '\\' : in[i];
+    }
+    out[n] = '\0';
+    return n;
 }
 
 __declspec(dllexport) HANDLE CreateNamedPipeA(const char* lpName, DWORD dwOpenMode, DWORD dwPipeMode,
@@ -2796,7 +2942,7 @@ __declspec(dllexport) HANDLE CreateNamedPipeA(const char* lpName, DWORD dwOpenMo
     (void)nDefaultTimeOut;
     (void)lpSecurityAttributes;
     char bare[96];
-    const int name_len = duetos_named_pipe_strip_prefix_a(lpName, bare, sizeof(bare));
+    const int name_len = duetos_named_pipe_name(lpName, bare, (int)sizeof(bare));
     if (name_len <= 0)
         return (HANDLE)(long long)-1; /* INVALID_HANDLE_VALUE */
     const unsigned long mode = (dwOpenMode & DUETOS_PIPE_ACCESS_DUPLEX);
@@ -2861,7 +3007,7 @@ __declspec(dllexport) BOOL DisconnectNamedPipe(HANDLE h)
 __declspec(dllexport) BOOL WaitNamedPipeA(const char* lpName, DWORD dwTimeout)
 {
     char bare[96];
-    const int name_len = duetos_named_pipe_strip_prefix_a(lpName, bare, sizeof(bare));
+    const int name_len = duetos_named_pipe_name(lpName, bare, (int)sizeof(bare));
     const ULONGLONG limit = dwTimeout == 0u ? 50u : dwTimeout;
     const ULONGLONG start = GetTickCount64();
     while (name_len > 0)
@@ -3020,55 +3166,6 @@ __declspec(dllexport) DWORD GetProfileStringA(const char* section, const char* k
                                               DWORD size)
 {
     return GetPrivateProfileStringA(section, key, def_val, buf, size, "");
-}
-
-__declspec(dllexport) DWORD GetFullPathNameW(const wchar_t16* lpFileName, DWORD nBufferLength, wchar_t16* lpBuffer,
-                                             wchar_t16** lpFilePart)
-{
-    if (lpFileName == (const WCHAR_t*)0)
-        return 0;
-    int srclen = 0;
-    while (lpFileName[srclen] != 0)
-        ++srclen;
-    const int is_extended =
-        (srclen >= 4 && (lpFileName[0] == '\\' || lpFileName[0] == '/') &&
-         (lpFileName[1] == '\\' || lpFileName[1] == '/') && (lpFileName[2] == '?' || lpFileName[2] == '.') &&
-         (lpFileName[3] == '\\' || lpFileName[3] == '/'));
-    const int has_drive =
-        (srclen >= 2 &&
-         ((lpFileName[0] >= 'A' && lpFileName[0] <= 'Z') || (lpFileName[0] >= 'a' && lpFileName[0] <= 'z')) &&
-         lpFileName[1] == ':');
-    const int starts_sep = (srclen > 0 && (lpFileName[0] == '\\' || lpFileName[0] == '/'));
-    const int prefix_len = (is_extended || has_drive) ? 0 : (starts_sep ? 2 : 3);
-    DWORD needed = (DWORD)(srclen + 1 + prefix_len);
-    if (lpBuffer == (wchar_t16*)0 || needed > nBufferLength)
-        return needed;
-    int j = 0;
-    if (prefix_len >= 2)
-    {
-        lpBuffer[j++] = 'X';
-        lpBuffer[j++] = ':';
-        if (prefix_len == 3)
-            lpBuffer[j++] = '\\';
-    }
-    int last_sep = (prefix_len > 0) ? (j - 1) : -1;
-    for (int i = 0; i < srclen; ++i)
-    {
-        if (lpFileName[i] == '\\' || lpFileName[i] == '/')
-            last_sep = j;
-        else if (has_drive && i == 1 && lpFileName[1] == ':')
-            last_sep = j;
-        lpBuffer[j++] = lpFileName[i];
-    }
-    lpBuffer[j] = 0;
-    if (lpFilePart != (wchar_t16**)0)
-    {
-        if (last_sep >= 0 && lpBuffer[last_sep + 1] != 0)
-            *lpFilePart = lpBuffer + last_sep + 1;
-        else
-            *lpFilePart = (wchar_t16*)0;
-    }
-    return (DWORD)j;
 }
 
 /* GetCPInfo — fill a CPINFO so callers checking MaxCharSize > 0
@@ -3792,16 +3889,9 @@ static int kernel32_try_close_local(HANDLE h, BOOL* out_ok)
     if (handle_v >= 0x6000ULL && handle_v < 0x6000ULL + DUETOS_FILEMAPPING_MAX)
     {
         int slot = (int)(handle_v - 0x6000ULL);
-        if (!g_filemappings[slot].in_use)
-        {
+        *out_ok = dfm_count_handle(slot, -1);
+        if (!*out_ok)
             SetLastError(ERROR_INVALID_HANDLE);
-            *out_ok = 0;
-            return 1;
-        }
-        if (g_filemappings[slot].handle_refs > 0)
-            g_filemappings[slot].handle_refs -= 1;
-        dfm_maybe_release(slot);
-        *out_ok = 1;
         return 1;
     }
     if (kernel32_is_kernel_iocp_handle(handle_v))
@@ -3972,38 +4062,10 @@ static int win32_probe_is_directory(const char* path, int path_len)
 #define WIN32_FILE_OPEN_FLAGS (WIN32_FILE_OPEN_ACCESS_PRESENT | WIN32_FILE_OPEN_SHARE_MODE_PRESENT)
 #define WIN32_STATUS_SHARING_VIOLATION 0xC0000043ULL
 
-static HANDLE win32_create_file_normalized(const char* path, int path_len, DWORD disposition, int had_c_drive,
-                                           DWORD desired_access, DWORD share_mode)
+/* CreateFile on a kernel path. */
+static HANDLE win32_create_file_at(const char* path, int path_len, DWORD disposition, DWORD desired_access,
+                                   DWORD share_mode)
 {
-    if (path_len == 0)
-    {
-        SetLastError(ERROR_PATH_NOT_FOUND);
-        return (HANDLE)(long long)-1;
-    }
-
-    /* Named-pipe prefix recognition. After backslash normalisation,
-     * "\\.\pipe\NAME" becomes "//./pipe/NAME". */
-    if (path_len > 9 && path[0] == '/' && path[1] == '/' && path[2] == '.' && path[3] == '/' && path[4] == 'p' &&
-        path[5] == 'i' && path[6] == 'p' && path[7] == 'e' && path[8] == '/')
-    {
-        const char* name = path + 9;
-        const int name_len = path_len - 9;
-        const long long rv_pipe = k32_io_sys_named_pipe_open(name, name_len);
-        if (rv_pipe > 0)
-            return (HANDLE)rv_pipe;
-        SetLastError(rv_pipe == -2 ? 231 /* ERROR_PIPE_BUSY */ : ERROR_FILE_NOT_FOUND);
-        return (HANDLE)(long long)-1;
-    }
-
-    char disk_path[300];
-    int disk_len = 0;
-    if (path[0] != '/')
-        disk_len = kernel32_make_disk0_fallback(path, path_len, disk_path, (int)sizeof(disk_path));
-    else if (had_c_drive && path_len > 1)
-        disk_len = kernel32_make_disk0_fallback(path + 1, path_len - 1, disk_path, (int)sizeof(disk_path));
-    const char* active_path = (disk_len > 0 && !had_c_drive) ? disk_path : path;
-    int active_len = (disk_len > 0 && !had_c_drive) ? disk_len : path_len;
-
     long long opened = -1;
     /* Every disposition probes once so CREATE_NEW can distinguish an
      * existing target and the create-or-open variants can report it. */
@@ -4011,21 +4073,6 @@ static HANDLE win32_create_file_normalized(const char* path, int path_len, DWORD
     {
         opened = k32_io_sys_file_open(path, (unsigned long long)path_len | WIN32_FILE_OPEN_FLAGS, desired_access,
                                       share_mode);
-        if (opened != -1)
-        {
-            active_path = path;
-            active_len = path_len;
-        }
-        else if (disk_len > 0)
-        {
-            opened = k32_io_sys_file_open(disk_path, (unsigned long long)disk_len | WIN32_FILE_OPEN_FLAGS,
-                                          desired_access, share_mode);
-            if (opened != -1)
-            {
-                active_path = disk_path;
-                active_len = disk_len;
-            }
-        }
         if (disposition == 1UL && opened != -1) /* CREATE_NEW */
         {
             (void)NtClose((HANDLE)opened);
@@ -4036,8 +4083,7 @@ static HANDLE win32_create_file_normalized(const char* path, int path_len, DWORD
         {
             if (opened == -1)
             {
-                if (win32_probe_is_directory(path, path_len) ||
-                    (disk_len > 0 && win32_probe_is_directory(disk_path, disk_len)))
+                if (win32_probe_is_directory(path, path_len))
                     SetLastError(ERROR_ACCESS_DENIED);
                 else
                     SetLastError(ERROR_FILE_NOT_FOUND);
@@ -4051,8 +4097,7 @@ static HANDLE win32_create_file_normalized(const char* path, int path_len, DWORD
         }
         if (disposition == 5UL && opened == -1) /* TRUNCATE_EXISTING */
         {
-            if (win32_probe_is_directory(path, path_len) ||
-                (disk_len > 0 && win32_probe_is_directory(disk_path, disk_len)))
+            if (win32_probe_is_directory(path, path_len))
                 SetLastError(ERROR_ACCESS_DENIED);
             else
                 SetLastError(ERROR_FILE_NOT_FOUND);
@@ -4070,7 +4115,7 @@ static HANDLE win32_create_file_normalized(const char* path, int path_len, DWORD
      * on an existing file truncate in place (never unlink+recreate, which would
      * destroy the file on any subsequent create failure). When CREATE_ALWAYS
      * opens an existing file without write access, truncate via a transient
-     * write handle on active_path; TRUNCATE_EXISTING requires write access on
+     * write handle; TRUNCATE_EXISTING requires write access on
      * the opened handle and fails closed otherwise. */
     if (opened != -1 && (disposition == 2UL || disposition == 5UL))
     {
@@ -4082,7 +4127,7 @@ static HANDLE win32_create_file_normalized(const char* path, int path_len, DWORD
         }
         if (disposition == 2UL)
         {
-            long long tw = k32_io_sys_file_open(active_path, (unsigned long long)active_len | WIN32_FILE_OPEN_FLAGS,
+            long long tw = k32_io_sys_file_open(path, (unsigned long long)path_len | WIN32_FILE_OPEN_FLAGS,
                                                 0x40000000u /* GENERIC_WRITE */, 0x7u /* FILE_SHARE_ALL */);
             if (tw != -1)
             {
@@ -4100,13 +4145,7 @@ static HANDLE win32_create_file_normalized(const char* path, int path_len, DWORD
         return (HANDLE)(long long)-1;
     }
 
-    long long created = k32_io_sys_file_create(active_path, active_len);
-    if (created == -1 && disk_len > 0 && active_path != disk_path)
-    {
-        active_path = disk_path;
-        active_len = disk_len;
-        created = k32_io_sys_file_create(active_path, active_len);
-    }
+    long long created = k32_io_sys_file_create(path, path_len);
     if (created == -13) /* -EACCES from the syscall gate: no right to write files */
     {
         SetLastError(ERROR_ACCESS_DENIED);
@@ -4121,8 +4160,8 @@ static HANDLE win32_create_file_normalized(const char* path, int path_len, DWORD
      * so dwDesiredAccess and dwShareMode are enforced immediately without
      * self-conflicting on exclusive share modes. */
     (void)NtClose((HANDLE)created);
-    long long enforced = k32_io_sys_file_open(active_path, (unsigned long long)active_len | WIN32_FILE_OPEN_FLAGS,
-                                              desired_access, share_mode);
+    long long enforced =
+        k32_io_sys_file_open(path, (unsigned long long)path_len | WIN32_FILE_OPEN_FLAGS, desired_access, share_mode);
     if (enforced == -1)
     {
         SetLastError(ERROR_ACCESS_DENIED);
@@ -4133,64 +4172,7 @@ static HANDLE win32_create_file_normalized(const char* path, int path_len, DWORD
     return (HANDLE)enforced;
 }
 
-static int win32_normalize_create_path_a(const char* raw, char* out, int out_cap, int* out_c_drive)
-{
-    int i = 0;
-    int j = 0;
-    *out_c_drive = 0;
-    /* Strip Win32 extended-length prefix ("\\?\" or "//?/"). Preserve "\\.\" for pipes. */
-    if ((raw[0] == '\\' || raw[0] == '/') && (raw[1] == '\\' || raw[1] == '/') && raw[2] == '?' &&
-        (raw[3] == '\\' || raw[3] == '/'))
-    {
-        i = 4;
-    }
-    if (raw[i] != '\0' && raw[i + 1] == ':')
-    {
-        const char d = raw[i];
-        if (d == 'C' || d == 'c')
-        {
-            *out_c_drive = 1;
-            i += 2;
-        }
-        else if ((d >= 'A' && d <= 'Z') || (d >= 'a' && d <= 'z'))
-        {
-            const char up = (d >= 'a' && d <= 'z') ? (char)(d - 'a' + 'A') : d;
-            const int idx = (up < 'C' || up == 'X') ? 0 : (int)(up - 'C');
-            static const char kDisk[] = "/disk/";
-            const int need = 6 + (idx >= 10 ? 2 : 1);
-            if (j + need >= out_cap)
-                return -1;
-            for (int k = 0; k < 6; ++k)
-                out[j++] = kDisk[k];
-            if (idx >= 10)
-            {
-                out[j++] = (char)('0' + (idx / 10));
-                out[j++] = (char)('0' + (idx % 10));
-            }
-            else
-            {
-                out[j++] = (char)('0' + idx);
-            }
-            i += 2;
-            if (raw[i] != '\0' && raw[i] != '\\' && raw[i] != '/')
-            {
-                if (j + 1 >= out_cap)
-                    return -1;
-                out[j++] = '/';
-            }
-        }
-    }
-    while (j < out_cap - 1 && raw[i] != '\0')
-    {
-        const char c = raw[i++];
-        out[j++] = (c == '\\') ? '/' : c;
-    }
-    if (raw[i] != '\0')
-        return -1;
-    out[j] = '\0';
-    return kernel32_collapse_dot_segments(out);
-}
-
+#ifndef DUETOS_K32_IO_HOST_TEST
 static long long kernel32_raw_sys_dir_open(const char* path)
 {
     long long dir_h = -1;
@@ -4200,27 +4182,7 @@ static long long kernel32_raw_sys_dir_open(const char* path)
                      : "memory");
     return dir_h;
 }
-
-static HANDLE win32_try_open_dir_backup_semantics(const char* path, int path_len, int had_c_drive, DWORD disposition)
-{
-    if (path_len <= 0)
-        return (HANDLE)(long long)-1;
-    char disk_path[300];
-    int disk_len = 0;
-    if (path[0] != '/')
-        disk_len = kernel32_make_disk0_fallback(path, path_len, disk_path, (int)sizeof(disk_path));
-    else if (had_c_drive && path_len > 1)
-        disk_len = kernel32_make_disk0_fallback(path + 1, path_len - 1, disk_path, (int)sizeof(disk_path));
-    long long dir_h = kernel32_raw_sys_dir_open(path);
-    if (dir_h < 0 && disk_len > 0)
-        dir_h = kernel32_raw_sys_dir_open(disk_path);
-    if (dir_h >= 0)
-    {
-        SetLastError(disposition == 4UL ? ERROR_ALREADY_EXISTS : 0UL);
-        return (HANDLE)dir_h;
-    }
-    return (HANDLE)(long long)-1;
-}
+#endif
 
 __declspec(dllexport) HANDLE CreateFileA(const char* lpFileName, DWORD dwDesiredAccess, DWORD dwShareMode,
                                          void* lpSecurityAttributes, DWORD dwCreationDisposition,
@@ -4234,23 +4196,45 @@ __declspec(dllexport) HANDLE CreateFileA(const char* lpFileName, DWORD dwDesired
         return (HANDLE)(long long)-1;
     }
 
-    char ascii[256];
-    int had_c_drive = 0;
-    const int j = win32_normalize_create_path_a(lpFileName, ascii, (int)sizeof(ascii), &had_c_drive);
-    if (j < 0)
+    char pipe[96];
+    const int pipe_length = duetos_named_pipe_name(lpFileName, pipe, (int)sizeof(pipe));
+    if (pipe_length >= 0)
     {
-        SetLastError(ERROR_FILENAME_EXCED_RANGE);
+        const long long client = pipe_length > 0 ? k32_io_sys_named_pipe_open(pipe, pipe_length) : -1;
+        if (client > 0)
+            return (HANDLE)client;
+        SetLastError(client == -2 ? 231 /* ERROR_PIPE_BUSY */ : ERROR_FILE_NOT_FOUND);
         return (HANDLE)(long long)-1;
     }
+
+    char kpath[K32_KERNEL_PATH_CAP];
+    int ends_in_sep = 0;
+    const DWORD name_error = kernel32_resolve_name(lpFileName, kpath, &ends_in_sep);
+    if (name_error != 0u)
+    {
+        SetLastError(name_error);
+        return (HANDLE)(long long)-1;
+    }
+    int len = 0;
+    while (kpath[len] != '\0')
+        ++len;
     /* FILE_FLAG_BACKUP_SEMANTICS (0x02000000): allow opening an existing
      * directory handle via SYS_DIR_OPEN (154) for ReadDirectoryChangesW. */
     if ((dwFlagsAndAttributes & 0x02000000UL) != 0UL && (dwCreationDisposition == 3UL || dwCreationDisposition == 4UL))
     {
-        HANDLE dir_h = win32_try_open_dir_backup_semantics(ascii, j, had_c_drive, dwCreationDisposition);
-        if (dir_h != (HANDLE)(long long)-1)
-            return dir_h;
+        const long long directory = kernel32_raw_sys_dir_open(kpath);
+        if (directory >= 0)
+        {
+            SetLastError(dwCreationDisposition == 4UL ? ERROR_ALREADY_EXISTS : 0UL);
+            return (HANDLE)directory;
+        }
     }
-    HANDLE h = win32_create_file_normalized(ascii, j, dwCreationDisposition, had_c_drive, dwDesiredAccess, dwShareMode);
+    if (ends_in_sep) /* a directory is meant, and none is opened here */
+    {
+        SetLastError(win32_probe_is_directory(kpath, len) ? ERROR_ACCESS_DENIED : 123UL /* ERROR_INVALID_NAME */);
+        return (HANDLE)(long long)-1;
+    }
+    HANDLE h = win32_create_file_at(kpath, len, dwCreationDisposition, dwDesiredAccess, dwShareMode);
     if (h != (HANDLE)(long long)-1)
         file_meta_record(h, dwDesiredAccess);
     return h;
@@ -4258,8 +4242,6 @@ __declspec(dllexport) HANDLE CreateFileA(const char* lpFileName, DWORD dwDesired
 
 /* CreateFileW — UTF-16-to-ASCII facade over the same native open/create
  * path as CreateFileA. The five creation dispositions are distinguished. */
-#include "kernel32_wpath.h"
-
 __declspec(dllexport) HANDLE CreateFileW(const wchar_t16* lpFileName, DWORD dwDesiredAccess, DWORD dwShareMode,
                                          void* lpSecurityAttributes, DWORD dwCreationDisposition,
                                          DWORD dwFlagsAndAttributes, HANDLE hTemplateFile)
@@ -4270,16 +4252,10 @@ __declspec(dllexport) HANDLE CreateFileW(const wchar_t16* lpFileName, DWORD dwDe
         return (HANDLE)(long long)-1;
     }
 
-    char raw_ascii[256];
-    /* A code unit above 0xFF must fail the open: masking it to one byte would
-     * open a different file (U+0100 even ends the path). */
-    const int wn = Win32WidePathToNarrow(lpFileName, raw_ascii, (int)sizeof(raw_ascii));
-    if (wn < 0)
-    {
-        SetLastError(wn == WIN32_WPATH_TOO_LONG ? ERROR_FILENAME_EXCED_RANGE : 123UL /* ERROR_INVALID_NAME */);
+    char name[K32_NAME_CAP];
+    if (!kernel32_narrow_name(lpFileName, name, (int)sizeof(name)))
         return (HANDLE)(long long)-1;
-    }
-    return CreateFileA(raw_ascii, dwDesiredAccess, dwShareMode, lpSecurityAttributes, dwCreationDisposition,
+    return CreateFileA(name, dwDesiredAccess, dwShareMode, lpSecurityAttributes, dwCreationDisposition,
                        dwFlagsAndAttributes, hTemplateFile);
 }
 

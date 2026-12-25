@@ -3,7 +3,7 @@
  *    when ExpandEnvironmentStringsW expands beyond 768 chars.
  *  - gm:s60:03: LCMapStringW(LCMAP_SORTKEY) / nls_sortkey_core must reject
  *    cchSrc == INT_MAX / negative / NULL without signed overflow UB.
- *  - gm:s60:05: CreateFileA/W must update active_path on /disk/0 fallback,
+ *  - gm:s60:05: CreateFileA/W must open and create one path only,
  *    never unlink+recreate on truncate failure, and enforce dwDesiredAccess /
  *    dwShareMode on newly created files via WIN32_FILE_OPEN_FLAGS.
  *  - gm:s60:23: CreateFileA("D:\\...") must route to /disk/1/..., not /disk/0/.
@@ -11,6 +11,8 @@
  *    SYS_PROCESS_OPEN / SYS_THREAD_OPEN denies, and return self pseudo-handle
  *    only for the caller's own PID/TID. */
 #include "w2a_c_check.h"
+
+#include <setjmp.h>
 
 #include <limits.h>
 #include <stdlib.h>
@@ -53,6 +55,8 @@ static int g_create_pipe_ok = 0;
 static int g_io_fail_writes = 0;
 static int g_io_fail_reads = 0;
 static int g_io_write_at_calls = 0;
+static int g_cs_lost = 0;          /* ExitProcess took it from the thread inside */
+static int g_cs_lost_at_write = 0; /* ... while this positional write runs */
 static int g_io_create_denied = 0;
 static int g_io_bad_closes = 0; /* NtClose of something that is no handle */
 static char g_last_open_path[256];
@@ -235,6 +239,12 @@ static long long k32_io_sys_file_create(const char* path, int path_len)
     return -1;
 }
 
+static long long kernel32_raw_sys_dir_open(const char* path)
+{
+    (void)path;
+    return -1;
+}
+
 static long long k32_io_sys_process_open(unsigned int pid)
 {
     (void)pid;
@@ -256,18 +266,6 @@ static long long kernel32_raw_sys_file_fstat(unsigned long long raw, long long* 
         return -1;
     *size_out = g_ihandles[s].pipe != 0 ? 0 : g_ifiles[g_ihandles[s].fidx].size;
     return 0;
-}
-
-static long long k32_io_sys_file_seek(unsigned long long h, long long offset, long long whence)
-{
-    int s = ih_slot((long long)h);
-    if (s < 0)
-        return -1;
-    long long base = whence == 0 ? 0 : whence == 1 ? g_ihandles[s].pos : g_ifiles[g_ihandles[s].fidx].size;
-    if (base + offset < 0)
-        return -1;
-    g_ihandles[s].pos = base + offset;
-    return g_ihandles[s].pos;
 }
 
 /* Like the kernel, one call moves at most 4 KiB. */
@@ -361,6 +359,8 @@ static long long win32_file_xfer_at(long long nr, unsigned long long h, const vo
     if (nr == 242)
         return io_read_at(s, (void*)(size_t)buf, n, (long long)off);
     ++g_io_write_at_calls;
+    if (g_io_write_at_calls == g_cs_lost_at_write)
+        g_cs_lost = 1;
     return io_write_at(s, buf, n, (long long)off);
 }
 
@@ -400,6 +400,7 @@ long long kernel32_pipe_state(void* h, void* buf, unsigned int cap, unsigned int
 static long long g_np_state = -1;
 static int g_np_busy_polls = 0;
 static int g_np_polls = 0;
+static long long g_thread_alive = 1;
 static long long k32_io_sys_named_pipe_open(const char* name, int name_len)
 {
     (void)name;
@@ -421,12 +422,57 @@ long long kernel32_pipe_ext_op(unsigned long long op, unsigned long long a, unsi
         }
         return dup;
     }
+    if (op == 9u) /* kWin32ExtThreadAlive */
+        return g_thread_alive;
     if (op != 17u) /* kWin32ExtNamedPipeListed */
         return -1;
     ++g_np_polls;
     if (g_np_state == 1 && g_np_busy_polls > 0 && --g_np_busy_polls == 0)
         g_np_state = 0;
     return g_np_state;
+}
+
+/* The lock over the mapping tables. One thread here, so it only has to be
+ * given back on every path: main checks the depth at the end. */
+static int g_cs_depth = 0;
+static int g_cs_abandoned = 0; /* its owner was terminated: a plain Enter never returns */
+static int g_cs_hangs = 0;
+static int g_cs_exit_takes = 0;
+static void (*g_on_exit_take)(void) = (void (*)(void))0;
+int kernel32_critsec_owned(void* cs);
+int kernel32_critsec_owned(void* cs)
+{
+    (void)cs;
+    return !g_cs_lost;
+}
+void kernel32_critsec_leave_owned(void* cs);
+void kernel32_critsec_leave_owned(void* cs)
+{
+    (void)cs;
+    --g_cs_depth;
+}
+void EnterCriticalSection(void* cs);
+void LeaveCriticalSection(void* cs);
+void EnterCriticalSection(void* cs)
+{
+    (void)cs;
+    if (g_cs_abandoned)
+        ++g_cs_hangs;
+    ++g_cs_depth;
+}
+void kernel32_critsec_take_at_exit(void* cs);
+void kernel32_critsec_take_at_exit(void* cs)
+{
+    (void)cs;
+    ++g_cs_exit_takes;
+    if (g_on_exit_take)
+        g_on_exit_take();
+    ++g_cs_depth;
+}
+void LeaveCriticalSection(void* cs)
+{
+    (void)cs;
+    --g_cs_depth;
 }
 
 #define __declspec(x)
@@ -437,7 +483,17 @@ long long kernel32_pipe_ext_op(unsigned long long op, unsigned long long a, unsi
 #undef __stdcall
 #undef __declspec
 
-/* Cross-TU stubs for kernel32_io.c */
+/* Cross-TU stubs for kernel32_io.c. Names go through the shipping resolver. */
+#include "../../userland/libs/common/duet_win32_path.h"
+static const char* g_io_directory = "C:\\";
+DWORD kernel32_resolve_name(const char* name, char kpath[K32_KERNEL_PATH_CAP], int* ends_in_sep)
+{
+    return duet_resolve_path(g_io_directory, name, kpath, ends_in_sep);
+}
+int kernel32_narrow_name(const wchar_t16* name, char* out, int cap)
+{
+    return Win32WidePathToNarrow(name, out, cap) >= 0;
+}
 void SetLastError(DWORD err)
 {
     g_w2a_last_error = err;
@@ -455,9 +511,12 @@ ULONGLONG GetTickCount64(void)
 {
     return g_now_ms;
 }
+static void (*g_on_sleep)(void) = (void (*)(void))0;
 void Sleep(DWORD ms)
 {
     g_now_ms += ms;
+    if (g_on_sleep)
+        g_on_sleep();
 }
 HANDLE GetCurrentProcess(void)
 {
@@ -584,27 +643,6 @@ int duetos_heap_info_recorded(HANDLE heap, DWORD* compat, DWORD* toc)
     (void)toc;
     return 0;
 }
-int kernel32_path_has_dotdot(const char* s)
-{
-    (void)s;
-    return 0;
-}
-int kernel32_collapse_dot_segments(char* p)
-{
-    return (int)strlen(p);
-}
-int kernel32_make_disk0_fallback(const char* path, int path_len, char* out, int out_cap)
-{
-    if (!path || !out || path_len <= 0 || path[0] == '/' || path[0] == '\\')
-        return 0;
-    if (8 + path_len + 1 > out_cap)
-        return 0;
-    memcpy(out, "/disk/0/", 8u);
-    memcpy(out + 8, path, (size_t)path_len);
-    out[8 + path_len] = '\0';
-    return 8 + path_len;
-}
-
 /* Mock ExpandEnvironmentStringsW returning 900 chars (> 768 kScratch!) */
 DWORD ExpandEnvironmentStringsW(const wchar_t16* src, wchar_t16* dst, DWORD size)
 {
@@ -894,18 +932,28 @@ static void test_failed_mapping_keeps_no_handle(void)
     iseed("/disk/0/fail.bin", 4);
     HANDLE f = open_rw("C:\\fail.bin");
 
-    for (int nth = 1; nth <= 2; ++nth)
-    {
-        g_alloc_fail_at = nth;
-        g_w2a_last_error = 0u;
-        W2A_EXPECT(CreateFileMappingW(f, (void*)0, 0x04u, 0u, 5000u, (const WCHAR_t*)0) == (HANDLE)0);
-        W2A_EXPECT(g_w2a_last_error == 8u && io_open_handles() == 1 && g_ifiles[0].size == 4);
-        g_alloc_fail_at = 0;
-    }
+    /* No memory for the mapping's buffer. */
+    g_alloc_fail_at = 1;
+    g_w2a_last_error = 0u;
+    W2A_EXPECT(CreateFileMappingW(f, (void*)0, 0x04u, 0u, 5000u, (const WCHAR_t*)0) == (HANDLE)0);
+    W2A_EXPECT(g_w2a_last_error == 8u && io_open_handles() == 1 && g_ifiles[0].size == 4);
+    g_alloc_fail_at = 0;
 
+    /* The copy that tells the program's changes apart is made with the first
+     * writable view: without it there is no such view, and nothing leaks. */
+    const HANDLE no_copy = CreateFileMappingW(f, (void*)0, 0x04u, 0u, 0u, (const WCHAR_t*)0);
+    g_alloc_fail_at = 1;
+    g_w2a_last_error = 0u;
+    W2A_EXPECT(no_copy != (HANDLE)0 && MapViewOfFile(no_copy, 0x0002u /* FILE_MAP_WRITE */, 0u, 0u, 0u) == (void*)0);
+    W2A_EXPECT(g_w2a_last_error == 8u);
+    g_alloc_fail_at = 0;
+    W2A_EXPECT(CloseHandle(no_copy) && io_open_handles() == 1 && g_ifiles[0].size == 4);
+
+    /* Every change of size refused: the handle cannot write (the cases are
+     * told apart in test_mapping_growth_refusal_says_why). */
     g_io_fail_all_trunc = 1;
     W2A_EXPECT(CreateFileMappingW(f, (void*)0, 0x04u, 0u, 5000u, (const WCHAR_t*)0) == (HANDLE)0);
-    W2A_EXPECT(g_w2a_last_error == 112u && io_open_handles() == 1);
+    W2A_EXPECT(g_w2a_last_error == 5u /* ERROR_ACCESS_DENIED */ && io_open_handles() == 1);
     g_io_fail_all_trunc = 0;
 
     g_io_fail_reads = 1;
@@ -988,6 +1036,154 @@ static void test_flush_view_of_file(void)
     W2A_EXPECT(!FlushViewOfFile((const void*)0x1000, 0u) && g_w2a_last_error == 487u);
 }
 
+/* TerminateThread can end a thread inside FlushViewOfFile, which holds the
+ * mapping lock. ExitProcess still ends, and the views still reach the file. */
+static void test_exit_with_an_abandoned_mapping_lock(void)
+{
+    reset_io_vfs();
+    iseed("/disk/0/left.bin", 4);
+    HANDLE f = open_rw("C:\\left.bin");
+    HANDLE m = CreateFileMappingW(f, (void*)0, 0x04u, 0u, 0u, (const WCHAR_t*)0);
+    char* view = (char*)MapViewOfFile(m, 0x0002u, 0u, 0u, 0u);
+    W2A_EXPECT(view != (char*)0);
+    if (view == (char*)0)
+        return;
+    view[1] = 'E';
+    g_cs_abandoned = 1;
+    g_cs_hangs = 0;
+    kernel32_flush_mapped_views();
+    W2A_EXPECT(g_cs_hangs == 0 && g_cs_exit_takes > 0);
+    W2A_EXPECT(g_ifiles[0].data[1] == 'E');
+    g_cs_abandoned = 0;
+    W2A_EXPECT(UnmapViewOfFile(view));
+    CloseHandle(m);
+    CloseHandle(f);
+}
+
+/* The lock says how far its owner has come: every entry and every transfer
+ * count, so that ExitProcess can tell a slow flush from a thread that stands
+ * still. An owner that lost the lock writes nothing more, and keeps what it did
+ * not write marked as changed. */
+static void test_flush_shows_progress_and_stops_without_the_lock(void)
+{
+    const long long* const steps = (const long long*)(const void*)g_dfm_cs + 2;
+    reset_io_vfs();
+    iseed("/disk/0/slow.bin", 8192);
+    memset(g_ifiles[0].data, 'o', 8192u);
+    HANDLE f = open_rw("C:\\slow.bin");
+    HANDLE m = CreateFileMappingW(f, (void*)0, 0x04u, 0u, 0u, (const WCHAR_t*)0);
+    char* view = (char*)MapViewOfFile(m, 0x0002u, 0u, 0u, 0u);
+    W2A_EXPECT(view != (char*)0);
+    if (view == (char*)0)
+        return;
+    long long before = *steps;
+    W2A_EXPECT(FlushViewOfFile(view, 0u) && *steps > before);
+    memset(view, 'N', 8192u);
+    before = *steps;
+    int writes = g_io_write_at_calls;
+    W2A_EXPECT(FlushViewOfFile(view, 0u) && g_io_write_at_calls == writes + 4 && *steps >= before + 5);
+
+    /* Four chunks again; ExitProcess gets in during the second. */
+    memset(view, 'M', 8192u);
+    writes = g_io_write_at_calls;
+    g_cs_lost_at_write = writes + 2;
+    W2A_EXPECT(!FlushViewOfFile(view, 0u) && g_io_write_at_calls == writes + 2);
+    W2A_EXPECT(g_ifiles[0].data[2047] == 'M' && g_ifiles[0].data[4096] == 'N');
+    /* The lock is gone before the first one: nothing is written at all. */
+    W2A_EXPECT(!FlushViewOfFile(view, 0u) && g_io_write_at_calls == writes + 2);
+    /* An unmap that lost it leaves the view for the exit to write. */
+    W2A_EXPECT(!UnmapViewOfFile(view) && g_filemappings[0].view_refs == 1);
+    g_cs_lost_at_write = 0;
+    g_cs_lost = 0;
+    /* The second chunk still counts as changed. */
+    W2A_EXPECT(FlushViewOfFile(view, 0u) && g_io_write_at_calls == writes + 5);
+    W2A_EXPECT(g_ifiles[0].data[2048] == 'M' && g_ifiles[0].data[8191] == 'M');
+    W2A_EXPECT(UnmapViewOfFile(view));
+    CloseHandle(m);
+    CloseHandle(f);
+}
+
+/* While ExitProcess waits for the lock nobody else takes it anew, so a program
+ * that maps and flushes without a break cannot keep the process alive. The other
+ * thread is played by a call from inside ExitProcess's wait. */
+static jmp_buf g_late_waits;
+static const void* g_late_view;
+static int g_late_nested, g_late_waited, g_late_ran;
+static void late_thread_naps(void)
+{
+    g_late_waited = 1;
+    longjmp(g_late_waits, 1);
+}
+static void late_thread_flushes(void)
+{
+    const int depth = g_cs_depth;
+    ((long long*)(void*)g_dfm_cs)[1] = g_late_nested ? 2 : 1;
+    g_on_sleep = late_thread_naps;
+    if (setjmp(g_late_waits) == 0)
+        g_late_ran = FlushViewOfFile(g_late_view, 0u);
+    g_on_sleep = (void (*)(void))0;
+    ((long long*)(void*)g_dfm_cs)[1] = 0;
+    W2A_EXPECT(g_cs_depth == depth);
+}
+static void test_exit_goes_before_new_owners(void)
+{
+    reset_io_vfs();
+    iseed("/disk/0/late.bin", 16);
+    HANDLE f = open_rw("C:\\late.bin");
+    HANDLE m = CreateFileMappingW(f, (void*)0, 0x04u, 0u, 0u, (const WCHAR_t*)0);
+    g_late_view = MapViewOfFile(m, 0x0002u, 0u, 0u, 0u);
+    W2A_EXPECT(g_late_view != (const void*)0);
+    g_on_exit_take = late_thread_flushes;
+    kernel32_flush_mapped_views();
+    W2A_EXPECT(g_late_waited == 1 && g_late_ran == 0);
+    /* A nested entry goes through: its thread has to finish. */
+    g_late_waited = 0;
+    g_late_nested = 1;
+    kernel32_flush_mapped_views();
+    W2A_EXPECT(g_late_waited == 0 && g_late_ran == 1);
+    g_on_exit_take = (void (*)(void))0;
+    /* Afterwards the lock is there for everybody again. */
+    g_on_sleep = late_thread_naps;
+    if (setjmp(g_late_waits) == 0)
+        W2A_EXPECT(FlushViewOfFile(g_late_view, 0u));
+    g_on_sleep = (void (*)(void))0;
+    W2A_EXPECT(g_late_waited == 0);
+    W2A_EXPECT(UnmapViewOfFile(g_late_view));
+    CloseHandle(m);
+    CloseHandle(f);
+}
+
+/* A copy view is as long as asked for, in whole pages, not the whole rest of
+ * the mapping. */
+static void test_copy_view_length(void)
+{
+    reset_io_vfs();
+    iseed("/disk/0/long.bin", 8192);
+    memset(g_ifiles[0].data, 'L', 8192u);
+    HANDLE f = open_rw("C:\\long.bin");
+    HANDLE m = CreateFileMappingW(f, (void*)0, 0x08u, 0u, 4u * 4096u, (const WCHAR_t*)0);
+    static const struct
+    {
+        unsigned offset;
+        unsigned long long bytes, size;
+    } kViews[] = {{0u, 0u, 16384u},         {0u, 1u, 4096u},       {0u, 4096u, 4096u},
+                  {0u, 4097u, 8192u},       {8192u, 8192u, 8192u}, {8192u, 8193u, 8192u},
+                  {12288u, 100000u, 4096u}, {0u, ~0ULL, 16384u},   {4096u, ~0ULL - 4094u, 12288u}};
+    for (unsigned i = 0; i < sizeof(kViews) / sizeof(kViews[0]); ++i)
+    {
+        char* v = (char*)MapViewOfFile(m, 0x0001u /* FILE_MAP_COPY */, 0u, kViews[i].offset, kViews[i].bytes);
+        W2A_EXPECT(v != (char*)0);
+        if (v == (char*)0)
+            continue;
+        W2A_EXPECT(g_copy_views[0].base == v && g_copy_views[0].size == kViews[i].size);
+        W2A_EXPECT(v[0] == (kViews[i].offset < 8192u ? 'L' : '\0'));
+        W2A_EXPECT(FlushViewOfFile(v, kViews[i].size) && !FlushViewOfFile(v, kViews[i].size + 1u));
+        W2A_EXPECT(UnmapViewOfFile(v));
+    }
+    CloseHandle(m);
+    CloseHandle(f);
+}
+
 /* Windows extends the file when the mapping is larger. */
 static void test_mapping_grows_the_file(void)
 {
@@ -1049,8 +1245,8 @@ static void test_file_type_of_a_pipe(void)
     g_create_pipe_ok = 1;
     W2A_EXPECT(CreatePipe(&rd, &wr, (void*)0, 0u) != 0);
     W2A_EXPECT(GetFileType(rd) == 3u && GetFileType(wr) == 3u);
-    iseed("/disk/type", 1);
-    HANDLE f = CreateFileA("/disk/type", 0x80000000u, 1u, (void*)0, 3u, 0u, (HANDLE)0);
+    iseed("/disk/0/type", 1);
+    HANDLE f = CreateFileA("C:\\type", 0x80000000u, 1u, (void*)0, 3u, 0u, (HANDLE)0);
     W2A_EXPECT(GetFileType(f) == 1u);
 }
 
@@ -1099,8 +1295,8 @@ static void test_pipe_read_and_write(void)
     W2A_EXPECT(WriteFile(wr, "q", 1u, &n, (void*)0) == 0 && n == 0u && g_w2a_last_error == 109u);
 
     /* A disk file at its end still reads 0 bytes with success. */
-    iseed("/disk/empty", 0);
-    HANDLE f = CreateFileA("/disk/empty", 0x80000000u, 1u, (void*)0, 3u, 0u, (HANDLE)0);
+    iseed("/disk/0/empty", 0);
+    HANDLE f = CreateFileA("C:\\empty", 0x80000000u, 1u, (void*)0, 3u, 0u, (HANDLE)0);
     W2A_EXPECT(ReadFile(f, buf, sizeof(buf), &n, (void*)0) != 0 && n == 0u);
 }
 
@@ -1170,14 +1366,250 @@ static void test_duplicated_process_handle_survives_one_close(void)
     W2A_EXPECT(g_nt_close_calls == 1);
 }
 
+static void test_createfile_uses_the_current_directory(void)
+{
+    reset_io_vfs();
+    iseed("/disk/0/sub/a.txt", 3);
+    g_io_directory = "C:\\sub";
+    HANDLE h = CreateFileA("a.txt", 0x80000000u, 1u, (void*)0, 3u /* OPEN_EXISTING */, 0u, (HANDLE)0);
+    W2A_EXPECT(h != (HANDLE)(long long)-1);
+    W2A_EXPECT(strcmp(g_last_open_path, "/disk/0/sub/a.txt") == 0);
+    if (h != (HANDLE)(long long)-1)
+        CloseHandle(h);
+
+    /* A name that gets too long under the current directory opens nothing. */
+    char longest[256];
+    memset(longest, 'n', sizeof(longest) - 1u);
+    longest[255] = '\0';
+    g_w2a_last_error = 0u;
+    W2A_EXPECT(CreateFileA(longest, 0x80000000u, 1u, (void*)0, 3u, 0u, (HANDLE)0) == (HANDLE)(long long)-1);
+    W2A_EXPECT(g_w2a_last_error == 206u /* ERROR_FILENAME_EXCED_RANGE */);
+    g_io_directory = "C:\\";
+}
+
+/* A view is a private copy of the file. Flush and unmap send the bytes the
+ * program changed and leave what reached the same page of the file since. */
+static void test_view_write_back_keeps_newer_file_data(void)
+{
+    reset_io_vfs();
+    iseed("/disk/0/map.bin", 8);
+    memcpy(g_ifiles[0].data, "AAAAAAAA", 8u);
+    HANDLE f = open_rw("C:\\map.bin");
+    HANDLE m = CreateFileMappingW(f, (void*)0, 0x04u /* PAGE_READWRITE */, 0u, 0u, (const WCHAR_t*)0);
+    char* view = (char*)MapViewOfFile(m, 0xF001Fu /* FILE_MAP_ALL_ACCESS */, 0u, 0u, 0u);
+    W2A_EXPECT(view != (char*)0);
+    if (view == (char*)0)
+        return;
+    DWORD put = 0;
+    W2A_EXPECT(WriteFile(f, "w", 1u, &put, (void*)0) && put == 1u);
+    view[1] = 'v';
+    W2A_EXPECT(FlushViewOfFile(view, 0u));
+    W2A_EXPECT(memcmp(g_ifiles[0].data, "wvAAAAAA", 8u) == 0);
+
+    /* Two changes with a byte between them that another writer replaced. */
+    g_ifiles[0].data[5] = 'x';
+    view[2] = 'y';
+    view[7] = 'z';
+    W2A_EXPECT(UnmapViewOfFile(view));
+    W2A_EXPECT(memcmp(g_ifiles[0].data, "wvyAAxAz", 8u) == 0 && g_ifiles[0].size == 8);
+
+    /* A second view of the mapping starts from the mapping's bytes and still
+     * sends only its own change. */
+    view = (char*)MapViewOfFile(m, 0x0002u /* FILE_MAP_WRITE */, 0u, 0u, 0u);
+    W2A_EXPECT(view != (char*)0);
+    if (view != (char*)0)
+    {
+        g_ifiles[0].data[0] = 'W';
+        view[3] = 'q';
+        W2A_EXPECT(UnmapViewOfFile(view));
+        W2A_EXPECT(memcmp(g_ifiles[0].data, "WvyqAxAz", 8u) == 0);
+    }
+    W2A_EXPECT(CloseHandle(m) && CloseHandle(f));
+    W2A_EXPECT(io_open_handles() == 0);
+}
+
+/* DuplicateHandle of a file handle value that names no open file fails; it
+ * must not leave a note that a later real handle in that slot would inherit. */
+static void test_duplicate_handle_refuses_a_dead_file_handle(void)
+{
+    reset_io_vfs();
+    HANDLE out = (HANDLE)0;
+    g_w2a_last_error = 0u;
+    W2A_EXPECT(DuplicateHandle((HANDLE)(long long)-1, (HANDLE)(size_t)0x7FFFF105ULL, (HANDLE)(long long)-1, &out, 0u, 0,
+                               0u) == 0);
+    W2A_EXPECT(g_w2a_last_error == 6u /* ERROR_INVALID_HANDLE */);
+    iseed("/disk/0/a.txt", 3);
+    HANDLE f = open_rw("C:\\a.txt");
+    W2A_EXPECT(DuplicateHandle((HANDLE)(long long)-1, f, (HANDLE)(long long)-1, &out, 0u, 0, 0u) == 1 && out == f);
+    W2A_EXPECT(CloseHandle(f) && io_open_handles() == 1); /* the duplicate keeps it open */
+    W2A_EXPECT(CloseHandle(out) && io_open_handles() == 0);
+}
+
+/* A mapping that must grow its file, and the kernel refuses without a reason.
+ * A handle that may not write is ERROR_ACCESS_DENIED, also when kernel32 did
+ * not open it and has no note of its access; a size the volume cannot hold is
+ * ERROR_DISK_FULL. Neither leaves a handle or a changed file. */
+static void test_mapping_growth_refusal_says_why(void)
+{
+    reset_io_vfs();
+    iseed("/disk/0/ro.bin", 4);
+    /* Opened past kernel32, as a C runtime does, for reading only. */
+    const HANDLE crt = (HANDLE)(size_t)ialloc_h(0, 0x80000000u /* GENERIC_READ */, 1u);
+    g_io_fail_trunc_on_readonly = 1;
+    g_w2a_last_error = 0u;
+    W2A_EXPECT(CreateFileMappingW(crt, (void*)0, 0x04u, 0u, 5000u, (const WCHAR_t*)0) == (HANDLE)0);
+    W2A_EXPECT(g_w2a_last_error == 5u /* ERROR_ACCESS_DENIED */);
+    W2A_EXPECT(io_open_handles() == 1 && g_ifiles[0].size == 4);
+
+    /* The file's own size is fine for it; only growing is refused. */
+    const HANDLE whole = CreateFileMappingW(crt, (void*)0, 0x04u, 0u, 0u, (const WCHAR_t*)0);
+    W2A_EXPECT(whole != (HANDLE)0 && CloseHandle(whole) && io_open_handles() == 1);
+
+    /* A writable handle and more than the volume holds (8192 bytes here), at
+     * the limit and one past it. */
+    const HANDLE f = open_rw("C:\\ro.bin");
+    const HANDLE fits = CreateFileMappingW(f, (void*)0, 0x04u, 0u, 8192u, (const WCHAR_t*)0);
+    W2A_EXPECT(fits != (HANDLE)0 && g_ifiles[0].size == 8192 && CloseHandle(fits));
+    g_w2a_last_error = 0u;
+    W2A_EXPECT(CreateFileMappingW(f, (void*)0, 0x04u, 0u, 8193u, (const WCHAR_t*)0) == (HANDLE)0);
+    W2A_EXPECT(g_w2a_last_error == 112u /* ERROR_DISK_FULL */);
+    W2A_EXPECT(io_open_handles() == 2 && g_ifiles[0].size == 8192);
+}
+
+/* The write-back works on 2048 bytes at a time and the kernel moves 4096 a
+ * call: changes on both sides of those edges, with bytes that another writer
+ * changed right beside them. */
+static void test_view_write_back_across_chunk_edges(void)
+{
+    static const int kEdges[] = {0, 2047, 2048, 4095, 4096, 6143, 6144, 8191};
+    reset_io_vfs();
+    iseed("/disk/0/edge.bin", 8192);
+    memset(g_ifiles[0].data, 'A', 8192u);
+    HANDLE f = open_rw("C:\\edge.bin");
+    HANDLE m = CreateFileMappingW(f, (void*)0, 0x04u, 0u, 0u, (const WCHAR_t*)0);
+    char* view = (char*)MapViewOfFile(m, 0x0002u, 0u, 0u, 0u);
+    W2A_EXPECT(view != (char*)0);
+    if (view == (char*)0)
+        return;
+    for (unsigned i = 0; i < sizeof(kEdges) / sizeof(kEdges[0]); ++i)
+        view[kEdges[i]] = 'v';
+    g_ifiles[0].data[1] = 'x';
+    g_ifiles[0].data[2046] = 'x';
+    g_ifiles[0].data[2049] = 'x';
+    g_ifiles[0].data[4097] = 'x';
+    g_ifiles[0].data[8190] = 'x';
+    W2A_EXPECT(UnmapViewOfFile(view));
+    int wrong = 0;
+    for (int at = 0; at < 8192; ++at)
+    {
+        char want = 'A';
+        for (unsigned i = 0; i < sizeof(kEdges) / sizeof(kEdges[0]); ++i)
+            want = at == kEdges[i] ? 'v' : want;
+        if (at == 1 || at == 2046 || at == 2049 || at == 4097 || at == 8190)
+            want = 'x';
+        wrong += g_ifiles[0].data[at] != (unsigned char)want;
+    }
+    W2A_EXPECT(wrong == 0 && g_ifiles[0].size == 8192);
+    W2A_EXPECT(CloseHandle(m) && CloseHandle(f) && io_open_handles() == 0);
+}
+
+/* A thread terminated inside ExitProcess's flush: the process may go on (another
+ * thread ended it), and its mapping calls must not wait for the dead one. */
+static jmp_buf g_exit_thread;
+static jmp_buf g_waiting_thread;
+static int g_naps_left = 0;
+static void exit_thread_dies(void)
+{
+    longjmp(g_exit_thread, 1);
+}
+static void give_up_waiting(void)
+{
+    if (--g_naps_left == 0)
+        longjmp(g_waiting_thread, 1);
+}
+static void test_thread_that_died_in_the_exit_flush(void)
+{
+    reset_io_vfs();
+    iseed("/disk/0/dead.bin", 8);
+    HANDLE f = open_rw("C:\\dead.bin");
+    HANDLE m = CreateFileMappingW(f, (void*)0, 0x04u, 0u, 0u, (const WCHAR_t*)0);
+    unsigned char* const view = (unsigned char*)MapViewOfFile(m, 0x2u, 0u, 0u, 0u);
+    W2A_EXPECT(view != (unsigned char*)0);
+    g_on_exit_take = exit_thread_dies;
+    if (setjmp(g_exit_thread) == 0)
+        kernel32_flush_mapped_views();
+    g_on_exit_take = (void (*)(void))0;
+
+    /* While the exit runs, others wait for it. */
+    g_on_sleep = give_up_waiting;
+    g_naps_left = 50;
+    int waited = setjmp(g_waiting_thread);
+    if (waited == 0)
+        (void)FlushViewOfFile(view, 0);
+    W2A_EXPECT(waited == 1);
+
+    g_thread_alive = 0;
+    g_naps_left = 50;
+    volatile BOOL flushed = 0;
+    waited = setjmp(g_waiting_thread);
+    if (waited == 0)
+        flushed = FlushViewOfFile(view, 0);
+    W2A_EXPECT(waited == 0 && flushed);
+    g_thread_alive = 1;
+    g_on_sleep = (void (*)(void))0;
+    if (waited == 0)
+        W2A_EXPECT(UnmapViewOfFile(view) && CloseHandle(m) && CloseHandle(f));
+}
+
+/* A long copy or comparison counts as work, or ExitProcess takes the lock from
+ * the thread that is in it. */
+static int g_view_io_calls = 0;
+static long long g_view_io_answer = 0;
+static long long count_view_io(void* file, int write, void* buf, unsigned int len, unsigned long long off)
+{
+    (void)file;
+    (void)write;
+    (void)buf;
+    (void)off;
+    W2A_EXPECT(len == 0u);
+    ++g_view_io_calls;
+    return g_view_io_answer;
+}
+static void test_long_copies_count_as_work(void)
+{
+    const unsigned size = 1u << 20;
+    reset_io_vfs();
+    HANDLE m = CreateFileMappingW((HANDLE)(long long)-1, (void*)0, 0x04u, 0u, size, (const WCHAR_t*)0);
+    const long long before = g_dfm_cs[2];
+    void* const copy = MapViewOfFile(m, 0x1u /* FILE_MAP_COPY */, 0u, 0u, 0u);
+    W2A_EXPECT(copy != (void*)0 && g_dfm_cs[2] - before >= 16);
+    W2A_EXPECT(UnmapViewOfFile(copy) && CloseHandle(m));
+
+    unsigned char* const view = (unsigned char*)calloc(2u, size);
+    W2A_EXPECT(duet_view_write_back(view, view + size, size, 0u, size, count_view_io, (void*)0) == 1);
+    W2A_EXPECT(g_view_io_calls >= 15);
+    g_view_io_answer = -1; /* the lock is gone */
+    W2A_EXPECT(duet_view_write_back(view, view + size, size, 0u, size, count_view_io, (void*)0) == 0);
+    free(view);
+}
+
 int main(void)
 {
+    test_createfile_uses_the_current_directory();
     test_mapping_writes_reach_the_file();
+    test_view_write_back_keeps_newer_file_data();
+    test_view_write_back_across_chunk_edges();
+    test_duplicate_handle_refuses_a_dead_file_handle();
     test_mapping_outlives_a_close_past_kernel32();
     test_closes_past_kernel32_leave_the_tables_usable();
     test_failed_mapping_keeps_no_handle();
     test_flush_view_of_file();
+    test_exit_with_an_abandoned_mapping_lock();
+    test_flush_shows_progress_and_stops_without_the_lock();
+    test_exit_goes_before_new_owners();
+    test_copy_view_length();
     test_mapping_grows_the_file();
+    test_mapping_growth_refusal_says_why();
     test_writecopy_mapping_leaves_the_file();
     test_duplicated_process_handle_survives_one_close();
     test_expand_env_a_over_768_no_oob();
@@ -1190,5 +1622,8 @@ int main(void)
     test_pipe_read_and_write();
     test_create_pipe_refused();
     test_named_pipe_busy();
+    test_long_copies_count_as_work();
+    test_thread_that_died_in_the_exit_flush();
+    W2A_EXPECT(g_cs_depth == 0); /* no path kept the mapping lock */
     return w2a_finish("dp_win32_kernel32_io");
 }

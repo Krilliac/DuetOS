@@ -80,6 +80,15 @@ void syscall_yield(void);
 DWORD kernel32_console_mode_of(HANDLE h);
 void kernel32_console_vt_observe(HANDLE h, const void* buf, DWORD len);
 
+/* Remember where a DLL came from, for GetModuleFileName (kernel32_env.c).
+ * `subpath` relative to the EXE's directory; NULL or a bare name forgets the
+ * entry. Call with the loader lock held. */
+void kernel32_note_module_path(unsigned long long base, const char* subpath);
+/* Whether the module at `base` was loaded from `subpath`, a name relative to the
+ * EXE's directory with '/' between its parts. A bare name fits every module
+ * that is not known to come from a subdirectory. */
+int kernel32_module_came_from(unsigned long long base, const char* subpath);
+
 /* Exported entry points called from a different slice than the one
  * that defines them — declared here so the caller's TU sees a
  * prototype (the definition stays in its domain slice). */
@@ -98,12 +107,13 @@ __declspec(dllexport) HANDLE CreateThread(void* lpThreadAttributes, SIZE_T dwSta
 __declspec(dllexport) HANDLE LocalAlloc(UINT flags, SIZE_T cb);
 __declspec(dllexport) HANDLE LocalFree(HANDLE h);
 __declspec(dllexport) BOOL FindClose(HANDLE h);
+__declspec(dllexport) DWORD GetFullPathNameW(const wchar_t16* name, DWORD size, wchar_t16* buf, wchar_t16** part);
+__declspec(dllexport) DWORD GetCurrentDirectoryW(DWORD size, wchar_t16* buf);
 __declspec(dllexport) BOOL CloseHandle(HANDLE h);
 __declspec(dllexport) void* VirtualAlloc(void* lpAddress, SIZE_T dwSize, DWORD flAllocationType, DWORD flProtect);
 __declspec(dllexport) BOOL VirtualFree(void* lpAddress, SIZE_T dwSize, DWORD dwFreeType);
 __declspec(dllexport) BOOL VirtualProtect(void* lpAddress, SIZE_T dwSize, DWORD flNewProtect, DWORD* lpflOldProtect);
 
-/* Internal path helpers shared across kernel32 TUs (implemented in kernel32_fs.c). */
 /* What the kernel says about a file handle (kernel32_io.c). out = {FILE_TYPE_*
  * (1 disk, 2 terminal, 3 pipe), flags (1 write end, 2 nobody on the other
  * side), bytes in the pipe, bytes copied to buf}. The copied bytes stay in the
@@ -111,9 +121,36 @@ __declspec(dllexport) BOOL VirtualProtect(void* lpAddress, SIZE_T dwSize, DWORD 
 long long kernel32_pipe_state(HANDLE h, void* buf, DWORD cap, unsigned int out[4]);
 /* A SYS_WIN32_EXT_OP with two arguments (kernel32_io.c). */
 long long kernel32_pipe_ext_op(unsigned long long op, unsigned long long a, unsigned long long b);
-int kernel32_path_has_dotdot(const char* s);
-int kernel32_make_disk0_fallback(const char* path, int path_len, char* out, int out_cap);
-int kernel32_collapse_dot_segments(char* path);
+/* For a CRITICAL_SECTION of this DLL that ExitProcess needs and may take from
+ * its owner (kernel32_sync.c). Its third 8-byte field is a count that the owner
+ * raises as it works. */
+void kernel32_critsec_take_at_exit(void* cs); /* always returns */
+int kernel32_critsec_owned(void* cs);         /* 1 while the calling thread has it */
+void kernel32_critsec_leave_owned(void* cs);  /* nothing when the caller has lost it */
+
+/* From a file or directory name to a kernel path (kernel32_path.c). Every call
+ * of this DLL that takes a name goes through kernel32_resolve_name: `kpath` is
+ * then the one path GetFullPathName's answer names, or the result is the Win32
+ * error, `kpath` is empty and nothing may be asked of the kernel. Never build a
+ * path from the program's name, and never try a second spelling.
+ * *ends_in_sep: the name ends in a separator, so only a directory is meant;
+ * calls for files pass NULL and such a name is refused. */
+#define K32_KERNEL_PATH_CAP 256
+#define K32_NAME_CAP 520
+DWORD kernel32_resolve_name(const char* name, char kpath[K32_KERNEL_PATH_CAP], int* ends_in_sep);
+/* The current directory as a full name; a root ends in a separator. */
+void kernel32_current_directory(char out[K32_NAME_CAP]);
+/* GetFullPathName's answer: its length, or 0 when it is too long. */
+/* The same and the full name with it, both from one look at the current
+ * directory. A name that ends in a separator is for the caller to refuse. */
+DWORD kernel32_resolve_full(const char* name, char full[K32_NAME_CAP], char kpath[K32_KERNEL_PATH_CAP],
+                            int* ends_in_sep);
+int kernel32_full_name(const char* name, char* out, int cap);
+/* A wide name as bytes: 1, or 0 with the last error set. */
+int kernel32_narrow_name(const wchar_t16* name, char* out, int cap);
+/* FILE_ATTRIBUTE_* of a kernel path, or 0xFFFFFFFF with the last error set
+ * (kernel32_fs.c). */
+DWORD kernel32_path_attributes(const char* kpath);
 
 /* Std-handle and file-handle predicates shared across kernel32 TUs.
  * Accept both zero-extended (GetStdHandle: 0x00000000FFFFFFF4..6) and

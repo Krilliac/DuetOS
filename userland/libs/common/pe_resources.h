@@ -188,13 +188,15 @@ DUET_RES_INLINE const unsigned char* duet_res_dir_at(const DUET_RES_VIEW* view, 
     return duet_res_at(view, view->dir_rva + off, span);
 }
 
-/* Parse a mapped module into a resource view.
+/* Parse a mapped module's headers and look up one DataDirectory entry.
  *
- * Returns 1 when the module has a usable resource directory, 0 when it
- * has none or the headers do not parse. Both PE32 (0x10B) and PE32+
+ * Returns 1 when the headers parse and entry `dir_index` exists, with the
+ * view's header fields filled (dir_rva / dir_span are the caller's to set)
+ * and the entry in *dir_rva / *dir_size. Both PE32 (0x10B) and PE32+
  * (0x20B) are accepted; the only layout difference that matters here is
  * where DataDirectory starts inside the optional header. */
-DUET_RES_INLINE int duet_res_init(const void* module_base, DUET_RES_VIEW* out)
+DUET_RES_INLINE int duet_res_open_directory(const void* module_base, unsigned int dir_index, DUET_RES_VIEW* out,
+                                            unsigned int* dir_rva, unsigned int* dir_size)
 {
     const unsigned char* image;
     const unsigned char* nt;
@@ -209,9 +211,6 @@ DUET_RES_INLINE int duet_res_init(const void* module_base, DUET_RES_VIEW* out)
     unsigned int section_count;
     unsigned int image_size;
     unsigned int headers_size;
-    unsigned int dir_rva;
-    unsigned int dir_declared;
-    unsigned int dir_span;
     unsigned long long sections_bytes;
 
     if (module_base == (const void*)0 || out == (DUET_RES_VIEW*)0)
@@ -251,11 +250,10 @@ DUET_RES_INLINE int duet_res_init(const void* module_base, DUET_RES_VIEW* out)
         return 0;
     data_dir_count = duet_res_u32(optional + data_dir_off - 4u);
 
-    /* DataDirectory[2] is the resource table. A module with fewer than
-     * three entries simply has no resources. */
-    if (data_dir_count < 3u)
+    /* A module with fewer entries simply has no such directory. */
+    if (dir_index >= 16u || data_dir_count <= dir_index)
         return 0;
-    if (optional_size < data_dir_off + 3u * 8u)
+    if (optional_size < data_dir_off + (dir_index + 1u) * 8u)
         return 0;
 
     image_size = duet_res_u32(optional + 56u);
@@ -267,18 +265,33 @@ DUET_RES_INLINE int duet_res_init(const void* module_base, DUET_RES_VIEW* out)
         sections_bytes > (unsigned long long)(headers_size - sections_rva))
         return 0;
 
-    dir_rva = duet_res_u32(optional + data_dir_off + 2u * 8u);
-    dir_declared = duet_res_u32(optional + data_dir_off + 2u * 8u + 4u);
-    if (dir_rva == 0u || dir_declared < DUET_RES_DIR_HEADER_SIZE)
-        return 0;
-
     out->base = image;
     out->image_size = image_size;
     out->headers_size = headers_size;
     out->sections_rva = sections_rva;
     out->section_count = section_count;
-    out->dir_rva = dir_rva;
+    out->dir_rva = 0u;
     out->dir_span = 0u;
+    *dir_rva = duet_res_u32(optional + data_dir_off + dir_index * 8u);
+    *dir_size = duet_res_u32(optional + data_dir_off + dir_index * 8u + 4u);
+    return 1;
+}
+
+/* Parse a mapped module into a resource view.
+ *
+ * Returns 1 when the module has a usable resource directory
+ * (DataDirectory[2]), 0 when it has none or the headers do not parse. */
+DUET_RES_INLINE int duet_res_init(const void* module_base, DUET_RES_VIEW* out)
+{
+    unsigned int dir_rva = 0u;
+    unsigned int dir_declared = 0u;
+    unsigned int dir_span;
+
+    if (!duet_res_open_directory(module_base, 2u, out, &dir_rva, &dir_declared))
+        return 0;
+    if (dir_rva == 0u || dir_declared < DUET_RES_DIR_HEADER_SIZE)
+        return 0;
+    out->dir_rva = dir_rva;
 
     /* The tree bound is the mapped extent of the section holding the
      * directory, NOT DataDirectory[2].Size. Real linkers under-declare

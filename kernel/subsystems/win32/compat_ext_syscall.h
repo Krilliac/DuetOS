@@ -24,7 +24,8 @@
  *
  * Authorization is per op (IDL mode "dynamic", owner this file):
  *   - file ops act only on the caller's own file handles; SetTimes also
- *     requires kCapFsWrite.
+ *     requires kCapFsWrite. RemoveDirectory takes a path and requires it, or
+ *     a write grant that covers the path, as SYS_FILE_UNLINK does.
  *   - window ops answer for the caller's own windows; a foreign window
  *     is answered only when the caller holds kCapDebug or the owning
  *     process shares the caller's ResourceDomain (spawn tree). Anything
@@ -118,10 +119,16 @@ inline constexpr u64 kWin32ExtNamedPipeListed = 17;
 /// nothing to wait for), 1 when the readers left some of it, u64(-1) for a dead
 /// handle.
 inline constexpr u64 kWin32ExtPipeFlush = 18;
+/// rsi = user path, rdx = path length (excluding NUL). RemoveDirectory: an
+/// empty directory only. Needs kCapFsWrite or a write grant (checked and
+/// recorded by the operation; SYS_WIN32_EXT_OP has no central gate). rax = 0
+/// removed, 0xC0000022 neither of them, u64(-1) anything else.
+inline constexpr u64 kWin32ExtRemoveDirectory = 19;
+/// (Op 20 was never published: op 15 tells a stream from a file.)
 /// rsi = file handle (caller's own, live). A second handle of the caller to
 /// the same file: same access and share mode, its own file position, which
 /// starts where the source's is. It takes a row of the caller's file table
-/// and outlives the source. (Ops 19 and 20 are taken by work not merged yet.)
+/// and outlives the source.
 /// rax = the new handle, u64(-1) dead / foreign handle or table full.
 inline constexpr u64 kWin32ExtFileDuplicate = 21;
 

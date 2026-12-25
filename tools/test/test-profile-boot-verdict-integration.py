@@ -269,7 +269,7 @@ class ProfileBootVerdictIntegrationTests(unittest.TestCase):
     def test_unbuilt_pe32_fixtures_are_skipped_out_loud(self) -> None:
         completed = self.run_ring3(not_built=self.PE32_BOTH, omit_prefixes=self.PE32_SMOKE + self.PE32_SEH)
         self.assertEqual(0, completed.returncode, completed.stdout + completed.stderr)
-        self.assertEqual(12, completed.stdout.count("SKIP (fixture ring3-pe32-"), completed.stdout)
+        self.assertEqual(13, completed.stdout.count("SKIP (fixture ring3-pe32-"), completed.stdout)
 
     def test_missing_pe32_lines_from_a_built_fixture_fail(self) -> None:
         completed = self.run_ring3(omit_prefixes=self.PE32_SMOKE)

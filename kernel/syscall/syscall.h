@@ -1753,8 +1753,10 @@ enum SyscallNumber : u64
     // preloaded name). Case-insensitive, ignores `.dll` suffix
     // mismatches so callers can pass either form.
     //   rdi = user pointer to NUL-terminated ASCII name.
+    //         "/lib/<name>" finds a built-in DLL only, not one of that
+    //         name from beside the program.
     //   rsi = name length in bytes (excluding the NUL),
-    //         capped at 63.
+    //         capped at 63, the "/lib/" not counted.
     //   rax = base VA on hit, 0 on miss / bad pointer / oversize.
     SYS_DLL_BASE_BY_NAME = 172,
 
@@ -2173,7 +2175,8 @@ enum SyscallNumber : u64
     //
     //   rdi = user pointer to a NUL-terminated ASCII basename
     //         (e.g. "customdll.dll") or a relative subpath, which is
-    //         looked up beside the program only.
+    //         looked up beside the program only, or "/lib/<basename>"
+    //         for a built-in DLL only.
     //   rsi = name length in bytes (excluding NUL), capped at 127.
     //   rax = base VA on success, 0 on miss / bad pointer /
     //         a DLL it needs that cannot be mapped / image-table full.

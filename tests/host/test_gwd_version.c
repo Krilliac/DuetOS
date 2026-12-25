@@ -161,7 +161,7 @@ int main(void)
                                         'r',  'o', 'd',  'u', 'c', 't', 'N', 'a', 'm', 'e', 0};
     setvbuf(stdout, NULL, _IONBF, 0);
     build_pe();
-    g_fk_file[0].path = "/p/seven.exe";
+    g_fk_file[0].path = "/disk/0/p/seven.exe";
     g_fk_file[0].bytes = g_pe;
     g_fk_file[0].len = sizeof(g_pe);
 
@@ -194,7 +194,7 @@ int main(void)
     g_last_error = 0;
     W2A_EXPECT(GetFileVersionInfoSizeA("C:\\p\\none.exe", &handle) == 0 && g_last_error == 2);
     W2A_EXPECT(GetFileVersionInfoA("C:\\p\\none.exe", 0, size, data) == 0);
-    g_fk_file[1].path = "/p/text.txt";
+    g_fk_file[1].path = "/disk/0/p/text.txt";
     g_fk_file[1].bytes = (const unsigned char*)"MZ, but only a text";
     g_fk_file[1].len = 19;
     g_last_error = 0;

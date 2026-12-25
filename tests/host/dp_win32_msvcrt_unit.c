@@ -120,3 +120,28 @@ int dp_msvcrt_wformat(unsigned short* out, int cap, const unsigned short* fmt, .
     va_end(ap);
     return n;
 }
+
+/* g-win-answers: sec, min, hour, mday, mon, year, wday, yday of a UTC time. */
+void dp_msvcrt_localtime(long long t, int out[8])
+{
+    const int* tm = (const int*)(const void*)_localtime64(&t);
+    for (int i = 0; i < 8; ++i)
+        out[i] = tm[i];
+}
+
+long long dp_msvcrt_mktime(int sec, int min, int hour, int mday, int mon, int year)
+{
+    struct msvcrt_tm tm = {sec, min, hour, mday, mon, year, 0, 0, 0};
+    return _mktime64(&tm);
+}
+
+/* The current directory the DLL reads; a buffer of no use when it reads none. */
+char* dp_msvcrt_directory_slot(void)
+{
+#ifdef DUET_PROCESS_DIRECTORY_SLOT
+    return DUET_PROCESS_DIRECTORY_SLOT;
+#else
+    static char none[128];
+    return none;
+#endif
+}

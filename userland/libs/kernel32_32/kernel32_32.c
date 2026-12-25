@@ -35,6 +35,9 @@
  */
 
 #include "kernel32_32_internal.h"
+#include "kernel32_32_xfer.h"
+#include "../common/pe_module_name.h"
+#include "kernel32_32_paths.h"
 
 /* ------------------------------------------------------------------
  * Process terminators (SYS_PROCESS_TERMINATE, duet32_process_exit.h)
@@ -42,6 +45,7 @@
 
 __declspec(dllexport) WIN32_NORETURN void __stdcall ExitProcess(UINT uExitCode)
 {
+    k32_32_flush_views();
     duet32_process_exit(uExitCode);
 }
 
@@ -145,7 +149,7 @@ __declspec(dllexport) HANDLE __stdcall GetStdHandle(DWORD nStdHandle)
  * the contract). Offset 0xFFFFFFFF:0xFFFFFFFF (FILE_WRITE_TO_END_OF_FILE)
  * is not a position: it appends at the current EOF, resolved through
  * SYS_FILE_FSTAT and written positionally so the cursor is left alone. A
- * handle with no queryable size (a pipe) keeps the cursor write. */
+ * byte stream (a pipe) keeps the cursor write. */
 extern int Duet32OverlappedBegin(void* ov, unsigned* off_lo, unsigned* off_hi);
 extern void Duet32OverlappedComplete(void* ov, unsigned status, unsigned bytes);
 extern void Duet32OverlappedPostFile(unsigned h, void* ov, unsigned bytes);
@@ -180,18 +184,18 @@ __declspec(dllexport) BOOL __stdcall WriteFile(HANDLE h, const void* buf, DWORD 
         if (positional)
         {
             /* Positional: no cursor, so no per-handle lock. */
-            frv = duet_syscall5(243 /* SYS_FILE_WRITE_AT */, h_low, (unsigned)(unsigned long)buf, n, off_lo, off_hi);
+            frv = (int)Duet32FileTransfer(1, h_low, buf, n, 1, ((unsigned long long)off_hi << 32) | off_lo);
         }
         else if (stream)
         {
             /* No cursor to protect, and the write may wait for a reader. */
-            frv = duet_syscall3(43 /* SYS_FILE_WRITE */, h_low, (unsigned)(unsigned long)buf, n);
+            frv = (int)Duet32FileTransfer(1, h_low, buf, n, 0, 0ULL);
         }
         else
         {
             /* Cursor write under the handle's lock (kernel32_32_fileio.h). */
             Duet32FileIoLock(h_low);
-            frv = duet_syscall3(43 /* SYS_FILE_WRITE */, h_low, (unsigned)(unsigned long)buf, n);
+            frv = (int)Duet32FileTransfer(1, h_low, buf, n, 0, 0ULL);
             Duet32FileIoUnlock(h_low);
         }
         if (frv < 0)
@@ -279,8 +283,10 @@ __declspec(dllexport) HANDLE __stdcall GetModuleHandleA(const char* lpModuleName
      * then dereferenced as a module base.) */
     unsigned len = 0;
     if (lpModuleName != (const char*)0)
-        while (len < 63 && lpModuleName[len] != 0)
+        while (lpModuleName[len] != 0)
             ++len;
+    if (len > 63) /* cut to what the kernel takes it could be another module */
+        return (HANDLE)0;
     return (HANDLE)(unsigned long)(unsigned)duet_syscall3(172 /* SYS_DLL_BASE_BY_NAME */,
                                                           (unsigned)(unsigned long)lpModuleName, len, 0);
 }
@@ -292,10 +298,8 @@ __declspec(dllexport) HANDLE __stdcall GetModuleHandleW(const wchar_t16* lpModul
     if (lpModuleName == (const wchar_t16*)0)
         return GetModuleHandleA((const char*)0);
     char ascii[256];
-    DWORD i = 0;
-    for (; i + 1 < sizeof(ascii) && lpModuleName[i] != 0; ++i)
-        ascii[i] = (char)(lpModuleName[i] & 0xFF);
-    ascii[i] = 0;
+    if (Duet32WideToAscii(lpModuleName, ascii, (int)sizeof(ascii)) == 0)
+        return (HANDLE)0;
     return GetModuleHandleA(ascii);
 }
 
@@ -553,12 +557,32 @@ __declspec(dllexport) void __stdcall GetStartupInfoW(void* lpStartupInfo)
     GetStartupInfoA(lpStartupInfo);
 }
 
+/* CreatePipe over SYS_WIN32_CREATE_PIPE (186), as in the PE32+ DLL. The
+ * kernel writes two 64-bit handles; a file handle fits in 31 bits. */
+__declspec(dllexport) BOOL __stdcall CreatePipe(HANDLE* rd, HANDLE* wr, void* sa, DWORD sz)
+{
+    (void)sa;
+    (void)sz;
+    unsigned long long read_h = 0;
+    unsigned long long write_h = 0;
+    if (rd == (HANDLE*)0 || wr == (HANDLE*)0 ||
+        duet_syscall2(186, (unsigned)(unsigned long)&read_h, (unsigned)(unsigned long)&write_h) != 0)
+    {
+        SetLastError(8u /* ERROR_NOT_ENOUGH_MEMORY */);
+        return 0;
+    }
+    *rd = (HANDLE)(unsigned long)read_h;
+    *wr = (HANDLE)(unsigned long)write_h;
+    return 1;
+}
+
 /* GetFileType — type of the named file handle:
  *   FILE_TYPE_CHAR (0x2) for the three std handles — what MSVC CRT's
  *     "is stdout a console?" check wants.
  *   FILE_TYPE_DISK (0x1) for kernel file handles, so a caller that
  *     gates seeking on "is this seekable?" gets the right answer for
  *     a CreateFile* handle.
+ *   FILE_TYPE_PIPE (0x3) for a pipe end.
  *   FILE_TYPE_UNKNOWN (0x0) otherwise. */
 __declspec(dllexport) DWORD __stdcall GetFileType(HANDLE hFile)
 {
@@ -920,34 +944,92 @@ __declspec(dllexport) BOOL __stdcall HeapDestroy(HANDLE hHeap)
  * Expand / GetEnvironmentStrings / Free) live in kernel32_32_env.c,
  * backed by the per-process table in kernel32_32_envtable.h. */
 
-/* GetModuleFileNameA — read the real module name populated in
- * kProcEnvVa+0x40 (prepending "X:\\" when it has no drive prefix),
- * falling back to "X:\\a.exe". */
-__declspec(dllexport) DWORD __stdcall GetModuleFileNameA(HANDLE hModule, char* lpFilename, DWORD nSize)
+__declspec(dllexport) DWORD __stdcall GetFileAttributesA(const char* lpFileName);
+
+/* Full path of a loaded module (NULL = the EXE) into out[cap]. Returns the
+ * length, or 0 when `module` is not the base of a loaded module. The EXE path
+ * is the name at kProcEnvVa+0x40, with "X:\\" in front when it has no drive. */
+static DWORD k32_module_path(HANDLE module, char* out, DWORD cap)
 {
-    (void)hModule;
-    if (lpFilename == (char*)0 || nSize == 0)
-        return 0;
     const char* name = (const char*)(DUET32_PROCENV_VA + 0x40u);
+    const unsigned base = (unsigned)(unsigned long)module;
+    char leaf[128];
+    DWORD n = 0;
+    DWORD dir = 0;
     if (name[0] == '\0')
         name = "a.exe";
-    const int has_drive =
-        (((name[0] >= 'A' && name[0] <= 'Z') || (name[0] >= 'a' && name[0] <= 'z')) && name[1] == ':');
+    if (!(((name[0] >= 'A' && name[0] <= 'Z') || (name[0] >= 'a' && name[0] <= 'z')) && name[1] == ':'))
+    {
+        out[n++] = 'X';
+        out[n++] = ':';
+        out[n++] = '\\';
+    }
+    for (DWORD i = 0; name[i] != '\0' && n + 1 < cap; ++i)
+        out[n++] = name[i] == '/' ? '\\' : name[i];
+    out[n] = '\0';
+    if (base == 0u || module == GetModuleHandleA((const char*)0))
+        return n;
+
+    if ((unsigned)duet_syscall1(207 /* SYS_MODULE_BASE_BY_VA */, base) != base ||
+        duet_pe_module_name(module, leaf, sizeof(leaf)) == 0u)
+        return 0;
+    /* Beside the EXE if the file is there, otherwise in the system directory,
+     * X:\, where our own DLLs live.
+     * GAP: the directory of a DLL loaded from a subdirectory is not recorded, so
+     * it is named X:\ too, where it is not - revisit when the kernel's image
+     * table keeps the load path. */
+    const DWORD error = GetLastError();
+    for (DWORD i = 0; i < n; ++i)
+        if (out[i] == '\\')
+            dir = i + 1;
+    for (int pass = 0; pass < 2; ++pass)
+    {
+        DWORD o = pass == 0 ? dir : 3u;
+        if (pass == 1)
+        {
+            out[0] = 'X';
+            out[1] = ':';
+            out[2] = '\\';
+        }
+        for (DWORD i = 0; leaf[i] != '\0'; ++i)
+        {
+            if (o + 1 >= cap)
+                return 0;
+            out[o++] = leaf[i];
+        }
+        out[o] = '\0';
+        n = o;
+        if (GetFileAttributesA(out) != 0xFFFFFFFFu)
+            break;
+        SetLastError(error); /* the probe's, not the caller's */
+    }
+    return n;
+}
+
+/* GetModuleFileNameA: the length, or nSize with ERROR_INSUFFICIENT_BUFFER when
+ * the path was cut, or 0 with ERROR_MOD_NOT_FOUND. */
+__declspec(dllexport) DWORD __stdcall GetModuleFileNameA(HANDLE hModule, char* lpFilename, DWORD nSize)
+{
+    char path[260];
+    if (lpFilename == (char*)0 || nSize == 0)
+    {
+        SetLastError(87u /* ERROR_INVALID_PARAMETER */);
+        return 0;
+    }
+    const DWORD len = k32_module_path(hModule, path, sizeof(path));
+    if (len == 0)
+    {
+        SetLastError(126u /* ERROR_MOD_NOT_FOUND */);
+        return 0;
+    }
     DWORD i = 0;
-    if (!has_drive && nSize > 3)
-    {
-        lpFilename[i++] = 'X';
-        lpFilename[i++] = ':';
-        lpFilename[i++] = '\\';
-    }
-    DWORD s = 0;
-    while (i + 1 < nSize && name[s] != '\0')
-    {
-        lpFilename[i++] = (name[s] == '/') ? '\\' : name[s];
-        ++s;
-    }
+    for (; i < len && i + 1 < nSize; ++i)
+        lpFilename[i] = path[i];
     lpFilename[i] = '\0';
-    return i;
+    if (len < nSize)
+        return len;
+    SetLastError(122u /* ERROR_INSUFFICIENT_BUFFER */);
+    return nSize;
 }
 
 /* ------------------------------------------------------------------

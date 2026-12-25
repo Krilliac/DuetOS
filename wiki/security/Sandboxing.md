@@ -132,8 +132,8 @@ FAT32 folders to it (`kernel/proc/path_grants.h`, `Process::path_grants`):
   tests: `test_app_path_grants` (`app_path_grants_sessions.h`),
   `test_auth_gui_logout_gl` (`auth_desktop_account_cases.h`).
 
-A write grant replaces `kCapFsWrite` for create, rename, mkdir, unlink, write
-and truncate, and only inside the data folder: `VfsMapPathForProcess` reports
+A write grant replaces `kCapFsWrite` for create, rename, mkdir, rmdir, unlink,
+write and truncate, and only inside the data folder: `VfsMapPathForProcess` reports
 every other target as read-only to such a process, and a file handle carries a
 mark (`kPathGrantWriteRow`) without which it cannot be written through.
 Programs started any other way (`SYS_SPAWN` from a trusted process, services,
@@ -214,9 +214,8 @@ guard's prompt are not counted: that time is the user's. See
 - **Change notifications** on a granted folder never fire: the watch keeps
   the path as the program spelled it (`/disk/0/...`) and events are recorded
   relative to the volume.
-- **Removing a folder**: `DeleteFile` refuses one and `RemoveDirectoryA/W` are
-  stubs that fail, so an app can empty a folder in its data folder but not
-  remove it.
+- **Removing a folder**: a 32-bit program cannot remove one in its data folder,
+  because the PE32 `kernel32.dll` has no `RemoveDirectory`.
 - **Compositor isolation**: a sandbox process can post a window today.
   Co-process window-content read-back is gated by HWND ownership but
   not impossible-to-read by construction.

@@ -342,7 +342,9 @@ bytes.
 
 Two loader-facing syscalls reach this surface from user mode:
 `SYS_DLL_LOAD_FROM_PATH` (205) loads a built-in DLL by name, or a DLL
-beside the program by relative path, together with the DLLs it needs, and
+beside the program by relative path, together with the DLLs it needs
+(`/lib/<name>` means the built-in one only, here and in
+`SYS_DLL_BASE_BY_NAME`, 172), and
 `SYS_COMPAT_QUERY` (206) exposes the per-image compat / API-set policy state
 to a caller. See [Syscalls](Syscalls.md).
 

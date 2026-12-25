@@ -36,6 +36,7 @@ extern unsigned int dp_ntdll_filter_token(void* existing, unsigned long flags, v
 extern unsigned int dp_ntdll_impersonate_thread(void* server, void* client, void* qos);
 extern unsigned int dp_ntdll_impersonate_anon(void* thread);
 extern unsigned int dp_ntdll_path_call(int which, void* object_attributes);
+extern int dp_ntdll_object_path(void* object_attributes, char path[256]);
 extern unsigned int dp_ntdll_create_user_process(void* process_parameters);
 extern unsigned int dp_ntdll_adjust_privileges(int disable_all, void* new_state, unsigned long buffer_length,
                                                void* previous_state, unsigned long* return_length);
@@ -190,7 +191,7 @@ static void test_wide_names_are_not_substituted(void)
         W2A_EXPECT(g_int80_returned > 0);
         set_unicode(&us, kNoByte);
         g_int80_returned = 0;
-        W2A_EXPECT(dp_ntdll_path_call(which, &oa) == 0xC000000Du);
+        W2A_EXPECT(dp_ntdll_path_call(which, &oa) == 0xC0000033u);
         W2A_EXPECT(g_int80_returned == 0);
     }
 
@@ -211,6 +212,110 @@ static void test_wide_names_are_not_substituted(void)
         W2A_EXPECT(dp_ntdll_create_user_process(params) == 0xC000000Du);
         W2A_EXPECT(g_int80_returned == 0);
     }
+}
+
+/* R3-I2: "\??\C:\x" is the file CreateFile means with "C:\x"; a name without
+ * "\??\" is in the kernel's own tree. NT names are complete: nothing in them is
+ * worked out, and what has no meaning is refused. */
+static void test_file_names(void)
+{
+    static const struct
+    {
+        const char *name, *path; /* NULL: refused before any syscall */
+    } kCases[] = {
+        {"\\??\\C:\\a.txt", "/disk/0/a.txt"},
+        {"\\??\\x:\\Dir\\a.txt", "/disk/0/Dir/a.txt"},
+        {"\\??\\D:\\a.txt", "/disk/1/a.txt"},
+        {"\\DosDevices\\D:\\a.txt", "/disk/1/a.txt"},
+        {"\\??\\M:\\a.txt", "/disk/10/a.txt"},
+        {"\\??\\C:\\", "/disk/0"},
+        {"\\??\\C:\\dir\\", "/disk/0/dir"},
+        {"C:\\a.txt", "/disk/0/a.txt"},
+        {"/tmp/a", "/tmp/a"},
+        {"\\etc\\version", "/etc/version"},
+        {"\\??\\C:name", 0},
+        {"\\??\\A:\\a.txt", 0},
+        {"\\??\\C:\\a\\..\\b", 0},
+        {"\\??\\C:\\a*", 0},
+        {"\\??\\C:\\a:s", 0},
+        {"\\??\\UNC\\server\\share\\a", 0},
+        {"\\??\\NUL", 0},
+        {"\\??\\", 0},
+        {"a.txt", 0},
+    };
+    for (unsigned i = 0; i < sizeof(kCases) / sizeof(kCases[0]); ++i)
+    {
+        wchar_t16 wide[64];
+        char path[256] = "";
+        unsigned n = 0;
+        do
+            wide[n] = (wchar_t16)(unsigned char)kCases[i].name[n];
+        while (kCases[i].name[n++] != '\0');
+        UNICODE_STRING us;
+        OBJECT_ATTRIBUTES oa;
+        memset(&oa, 0, sizeof(oa));
+        oa.ObjectName = &us;
+        set_unicode(&us, wide);
+        const char* const want = kCases[i].path;
+        const int found = dp_ntdll_object_path(&oa, path);
+        const int right = want ? found && strcmp(path, want) == 0 : !found;
+        reset_unlink();
+        const int deleted = NtDeleteFile(&oa) == NTSTATUS_SUCCESS && g_unlink_calls == 1;
+        const int folder = kCases[i].name[n - 2u] == '\\'; /* not the name of a file */
+        const int right_file = want && !folder ? deleted && strcmp(g_last_unlink, want) == 0 : g_unlink_calls == 0;
+        if (!right || !right_file)
+            printf("  \"%s\": \"%s\", NtDeleteFile \"%s\"\n", kCases[i].name, found ? path : "refused",
+                   g_unlink_calls ? g_last_unlink : "refused");
+        W2A_EXPECT(right && right_file);
+
+        /* A name relative to a handle is not one relative to the root. */
+        oa.RootDirectory = (HANDLE)0x1234;
+        reset_unlink();
+        W2A_EXPECT(!dp_ntdll_object_path(&oa, path));
+        W2A_EXPECT(NtDeleteFile(&oa) != NTSTATUS_SUCCESS && g_unlink_calls == 0);
+    }
+}
+
+/* R4-N1 and N2: a refused name says why, and only the name of a directory ends
+ * in a separator. 0: the call reaches the kernel. */
+static void test_refused_file_names(void)
+{
+    static wchar_t16 too_long[300] = {'\\', '?', '?', '\\', 'C', ':', '\\'};
+    for (unsigned i = 7; i < 299u; ++i)
+        too_long[i] = 'a';
+    static const wchar_t16 kFloppy[] = {'\\', '?', '?', '\\', 'A', ':', '\\', 'a', 0};
+    static const wchar_t16 kStar[] = {'\\', '?', '?', '\\', 'C', ':', '\\', '*', 0};
+    static const wchar_t16 kFolder[] = {'\\', '?', '?', '\\', 'C', ':', '\\', 'a', '\\', 0};
+    const struct
+    {
+        const wchar_t16* name;
+        unsigned int file, attributes, directory;
+    } kCases[] = {
+        {kFloppy, 0xC000003Au, 0xC000003Au, 0xC000003Au},
+        {kStar, 0xC0000033u, 0xC0000033u, 0xC0000033u},
+        {too_long, 0xC0000106u, 0xC0000106u, 0xC0000106u},
+        {kFolder, 0xC0000033u, 0u, 0u},
+    };
+    UNICODE_STRING us;
+    OBJECT_ATTRIBUTES oa;
+    memset(&oa, 0, sizeof(oa));
+    oa.ObjectName = &us;
+    W2A_EXPECT(dp_int80_trap_install() == 0);
+    for (unsigned i = 0; i < sizeof(kCases) / sizeof(kCases[0]); ++i)
+    {
+        set_unicode(&us, kCases[i].name);
+        for (int which = 0; which < 4; ++which)
+        {
+            const unsigned int want = which == 2   ? kCases[i].attributes
+                                      : which == 3 ? kCases[i].directory
+                                                   : kCases[i].file;
+            g_int80_returned = 0;
+            const unsigned int got = dp_ntdll_path_call(which, &oa);
+            W2A_EXPECT(want != 0u ? got == want && g_int80_returned == 0 : g_int80_returned > 0);
+        }
+    }
+    W2A_EXPECT(dp_ntdll_path_call(0, (void*)0) == 0xC000000Du);
+    W2A_EXPECT(dp_ntdll_path_call(2, (void*)0) == 0xC000000Du);
 }
 
 /* NtAdjustPrivilegesToken: BufferLength is the size of PreviousState. The
@@ -276,6 +381,8 @@ static void test_adjust_privileges_lengths(void)
 
 int main(void)
 {
+    test_file_names();
+    test_refused_file_names();
     setvbuf(stdout, (char*)0, _IONBF, 0);
     test_query_object_covers_every_handle_row();
     test_nt_delete_file_validation();

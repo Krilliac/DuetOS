@@ -1376,6 +1376,7 @@ duetos_embed_smoke_pe(power_smoke    kBinPowerSmokeBytes)
 duetos_embed_smoke_pe(heap_smoke     kBinHeapSmokeBytes)
 duetos_embed_smoke_pe(thread2_smoke  kBinThread2SmokeBytes)
 duetos_embed_smoke_pe(ipc_smoke      kBinIpcSmokeBytes)
+duetos_embed_smoke_pe(answers_smoke  kBinAnswersSmokeBytes)
 duetos_embed_smoke_pe(jobobj_smoke   kBinJobobjSmokeBytes)
 duetos_embed_smoke_pe(console2_smoke kBinConsole2SmokeBytes)
 duetos_embed_smoke_pe(dns_smoke      kBinDnsSmokeBytes)
@@ -1591,6 +1592,9 @@ duetos_embed_blob(generated_kernel32_dll.h
         "${CMAKE_SOURCE_DIR}/userland/libs/kernel32/kernel32_interlocked.c"
         "${CMAKE_SOURCE_DIR}/userland/libs/kernel32/kernel32_strmem.c"
         "${CMAKE_SOURCE_DIR}/userland/libs/kernel32/kernel32_env.c"
+        "${CMAKE_SOURCE_DIR}/userland/libs/common/pe_module_name.h"
+        "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_view_sync.h"
+        "${CMAKE_SOURCE_DIR}/userland/libs/kernel32/kernel32_ansi.c"
         "${CMAKE_SOURCE_DIR}/userland/libs/kernel32/kernel32_locale.c"
         "${CMAKE_SOURCE_DIR}/userland/libs/kernel32/kernel32_io.c"
         "${CMAKE_SOURCE_DIR}/userland/libs/kernel32/kernel32_dir_notify.h"
@@ -1602,6 +1606,7 @@ duetos_embed_blob(generated_kernel32_dll.h
         "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_handle_bands.h"
         "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_srwlock.h"
         "${CMAKE_SOURCE_DIR}/userland/libs/kernel32/kernel32_fs.c"
+        "${CMAKE_SOURCE_DIR}/userland/libs/kernel32/kernel32_path.c"
         "${CMAKE_SOURCE_DIR}/userland/libs/kernel32/kernel32_fattr.h"
         "${CMAKE_SOURCE_DIR}/userland/libs/kernel32/wtimer_apc.h"
         "${CMAKE_SOURCE_DIR}/userland/libs/kernel32/kernel32_psapi.c"
@@ -1638,6 +1643,8 @@ duetos_embed_blob(generated_kernel32_32_dll.h
         "${CMAKE_SOURCE_DIR}/userland/libs/common/duet32_process_exit.h"
         "${CMAKE_SOURCE_DIR}/userland/libs/common/duet32_syscall.h"
         "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_seh32.h"
+        "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_view_sync.h"
+        "${CMAKE_SOURCE_DIR}/userland/libs/common/pe_module_name.h"
         "${CMAKE_SOURCE_DIR}/userland/libs/user32_32/user32_32_mui_paths.h"
     COMMENT "Compiling + embedding kernel32_32.dll (i386 PE32 companion)")
 
@@ -1806,6 +1813,7 @@ duetos_embed_blob(generated_msvcrt_dll.h
     EXTRA_DEPS
         "${CMAKE_SOURCE_DIR}/userland/libs/msvcrt/msvcrt_exc.h"
         "${CMAKE_SOURCE_DIR}/userland/libs/kernel32/kernel32_wpath.h"
+        "${CMAKE_SOURCE_DIR}/userland/libs/msvcrt/msvcrt_names.c"
     COMMENT "Compiling + embedding msvcrt.dll (string intrinsics, CRT locks, std::exception)")
 
 duetos_embed_blob(generated_ntdll_dll.h
@@ -1928,6 +1936,7 @@ duetos_embed_blob(generated_advapi32_dll.h
     SCRIPT  "${CMAKE_SOURCE_DIR}/tools/build/build-advapi32-dll.sh"
     SRC     "${CMAKE_SOURCE_DIR}/userland/libs/advapi32/advapi32.c"
     EXTRA_DEPS
+        "${CMAKE_SOURCE_DIR}/userland/libs/advapi32/advapi32_answers.c"
         "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_security_acl.h"
         "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_capi_hash.h"
         "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_aes.h"
@@ -1938,6 +1947,7 @@ duetos_embed_blob(generated_ucrtbase_dll.h
     SCRIPT  "${CMAKE_SOURCE_DIR}/tools/build/build-ucrtbase-dll.sh"
     SRC     "${CMAKE_SOURCE_DIR}/userland/libs/ucrtbase/ucrtbase.c"
     EXTRA_DEPS
+        "${CMAKE_SOURCE_DIR}/userland/libs/common/crt_fpcontrol.h"
         "${CMAKE_SOURCE_DIR}/userland/libs/common/crt_strftime.h"
         "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_strtod.h"
         "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_math_ieee754.h"

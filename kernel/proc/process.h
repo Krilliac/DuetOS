@@ -3095,6 +3095,10 @@ u64 ProcessResolveDllExportByBase(const Process* proc, u64 base_va, const char* 
 /// to match in form). Returns 0 on miss.
 u64 ProcessFindDllBaseByName(const Process* proc, const char* dll_name);
 
+/// The same for a DLL that is linked into the kernel: 0 when the module of that
+/// name was loaded from a file.
+u64 ProcessFindBuiltinDllBaseByName(const Process* proc, const char* dll_name);
+
 /// TID-aware variant of `ProcessFindDllBaseByName`: returns `PendingAttach`
 /// modules only to `caller_tid`, and hides `Unloading` modules from all callers.
 u64 ProcessFindDllBaseByNameForTid(const Process* proc, const char* dll_name, u64 caller_tid);

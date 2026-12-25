@@ -30,6 +30,8 @@ core::Process g_proc{};
 constexpr u64 kGoodUser = 0x4000;
 bool g_copy_ok = true;
 u64 g_copied[3] = {0, 0, 0};
+int g_page_writes = 0;
+char g_program_name[256] = {};
 
 u64 UsedRows()
 {
@@ -98,8 +100,11 @@ u64 CloseForProcess(core::Process*, u64)
 
 namespace duetos::mm
 {
-bool AddressSpaceWriteUserMemory(AddressSpace*, u64, const void*, u64)
+bool AddressSpaceWriteUserMemory(AddressSpace*, u64 user_va, const void* kernel_src, u64 len)
 {
+    ++g_page_writes;
+    if (user_va == win32::kProcEnvVa + win32::kProcEnvStringOff && len <= sizeof(g_program_name))
+        std::memcpy(g_program_name, kernel_src, len);
     return true;
 }
 } // namespace duetos::mm
@@ -131,6 +136,7 @@ struct SpawnStdioPrepareContext
     bool want_process_handle = false;
     bool want_thread_row = false;
     const char* cwd = nullptr;
+    char module_path[256] = {};
     u64 process_handle = 0;
     u64 thread_row = core::Process::kWin32ForeignThreadCap;
 };
@@ -155,6 +161,14 @@ bool PrepareForTest(core::Process* parent, core::Process* child, bool suspended)
     g_context.start_suspended = suspended;
     g_context.want_process_handle = true;
     g_context.want_thread_row = suspended;
+    return PrepareChildStdio(child, &g_context);
+}
+
+bool PrepareNamedForTest(core::Process* parent, core::Process* child, const char* module_path)
+{
+    g_context = SpawnStdioPrepareContext{};
+    g_context.parent = parent;
+    std::strncpy(g_context.module_path, module_path, sizeof(g_context.module_path) - 1);
     return PrepareChildStdio(child, &g_context);
 }
 
@@ -196,6 +210,38 @@ int main()
     using duetos::subsystems::win32::ReleaseForTest;
     using duetos::subsystems::win32::ReserveForTest;
     static core::Process child{};
+
+    // R3-I3: a child knows its own path: LoadLibrary and GetModuleFileName take
+    // the program's directory from there.
+    using duetos::subsystems::win32::PrepareNamedForTest;
+    alignas(16) static unsigned char address_space[16];
+    child.as = reinterpret_cast<duetos::mm::AddressSpace*>(address_space);
+    EXPECT_TRUE(PrepareNamedForTest(&g_proc, &child, "X:\\app\\run.exe"));
+    EXPECT_EQ(std::strcmp(g_program_name, "X:\\app\\run.exe"), 0);
+    char longest[256];
+    std::memset(longest, 'p', 255);
+    longest[255] = '\0';
+    EXPECT_TRUE(PrepareNamedForTest(&g_proc, &child, longest));
+    EXPECT_EQ(std::strcmp(g_program_name, longest), 0);
+    char name[256];
+    using duetos::win32::ProcEnvWin32Path;
+    EXPECT_TRUE(ProcEnvWin32Path(0, "/app/run.exe", name, sizeof(name)) && std::strcmp(name, "X:\\app\\run.exe") == 0);
+    EXPECT_TRUE(ProcEnvWin32Path(1, "/run.exe", name, sizeof(name)) && std::strcmp(name, "D:\\run.exe") == 0);
+    EXPECT_TRUE(ProcEnvWin32Path(23, "/a", name, sizeof(name)) && std::strcmp(name, "Z:\\a") == 0);
+    EXPECT_TRUE(!ProcEnvWin32Path(21, "/a", name, sizeof(name)) && name[0] == '\0'); // X: is disk 0
+    EXPECT_TRUE(!ProcEnvWin32Path(24, "/a", name, sizeof(name)) && name[0] == '\0');
+    EXPECT_TRUE(!ProcEnvWin32Path(~0u, "/a", name, sizeof(name)) && name[0] == '\0');
+    EXPECT_TRUE(ProcEnvWin32Path(0, "/ab", name, 6) && std::strcmp(name, "X:\\ab") == 0);
+    EXPECT_TRUE(!ProcEnvWin32Path(0, "/abc", name, 6) && name[0] == '\0');
+    // No path, a Linux program or no address space: the page stays as it is.
+    g_page_writes = 0;
+    EXPECT_TRUE(PrepareNamedForTest(&g_proc, &child, ""));
+    child.abi_flavor = core::kAbiLinux;
+    EXPECT_TRUE(PrepareNamedForTest(&g_proc, &child, "X:\\app\\run.exe"));
+    child.abi_flavor = core::kAbiNative;
+    child.as = nullptr;
+    EXPECT_TRUE(PrepareNamedForTest(&g_proc, &child, "X:\\app\\run.exe"));
+    EXPECT_EQ(g_page_writes, 0);
 
     // Success: a row is claimed and {handle, tid} reaches the caller.
     Reset();

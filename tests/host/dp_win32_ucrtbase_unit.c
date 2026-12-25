@@ -43,11 +43,6 @@ static long long ucrt_sys_truncate_raw(long long h, long long sz)
 {
     return dp_ucrt_mock_truncate(h, sz);
 }
-static long long ucrt_sys_query_attrs_raw(const char* p, long long len, void* info, long long cap)
-{
-    return dp_ucrt_mock_query_attrs(p, len, info, cap);
-}
-
 void dp_ucrt_mock_process_exit(unsigned int code) __attribute__((noreturn));
 __attribute__((unused, noreturn)) static void ucrt_sys_process_exit(unsigned int code)
 {
@@ -148,4 +143,15 @@ int dp_ucrt_wformat(unsigned short* out, int cap, const unsigned short* fmt, ...
     const int n = vswprintf_s(out, (size_t)cap, fmt, ap);
     va_end(ap);
     return n;
+}
+
+/* The current directory the DLL reads; a buffer of no use when it reads none. */
+char* dp_ucrt_directory_slot(void)
+{
+#ifdef DUET_PROCESS_DIRECTORY_SLOT
+    return DUET_PROCESS_DIRECTORY_SLOT;
+#else
+    static char none[128];
+    return none;
+#endif
 }

@@ -112,6 +112,7 @@ declare -A APPS=(
     [heap_smoke]="-lkernel32"
     [thread2_smoke]="-lkernel32"
     [ipc_smoke]="-lkernel32"
+    [answers_smoke]="-lkernel32 -ladvapi32 -luser32"
     [jobobj_smoke]="-lkernel32"
     [console2_smoke]="-lkernel32"
     [dns_smoke]="-lkernel32 -lws2_32"

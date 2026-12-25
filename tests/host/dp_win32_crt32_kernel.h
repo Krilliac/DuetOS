@@ -13,6 +13,8 @@
 #ifndef DUETOS_DP_WIN32_CRT32_KERNEL_H
 #define DUETOS_DP_WIN32_CRT32_KERNEL_H
 
+#include "k32_name_runtimes.h"
+
 #include <stdint.h>
 #include <string.h>
 
@@ -95,6 +97,7 @@ static int fk_on_volume(const char* path)
 
 static const char* fk_path(unsigned long long ptr, unsigned long long len)
 {
+    name_seen((const char*)(uintptr_t)ptr, len);
     if (len == 0u || len >= 256u || ptr == 0u)
         return (const char*)0;
     const char* p = (const char*)(uintptr_t)ptr;

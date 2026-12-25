@@ -110,6 +110,9 @@ DWORD GetTickCount(void)
     return 1u;
 }
 
+/* kernel32_32_startup.c: ExitThread runs the thread's FLS callbacks first. */
+void k32_32_fls_thread_exit(void) {}
+
 #define __declspec(x)
 #define __stdcall
 #include "../../userland/libs/kernel32_32/kernel32_32_sync.c"

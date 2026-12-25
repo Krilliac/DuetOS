@@ -1346,6 +1346,58 @@ __declspec(dllexport) BOOL TryEnterCriticalSection(void* cs)
     return 0; /* Contended; do NOT spin. */
 }
 
+/* EnterCriticalSection for a lock of this DLL that ExitProcess needs. It always
+ * returns with the lock: at once when the owner was terminated, and when one
+ * owner lives but has got no further for about five seconds (it may be
+ * suspended). The count in the third field tells work from standing still. */
+void kernel32_critsec_take_at_exit(void* cs)
+{
+    CritSecPtr owner = (CritSecPtr)cs;
+    long long seen_holder = 0;
+    long long seen_steps = 0;
+    for (int naps = 0; !TryEnterCriticalSection(cs);)
+    {
+        long long holder = __atomic_load_n(owner, __ATOMIC_SEQ_CST);
+        if (holder == 0)
+            continue;
+        const long long steps = __atomic_load_n(owner + 2, __ATOMIC_SEQ_CST);
+        if (holder != seen_holder || steps != seen_steps)
+            naps = 0;
+        seen_holder = holder;
+        seen_steps = steps;
+        if (naps >= 500 || kernel32_pipe_ext_op(9 /* kWin32ExtThreadAlive */, (unsigned long long)holder, 0) == 0)
+        {
+            if (__atomic_compare_exchange_n(owner, &holder, syscall_get_tid(), 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST))
+            {
+                owner[1] = 1;
+                return;
+            }
+            continue;
+        }
+        Sleep(10);
+        ++naps;
+    }
+}
+
+int kernel32_critsec_owned(void* cs)
+{
+    return __atomic_load_n((CritSecPtr)cs, __ATOMIC_SEQ_CST) == syscall_get_tid();
+}
+
+/* LeaveCriticalSection for a lock that ExitProcess may have taken meanwhile. The
+ * owner goes from us to nobody in one step, so a lock that was taken stays. */
+void kernel32_critsec_leave_owned(void* cs)
+{
+    CritSecPtr owner = (CritSecPtr)cs;
+    long long tid = syscall_get_tid();
+    if (__atomic_load_n(owner, __ATOMIC_SEQ_CST) != tid)
+        return;
+    if (owner[1] > 1)
+        owner[1] = owner[1] - 1;
+    else
+        (void)__atomic_compare_exchange_n(owner, &tid, 0, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+}
+
 /* ------------------------------------------------------------------
  * SRWLock — true multi-reader / single-writer 8-byte lock
  *
@@ -1429,33 +1481,35 @@ __declspec(dllexport) BOOL TryAcquireSRWLockShared(void* lock)
 /* ------------------------------------------------------------------
  * InitOnceExecuteOnce
  *
- * INIT_ONCE is an 8-byte slot we interpret as:
- *     0 = untouched
- *     1 = initialiser running
- *     2 = done
- *
- * Single CAS 0->1 picks the initialiser; losers spin-yield
- * until the slot reaches 2. Null InitFn legitimately marks
- * "complete without running anything".
+ * The INIT_ONCE word uses the encoding described at
+ * InitOnceBeginInitialize below.
  * ------------------------------------------------------------------ */
 
 typedef BOOL (*InitOnceFn)(void* InitOnce, void* Parameter, void** Context);
 
+__declspec(dllexport) BOOL InitOnceBeginInitialize(void* InitOnce, unsigned long dwFlags, BOOL* fPending,
+                                                   void** lpContext);
+__declspec(dllexport) BOOL InitOnceComplete(void* InitOnce, unsigned long dwFlags, void* lpContext);
+
+/* The callback form over the two-call form, so both share one block encoding:
+ * the stored context reaches every caller, a failed callback leaves the block
+ * untouched for the next one, and waiters park instead of yield-spinning. */
 __declspec(dllexport) BOOL InitOnceExecuteOnce(void* InitOnce, InitOnceFn InitFn, void* Parameter, void** Context)
 {
-    long long volatile* slot = (long long volatile*)InitOnce;
-    long long expected = 0;
-    if (__atomic_compare_exchange_n(slot, &expected, 1LL, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST))
+    BOOL pending = 0;
+    void* stored = (void*)0;
+    if (!InitOnceBeginInitialize(InitOnce, 0u, &pending, &stored))
+        return 0;
+    if (pending)
     {
-        /* We won the CAS — run the initialiser (if any). */
-        if (InitFn != (InitOnceFn)0)
-            InitFn(InitOnce, Parameter, Context);
-        *slot = 2; /* Mark done. */
-        return 1;
+        /* A null callback means "mark done without running anything". */
+        const BOOL ok = InitFn == (InitOnceFn)0 || InitFn(InitOnce, Parameter, &stored);
+        const BOOL completed = InitOnceComplete(InitOnce, ok ? 0u : 0x4u /* INIT_ONCE_INIT_FAILED */, stored);
+        if (!ok || !completed)
+            return 0;
     }
-    /* Lost the CAS — wait for the winner to mark it done. */
-    while (__atomic_load_n(slot, __ATOMIC_SEQ_CST) != 2)
-        syscall_yield();
+    if (Context != (void**)0)
+        *Context = stored;
     return 1;
 }
 
@@ -1487,6 +1541,7 @@ static long long waitaddr_load(const volatile void* p, unsigned long long size)
     }
 }
 
+#ifndef DUETOS_K32_SYNC_HOST_TEST /* the host test supplies the wait and wake calls */
 __declspec(dllexport) BOOL WaitOnAddress(volatile void* Address, void* CompareAddress, SIZE_T AddressSize,
                                          DWORD dwMilliseconds)
 {
@@ -1504,6 +1559,7 @@ __declspec(dllexport) BOOL WaitOnAddress(volatile void* Address, void* CompareAd
     return rv ? 1 : 0; /* 0 == timed out */
 }
 
+#endif
 __declspec(dllexport) void WakeByAddressSingle(void* Address)
 {
     long long rv;
@@ -1514,6 +1570,7 @@ __declspec(dllexport) void WakeByAddressSingle(void* Address)
                      : "memory");
     (void)rv;
 }
+#ifndef DUETOS_K32_SYNC_HOST_TEST
 
 __declspec(dllexport) void WakeByAddressAll(void* Address)
 {
@@ -1525,6 +1582,7 @@ __declspec(dllexport) void WakeByAddressAll(void* Address)
                      : "memory");
     (void)rv;
 }
+#endif
 
 /* ------------------------------------------------------------------
  * Condition variables — the standard sequence-counter algorithm
