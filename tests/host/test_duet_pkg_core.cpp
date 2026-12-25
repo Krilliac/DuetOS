@@ -16,6 +16,8 @@
 
 #include "host_test_helper.h"
 
+#include <cstdarg>
+#include <cstdio>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -129,6 +131,17 @@ void println(const char* s)
     if (s != nullptr)
         g_vfs.stdout_log += s;
     g_vfs.stdout_log += '\n';
+}
+
+size_t print_fmt(const char* fmt, ...)
+{
+    char line[1024];
+    va_list ap;
+    va_start(ap, fmt);
+    const int n = std::vsnprintf(line, sizeof(line), fmt, ap);
+    va_end(ap);
+    g_vfs.stdout_log += line;
+    return n > 0 ? static_cast<size_t>(n) : 0u;
 }
 
 unsigned long duet_file_open(const char* path)
