@@ -11732,6 +11732,15 @@ if(NOT MSVC)
     target_compile_options(test_d3dcompile_file PRIVATE ${_dp_win32_c_flags})
     add_test(NAME d3dcompile_file COMMAND test_d3dcompile_file)
 
+    # w-win-misc: registry text is UTF-8 in the store, 1252 for A and UTF-16 for W and Nt callers.
+    foreach(_regt advapi32 advapi32_32 ntdll)
+        string(REPLACE "_32" "" _regt_src ${_regt})
+        add_executable(test_reg_text_${_regt} test_reg_text_${_regt_src}.c)
+        target_compile_options(test_reg_text_${_regt} PRIVATE ${_dp_win32_c_flags})
+        add_test(NAME reg_text_${_regt} COMMAND test_reg_text_${_regt})
+    endforeach()
+    target_compile_definitions(test_reg_text_advapi32_32 PRIVATE REG_TEXT_32=1)
+
     add_executable(test_kernel32_32_named_sync test_kernel32_32_named_sync.c)
     target_compile_options(test_kernel32_32_named_sync PRIVATE ${_dp_win32_c_flags})
     add_test(NAME kernel32_32_named_sync COMMAND test_kernel32_32_named_sync)

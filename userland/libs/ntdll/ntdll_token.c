@@ -554,7 +554,7 @@ __declspec(dllexport) NTSTATUS NtQueryKey(HANDLE KeyHandle, ULONG KeyInformation
     *(unsigned*)(out + 24) = (unsigned)fields[2];
     *(unsigned*)(out + 32) = (unsigned)fields[1];
     *(unsigned*)(out + 36) = (unsigned)fields[3];
-    *(unsigned*)(out + 40) = (unsigned)fields[4];
+    *(unsigned*)(out + 40) = (unsigned)fields[4] * 2u; /* stored text doubles at most in UTF-16 */
     return NTSTATUS_SUCCESS;
 }
 

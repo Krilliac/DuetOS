@@ -21983,3 +21983,51 @@ Ruled out:
   than the privilege means.
 - Letting the flags bypass access checks as on Windows: nothing here checks
   files by ACL, so there is nothing to bypass.
+
+## 2026-12-25: registry text is UTF-8 in the store (w-win-misc)
+
+- **The DLLs convert, the kernel stores bytes.** All four registry DLLs
+  (advapi32 and ntdll, 32 and 64 bit) use `duet_reg_text.h`. A new user-mode
+  reader of `SYS_REGISTRY` has to use it too, or treat text as UTF-8.
+- **The hive is version 2.** A version 1 hive is converted at load, per value,
+  by the likelier of the two readings, and kept as `REGISTRY.V1`.
+  An older kernel does not read version 2 and keeps the file.
+- **A value holds 768 bytes** instead of 256, so that every string that fitted
+  still fits, whatever its encoding was.
+
+Ruled out:
+
+- ASCII in the store (the old 32-bit rule): 64-bit programs could already keep
+  any text, and it would have become `?` or an error.
+- UTF-16 in the store: every built-in value, every 32-bit value and the
+  direct readers (ole32) would have had to change, and ASCII would take twice
+  the room.
+- Wide variants of the syscall ops: a new ABI for something that a DLL can do.
+
+## 2026-12-25: winmm's clock and timer thread (w-win-misc)
+
+- **`timeGetTime` moves in 1 ms steps**: it starts at the tick count and moves
+  with `SYS_NOW_NS` (`duet_ms_clock.h`), without a lock, so it stays within a tick of
+  `GetTickCount`, includes time asleep and never goes back.
+- **The `timeSetEvent` thread sleeps until the next timer is due**, for good
+  while none is armed (this replaces the 10 ms poll of the 2026-05-10 entry
+  for winmm). Periodic timers keep their beat and skip what they missed.
+
+Ruled out: `SYS_NOW_NS` / 1000000 alone. It leaves sleep out, has another
+origin than `GetTickCount`, and a 32-bit program sees only its low half.
+
+## 2026-12-25: registry changes are saved by a lazy writer (w-win-misc)
+
+- **A change is saved within seconds, not before the call returns** (2 s after
+  the first unsaved one, at most every 5 s). This replaces the synchronous save
+  of every change. `RegFlushKey`, shutdown, restart and sleep save at once, as
+  Windows documents it.
+- **The price is a window**: a power cut or a kernel panic can lose the last
+  seconds of changes. The replace of the hive file stays crash-safe.
+
+Ruled out:
+
+- Saving when the program ends or closes its key: a program that sets 100
+  values with an open and a close each would still save 100 times.
+- A journal of single changes beside the hive: another file format to recover,
+  for a loss that Windows programs already have to expect.

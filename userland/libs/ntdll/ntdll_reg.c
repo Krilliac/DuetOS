@@ -1,6 +1,8 @@
 #include "ntdll_internal.h"
 #include "ntdll_file_name.h"
 
+#include "../common/duet_reg_text.h"
+
 /* ------------------------------------------------------------------
  * Registry — NtOpenKey + NtQueryValueKey
  *
@@ -682,6 +684,25 @@ __declspec(dllexport) NTSTATUS NtQueryVirtualMemory(HANDLE ProcessHandle, void* 
     return (NTSTATUS)status;
 }
 
+#ifndef DUETOS_NTDLL_REG_VALUE_HOST_TEST
+/* SYS_REGISTRY (130) value ops: rdi=op, rsi=handle, rdx=name, r10=buffer,
+ * r8=size, r9=the &packed out-slot (query) or the REG_* type (set). */
+static long long ntdll_sys_reg_value(long long op, HANDLE key, const char* name, const void* buf,
+                                     unsigned long long size, long long last)
+{
+    long long status;
+    register long long r10_reg __asm__("r10") = (long long)buf;
+    register long long r8_reg __asm__("r8") = (long long)size;
+    register long long r9_reg __asm__("r9") = last;
+    __asm__ volatile("int $0x80"
+                     : "=a"(status)
+                     : "a"((long long)130), "D"(op), "S"((long long)key), "d"((long long)name), "r"(r10_reg),
+                       "r"(r8_reg), "r"(r9_reg)
+                     : "memory");
+    return status;
+}
+#endif
+
 __declspec(dllexport) NTSTATUS NtQueryValueKey(HANDLE KeyHandle, UNICODE_STRING* ValueName, ULONG InfoClass,
                                                void* KeyValueInformation, ULONG Length, ULONG* ResultLength)
 {
@@ -702,28 +723,16 @@ __declspec(dllexport) NTSTATUS NtQueryValueKey(HANDLE KeyHandle, UNICODE_STRING*
         name[chars] = 0;
     }
 
-    /* First trip: size-only query. The kernel-side QueryValue
-     * writes a packed [size:32 | type:32] u64 to r9 even on
-     * STATUS_BUFFER_TOO_SMALL, so we know how much to allocate /
-     * advertise even if the caller's buffer is short. */
-    long long packed = 0;
-    long long status;
-    /* SYS_REGISTRY = 130, op = 3 (kOpQueryValue) */
-    /* Args: rdi=op, rsi=handle, rdx=name, r10=buf (0 = size-only),
-     *       r8=cap (0), r9=&packed. */
-    __asm__ volatile("mov %4, %%r10\n\t"
-                     "mov %5, %%r8\n\t"
-                     "mov %6, %%r9\n\t"
-                     "int $0x80"
-                     : "=a"(status)
-                     : "a"((long long)130), "D"((long long)3), "S"((long long)KeyHandle), "r"((long long)0),
-                       "r"((long long)0), "r"((long long)&packed), "d"((long long)name)
-                     : "r10", "r8", "r9", "memory");
+    /* The value as it is stored; text there is UTF-8 and leaves here as UTF-16. */
+    unsigned char stored[DUET_REG_STORE_MAX];
+    unsigned long long packed = 0; /* size:32 | type:32 */
+    const long long status = ntdll_sys_reg_value(3, KeyHandle, name, stored, sizeof(stored), (long long)&packed);
     if (status != 0)
         return (NTSTATUS)status;
 
-    const unsigned data_size = (unsigned)(packed >> 32);
+    const unsigned stored_size = (unsigned)(packed >> 32);
     const unsigned data_type = (unsigned)(packed & 0xFFFFFFFFu);
+    const unsigned data_size = duet_reg_from_store(data_type, stored, stored_size, 1, (void*)0, 0u);
 
     /* Compute output size in the requested info-class layout.
      * Only KeyValuePartialInformation is implemented in v0;
@@ -763,19 +772,7 @@ __declspec(dllexport) NTSTATUS NtQueryValueKey(HANDLE KeyHandle, UNICODE_STRING*
     out[10] = (unsigned char)((data_size >> 16) & 0xFF);
     out[11] = (unsigned char)((data_size >> 24) & 0xFF);
 
-    /* Second trip: copy bytes into the Data[] tail. */
-    long long status2;
-    __asm__ volatile("mov %4, %%r10\n\t"
-                     "mov %5, %%r8\n\t"
-                     "mov %6, %%r9\n\t"
-                     "int $0x80"
-                     : "=a"(status2)
-                     : "a"((long long)130), "D"((long long)3), "S"((long long)KeyHandle),
-                       "r"((long long)(out + header_size)), "r"((long long)data_size), "r"((long long)&packed),
-                       "d"((long long)name)
-                     : "r10", "r8", "r9", "memory");
-    if (status2 != 0)
-        return (NTSTATUS)status2;
+    (void)duet_reg_from_store(data_type, stored, stored_size, 1, out + header_size, data_size);
     return NTSTATUS_SUCCESS;
 }
 
@@ -792,7 +789,7 @@ __declspec(dllexport) NTSTATUS NtQueryValueKey(HANDLE KeyHandle, UNICODE_STRING*
  *     ULONG           DataSize);
  *
  * v0 forwards to SYS_REGISTRY op=4 (kOpSetValue). Cap on
- * data size = 256 bytes per value (kSidecarDataMax kernel-side);
+ * data size = 768 bytes per value as stored (kSidecarDataMax);
  * larger requests return STATUS_INSUFFICIENT_RESOURCES. The
  * kernel writes the value into a sidecar pool that shadows the
  * static tree on subsequent NtQueryValueKey reads.
@@ -813,18 +810,14 @@ __declspec(dllexport) NTSTATUS NtSetValueKey(HANDLE KeyHandle, UNICODE_STRING* V
         name[i] = (w <= 0x7F) ? (char)w : '?';
     }
     name[chars] = 0;
-    long long status;
-    /* SYS_REGISTRY = 130, op = 4 (kOpSetValue).
-     * Args: rdi=op, rsi=handle, rdx=name, r10=data, r8=size, r9=type. */
-    __asm__ volatile("mov %4, %%r10\n\t"
-                     "mov %5, %%r8\n\t"
-                     "mov %6, %%r9\n\t"
-                     "int $0x80"
-                     : "=a"(status)
-                     : "a"((long long)130), "D"((long long)4), "S"((long long)KeyHandle), "r"((long long)Data),
-                       "r"((long long)DataSize), "r"((long long)Type), "d"((long long)name)
-                     : "r10", "r8", "r9", "memory");
-    return (NTSTATUS)status;
+    unsigned char stored[DUET_REG_STORE_MAX];
+    if (Data != (void*)0 && duet_reg_is_text(Type))
+    {
+        DataSize = duet_reg_to_store(Type, Data, DataSize, 1, stored, sizeof(stored));
+        Data = stored;
+    }
+    /* More than the kernel keeps is refused there, before it reads the data. */
+    return (NTSTATUS)ntdll_sys_reg_value(4, KeyHandle, name, Data, DataSize, (long long)Type);
 }
 
 /* ------------------------------------------------------------------

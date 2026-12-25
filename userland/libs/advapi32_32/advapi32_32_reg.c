@@ -24,17 +24,17 @@
  *
  * Two consequences of that choice, both marked at the call sites:
  *
- *  1. The kernel stores REG_SZ payloads as NARROW ASCII (see the
- *     kRegKeys table in kernel/subsystems/win32/registry.cpp:
- *     "DuetOS\0" is 7 bytes, not 14). The W entry points therefore
- *     transcode on BOTH edges — wide in on set, wide out on query —
- *     so an A caller and a W caller each see their own encoding and
- *     the stored form stays uniform.
+ *  1. Text values are UTF-8 in the store (../common/duet_reg_text.h).
+ *     The A entry points convert from and to Windows-1252, the W ones
+ *     from and to UTF-16, so every caller sees its own encoding and
+ *     the 64-bit DLL reads the same text.
  *
  *  2. A process may hold at most Process::kWin32RegistryCap == 8 open
  *     keys. RegCloseKey returns slots, so a caller that closes what it
  *     opens is unaffected; one that leaks handles runs out.
  */
+
+#include "../common/duet_reg_text.h"
 
 #if !defined(DUETOS_WAVE25_HOST_TEST) && !defined(DUETOS_ADVAPI32_32_REG_HOST_TEST)
 #include "../common/duet32_syscall.h"
@@ -384,21 +384,6 @@ static inline int reg_rights_can_delete(const RegHandleRightsTable* tbl, unsigne
     return 1;
 }
 
-/* Widen `n` narrow ASCII bytes stored at buf[n .. 2n) into little-endian
- * UTF-16 code units at buf[0 .. 2n), in place. Reading ahead of writing
- * is safe: unit i writes bytes 2i and 2i+1, and the not-yet-read source
- * bytes start at n+i+1 > 2i+1 for every i < n. Used when a text value
- * is too large to stage on the stack. */
-static inline void reg_widen_tail_inplace(BYTE* buf, DWORD n)
-{
-    for (DWORD i = 0u; i < n; ++i)
-    {
-        const BYTE c = buf[n + i];
-        buf[2u * i] = c;
-        buf[2u * i + 1u] = 0u;
-    }
-}
-
 #ifndef DUETOS_WAVE25_HOST_TEST
 
 static RegHandleRightsTable s_reg_rights;
@@ -486,17 +471,8 @@ static unsigned reg_a_to_w(const char* src, unsigned n, wchar_t16* dst, unsigned
     return i;
 }
 
-/* True for the REG_* types whose payload is text and therefore has a
- * different byte length in the A and W worlds. */
-static int reg_type_is_text(DWORD type)
-{
-    return type == REG_SZ || type == REG_EXPAND_SZ || type == REG_MULTI_SZ;
-}
-
-/* Widest payload the kernel's mutable tier accepts (kSidecarDataMax);
- * also comfortably above every static value it ships. Doubles as the
- * narrow staging buffer size for the W entry points. */
-#define REG_DATA_MAX 256
+/* The largest value the kernel keeps: every staging buffer below has this size. */
+#define REG_DATA_MAX DUET_REG_STORE_MAX
 
 /* i386 CODEGEN TRAP — do not "simplify" the staging buffers below
  * back into `unsigned long long`.
@@ -618,8 +594,8 @@ static LSTATUS reg_query_raw(HKEY key, const char* name, DWORD* type_out, BYTE* 
 {
     unsigned packed[2] = {0, 0};
     const int rv = duet_syscall6(SYS_REGISTRY, REG_OP_QUERY_VALUE, (unsigned)(unsigned long)key,
-                                 (unsigned)(unsigned long)(name ? name : ""), (unsigned)(unsigned long)buf, cap,
-                                 (unsigned)(unsigned long)packed);
+                                 (adv32_uarg_t)(unsigned long)(name ? name : ""), (adv32_uarg_t)(unsigned long)buf, cap,
+                                 (adv32_uarg_t)(unsigned long)packed);
     const LSTATUS st = reg_status_to_win32(rv);
     if (st == ERROR_SUCCESS || st == ERROR_MORE_DATA)
     {
@@ -631,22 +607,30 @@ static LSTATUS reg_query_raw(HKEY key, const char* name, DWORD* type_out, BYTE* 
     return st;
 }
 
+/* Query one value; text and its size come back in the caller's encoding (`wide`:
+ * UTF-16, else Windows-1252). `data` is written only when all of the value fits. */
+static LSTATUS reg_query_value(HKEY key, const char* name, DWORD* type, BYTE* data, DWORD* cb, int wide)
+{
+    BYTE stored[REG_DATA_MAX];
+    DWORD size = 0;
+    DWORD stored_type = REG_NONE;
+    const LSTATUS st = reg_query_raw(key, name, &stored_type, stored, (DWORD)sizeof(stored), &size);
+    if (st != ERROR_SUCCESS)
+        return st;
+    const DWORD cap = (cb && data) ? *cb : 0;
+    const DWORD need = duet_reg_from_store(stored_type, stored, size, wide, data, cap);
+    if (type)
+        *type = stored_type;
+    if (cb)
+        *cb = need;
+    return (data && need > cap) ? ERROR_MORE_DATA : ERROR_SUCCESS;
+}
+
 __declspec(dllexport) LONG __stdcall RegQueryValueExA(HKEY key, const char* name, DWORD* reserved, DWORD* type,
                                                       BYTE* data, DWORD* cb)
 {
     (void)reserved;
-    const DWORD cap = (cb && data) ? *cb : 0;
-    DWORD need = 0;
-    DWORD local_type = REG_NONE;
-    const LSTATUS st = reg_query_raw(key, name, &local_type, data, cap, &need);
-    if (st == ERROR_SUCCESS || st == ERROR_MORE_DATA)
-    {
-        if (type)
-            *type = local_type;
-        if (cb)
-            *cb = need;
-    }
-    return (LONG)st;
+    return (LONG)reg_query_value(key, name, type, data, cb, 0);
 }
 
 __declspec(dllexport) LONG __stdcall RegQueryValueExW(HKEY key, const wchar_t16* name, DWORD* reserved, DWORD* type,
@@ -656,57 +640,7 @@ __declspec(dllexport) LONG __stdcall RegQueryValueExW(HKEY key, const wchar_t16*
     char aname[REG_NAME_MAX];
     if (!reg_w_to_a_strict(name, aname, sizeof(aname)))
         return (LONG)ERROR_FILE_NOT_FOUND;
-
-    /* Stage through a narrow buffer: the kernel's payloads are ASCII
-     * (see the file header), so a text value has to be widened before
-     * it can satisfy a W caller, and the caller's byte budget is in
-     * wide bytes. Non-text types pass straight through. */
-    BYTE stage[REG_DATA_MAX];
-    DWORD need = 0;
-    DWORD local_type = REG_NONE;
-    LSTATUS st = reg_query_raw(key, aname, &local_type, stage, (DWORD)sizeof(stage), &need);
-    if (st != ERROR_SUCCESS && st != ERROR_MORE_DATA)
-        return (LONG)st;
-    if (type)
-        *type = local_type;
-
-    if (!reg_type_is_text(local_type))
-    {
-        const DWORD cap = (cb && data) ? *cb : 0;
-        if (cb)
-            *cb = need;
-        if (!data)
-            return (LONG)ERROR_SUCCESS;
-        if (st == ERROR_MORE_DATA || cap < need)
-            return (LONG)ERROR_MORE_DATA;
-        for (DWORD i = 0; i < need; ++i)
-            data[i] = stage[i];
-        return (LONG)ERROR_SUCCESS;
-    }
-
-    const DWORD wide_bytes = need * 2u;
-    const DWORD cap = (cb && data) ? *cb : 0;
-    if (cb)
-        *cb = wide_bytes;
-    if (!data)
-        return (LONG)ERROR_SUCCESS;
-    if (cap < wide_bytes)
-        return (LONG)ERROR_MORE_DATA;
-    if (st == ERROR_MORE_DATA)
-    {
-        /* The value did not fit the stack stage. The caller's buffer is
-         * wide_bytes long, so fetch the narrow bytes straight into its
-         * upper half and widen them in place into the whole buffer. */
-        DWORD need2 = 0;
-        DWORD type2 = REG_NONE;
-        BYTE* tail = data + need;
-        if (reg_query_raw(key, aname, &type2, tail, need, &need2) != ERROR_SUCCESS || need2 != need)
-            return (LONG)ERROR_MORE_DATA;
-        reg_widen_tail_inplace(data, need);
-        return (LONG)ERROR_SUCCESS;
-    }
-    (void)reg_a_to_w((const char*)stage, need, (wchar_t16*)data, need);
-    return (LONG)ERROR_SUCCESS;
+    return (LONG)reg_query_value(key, aname, type, data, cb, 1);
 }
 
 static void reg_zero_on_fail(DWORD flags, void* data, const DWORD* cb)
@@ -751,7 +685,7 @@ static LONG reg_get_value_common(HKEY key, const char* subkey, const char* value
     const LSTATUS qst = reg_query_raw(scoped, value, &local_type, stage, (DWORD)sizeof(stage), &need);
     if (opened)
         (void)RegCloseKey(scoped);
-    if (qst != ERROR_SUCCESS && qst != ERROR_MORE_DATA)
+    if (qst != ERROR_SUCCESS)
     {
         reg_zero_on_fail(flags, data, cb);
         return (LONG)qst;
@@ -759,14 +693,13 @@ static LONG reg_get_value_common(HKEY key, const char* subkey, const char* value
 
     char expanded[REG_DATA_MAX];
     const BYTE* active = stage;
-    DWORD active_len = (need <= (DWORD)sizeof(stage)) ? need : (DWORD)sizeof(stage);
+    DWORD active_len = need;
     int expand_overflow = 0;
     if (local_type == REG_EXPAND_SZ && (flags & RRF_NOEXPAND) == 0u)
     {
         active_len = reg_expand_env_a((const char*)stage, active_len, expanded, (DWORD)sizeof(expanded));
         active = (const BYTE*)expanded;
         local_type = REG_SZ;
-        need = active_len;
         /* The expansion needs more than the staging buffer holds: report
          * the required size and ERROR_MORE_DATA, never a truncated string. */
         if (active_len > (DWORD)sizeof(expanded))
@@ -782,15 +715,16 @@ static LONG reg_get_value_common(HKEY key, const char* subkey, const char* value
     if (type)
         *type = local_type;
 
-    const int is_text = reg_type_is_text(local_type);
-    const DWORD out_bytes = (wide_out && is_text) ? (need * 2u) : need;
+    /* An expansion that was cut has no text to measure: twice its bytes is enough. */
+    const DWORD out_bytes =
+        expand_overflow ? active_len * 2u : duet_reg_from_store(local_type, active, active_len, wide_out, 0, 0u);
     if (!cb)
         return (LONG)ERROR_SUCCESS;
     const DWORD cap = *cb;
     *cb = out_bytes;
     if (!data)
         return (LONG)ERROR_SUCCESS;
-    if (qst == ERROR_MORE_DATA || expand_overflow || cap < out_bytes)
+    if (expand_overflow || cap < out_bytes)
     {
         if ((flags & RRF_ZEROONFAILURE) != 0u)
         {
@@ -800,16 +734,7 @@ static LONG reg_get_value_common(HKEY key, const char* subkey, const char* value
         }
         return (LONG)ERROR_MORE_DATA;
     }
-    if (wide_out && is_text)
-    {
-        (void)reg_a_to_w((const char*)active, active_len, (wchar_t16*)data, active_len);
-    }
-    else
-    {
-        BYTE* dst = (BYTE*)data;
-        for (DWORD i = 0u; i < active_len; ++i)
-            dst[i] = active[i];
-    }
+    (void)duet_reg_from_store(local_type, active, active_len, wide_out, data, cap);
     return (LONG)ERROR_SUCCESS;
 }
 
@@ -849,44 +774,42 @@ __declspec(dllexport) LONG __stdcall RegGetValueW(HKEY key, const wchar_t16* sub
  * is not already cleared for.
  * ------------------------------------------------------------------ */
 
+static LSTATUS reg_set_value(HKEY key, const char* name, DWORD type, const BYTE* data, DWORD cb, int wide)
+{
+    const unsigned raw_key = (unsigned)(unsigned long)key;
+    if (!reg_rights_check(&s_reg_rights, raw_key, REG_KEY_SET_VALUE))
+        return ERROR_ACCESS_DENIED;
+    BYTE stored[REG_DATA_MAX];
+    if (data && duet_reg_is_text(type))
+    {
+        /* Half a UTF-16 unit is no string, and one that does not fit is refused, not cut. */
+        if (wide && (cb & 1u) != 0u)
+            return ERROR_INVALID_PARAMETER;
+        cb = duet_reg_to_store(type, data, cb, wide, stored, (DWORD)sizeof(stored));
+        if (cb > (DWORD)sizeof(stored))
+            return ERROR_INVALID_PARAMETER;
+        data = stored;
+    }
+    return reg_status_to_win32(duet_syscall6(SYS_REGISTRY, REG_OP_SET_VALUE, (adv32_uarg_t)raw_key,
+                                             (adv32_uarg_t)(unsigned long)(name ? name : ""),
+                                             (adv32_uarg_t)(unsigned long)data, (adv32_uarg_t)cb, (adv32_uarg_t)type));
+}
+
 __declspec(dllexport) LONG __stdcall RegSetValueExA(HKEY key, const char* name, DWORD reserved, DWORD type,
                                                     const BYTE* data, DWORD cb)
 {
     (void)reserved;
-    const unsigned raw_key = (unsigned)(unsigned long)key;
-    if (!reg_rights_check(&s_reg_rights, raw_key, REG_KEY_SET_VALUE))
-        return (LONG)ERROR_ACCESS_DENIED;
-    return (LONG)reg_status_to_win32(duet_syscall6(
-        SYS_REGISTRY, REG_OP_SET_VALUE, (adv32_uarg_t)raw_key, (adv32_uarg_t)(unsigned long)(name ? name : ""),
-        (adv32_uarg_t)(unsigned long)data, (adv32_uarg_t)cb, (adv32_uarg_t)type));
+    return (LONG)reg_set_value(key, name, type, data, cb, 0);
 }
 
 __declspec(dllexport) LONG __stdcall RegSetValueExW(HKEY key, const wchar_t16* name, DWORD reserved, DWORD type,
                                                     const BYTE* data, DWORD cb)
 {
+    (void)reserved;
     char aname[REG_NAME_MAX];
     if (!reg_w_to_a_strict(name, aname, sizeof(aname)))
         return (LONG)ERROR_INVALID_PARAMETER;
-    if (!reg_type_is_text(type) || !data)
-        return RegSetValueExA(key, aname, reserved, type, data, cb);
-
-    /* Reject odd UTF-16 byte lengths, oversized strings, and non-ASCII code
-     * units instead of silently truncating or substituting '?'. */
-    if ((cb & 1u) != 0u)
-        return (LONG)ERROR_INVALID_PARAMETER;
-    char narrow[REG_DATA_MAX];
-    const DWORD units = cb / 2u;
-    if (units > (DWORD)sizeof(narrow))
-        return (LONG)ERROR_INVALID_PARAMETER;
-    const wchar_t16* w = (const wchar_t16*)data;
-    for (DWORD n = 0; n < units; ++n)
-    {
-        const wchar_t16 c = w[n];
-        if (c >= 0x7Fu)
-            return (LONG)ERROR_INVALID_PARAMETER;
-        narrow[n] = (char)c;
-    }
-    return RegSetValueExA(key, aname, reserved, type, (const BYTE*)narrow, units);
+    return (LONG)reg_set_value(key, aname, type, data, cb, 1);
 }
 
 __declspec(dllexport) LONG __stdcall RegDeleteValueA(HKEY key, const char* name)
@@ -1181,6 +1104,7 @@ static LSTATUS reg_enum_value(HKEY key, DWORD index, char* name_a, wchar_t16* na
 
     if (type)
         *type = stored_type;
+    LSTATUS data_st = ERROR_SUCCESS;
     if (data || data_cb)
     {
         /* Route the payload through the caller's own width so text
@@ -1192,14 +1116,15 @@ static LSTATUS reg_enum_value(HKEY key, DWORD index, char* name_a, wchar_t16* na
             wchar_t16 wname[REG_NAME_MAX];
             (void)reg_a_to_w(ascii_name, chars, wname, chars);
             wname[chars] = 0;
-            (void)RegQueryValueExW(key, wname, 0, type, data, data_cb);
+            data_st = (LSTATUS)RegQueryValueExW(key, wname, 0, type, data, data_cb);
         }
         else
         {
-            (void)RegQueryValueExA(key, ascii_name, 0, type, data, data_cb);
+            data_st = (LSTATUS)RegQueryValueExA(key, ascii_name, 0, type, data, data_cb);
         }
     }
-    return reg_emit_name(ascii_name, chars, name_a, name_w, name_cb);
+    const LSTATUS name_st = reg_emit_name(ascii_name, chars, name_a, name_w, name_cb);
+    return name_st != ERROR_SUCCESS ? name_st : data_st;
 }
 
 __declspec(dllexport) LONG __stdcall RegEnumValueA(HKEY key, DWORD index, char* name, DWORD* name_cb, DWORD* reserved,
@@ -1221,8 +1146,8 @@ __declspec(dllexport) LONG __stdcall RegEnumValueW(HKEY key, DWORD index, wchar_
  * last-write FILETIME (boot-session scoped, see RegEnumKeyEx).
  * `sd_bytes` reports 0: the key tree carries no security descriptors
  * (key access is gated by the caller's capabilities, not per-key ACLs).
- * max_value_len is in the STORED (narrow) byte count; a W caller
- * sizing a text buffer should double it. 128-byte record, staged as
+ * max_value_len is the stored size; a W caller gets twice that, the most
+ * that its text can take in UTF-16. 128-byte record, staged as
  * u32s (see the codegen-trap note above). */
 static LSTATUS reg_query_info_ex(HKEY key, char* cls_a, wchar_t16* cls_w, DWORD* cls_cb, DWORD* subkeys,
                                  DWORD* max_subkey_len, DWORD* max_cls_len, DWORD* values, DWORD* max_value_name,
@@ -1275,7 +1200,10 @@ __declspec(dllexport) LONG __stdcall RegQueryInfoKeyW(HKEY key, wchar_t16* cls, 
                                                       DWORD* sd_bytes, void* last_write)
 {
     (void)reserved;
-    return (LONG)reg_query_info_ex(key, 0, cls, cls ? cls_cb : 0, subkeys, max_subkey_len, max_cls_len, values,
-                                   max_value_name, max_value_len, sd_bytes, last_write);
+    const LSTATUS st = reg_query_info_ex(key, 0, cls, cls ? cls_cb : 0, subkeys, max_subkey_len, max_cls_len, values,
+                                         max_value_name, max_value_len, sd_bytes, last_write);
+    if (st == ERROR_SUCCESS && max_value_len)
+        *max_value_len *= 2u;
+    return (LONG)st;
 }
 #endif /* !DUETOS_WAVE25_HOST_TEST */

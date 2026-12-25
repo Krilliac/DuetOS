@@ -1413,11 +1413,10 @@ requested UTF-16LE BOM and zero-high-byte heuristics, sampling at most 64 pairs.
   `RegCloseKey`, `RegQueryValueExA/W`, `RegSetValueExA/W`,
   `RegEnumKeyExA/W`, `RegEnumValueA/W`, `RegQueryInfoKeyA/W`,
   `RegCreateKeyExA/W`, `RegDeleteKeyW`, `RegDeleteValueW`,
-  `RegFlushKey`. GAP (x64): `RegQueryValueExW`, `RegEnumValueW` and
-  `RegGetValueW` return the stored bytes unconverted, and built-in
-  strings are stored as ANSI, so a wide caller reads them as garbage;
-  `RegSetValueExW` stores raw UTF-16, which an `A` reader sees as one
-  character. The 32-bit DLL converts both ways.
+  `RegFlushKey`. Text is UTF-8 in the store; A functions exchange
+  Windows-1252, W and Nt functions UTF-16, with sizes in the caller's
+  encoding, in both the 32-bit and the 64-bit DLLs
+  (`userland/libs/common/duet_reg_text.h`).
 - Wide key and value names (advapi32 and advapi32_32) must be 7-bit
   and fit the buffer: otherwise open / query / delete-value return
   `ERROR_FILE_NOT_FOUND` and create / set / delete-key return
@@ -4750,13 +4749,9 @@ implementations:
 
   Three limits, all marked in-source:
 
-  1. **The kernel stores REG_SZ as NARROW ASCII** (`kRegKeys` spells
-     `"DuetOS\0"` as 7 bytes, not 14). The W entry points therefore
-     transcode on both edges — wide in on set, wide out on query — so
-     an A caller and a W caller each see their own encoding and the
-     stored form stays uniform. Non-ASCII is lossy. The 64-bit
-     `RegQueryValueExW` hands its narrow bytes straight to a W caller
-     and does not do this.
+  1. **Text is UTF-8 in the store.** Both advapi32 DLLs convert at
+     every A and W entry point, so each caller sees its own encoding.
+     An A caller gets `?` for what Windows-1252 does not have.
   2. **Key creation and deletion are REAL** (wired 2026-12-04).
      `RegCreateKeyEx{A,W}`, `RegCreateKey{A,W}`, and
      `RegDeleteKey{A,W}` now drive `SYS_REGISTRY (130)`

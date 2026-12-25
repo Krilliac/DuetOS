@@ -1,7 +1,7 @@
 /* Deep Pass FIX-dp-win32-libs (db:s56:01):
- * advapi32_32!RegSetValueExW must reject odd byte counts, oversized strings,
- * and non-ASCII UTF-16 code units instead of silently replacing them with '?'
- * or truncating them before calling SYS_REGISTRY op 4. */
+ * advapi32_32!RegSetValueExW must reject odd byte counts and oversized strings
+ * and must keep non-ASCII UTF-16 code units (as UTF-8) instead of silently
+ * replacing them with '?' or truncating them before calling SYS_REGISTRY op 4. */
 #include "w2a_c_check.h"
 
 #define DUETOS_ADVAPI32_32_REG_HOST_TEST 1
@@ -128,16 +128,16 @@ static void test_reg_set_value_w_validation(void)
                (LONG)ERROR_INVALID_PARAMETER);
     W2A_EXPECT(g_set_calls == 0);
 
-    /* Non-ASCII Latin-1 / BMP code units in REG_SZ must fail closed, not become '?'. */
+    /* Latin-1 and BMP units in text are kept as UTF-8, never '?'. */
     reset_mock();
     W2A_EXPECT(RegSetValueExW((HKEY)0x80000001u, kValName, 0u, REG_SZ, (const unsigned char*)kNonAsciiStr,
-                              sizeof(kNonAsciiStr)) == (LONG)ERROR_INVALID_PARAMETER);
-    W2A_EXPECT(g_set_calls == 0);
+                              sizeof(kNonAsciiStr)) == (LONG)ERROR_SUCCESS);
+    W2A_EXPECT(g_set_calls == 1 && g_last_cb == 6u && memcmp(g_last_data, "caf\xC3\xA9", 6u) == 0);
 
     reset_mock();
     W2A_EXPECT(RegSetValueExW((HKEY)0x80000001u, kValName, 0u, REG_EXPAND_SZ, (const unsigned char*)kHighStr,
-                              sizeof(kHighStr)) == (LONG)ERROR_INVALID_PARAMETER);
-    W2A_EXPECT(g_set_calls == 0);
+                              sizeof(kHighStr)) == (LONG)ERROR_SUCCESS);
+    W2A_EXPECT(g_set_calls == 1 && g_last_cb == 5u && memcmp(g_last_data, "A\xE2\x82\xAC", 5u) == 0);
 
     /* Oversized REG_SZ (> REG_DATA_MAX chars) must fail closed, not truncate. */
     reset_mock();

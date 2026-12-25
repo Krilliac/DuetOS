@@ -462,25 +462,6 @@ void test_advapi32_32_rrf_and_regsam()
         EXPECT_EQ(advapi32_32_w25::reg_rights_record(&ftbl, 0x700u + i, REG_KEY_READ), 1);
     EXPECT_EQ(advapi32_32_w25::reg_rights_record(&ftbl, 0x7FFu, REG_KEY_READ | REG_KEY_WRITE), 0);
     EXPECT_EQ(advapi32_32_w25::reg_rights_check(&ftbl, 0x700u, REG_KEY_SET_VALUE), 0);
-
-    // Large text value: narrow bytes at buf[n..2n) widen in place to UTF-16LE
-    // (the RegQueryValueExW path for values above REG_DATA_MAX).
-    constexpr unsigned kBig = 600u;
-    static unsigned char big[kBig * 2u];
-    for (unsigned char& b : big)
-        b = 0xEEu;
-    for (unsigned i = 0; i < kBig; ++i)
-        big[kBig + i] = static_cast<unsigned char>('A' + (i % 26u));
-    big[kBig + kBig - 1u] = 0u;
-    advapi32_32_w25::reg_widen_tail_inplace(big, kBig);
-    bool widen_ok = true;
-    for (unsigned i = 0; i < kBig; ++i)
-    {
-        const unsigned char want = (i == kBig - 1u) ? 0u : static_cast<unsigned char>('A' + (i % 26u));
-        if (big[2u * i] != want || big[2u * i + 1u] != 0u)
-            widen_ok = false;
-    }
-    EXPECT_TRUE(widen_ok);
 }
 
 // ---------------------------------------------------------------------------
