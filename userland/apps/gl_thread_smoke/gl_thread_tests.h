@@ -141,10 +141,13 @@ typedef struct Painter
     HGLRC rc;
     volatile LONG started;
     volatile LONG done;
+    volatile LONG made; /* how often the main thread made lists */
     BOOL ok;
 } Painter;
 
-/* Each draw holds the lock of the objects shared, for many pixels long. */
+/* Each draw holds the lock of the objects shared, for many pixels long. Draws
+ * on until the main thread has had the lock a few times: on a fast machine 40
+ * draws can be over before the main thread runs again. */
 static DWORD WINAPI Paint(LPVOID arg)
 {
     static const float corners[6] = {-1.0f, -1.0f, 3.0f, -1.0f, -1.0f, 3.0f};
@@ -156,7 +159,8 @@ static DWORD WINAPI Paint(LPVOID arg)
     glColor3f(1.0f, 1.0f, 0.0f);
     ClearTo(0.0f, 0.0f, 0.0f);
     InterlockedExchange(&p->started, 1);
-    for (int i = 0; i < 40; ++i)
+    const DWORD begin = GetTickCount();
+    for (int i = 0; i < 40 || (p->made < 4 && GetTickCount() - begin < GL_WAIT_MS); ++i)
         glDrawArrays(GL_TRIANGLES, 0, 3);
     p->ok = p->ok && Pixel() == 0xFFFF00u && glGetError() == GL_NO_ERROR;
     wglMakeCurrent(NULL, NULL);
@@ -169,11 +173,11 @@ static DWORD WINAPI Paint(LPVOID arg)
 static void TestLockWaits(HGLRC a, HGLRC b)
 {
     Painter p;
-    int made = 0;
     int whole = 1;
     p.rc = b;
     p.started = 0;
     p.done = 0;
+    p.made = 0;
     p.ok = FALSE;
     CHECK(wglShareLists(a, b), "share-lists");
     CHECK(wglMakeCurrent(NULL, a), "main-takes-its-own");
@@ -189,10 +193,10 @@ static void TestLockWaits(HGLRC a, HGLRC b)
         const GLuint name = glGenLists(3);
         whole = whole && name != 0 && glIsList(name + 2u);
         glDeleteLists(name, 3);
-        ++made;
+        InterlockedIncrement(&p.made);
     }
     CHECK(t != NULL && WaitForSingleObject(t, GL_WAIT_MS) == WAIT_OBJECT_0 && p.ok, "painter-finishes");
-    CHECK(made > 0 && whole, "lists-made-meanwhile");
+    CHECK(p.made > 0 && whole, "lists-made-meanwhile");
     CloseHandle(t);
     CHECK(wglMakeCurrent(NULL, NULL), "main-gives-back-again");
 }
