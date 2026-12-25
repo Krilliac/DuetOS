@@ -203,7 +203,7 @@ $(BIN)/fuzz_pe: fuzz_pe.cpp $(LOADER)/pe_loader.cpp $(LOADER)/pe_exports.cpp \
 # exec_meta validator and the kernel-symbol stub TU (ElfLoad's
 # mm/security deps overlap PeLoad's).
 $(BIN)/fuzz_elf: fuzz_elf.cpp $(LOADER)/elf_loader.cpp \
-		host_shim/pe_stubs.cpp $(BIN)/libduetos_exec_meta_fuzz.a | $(BIN)
+		host_shim/pe_stubs.cpp $(CRYPTO)/sha256.cpp $(BIN)/libduetos_exec_meta_fuzz.a | $(BIN)
 	$(CXX) $(CXXFLAGS) -I $(EXEC_META)/include $^ -o $@
 
 # GPT partition-table parser. Serves the fuzz input as a read-only

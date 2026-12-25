@@ -12,9 +12,11 @@
 
 #include "pe_fake_as.h"
 
+#include "crypto/sha256.h"
 #include "debug/probes.h"
 #include "diag/fix_journal.h"
 #include "diag/kdbg.h"
+#include "loader/builtin_image.h"
 #include "mm/address_space.h"
 #include "mm/frame_allocator.h"
 #include "mm/page.h"
@@ -142,6 +144,10 @@ core::Result<PhysAddr> AllocateFrame()
 {
     Trap("AllocateFrame");
 }
+core::Result<PhysAddr> AllocateUserFrame()
+{
+    Trap("AllocateUserFrame");
+}
 // ElfLoad calls this on the MapUserPage-refused path (the frame was
 // never taken over by the AS, so the loader hands it back). fuzz_elf
 // links elf_loader.cpp directly, so the shim must mirror it or the
@@ -230,6 +236,12 @@ void DbgEmitV(DbgChannel, const char*, const char*, u64) {}
 void DbgEmitS(DbgChannel, const char*, const char*, const char*, const char*) {}
 void DbgEmit2V(DbgChannel, const char*, const char*, const char*, u64, const char*, u64) {}
 void DbgEmit3V(DbgChannel, const char*, const char*, const char*, u64, const char*, u64, const char*, u64) {}
+// The kernel caches digests of built-in images only; fuzz input never is one.
+u64 ImageSha256(const u8* bytes, u32 len, u8 out[32])
+{
+    crypto::Sha256Hash(bytes, len, out);
+    return len;
+}
 } // namespace duetos::core
 
 // kernel/loader/image_patch.h serialises direct image writes behind a
