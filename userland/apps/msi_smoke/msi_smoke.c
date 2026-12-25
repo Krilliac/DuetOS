@@ -59,22 +59,21 @@ void __cdecl mainCRTStartup(void)
     /* A disk kept from an earlier boot may still hold the product. */
     (void)MsiConfigureProductA(MSI_FIXTURE_PRODUCT, 0, INSTALLSTATE_ABSENT);
 
-    SmokeOut("[msi_smoke] write package      = ");
-    SmokeExpect(WriteAll(PKG, kMsiFixture_good, sizeof(kMsiFixture_good)) &&
-                    WriteAll(BAD, kMsiFixture_custom, sizeof(kMsiFixture_custom)),
-                "PASS\r\n", "FAIL\r\n");
+    SmokeCheck("[msi_smoke] write package      = ",
+               WriteAll(PKG, kMsiFixture_good, sizeof(kMsiFixture_good)) &&
+                   WriteAll(BAD, kMsiFixture_custom, sizeof(kMsiFixture_custom)),
+               "PASS\r\n", "FAIL\r\n");
 
-    SmokeOut("[msi_smoke] custom action      = ");
-    SmokeExpect(MsiInstallProductA(BAD, "") == ERROR_INSTALL_PACKAGE_REJECTED && !KeyExists(UNINSTALL),
-                "PASS (refused)\r\n", "FAIL\r\n");
+    SmokeCheck("[msi_smoke] custom action      = ",
+               MsiInstallProductA(BAD, "") == ERROR_INSTALL_PACKAGE_REJECTED && !KeyExists(UNINSTALL),
+               "PASS (refused)\r\n", "FAIL\r\n");
 
-    SmokeOut("[msi_smoke] install            = ");
-    SmokeExpect(MsiInstallProductA(PKG, "") == ERROR_SUCCESS, "PASS\r\n", "FAIL\r\n");
-    SmokeOut("[msi_smoke] installed files    = ");
-    SmokeExpect(FileBytes(BASE "hello.txt") == 16 && FileBytes(BASE "data\\big.bin") == MSI_FIXTURE_BIG_SIZE,
-                "PASS\r\n", "FAIL\r\n");
-    SmokeOut("[msi_smoke] uninstall key      = ");
-    SmokeExpect(KeyExists(UNINSTALL), "PASS\r\n", "FAIL\r\n");
+    SmokeCheck("[msi_smoke] install            = ", MsiInstallProductA(PKG, "") == ERROR_SUCCESS, "PASS\r\n",
+               "FAIL\r\n");
+    SmokeCheck("[msi_smoke] installed files    = ",
+               FileBytes(BASE "hello.txt") == 16 && FileBytes(BASE "data\\big.bin") == MSI_FIXTURE_BIG_SIZE, "PASS\r\n",
+               "FAIL\r\n");
+    SmokeCheck("[msi_smoke] uninstall key      = ", KeyExists(UNINSTALL), "PASS\r\n", "FAIL\r\n");
 
     DWORD answer = 0, size = sizeof(answer);
     HKEY h = NULL;
@@ -83,15 +82,13 @@ void __cdecl mainCRTStartup(void)
         (void)RegQueryValueExA(h, "Answer", NULL, NULL, (BYTE*)&answer, &size);
         RegCloseKey(h);
     }
-    SmokeOut("[msi_smoke] registry value     = ");
-    SmokeExpect(answer == 42, "PASS\r\n", "FAIL\r\n");
+    SmokeCheck("[msi_smoke] registry value     = ", answer == 42, "PASS\r\n", "FAIL\r\n");
 
     char product[39] = {0};
     int listed = 0;
     for (DWORD i = 0; i < 64 && MsiEnumProductsA(i, product) == ERROR_SUCCESS; ++i)
         listed |= lstrcmpiA(product, MSI_FIXTURE_PRODUCT) == 0;
-    SmokeOut("[msi_smoke] MsiEnumProducts    = ");
-    SmokeExpect(listed, "PASS\r\n", "FAIL\r\n");
+    SmokeCheck("[msi_smoke] MsiEnumProducts    = ", listed, "PASS\r\n", "FAIL\r\n");
 
     /* What a program adds to its own entry must not outlive the product. */
     size = 4;
@@ -106,16 +103,15 @@ void __cdecl mainCRTStartup(void)
             RegCloseKey(h);
         }
     }
-    SmokeOut("[msi_smoke] add to the entry   = ");
-    SmokeExpect(added, "PASS\r\n", "FAIL\r\n");
+    SmokeCheck("[msi_smoke] add to the entry   = ", added, "PASS\r\n", "FAIL\r\n");
 
-    SmokeOut("[msi_smoke] uninstall          = ");
-    SmokeExpect(MsiConfigureProductA(MSI_FIXTURE_PRODUCT, 0, INSTALLSTATE_ABSENT) == ERROR_SUCCESS, "PASS\r\n",
-                "FAIL\r\n");
-    SmokeOut("[msi_smoke] files and key gone = ");
-    SmokeExpect(FileBytes(BASE "hello.txt") == 0xFFFFFFFFu && FileBytes(BASE "data\\big.bin") == 0xFFFFFFFFu &&
-                    !KeyExists(UNINSTALL),
-                "PASS\r\n", "FAIL\r\n");
+    SmokeCheck("[msi_smoke] uninstall          = ",
+               MsiConfigureProductA(MSI_FIXTURE_PRODUCT, 0, INSTALLSTATE_ABSENT) == ERROR_SUCCESS, "PASS\r\n",
+               "FAIL\r\n");
+    SmokeCheck("[msi_smoke] files and key gone = ",
+               FileBytes(BASE "hello.txt") == 0xFFFFFFFFu && FileBytes(BASE "data\\big.bin") == 0xFFFFFFFFu &&
+                   !KeyExists(UNINSTALL),
+               "PASS\r\n", "FAIL\r\n");
 
     /* Last, because it cannot be undone: without the right to write files, as
      * the shell starts programs, installing is "access denied". The good
@@ -123,11 +119,11 @@ void __cdecl mainCRTStartup(void)
     DeleteFileA(BAD);
     DropFileWrite();
     SetLastError(0);
-    SmokeOut("[msi_smoke] denied directory   = ");
-    SmokeExpect(!CreateDirectoryA("X:\\msidenied", NULL) && GetLastError() == ERROR_ACCESS_DENIED, "PASS\r\n",
-                "FAIL\r\n");
-    SmokeOut("[msi_smoke] denied install     = ");
-    SmokeExpect(MsiInstallProductA(PKG, "") == ERROR_ACCESS_DENIED && !KeyExists(UNINSTALL), "PASS (refused)\r\n",
-                "FAIL\r\n");
+    SmokeCheck("[msi_smoke] denied directory   = ",
+               !CreateDirectoryA("X:\\msidenied", NULL) && GetLastError() == ERROR_ACCESS_DENIED, "PASS\r\n",
+               "FAIL\r\n");
+    SmokeCheck("[msi_smoke] denied install     = ",
+               MsiInstallProductA(PKG, "") == ERROR_ACCESS_DENIED && !KeyExists(UNINSTALL), "PASS (refused)\r\n",
+               "FAIL\r\n");
     SmokeFinish("ring3-msi-smoke");
 }

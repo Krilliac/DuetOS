@@ -32,19 +32,16 @@ void __cdecl mainCRTStartup(void)
         WCHAR color[64] = {0};
         WCHAR size[64] = {0};
         HRESULT hr = GetCurrentThemeName(fname, 260, color, 64, size, 64);
-        SmokeOut("[uxtheme_smoke] GetCurrentThemeName  = ");
-        SmokeExpect(SUCCEEDED(hr) || hr == E_NOTIMPL, "PASS\r\n", "FAIL\r\n");
+        SmokeCheck("[uxtheme_smoke] GetCurrentThemeName  = ", SUCCEEDED(hr) || hr == E_NOTIMPL, "PASS\r\n", "FAIL\r\n");
     }
 
     /* A handle may exist only while themes are on; without one, drawing must fail. */
     {
         HTHEME theme = OpenThemeData(NULL, L"Button");
-        SmokeOut("[uxtheme_smoke] OpenThemeData        = ");
-        SmokeExpect(themed || theme == NULL, "PASS\r\n", "FAIL\r\n");
+        SmokeCheck("[uxtheme_smoke] OpenThemeData        = ", themed || theme == NULL, "PASS\r\n", "FAIL\r\n");
         RECT rc = {0, 0, 80, 24};
         HRESULT hr = DrawThemeBackground(NULL, NULL, 1, 1, &rc, NULL);
-        SmokeOut("[uxtheme_smoke] DrawThemeBackground  = ");
-        SmokeExpect(FAILED(hr), "PASS\r\n", "FAIL\r\n");
+        SmokeCheck("[uxtheme_smoke] DrawThemeBackground  = ", FAILED(hr), "PASS\r\n", "FAIL\r\n");
     }
 
     /* GetThemeAppProperties. */

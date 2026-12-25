@@ -233,10 +233,9 @@ void __cdecl mainCRTStartup(void)
         DispatchMessageA(&msg);
     }
     DestroyAcceleratorTable(accel);
-    SmokeOut("[gui_basics] painted without InvalidateRect = ");
-    SmokeExpect(g_paints > 0, "PASS\r\n", "FAIL\r\n");
-    SmokeOut("[gui_basics] monitor = metrics on every paint = ");
-    SmokeExpect(g_paints > 0 && !g_monitor_wrong, "PASS\r\n", "FAIL\r\n");
+    SmokeCheck("[gui_basics] painted without InvalidateRect = ", g_paints > 0, "PASS\r\n", "FAIL\r\n");
+    SmokeCheck("[gui_basics] monitor = metrics on every paint = ", g_paints > 0 && !g_monitor_wrong, "PASS\r\n",
+               "FAIL\r\n");
     SmokeOut("[gui_basics] done\r\n");
     SmokeExit();
 }

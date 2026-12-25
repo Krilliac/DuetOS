@@ -67,6 +67,24 @@ static inline int SmokeExpectImpl(int ok, const char* pass_text, const char* fai
 }
 #define SmokeExpect(cond, pass_text, fail_text) SmokeExpectImpl((cond) ? 1 : 0, (pass_text), (fail_text))
 
+static inline DWORD SmokeAppend(char* buf, DWORD len, DWORD cap, const char* s);
+
+/* A whole verdict line in ONE write, so that no other task's output can land
+ * between the label and the verdict that CI greps for. */
+static inline int SmokeCheckImpl(const char* label, int ok, const char* pass_text, const char* fail_text)
+{
+    char line[256];
+    DWORD len = SmokeAppend(line, 0, sizeof(line) - 1, label);
+    len = SmokeAppend(line, len, sizeof(line) - 1, ok ? pass_text : fail_text);
+    line[len] = '\0';
+    SmokeOut(line);
+    if (!ok)
+        InterlockedIncrement(&g_smoke_failures);
+    return ok;
+}
+
+#define SmokeCheck(label, cond, pass_text, fail_text) SmokeCheckImpl((label), (cond) ? 1 : 0, (pass_text), (fail_text))
+
 /* Print a failure line (any text containing FAIL) and count it. Use this
  * for if/else and early-exit failure branches where SmokeExpect's
  * single-condition shape does not fit. */

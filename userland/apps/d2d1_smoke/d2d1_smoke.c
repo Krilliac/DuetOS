@@ -36,8 +36,7 @@ static void DrawOnLargeWindow(void* factory)
     *(UINT*)(hwnd_props + 8) = 640;
     *(UINT*)(hwnd_props + 12) = 480;
     long hr = hwnd ? ((PFN_Create)(*(void***)factory)[14])(factory, rt_props, hwnd_props, &rt) : -1;
-    SmokeOut("[d2d1_smoke] 640x480 render target  = ");
-    SmokeExpect((hr == 0 && rt), "PASS\r\n", "FAIL\r\n");
+    SmokeCheck("[d2d1_smoke] 640x480 render target  = ", (hr == 0 && rt), "PASS\r\n", "FAIL\r\n");
     if (rt)
     {
         void** vt = *(void***)rt;
@@ -52,17 +51,16 @@ static void DrawOnLargeWindow(void* factory)
         ((PFN_Fill)vt[19])(rt, rounded, brush);                  /* FillRoundedRectangle */
         ((PFN_Draw)vt[20])(rt, circle, white_brush, 6.0f, NULL); /* DrawEllipse */
         hr = ((PFN_End)vt[49])(rt, NULL, NULL);
-        SmokeOut("[d2d1_smoke] 640x480 EndDraw        = ");
-        SmokeExpect(hr == 0, "PASS\r\n", "FAIL\r\n");
-        SmokeOut("[d2d1_smoke] rounded rect centre    = ");
-        SmokeExpect(SmokeNear(SmokePixelOf((HDC)hwnd, 300, 250), 255, 0, 0), "PASS\r\n", "FAIL\r\n");
-        SmokeOut("[d2d1_smoke] rounded rect corner    = ");
-        SmokeExpect(SmokeNear(SmokePixelOf((HDC)hwnd, 104, 104), 255, 255, 255), "PASS\r\n", "FAIL\r\n");
+        SmokeCheck("[d2d1_smoke] 640x480 EndDraw        = ", hr == 0, "PASS\r\n", "FAIL\r\n");
+        SmokeCheck("[d2d1_smoke] rounded rect centre    = ", SmokeNear(SmokePixelOf((HDC)hwnd, 300, 250), 255, 0, 0),
+                   "PASS\r\n", "FAIL\r\n");
+        SmokeCheck("[d2d1_smoke] rounded rect corner    = ",
+                   SmokeNear(SmokePixelOf((HDC)hwnd, 104, 104), 255, 255, 255), "PASS\r\n", "FAIL\r\n");
         /* Down right at 45 degrees, where an outline of a few straight lines stays inside. */
-        SmokeOut("[d2d1_smoke] circle outline is round = ");
-        SmokeExpect(SmokeNear(SmokePixelOf((HDC)hwnd, 357, 307), 255, 255, 255) &&
-                        SmokeNear(SmokePixelOf((HDC)hwnd, 345, 295), 255, 0, 0),
-                    "PASS\r\n", "FAIL\r\n");
+        SmokeCheck("[d2d1_smoke] circle outline is round = ",
+                   SmokeNear(SmokePixelOf((HDC)hwnd, 357, 307), 255, 255, 255) &&
+                       SmokeNear(SmokePixelOf((HDC)hwnd, 345, 295), 255, 0, 0),
+                   "PASS\r\n", "FAIL\r\n");
         if (white_brush)
             ((PFN_Release)(*(void***)white_brush)[2])(white_brush);
         if (brush)
@@ -79,8 +77,7 @@ void __cdecl mainCRTStartup(void)
 
     void* factory = NULL;
     long hr = D2D1CreateFactory(0 /*SINGLE_THREADED*/, &kIidFactory, NULL, &factory);
-    SmokeOut("[d2d1_smoke] D2D1CreateFactory       = ");
-    SmokeExpect((hr == 0 && factory), "PASS\r\n", "FAIL\r\n");
+    SmokeCheck("[d2d1_smoke] D2D1CreateFactory       = ", (hr == 0 && factory), "PASS\r\n", "FAIL\r\n");
     if (!factory)
     {
         SmokeAbort("ring3-d2d1-smoke", "createfactory");
@@ -108,8 +105,7 @@ void __cdecl mainCRTStartup(void)
     void* rt = NULL;
     typedef long (*PFN_CRT)(void*, const void*, const void*, void**);
     hr = ((PFN_CRT)f_vt[14])(factory, rt_props, hwnd_props, &rt);
-    SmokeOut("[d2d1_smoke] CreateHwndRenderTarget = ");
-    SmokeExpect((hr == 0 && rt), "PASS\r\n", "FAIL\r\n");
+    SmokeCheck("[d2d1_smoke] CreateHwndRenderTarget = ", (hr == 0 && rt), "PASS\r\n", "FAIL\r\n");
 
     if (rt)
     {
@@ -121,8 +117,7 @@ void __cdecl mainCRTStartup(void)
         void* brush = NULL;
         typedef long (*PFN_CSB)(void*, const void*, const void*, void**);
         hr = ((PFN_CSB)rt_vt[8])(rt, color, NULL, &brush);
-        SmokeOut("[d2d1_smoke] CreateSolidColorBrush  = ");
-        SmokeExpect((hr == 0 && brush), "PASS\r\n", "FAIL\r\n");
+        SmokeCheck("[d2d1_smoke] CreateSolidColorBrush  = ", (hr == 0 && brush), "PASS\r\n", "FAIL\r\n");
 
         /* slot 48 = BeginDraw (SDK ID2D1RenderTarget order) */
         typedef void (*PFN_BD)(void*);
@@ -144,8 +139,7 @@ void __cdecl mainCRTStartup(void)
         /* slot 49 = EndDraw(tag1, tag2) */
         typedef long (*PFN_ED)(void*, void*, void*);
         hr = ((PFN_ED)rt_vt[49])(rt, NULL, NULL);
-        SmokeOut("[d2d1_smoke] EndDraw                = ");
-        SmokeExpect((hr == 0), "PASS\r\n", "FAIL\r\n");
+        SmokeCheck("[d2d1_smoke] EndDraw                = ", (hr == 0), "PASS\r\n", "FAIL\r\n");
 
         if (brush)
         {

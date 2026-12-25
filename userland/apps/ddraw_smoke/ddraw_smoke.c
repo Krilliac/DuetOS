@@ -42,8 +42,7 @@ void __cdecl mainCRTStartup(void)
 
     void* dd = NULL;
     long hr = DirectDrawCreate(NULL, (LPDIRECTDRAW*)&dd, NULL);
-    SmokeOut("[ddraw_smoke] DirectDrawCreate         = ");
-    SmokeExpect((hr == 0 && dd), "PASS\r\n", "FAIL\r\n");
+    SmokeCheck("[ddraw_smoke] DirectDrawCreate         = ", (hr == 0 && dd), "PASS\r\n", "FAIL\r\n");
     if (!dd)
     {
         SmokeAbort("ring3-ddraw-smoke", "create");
@@ -54,14 +53,12 @@ void __cdecl mainCRTStartup(void)
     /* slot 20 = SetCooperativeLevel */
     typedef long (*PFN_SCL)(void*, HWND, DWORD);
     hr = ((PFN_SCL)dd_vt[20])(dd, NULL, 8 /*DDSCL_NORMAL*/);
-    SmokeOut("[ddraw_smoke] SetCooperativeLevel      = ");
-    SmokeExpect((hr == 0), "PASS\r\n", "FAIL\r\n");
+    SmokeCheck("[ddraw_smoke] SetCooperativeLevel      = ", (hr == 0), "PASS\r\n", "FAIL\r\n");
 
     /* slot 21 = SetDisplayMode — 32x32 fits in 64 KiB heap. */
     typedef long (*PFN_SDM)(void*, DWORD, DWORD, DWORD, DWORD, DWORD);
     hr = ((PFN_SDM)dd_vt[21])(dd, 32, 32, 32, 60, 0);
-    SmokeOut("[ddraw_smoke] SetDisplayMode(32x32)    = ");
-    SmokeExpect((hr == 0), "PASS\r\n", "FAIL\r\n");
+    SmokeCheck("[ddraw_smoke] SetDisplayMode(32x32)    = ", (hr == 0), "PASS\r\n", "FAIL\r\n");
 
     static DDSURFACEDESC2 desc; /* static: zeroed without memset */
     desc.dwSize = sizeof(desc);
@@ -74,8 +71,7 @@ void __cdecl mainCRTStartup(void)
     void* surf = NULL;
     typedef long (*PFN_CS)(void*, const void*, void**, void*);
     hr = ((PFN_CS)dd_vt[6])(dd, &desc, &surf, NULL);
-    SmokeOut("[ddraw_smoke] CreateSurface            = ");
-    SmokeExpect((hr == 0 && surf), "PASS\r\n", "FAIL\r\n");
+    SmokeCheck("[ddraw_smoke] CreateSurface            = ", (hr == 0 && surf), "PASS\r\n", "FAIL\r\n");
 
     if (surf)
     {
@@ -87,10 +83,10 @@ void __cdecl mainCRTStartup(void)
         typedef long (*PFN_Lock)(void*, void*, void*, DWORD, HANDLE);
         hr = ((PFN_Lock)s_vt[25])(surf, NULL, &lock_desc, 0, NULL);
         void* surface_ptr = lock_desc.lpSurface;
-        SmokeOut("[ddraw_smoke] Surface::Lock            = ");
-        SmokeExpect(hr == 0 && surface_ptr && lock_desc.dwWidth == 32 && lock_desc.dwHeight == 16 &&
-                        lock_desc.lPitch >= 32 * 4,
-                    "PASS\r\n", "FAIL\r\n");
+        SmokeCheck("[ddraw_smoke] Surface::Lock            = ",
+                   hr == 0 && surface_ptr && lock_desc.dwWidth == 32 && lock_desc.dwHeight == 16 &&
+                       lock_desc.lPitch >= 32 * 4,
+                   "PASS\r\n", "FAIL\r\n");
 
         /* Touch the locked memory to verify it's mapped. */
         if (surface_ptr)
@@ -99,8 +95,7 @@ void __cdecl mainCRTStartup(void)
         /* slot 32 = Unlock */
         typedef long (*PFN_Unlock)(void*, void*);
         hr = ((PFN_Unlock)s_vt[32])(surf, NULL);
-        SmokeOut("[ddraw_smoke] Surface::Unlock          = ");
-        SmokeExpect((hr == 0), "PASS\r\n", "FAIL\r\n");
+        SmokeCheck("[ddraw_smoke] Surface::Unlock          = ", (hr == 0), "PASS\r\n", "FAIL\r\n");
 
         /* slot 5 = Blt with COLORFILL */
         static DDBLTFX fx;
@@ -108,8 +103,8 @@ void __cdecl mainCRTStartup(void)
         fx.dwFillColor = 0xff00ff00; /* green */
         typedef long (*PFN_Blt)(void*, void*, void*, void*, DWORD, void*);
         hr = ((PFN_Blt)s_vt[5])(surf, NULL, NULL, NULL, DDBLT_COLORFILL, &fx);
-        SmokeOut("[ddraw_smoke] Surface::Blt(COLORFILL)  = ");
-        SmokeExpect(hr == 0 && surface_ptr && *(const DWORD*)surface_ptr == 0xff00ff00, "PASS\r\n", "FAIL\r\n");
+        SmokeCheck("[ddraw_smoke] Surface::Blt(COLORFILL)  = ",
+                   hr == 0 && surface_ptr && *(const DWORD*)surface_ptr == 0xff00ff00, "PASS\r\n", "FAIL\r\n");
 
         typedef unsigned long (*PFN_Rel)(void*);
         ((PFN_Rel)s_vt[2])(surf);

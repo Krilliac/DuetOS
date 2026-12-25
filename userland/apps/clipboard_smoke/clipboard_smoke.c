@@ -41,8 +41,7 @@ void __cdecl mainCRTStartup(void)
     SmokeOut("[clipboard_smoke] starting\r\n");
 
     BOOL open = OpenClipboard(NULL);
-    SmokeOut("[clipboard_smoke] OpenClipboard         = ");
-    SmokeExpect(open, "PASS\r\n", "FAIL\r\n");
+    SmokeCheck("[clipboard_smoke] OpenClipboard         = ", open, "PASS\r\n", "FAIL\r\n");
 
     if (open)
     {
@@ -54,11 +53,10 @@ void __cdecl mainCRTStartup(void)
         }
         SmokeOut("[clipboard_smoke] EmptyClipboard        = served\r\n");
 
-        SmokeOut("[clipboard_smoke] IsClipboardFormatAvailable = ");
-        SmokeExpect(!IsClipboardFormatAvailable(CF_TEXT), "PASS (no, as expected)\r\n", "FAIL\r\n");
+        SmokeCheck("[clipboard_smoke] IsClipboardFormatAvailable = ", !IsClipboardFormatAvailable(CF_TEXT),
+                   "PASS (no, as expected)\r\n", "FAIL\r\n");
 
-        SmokeOut("[clipboard_smoke] CountClipboardFormats = ");
-        SmokeExpect(CountClipboardFormats() == 0, "PASS\r\n", "FAIL\r\n");
+        SmokeCheck("[clipboard_smoke] CountClipboardFormats = ", CountClipboardFormats() == 0, "PASS\r\n", "FAIL\r\n");
 
         /* "caf<e-acute> <euro>" out and back through the kernel clipboard. */
         static const WCHAR kText[] = {'c', 'a', 'f', 0xE9, ' ', 0x20AC, 0};
@@ -70,8 +68,8 @@ void __cdecl mainCRTStartup(void)
             for (int i = 0; i < 7; ++i)
                 w[i] = kText[i];
             GlobalUnlock(mem);
-            SmokeOut("[clipboard_smoke] SetClipboardData      = ");
-            SmokeExpect(SetClipboardData(CF_UNICODETEXT, mem) != NULL, "PASS\r\n", "FAIL\r\n");
+            SmokeCheck("[clipboard_smoke] SetClipboardData      = ", SetClipboardData(CF_UNICODETEXT, mem) != NULL,
+                       "PASS\r\n", "FAIL\r\n");
         }
         HANDLE got = GetClipboardData(CF_UNICODETEXT);
         if (got != NULL)
@@ -83,17 +81,15 @@ void __cdecl mainCRTStartup(void)
                     same = FALSE;
             GlobalUnlock(got);
         }
-        SmokeOut("[clipboard_smoke] Unicode round trip    = ");
-        SmokeExpect(same, "PASS\r\n", "FAIL\r\n");
+        SmokeCheck("[clipboard_smoke] Unicode round trip    = ", same, "PASS\r\n", "FAIL\r\n");
         got = GetClipboardData(CF_TEXT);
-        SmokeOut("[clipboard_smoke] synthesized CF_TEXT   = ");
-        SmokeExpect(got != NULL && ((const unsigned char*)got)[3] == 0xE9 && ((const unsigned char*)got)[5] == 0x80,
-                    "PASS\r\n", "FAIL\r\n");
-        SmokeOut("[clipboard_smoke] format available now  = ");
-        SmokeExpect(IsClipboardFormatAvailable(CF_UNICODETEXT) && CountClipboardFormats() == 2, "PASS\r\n", "FAIL\r\n");
+        SmokeCheck("[clipboard_smoke] synthesized CF_TEXT   = ",
+                   got != NULL && ((const unsigned char*)got)[3] == 0xE9 && ((const unsigned char*)got)[5] == 0x80,
+                   "PASS\r\n", "FAIL\r\n");
+        SmokeCheck("[clipboard_smoke] format available now  = ",
+                   IsClipboardFormatAvailable(CF_UNICODETEXT) && CountClipboardFormats() == 2, "PASS\r\n", "FAIL\r\n");
 
-        SmokeOut("[clipboard_smoke] CloseClipboard        = ");
-        SmokeExpect(CloseClipboard() != FALSE, "PASS\r\n", "FAIL\r\n");
+        SmokeCheck("[clipboard_smoke] CloseClipboard        = ", CloseClipboard() != FALSE, "PASS\r\n", "FAIL\r\n");
     }
 
     SmokeOut("[clipboard_smoke] done\r\n");

@@ -44,8 +44,7 @@ void __cdecl mainCRTStartup(void)
     SmokeOut("[d3d9_smoke] starting\r\n");
 
     void* d3d = Direct3DCreate9(32);
-    SmokeOut("[d3d9_smoke] Direct3DCreate9         = ");
-    SmokeExpect(d3d, "PASS\r\n", "FAIL\r\n");
+    SmokeCheck("[d3d9_smoke] Direct3DCreate9         = ", d3d, "PASS\r\n", "FAIL\r\n");
     if (!d3d)
     {
         SmokeAbort("ring3-d3d9-smoke", "create9");
@@ -56,8 +55,7 @@ void __cdecl mainCRTStartup(void)
     /* slot 4 = GetAdapterCount → returns 1 */
     typedef UINT (*PFN_AdCount)(void*);
     UINT n = ((PFN_AdCount)d3d_vt[4])(d3d);
-    SmokeOut("[d3d9_smoke] IDirect3D9::AdapterCount = ");
-    SmokeExpect((n == 1), "PASS\r\n", "FAIL\r\n");
+    SmokeCheck("[d3d9_smoke] IDirect3D9::AdapterCount = ", (n == 1), "PASS\r\n", "FAIL\r\n");
 
     D3DPRESENT_PARAMETERS pp;
     BYTE* p = (BYTE*)&pp;
@@ -75,8 +73,7 @@ void __cdecl mainCRTStartup(void)
     void* dev = NULL;
     typedef long (*PFN_CreateDev)(void*, UINT, UINT, HWND, DWORD, void*, void**);
     long hr = ((PFN_CreateDev)d3d_vt[16])(d3d, 0, 1 /*HAL*/, NULL, 0x40, &pp, &dev);
-    SmokeOut("[d3d9_smoke] IDirect3D9::CreateDevice = ");
-    SmokeExpect((hr == 0 && dev), "PASS\r\n", "FAIL\r\n");
+    SmokeCheck("[d3d9_smoke] IDirect3D9::CreateDevice = ", (hr == 0 && dev), "PASS\r\n", "FAIL\r\n");
     if (hr != 0 || !dev)
     {
         SmokeAbort("ring3-d3d9-smoke", "createdevice");
@@ -87,28 +84,24 @@ void __cdecl mainCRTStartup(void)
     /* slot 41 = BeginScene (canonical d3d9.h ordering) */
     typedef long (*PFN_HR)(void*);
     hr = ((PFN_HR)dev_vt[41])(dev);
-    SmokeOut("[d3d9_smoke] Device::BeginScene       = ");
-    SmokeExpect((hr == 0), "PASS\r\n", "FAIL\r\n");
+    SmokeCheck("[d3d9_smoke] Device::BeginScene       = ", (hr == 0), "PASS\r\n", "FAIL\r\n");
 
     /* slot 43 = Clear(count, rects, flags, color, z, stencil)
      * D3DCOLOR is 0xAARRGGBB → 0xffff0000 = opaque red */
     typedef long (*PFN_Clear)(void*, DWORD, const void*, DWORD, DWORD, float, DWORD);
     hr = ((PFN_Clear)dev_vt[43])(dev, 0, NULL, 1 /*D3DCLEAR_TARGET*/, 0xffff0000, 1.0f, 0);
-    SmokeOut("[d3d9_smoke] Device::Clear(red)       = ");
-    SmokeExpect((hr == 0), "PASS\r\n", "FAIL\r\n");
+    SmokeCheck("[d3d9_smoke] Device::Clear(red)       = ", (hr == 0), "PASS\r\n", "FAIL\r\n");
 
     /* slot 42 = EndScene */
     hr = ((PFN_HR)dev_vt[42])(dev);
-    SmokeOut("[d3d9_smoke] Device::EndScene         = ");
-    SmokeExpect((hr == 0), "PASS\r\n", "FAIL\r\n");
+    SmokeCheck("[d3d9_smoke] Device::EndScene         = ", (hr == 0), "PASS\r\n", "FAIL\r\n");
 
     /* ----- v0.1: cover the FF geometry path ---------------------- *
      * D3DFVF_XYZRHW (4) | D3DFVF_DIFFUSE (0x40) = 0x44 — pre-transformed
      * verts so we don't need a real projection matrix. */
     typedef long (*PFN_SetFVF)(void*, DWORD);
     hr = ((PFN_SetFVF)dev_vt[89])(dev, 0x44);
-    SmokeOut("[d3d9_smoke] Device::SetFVF(XYZRHW|DIFFUSE) = ");
-    SmokeExpect((hr == 0), "PASS\r\n", "FAIL\r\n");
+    SmokeCheck("[d3d9_smoke] Device::SetFVF(XYZRHW|DIFFUSE) = ", (hr == 0), "PASS\r\n", "FAIL\r\n");
 
     typedef struct
     {
@@ -125,14 +118,12 @@ void __cdecl mainCRTStartup(void)
      * D3DPT_TRIANGLELIST = 4. */
     typedef long (*PFN_DrawUP)(void*, UINT, UINT, const void*, UINT);
     hr = ((PFN_DrawUP)dev_vt[83])(dev, 4, 1, verts, sizeof(D9Vert));
-    SmokeOut("[d3d9_smoke] Device::DrawPrimitiveUP  = ");
-    SmokeExpect((hr == 0), "PASS\r\n", "FAIL\r\n");
+    SmokeCheck("[d3d9_smoke] Device::DrawPrimitiveUP  = ", (hr == 0), "PASS\r\n", "FAIL\r\n");
 
     /* slot 17 = Present(srcRect, dstRect, hwndOverride, dirtyRgn) */
     typedef long (*PFN_Present)(void*, const void*, const void*, HWND, const void*);
     hr = ((PFN_Present)dev_vt[17])(dev, NULL, NULL, NULL, NULL);
-    SmokeOut("[d3d9_smoke] Device::Present          = ");
-    SmokeExpect((hr == 0), "PASS\r\n", "FAIL\r\n");
+    SmokeCheck("[d3d9_smoke] Device::Present          = ", (hr == 0), "PASS\r\n", "FAIL\r\n");
 
     /* The back buffer is a surface of its own. Clear painted it red and the
      * triangle does not reach the corner. */
@@ -146,20 +137,20 @@ void __cdecl mainCRTStartup(void)
         lr.pBits = NULL;
         sd.Width = 0;
         hr = device->lpVtbl->GetSwapChain(device, 0, &swap);
-        SmokeOut("[d3d9_smoke] Device::GetSwapChain     = ");
-        SmokeExpect(hr == 0 && swap && (void*)swap != dev, "PASS\r\n", "FAIL\r\n");
+        SmokeCheck("[d3d9_smoke] Device::GetSwapChain     = ", hr == 0 && swap && (void*)swap != dev, "PASS\r\n",
+                   "FAIL\r\n");
         hr = device->lpVtbl->GetBackBuffer(device, 0, 0, D3DBACKBUFFER_TYPE_MONO, &back);
-        SmokeOut("[d3d9_smoke] Device::GetBackBuffer    = ");
-        SmokeExpect(hr == 0 && back && (void*)back != dev, "PASS\r\n", "FAIL\r\n");
+        SmokeCheck("[d3d9_smoke] Device::GetBackBuffer    = ", hr == 0 && back && (void*)back != dev, "PASS\r\n",
+                   "FAIL\r\n");
         if (swap && back && (void*)swap != dev && (void*)back != dev)
         {
             swap->lpVtbl->GetBackBuffer(swap, 0, D3DBACKBUFFER_TYPE_MONO, &same);
             back->lpVtbl->GetDesc(back, &sd);
             hr = back->lpVtbl->LockRect(back, &lr, NULL, D3DLOCK_READONLY);
-            SmokeOut("[d3d9_smoke] Surface::LockRect        = ");
-            SmokeExpect(hr == 0 && same == back && sd.Width == 32 && sd.Height == 32 && lr.pBits &&
-                            (*(const DWORD*)lr.pBits & 0x00FFFFFFu) == 0x00FF0000u,
-                        "PASS\r\n", "FAIL\r\n");
+            SmokeCheck("[d3d9_smoke] Surface::LockRect        = ",
+                       hr == 0 && same == back && sd.Width == 32 && sd.Height == 32 && lr.pBits &&
+                           (*(const DWORD*)lr.pBits & 0x00FFFFFFu) == 0x00FF0000u,
+                       "PASS\r\n", "FAIL\r\n");
             back->lpVtbl->UnlockRect(back);
             if (same)
                 same->lpVtbl->Release(same);
