@@ -1467,15 +1467,7 @@ i64 DoMremap(u64 old_addr, u64 old_len, u64 new_len, u64 flags, u64 new_addr)
 
     if (!fixed)
         p->linux_mmap_cursor += new_aligned;
-    arch::SerialWrite(fixed ? "[linux] mremap FIXED old=" : "[linux] mremap MAYMOVE old=");
-    arch::SerialWriteHex(old_addr);
-    arch::SerialWrite(" old_pages=");
-    arch::SerialWriteHex(old_pages);
-    arch::SerialWrite(" -> new=");
-    arch::SerialWriteHex(base);
-    arch::SerialWrite(" new_pages=");
-    arch::SerialWriteHex(new_pages);
-    arch::SerialWrite("\n");
+    KLOG_DEBUG_V("linux", "mremap moved a mapping to", base);
     return static_cast<i64>(base);
 }
 

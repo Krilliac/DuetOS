@@ -262,15 +262,16 @@ void UnchargePages(D2dPayer* payer, u64 pages) noexcept
 #endif
 }
 
-// An eighth of the memory stays free for everything else.
+// An eighth of the memory stays free for everything else. The pages are
+// contiguous and mapped by the kernel, so only memory below 1 GiB counts.
 bool MachineHasRoom(u64 pages) noexcept
 {
 #if defined(DUETOS_HOST_TEST) || defined(DUETOS_HOSTED_TEST)
     const u64 total = g_host_memory.total_pages;
     const u64 free = g_host_memory.free_pages;
 #else
-    const u64 total = mm::TotalFrames();
-    const u64 free = mm::FreeFramesCount();
+    const u64 total = mm::LowTotalFrames();
+    const u64 free = mm::LowFreeFramesCount();
 #endif
     return free >= pages + total / 8u;
 }
