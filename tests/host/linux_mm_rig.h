@@ -336,12 +336,15 @@ bool AddressSpaceReleaseUserReservation(AddressSpace*, const AddressSpaceReserva
 bool CopyToUser(void* dst, const void* src, u64 len)
 {
     const u64 va = reinterpret_cast<u64>(dst);
-    for (u64 i = 0; i < len; ++i)
+    for (u64 done = 0; done < len;)
     {
-        const auto it = g_pages.find((va + i) & ~u64{4095});
+        const u64 at = (va + done) & 4095;
+        const u64 part = len - done < 4096 - at ? len - done : 4096 - at;
+        const auto it = g_pages.find(va + done - at);
         if (it == g_pages.end())
             return false;
-        (*it->second.data)[(va + i) & 4095] = static_cast<const u8*>(src)[i];
+        std::memcpy(it->second.data->data() + at, static_cast<const u8*>(src) + done, part);
+        done += part;
     }
     return true;
 }
