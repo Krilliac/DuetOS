@@ -3178,12 +3178,11 @@ u32 PickBalanceVictim(u32 self_cpu, u16 self_cluster, u32 self_load)
 
 // Lift one Normal-band Ready task off the heaviest qualifying peer
 // and enqueue it on `self`. Returns the migrated Task* or nullptr
-// when no peer is heavy enough. `*contended` is set when a peer was
-// heavy enough but its queue lock was taken. Caller holds g_sched_lock; mirrors
+// when no peer is heavy enough. Caller holds g_sched_lock; mirrors
 // `StealNormalFromPeer`'s pop/push contract exactly so the runqueue
 // invariants (counter, tail pointer, intrusive-link nulling, affinity
 // update) stay identical to the existing steal path.
-Task* BalancePullOnce(cpu::PerCpu* self, bool* contended)
+Task* BalancePullOnce(cpu::PerCpu* self)
 {
     // Cross-CPU runqueue mutator (mirrors StealNormalFromPeer's
     // pop/push contract). Same documented g_sched_lock precondition.
@@ -3214,7 +3213,6 @@ Task* BalancePullOnce(cpu::PerCpu* self, bool* contended)
         if (!rq.held())
         {
             __atomic_add_fetch(&g_b2_try_balance_contended_skips, 1, __ATOMIC_RELAXED);
-            *contended = true;
             return nullptr;
         }
         // Lift the highest-priority affinity-eligible task off the
@@ -3269,24 +3267,20 @@ Task* BalancePullOnce(cpu::PerCpu* self, bool* contended)
 // held-stack (depth `kLockdepHeldMax = 8`) enough to surface stale
 // overflow conditions long after boot. `SmpCpuIdLimit()` is a
 // monotonically-stable u32 read once APs are up; safe lock-free.
-//
-// Returns true when the pass had to skip a peer whose queue lock was taken.
-bool PeriodicBalanceTick()
+void PeriodicBalanceTick()
 {
     if (arch::SmpCpuIdLimit() <= 1)
     {
-        return false;
+        return;
     }
     cpu::PerCpu* self = cpu::CurrentCpu();
     if (self == nullptr)
     {
-        return false;
+        return;
     }
     ++self->sched_counters.balance_passes;
     sync::SpinLockGuard guard(g_sched_lock);
-    bool contended = false;
-    (void)BalancePullOnce(self, &contended);
-    return contended;
+    (void)BalancePullOnce(self);
 }
 
 // Drain runqueue until a non-suspended task is found OR the
@@ -6299,9 +6293,8 @@ void SchedTickRequestPass()
 //
 // Pulls one Ready task from the heaviest qualifying peer every balance period,
 // or at once when SchedRequestActiveBalance asked for it. The forced bit is
-// consumed on every tick and does not disturb the period. It outlives a tick
-// only when that tick's pass found the peer's queue lock taken: CPUs whose
-// timers fire together would otherwise lose the request every time.
+// consumed on every tick, so it never outlives the tick that sees it, and it
+// does not disturb the period.
 //
 // Cost on most ticks: one division and one shared load. g_sched_lock is taken
 // only when a pass runs (PeriodicBalanceTick), and peers' queues are only
@@ -6321,10 +6314,7 @@ static void BalanceOnTick(u64 now_ticks)
     if (load::BalanceDue(index, self->balance_period_index, forced))
     {
         self->balance_period_index = index;
-        if (PeriodicBalanceTick() && forced)
-        {
-            __atomic_or_fetch(&g_sched_force_balance_mask, 1u << self->cpu_id, __ATOMIC_RELAXED);
-        }
+        PeriodicBalanceTick();
     }
 }
 
