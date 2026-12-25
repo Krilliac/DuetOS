@@ -880,6 +880,7 @@ struct Process
         u64 owner_tid;
     };
     static constexpr u64 kDllDepEdgeCap = 128;
+    static constexpr u64 kDllForwarderNameMax = 256;
     static constexpr u64 kDllActiveBatchCap = 24;
     DllDepEdge dll_dep_edges[kDllDepEdgeCap];
     u64 dll_dep_edge_count;

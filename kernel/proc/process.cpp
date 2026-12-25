@@ -4727,6 +4727,52 @@ u64 ProcessBeginDllLoadBatch(Process* proc, u64 caller_tid)
     return id;
 }
 
+namespace
+{
+
+// A DLL that passes exports on to another one ("dll.name") keeps that other
+// one mapped: whoever imports through it calls the target directly. Targets
+// not loaded yet are found when the next importer of `exp` is recorded.
+// Caller holds dll_load_lock, so the DLL's file bytes stay.
+void RecordForwarderTargets(Process* proc, u32 module_id, u64 owner_tid, const PeExports& exp)
+{
+    char last[Process::kDllForwarderNameMax]{};
+    for (u32 i = 0; i < PeExportsCount(exp); ++i)
+    {
+        PeExport e{};
+        if (!PeExportLookupOrdinal(exp, exp.base_ordinal + i, e) || !e.is_forwarder || e.forwarder == nullptr)
+            continue;
+        // The DLL's name ends at the last dot; it may hold others itself.
+        u64 len = 0;
+        for (u64 k = 0; k < Process::kDllForwarderNameMax && e.forwarder[k] != '\0'; ++k)
+        {
+            if (e.forwarder[k] == '.')
+                len = k;
+        }
+        if (len == 0)
+            continue;
+        bool same = last[len] == '\0';
+        for (u64 k = 0; k < len && same; ++k)
+            same = last[k] == e.forwarder[k];
+        if (same)
+            continue;
+        for (u64 k = 0; k < len; ++k)
+            last[k] = e.forwarder[k];
+        last[len] = '\0';
+
+        const char* host = nullptr;
+        (void)::duetos::loader::ApiSetResolveStatic(last, &host);
+        sync::SpinLockGuard guard(proc->dll_image_lock);
+        u64 idx = FindMatchingDllIndexByNameLocked(proc, last, owner_tid);
+        if (idx >= proc->dll_image_count && host != nullptr)
+            idx = FindMatchingDllIndexByNameLocked(proc, host, owner_tid);
+        if (idx < proc->dll_image_count)
+            AddDependencyLocked(proc, module_id, proc->dll_images[idx]);
+    }
+}
+
+} // namespace
+
 bool ProcessRecordDllDependencies(Process* proc, u64 parent_base_va)
 {
     if (proc == nullptr || parent_base_va == 0)
@@ -4754,7 +4800,8 @@ bool ProcessRecordDllDependencies(Process* proc, u64 parent_base_va)
         Process* proc;
         u32 parent_id;
         u64 owner_tid;
-    } ctx{proc, parent_id, owner_tid};
+        bool walked[Process::kDllImageCap]; // by image index, which dll_load_lock keeps
+    } ctx{proc, parent_id, owner_tid, {}};
 
     (void)PeEnumImportDlls(
         file, file_len,
@@ -4764,14 +4811,27 @@ bool ProcessRecordDllDependencies(Process* proc, u64 parent_base_va)
             // An API-set name binds to its host DLL, so that is the one to keep.
             const char* host = nullptr;
             (void)::duetos::loader::ApiSetResolveStatic(dep_name, &host);
-            sync::SpinLockGuard guard(c->proc->dll_image_lock);
-            u64 child_idx = FindMatchingDllIndexByNameLocked(c->proc, dep_name, c->owner_tid);
-            if (child_idx >= c->proc->dll_image_count && host != nullptr)
-                child_idx = FindMatchingDllIndexByNameLocked(c->proc, host, c->owner_tid);
-            if (child_idx < c->proc->dll_image_count)
+            u32 child_id = 0;
+            PeExports child_exports{};
             {
-                AddDependencyLocked(c->proc, c->parent_id, c->proc->dll_images[child_idx]);
+                sync::SpinLockGuard guard(c->proc->dll_image_lock);
+                u64 child_idx = FindMatchingDllIndexByNameLocked(c->proc, dep_name, c->owner_tid);
+                if (child_idx >= c->proc->dll_image_count && host != nullptr)
+                    child_idx = FindMatchingDllIndexByNameLocked(c->proc, host, c->owner_tid);
+                if (child_idx < c->proc->dll_image_count)
+                {
+                    DllImage& child = c->proc->dll_images[child_idx];
+                    AddDependencyLocked(c->proc, c->parent_id, child);
+                    if (child.has_exports && !c->walked[child_idx])
+                    {
+                        c->walked[child_idx] = true;
+                        child_id = child.module_id;
+                        child_exports = child.exports;
+                    }
+                }
             }
+            if (child_id != 0)
+                RecordForwarderTargets(c->proc, child_id, c->owner_tid, child_exports);
             return true;
         },
         &ctx);

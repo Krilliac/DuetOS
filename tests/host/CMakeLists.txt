@@ -3174,6 +3174,7 @@ set(_dlc_proc_funcs
     "u64 ProcessResolveDllExportByBase:dlc_resolve_export_base"
     "u64 ProcessCurrentLoadBatchId:dlc_cur_batch"
     "u64 ProcessBeginDllLoadBatch:dlc_begin_batch"
+    "void RecordForwarderTargets:dlc_record_forwarders"
     "bool ProcessRecordDllDependencies:dlc_record_deps"
     "void ProcessFinalizeBatchDependencyRefcounts:dlc_finalize_refs"
     "u64 ProcessQueryPendingDllBatch:dlc_query_pending"

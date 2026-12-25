@@ -6810,7 +6810,12 @@ void SyscallDispatch(arch::TrapFrame* frame)
             }
             DllLifecycleEntry entries[kDllLifecycleMaxBatchEntries]{};
             u64 count = 0;
-            if (!ProcessBeginDllUnload(proc, base_va, caller_tid, entries, max_entries, &count))
+            // A load binds imports first and records them after; an unload in
+            // between would take away a DLL that is already bound.
+            sched::MutexLock(&proc->dll_load_lock);
+            const bool begun = ProcessBeginDllUnload(proc, base_va, caller_tid, entries, max_entries, &count);
+            sched::MutexUnlock(&proc->dll_load_lock);
+            if (!begun)
             {
                 frame->rax = 0;
                 return;

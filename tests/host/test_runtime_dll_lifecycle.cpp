@@ -799,6 +799,7 @@ void PatchModuleTlsIndex(duetos::mm::AddressSpace*, u64, u64, u64, u32) {}
 #include "dlc_resolve_export_base.inc"
 #include "dlc_cur_batch.inc"
 #include "dlc_begin_batch.inc"
+#include "dlc_record_forwarders.inc"
 #include "dlc_record_deps.inc"
 #include "dlc_finalize_refs.inc"
 #include "dlc_query_pending.inc"

@@ -50,7 +50,8 @@ for this process.
 Runtime loading is coordinated by `SYS_DLL_LIFECYCLE` (`233`) and
 `SYS_DLL_LOAD_FROM_PATH` (`205`) under userland recursive `g_loader_cs`:
 the kernel maps the image, patches its IAT against the process's existing
-DLL set, records static-TLS pinning and dependency edges, and publishes
+DLL set, records static-TLS pinning and dependency edges (an imported DLL that
+forwards exports also keeps the DLLs it forwards to), and publishes
 `PendingAttach` rows without holding `dll_load_lock` or `dll_image_lock`
 across ring-3 execution. Ring-3 `LoadLibrary*` then invokes TLS
 `DLL_PROCESS_ATTACH` callbacks and `DllMain` lock-free, committing on
