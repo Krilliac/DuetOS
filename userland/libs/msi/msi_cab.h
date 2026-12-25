@@ -17,6 +17,9 @@
 
 #define MSI_CAB_MAX_FOLDER (32u * 1024u * 1024u)
 #define MSI_CAB_MAX_FOLDERS 64u
+/* All unpacking for one cabinet. Files that alternate between folders have them
+ * unpacked again and again. */
+#define MSI_CAB_MAX_UNPACKED (1024u * 1024u * 1024u)
 
 typedef struct MsiBits
 {
@@ -234,6 +237,7 @@ typedef struct MsiCab
     u32 files_off, nfiles, nfolders, folders_off, folder_stride, data_reserve;
     u8* folder; /* the one decompressed folder held, owned */
     u32 folder_index, folder_len;
+    u32 unpacked; /* bytes so far, MSI_CAB_MAX_UNPACKED at most */
 } MsiCab;
 
 static inline void MsiCabClose(MsiCab* c)
@@ -306,6 +310,9 @@ static inline int MsiCabLoadFolder(MsiCab* c, u32 index)
         off += packed;
         total += plain;
     }
+    if (total > MSI_CAB_MAX_UNPACKED - c->unpacked)
+        return 0;
+    c->unpacked += total;
     u8* out = (u8*)MSI_ALLOC((size_t)total + 1);
     if (!out)
         return 0;
