@@ -835,7 +835,9 @@ mod tests {
         // The state is plain memory that C++ owns. A reset that lands between
         // two steps of a feed leaves counters that do not belong together, and
         // a panic here would stop the kernel: every combination is absorbed.
-        let bytes = [0x07u8, 0x1B, b'\\', b';', b'5', b'm', b'A', 0x80, 0xBF, 0xC3, 0xE2, 0xF0, 0xFF];
+        let bytes = [
+            0x07u8, 0x1B, b'\\', b';', b'5', b'm', b'A', 0x80, 0xBF, 0xC3, 0xE2, 0xF0, 0xFF,
+        ];
         let mut p = unsafe { core::mem::zeroed::<DuetosVtParser>() };
         p.cb.print = Some(drop_print);
         p.cb.csi = Some(csi_count);

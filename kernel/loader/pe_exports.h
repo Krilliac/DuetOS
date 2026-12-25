@@ -1,5 +1,6 @@
 #pragma once
 
+#include "util/compiler.h"
 #include "util/types.h"
 
 /*
@@ -102,7 +103,7 @@ struct PeExports
 /// Case-insensitive hash of a DLL name without its ".dll" suffix. Equal names
 /// (in the import resolver's sense) always hash equal, so a differing hash
 /// rules an image out without reading its name. 0 for a null name.
-inline constexpr u32 PeDllNameHash(const char* name)
+DUETOS_NO_SANITIZE_UWRAP inline constexpr u32 PeDllNameHash(const char* name)
 {
     if (name == nullptr)
         return 0;

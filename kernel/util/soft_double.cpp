@@ -16,7 +16,7 @@ using namespace sf64;
 namespace sf64
 {
 
-Sf64 RoundPack(bool neg, u64 sig, i32 exp, bool sticky)
+DUETOS_NO_SANITIZE_UWRAP Sf64 RoundPack(bool neg, u64 sig, i32 exp, bool sticky)
 {
     const u64 sign = neg ? kSf64NegZero.bits : 0;
     const u32 up = 63u - TopBit(sig);
@@ -61,7 +61,7 @@ constexpr u64 kTwoOverPi[19] = {
 };
 
 // (hi * 2^64 + lo) / d for hi < d and d with its top bit set.
-u64 DivWide(u64 hi, u64 lo, u64 d, u64& rem)
+DUETOS_NO_SANITIZE_UWRAP u64 DivWide(u64 hi, u64 lo, u64 d, u64& rem)
 {
     const u64 dh = d >> 32, dl = d & 0xFFFFFFFFu;
     u64 q = 0;
@@ -95,13 +95,13 @@ Sf64 ExtToSf64(bool neg, const Ext& v)
 }
 
 // `m` must not be 0; m * 2^(exp - 127).
-Ext ExtNormalize(U128 m, i32 exp)
+DUETOS_NO_SANITIZE_UWRAP Ext ExtNormalize(U128 m, i32 exp)
 {
     const u32 up = m.hi != 0 ? 63u - TopBit(m.hi) : 127u - TopBit(m.lo);
     return {Shl128(m, up), exp - static_cast<i32>(up)};
 }
 
-Ext ExtDiv(const Ext& a, const Ext& b)
+DUETOS_NO_SANITIZE_UWRAP Ext ExtDiv(const Ext& a, const Ext& b)
 {
     // One quotient bit per step. One bit of headroom keeps the shifted
     // remainder, which is below 2 * d, inside 128 bits.
@@ -243,7 +243,7 @@ struct Reduced
     u32 quadrant; // modulo 4, of |x|
 };
 
-Reduced ReduceQuadrant(Sf64 x)
+DUETOS_NO_SANITIZE_UWRAP Reduced ReduceQuadrant(Sf64 x)
 {
     const Parts parts = Split(x);
     // |x| * 2/pi = mant * 2^exp * sum(w[i] * 2^(-64(i + 1))). Leave out the words
@@ -332,7 +332,7 @@ Ext CosOf(const Ext& r)
 
 // ---- arithmetic ----
 
-Sf64 Sf64Add(Sf64 a, Sf64 b)
+DUETOS_NO_SANITIZE_UWRAP Sf64 Sf64Add(Sf64 a, Sf64 b)
 {
     if (!Sf64IsFinite(a) || !Sf64IsFinite(b))
     {
@@ -376,7 +376,7 @@ Sf64 Sf64Sub(Sf64 a, Sf64 b)
     return Sf64Add(a, Sf64Neg(b));
 }
 
-Sf64 Sf64Mul(Sf64 a, Sf64 b)
+DUETOS_NO_SANITIZE_UWRAP Sf64 Sf64Mul(Sf64 a, Sf64 b)
 {
     const u64 sign = (a.bits ^ b.bits) & kSf64NegZero.bits;
     if (!Sf64IsFinite(a) || !Sf64IsFinite(b))
@@ -392,7 +392,7 @@ Sf64 Sf64Mul(Sf64 a, Sf64 b)
     return RoundPack(sign != 0, p.hi, x.exp + y.exp + 42, p.lo != 0);
 }
 
-Sf64 Sf64Div(Sf64 a, Sf64 b)
+DUETOS_NO_SANITIZE_UWRAP Sf64 Sf64Div(Sf64 a, Sf64 b)
 {
     const u64 sign = (a.bits ^ b.bits) & kSf64NegZero.bits;
     if (Sf64IsNaN(a) || Sf64IsNaN(b) || (Sf64IsInf(a) && Sf64IsInf(b)) || (Sf64IsZero(a) && Sf64IsZero(b)))
@@ -407,7 +407,7 @@ Sf64 Sf64Div(Sf64 a, Sf64 b)
     return RoundPack(sign != 0, q, x.exp - y.exp - 63, rem != 0);
 }
 
-Sf64 Sf64Rem(Sf64 a, Sf64 b)
+DUETOS_NO_SANITIZE_UWRAP Sf64 Sf64Rem(Sf64 a, Sf64 b)
 {
     if (!Sf64IsFinite(a) || Sf64IsNaN(b) || Sf64IsZero(b))
         return kSf64NaN;
@@ -425,7 +425,7 @@ Sf64 Sf64Rem(Sf64 a, Sf64 b)
     return rem == 0 ? Sf64{neg ? kSf64NegZero.bits : 0} : RoundPack(neg, rem, y.exp, false);
 }
 
-Sf64 Sf64Sqrt(Sf64 x)
+DUETOS_NO_SANITIZE_UWRAP Sf64 Sf64Sqrt(Sf64 x)
 {
     if (Sf64IsNaN(x) || Sf64IsZero(x))
         return Sf64IsNaN(x) ? kSf64NaN : x;
@@ -476,7 +476,7 @@ bool Sf64LessThan(Sf64 a, Sf64 b)
 
 // ---- integers ----
 
-Sf64 Sf64Trunc(Sf64 x)
+DUETOS_NO_SANITIZE_UWRAP Sf64 Sf64Trunc(Sf64 x)
 {
     const i32 e = static_cast<i32>((x.bits >> 52) & 0x7FFu) - 1023;
     if (e >= 52)
@@ -525,7 +525,7 @@ Sf64 Sf64FromI64(i64 v)
 {
     if (v >= 0)
         return Sf64FromU64(static_cast<u64>(v));
-    return RoundPack(true, 0 - static_cast<u64>(v), 0, false);
+    return RoundPack(true, static_cast<u64>(-(v + 1)) + 1u, 0, false);
 }
 
 i64 Sf64ToI64(Sf64 x)
@@ -543,7 +543,7 @@ i64 Sf64ToI64(Sf64 x)
     return neg ? -mag : mag;
 }
 
-u32 Sf64ToU32Wrap(Sf64 x)
+DUETOS_NO_SANITIZE_UWRAP u32 Sf64ToU32Wrap(Sf64 x)
 {
     const i32 e = static_cast<i32>((x.bits >> 52) & 0x7FFu) - 1023;
     if (e < 0 || e >= 84) // below 1; a multiple of 2^32, an infinity or NaN

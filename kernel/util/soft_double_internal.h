@@ -1,5 +1,6 @@
 #pragma once
 
+#include "util/compiler.h"
 #include "util/soft_double.h"
 
 /*
@@ -33,12 +34,12 @@ inline U128 Mul64(u64 a, u64 b)
 #endif
 }
 
-constexpr U128 Add128(U128 a, U128 b)
+DUETOS_NO_SANITIZE_UWRAP constexpr U128 Add128(U128 a, U128 b)
 {
     const u64 lo = a.lo + b.lo;
     return {a.hi + b.hi + (lo < a.lo ? 1u : 0u), lo};
 }
-constexpr U128 Sub128(U128 a, U128 b)
+DUETOS_NO_SANITIZE_UWRAP constexpr U128 Sub128(U128 a, U128 b)
 {
     return {a.hi - b.hi - (a.lo < b.lo ? 1u : 0u), a.lo - b.lo};
 }
@@ -46,7 +47,7 @@ constexpr bool Less128(U128 a, U128 b)
 {
     return a.hi != b.hi ? a.hi < b.hi : a.lo < b.lo;
 }
-constexpr U128 Shl128(U128 a, u32 n)
+DUETOS_NO_SANITIZE_UWRAP constexpr U128 Shl128(U128 a, u32 n)
 {
     if (n == 0)
         return a;
@@ -56,7 +57,7 @@ constexpr U128 Shl128(U128 a, u32 n)
         return {a.lo << (n - 64), 0};
     return {(a.hi << n) | (a.lo >> (64 - n)), a.lo << n};
 }
-constexpr U128 Shr128(U128 a, u32 n)
+DUETOS_NO_SANITIZE_UWRAP constexpr U128 Shr128(U128 a, u32 n)
 {
     if (n == 0)
         return a;
@@ -67,7 +68,7 @@ constexpr U128 Shr128(U128 a, u32 n)
     return {a.hi >> n, (a.lo >> n) | (a.hi << (64 - n))};
 }
 /// a / d for a small divisor (d < 2^32), rounded down.
-constexpr U128 DivSmall128(U128 a, u32 d)
+DUETOS_NO_SANITIZE_UWRAP constexpr U128 DivSmall128(U128 a, u32 d)
 {
     const u64 q3 = a.hi / d;
     u64 rem = a.hi % d;
@@ -77,7 +78,7 @@ constexpr U128 DivSmall128(U128 a, u32 d)
     return {q3, (q1 << 32) + rem / d};
 }
 /// Upper half of the 256-bit product, at most 2 too small.
-inline U128 MulHi128(U128 a, U128 b)
+DUETOS_NO_SANITIZE_UWRAP inline U128 MulHi128(U128 a, U128 b)
 {
     const U128 hh = Mul64(a.hi, b.hi);
     const U128 hl = Mul64(a.hi, b.lo);

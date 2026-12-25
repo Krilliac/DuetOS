@@ -123,7 +123,7 @@ Result<JsValue> NumToFixed(Interp& I, const JsValue& x, const JsValue& arg)
         const i64 v = x.as.num.ival;
         if (v < 0)
             out.Put('-');
-        out.PutU64(v < 0 ? 0 - static_cast<u64>(v) : static_cast<u64>(v), 10);
+        out.PutU64(v < 0 ? static_cast<u64>(-(v + 1)) + 1u : static_cast<u64>(v), 10);
         if (places != 0)
             out.Put('.');
         out.Fill('0', places);
@@ -324,7 +324,7 @@ Result<JsValue> NumToString(Interp& I, const JsValue& x, const JsValue& arg)
     TextOut out{buf, sizeof(buf)};
     if (v < 0)
         out.Put('-');
-    out.PutU64(v < 0 ? 0 - static_cast<u64>(v) : static_cast<u64>(v), static_cast<u32>(radix));
+    out.PutU64(v < 0 ? static_cast<u64>(-(v + 1)) + 1u : static_cast<u64>(v), static_cast<u32>(radix));
     return MakeStrVal(I.arena, buf, out.len);
 }
 

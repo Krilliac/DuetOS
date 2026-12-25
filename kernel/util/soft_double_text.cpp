@@ -82,7 +82,7 @@ struct Big
             rest *= 5;
         MulAdd(rest, 0);
     }
-    void Shl(u32 bits)
+    DUETOS_NO_SANITIZE_UWRAP void Shl(u32 bits)
     {
         if (n == 0 || bits == 0)
             return;
@@ -106,7 +106,7 @@ struct Big
             --n;
     }
     // *this -= q * b; the result must not be negative.
-    void SubMul(const Big& b, u32 q)
+    DUETOS_NO_SANITIZE_UWRAP void SubMul(const Big& b, u32 q)
     {
         u64 carry = 0;
         u64 borrow = 0;
@@ -126,9 +126,9 @@ int Compare(const Big& a, const Big& b)
 {
     if (a.n != b.n)
         return a.n < b.n ? -1 : 1;
-    for (u32 i = a.n; i-- > 0;)
-        if (a.w[i] != b.w[i])
-            return a.w[i] < b.w[i] ? -1 : 1;
+    for (u32 i = a.n; i > 0; --i)
+        if (a.w[i - 1] != b.w[i - 1])
+            return a.w[i - 1] < b.w[i - 1] ? -1 : 1;
     return 0;
 }
 
