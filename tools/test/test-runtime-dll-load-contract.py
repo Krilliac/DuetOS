@@ -140,6 +140,13 @@ def main() -> int:
     rb_end = lifecycle.index("case DllLifecycleOp::AddRefOrPin:", rb_start)
     require("MutexLock(&proc->dll_load_lock)" in lifecycle[rb_start:rb_end], "RollbackBatch must serialize on dll_load_lock")
     cu_start = lifecycle.index("case DllLifecycleOp::CompleteUnload:")
+    bu_start = lifecycle.index("case DllLifecycleOp::BeginUnload:")
+    bu_body = lifecycle[bu_start:cu_start]
+    require("MutexLock(&proc->dll_load_lock)" in bu_body, "BeginUnload must serialize on dll_load_lock")
+    require(
+        bu_body.index("MutexUnlock(&proc->dll_load_lock)") < bu_body.index("CopyToUser"),
+        "BeginUnload must not touch user memory under dll_load_lock",
+    )
     require("MutexLock(&proc->dll_load_lock)" in lifecycle[cu_start:], "CompleteUnload must serialize on dll_load_lock")
 
     k32_il = (ROOT / "userland/libs/kernel32/kernel32_interlocked.c").read_text(encoding="utf-8")

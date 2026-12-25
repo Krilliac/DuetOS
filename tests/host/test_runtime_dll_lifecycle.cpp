@@ -1101,6 +1101,43 @@ u64 UnloadCount(Process& proc, u64 base_va)
     return count;
 }
 
+// `importer` calls bridge.dll's ExportFn, which bridge.dll only passes on to
+// target.dll. `other` is what loaded target.dll; freeing it must leave the
+// target mapped for as long as somebody can still call it through the bridge.
+void TestForwardedImportKeepsItsTargetMapped()
+{
+    g_vm.Reset();
+    mm::AddressSpace as{};
+    auto proc = MakeTestProcess(&as);
+
+    auto bridge_pe = BuildSyntheticDll("bridge.dll", 0x10060000ULL, 0x1010u, {});
+    PutU32(bridge_pe, 0x2030u, 0x2100u); // inside the export directory: a forwarder
+    std::memcpy(bridge_pe.data() + 0x2100u, "target.ExportFn", 16u);
+    const auto target_pe = BuildSyntheticDll("target.dll", 0x10070000ULL, 0x1010u, {});
+    const auto other_pe = BuildSyntheticDll("other.dll", 0x10080000ULL, 0x1010u, {"target.dll"});
+    const auto importer_pe = BuildSyntheticDll("importer.dll", 0x10090000ULL, 0x1010u, {"bridge.dll"});
+
+    const DllImage bridge = LoadPlugin(*proc, bridge_pe); // before target.dll exists
+    const u64 batch = ProcessBeginDllLoadBatch(proc.get(), 101);
+    const DllImage other = LoadPendingIntoProc(*proc, other_pe, 0, batch, 101, 0u);
+    const DllImage target = LoadPendingIntoProc(*proc, target_pe, 0, batch, 101, 0u);
+    EXPECT_TRUE(ProcessRecordDllDependencies(proc.get(), other.base_va));
+    EXPECT_TRUE(ProcessRecordDllDependencies(proc.get(), target.base_va));
+    ProcessFinalizeBatchDependencyRefcounts(proc.get(), batch, other.base_va);
+    EXPECT_TRUE(ProcessCommitDllBatch(proc.get(), batch, 101));
+    const DllImage importer = LoadPlugin(*proc, importer_pe);
+
+    EXPECT_EQ(UnloadCount(*proc, other.base_va), 1u);
+    EXPECT_TRUE(g_vm.IsMapped(&as, target.base_va));
+
+    // The importer goes first, then the bridge takes the target along.
+    EXPECT_EQ(UnloadCount(*proc, importer.base_va), 1u);
+    EXPECT_TRUE(g_vm.IsMapped(&as, target.base_va));
+    EXPECT_EQ(UnloadCount(*proc, bridge.base_va), 2u);
+    EXPECT_EQ(proc->dll_image_count, 0u);
+    EXPECT_EQ(g_vm.LiveFrameCount(), 0u);
+}
+
 // Fill the dependency table up to `edges` with references between other modules.
 void FillDepEdges(Process& proc, u64 edges)
 {
@@ -2024,6 +2061,7 @@ int main()
     TestCascadeUnloadAndKeepaliveOrder();
     TestLongNamesAreCompared();
     TestApiSetImportKeepsItsHostMapped();
+    TestForwardedImportKeepsItsTargetMapped();
     TestPinnedDependencyTakesNoTableRow();
     TestSharedDependencyOutlivesOneUser(/*free_rows=*/1);
     TestSharedDependencyOutlivesOneUser(/*free_rows=*/0);

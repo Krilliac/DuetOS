@@ -1056,6 +1056,51 @@ void CabinetBlocksStayInsideTheCabinet()
     ExpectRefusedBytes(bad);
 }
 
+// Two stored folders with one file each. Only one folder stays unpacked, so a
+// package that alternates between them has them unpacked again for every file.
+void AlternatingFoldersAreBounded()
+{
+    std::vector<u8> cab(36 + 2 * 8, 0);
+    const char kMagic[] = {'M', 'S', 'C', 'F'};
+    std::copy(kMagic, kMagic + 4, cab.begin());
+    cab[25] = 1;
+    MsiPut16(cab.data() + 26, 2);
+    MsiPut16(cab.data() + 28, 2);
+    MsiPut32(cab.data() + 16, static_cast<u32>(cab.size()));
+    for (u32 i = 0; i < 2; ++i)
+    {
+        const size_t at = cab.size();
+        cab.resize(at + 18, 0);
+        MsiPut32(cab.data() + at, 1);
+        MsiPut16(cab.data() + at + 8, i);
+        cab[at + 16] = static_cast<u8>('A' + i);
+    }
+    for (u32 i = 0; i < 2; ++i)
+    {
+        MsiPut32(cab.data() + 36 + i * 8, static_cast<u32>(cab.size()));
+        MsiPut16(cab.data() + 36 + i * 8 + 4, 1);
+        const size_t at = cab.size();
+        cab.resize(at + 9, 0);
+        MsiPut16(cab.data() + at + 4, 1);
+        MsiPut16(cab.data() + at + 6, 1);
+        cab[at + 8] = static_cast<u8>('x' + i);
+    }
+    MsiCab c;
+    EXPECT_TRUE(MsiCabOpen(&c, cab.data(), static_cast<u32>(cab.size())) != 0);
+    const u8* out = nullptr;
+    u32 len = 0;
+    for (u32 round = 0; round < 8; ++round)
+    {
+        EXPECT_TRUE(MsiCabExtract(&c, "A", &out, &len) != 0 && len == 1 && out[0] == 'x');
+        EXPECT_TRUE(MsiCabExtract(&c, "B", &out, &len) != 0 && len == 1 && out[0] == 'y');
+    }
+    c.unpacked = MSI_CAB_MAX_UNPACKED - 1;
+    EXPECT_TRUE(MsiCabExtract(&c, "A", &out, &len) != 0); // exactly the limit
+    EXPECT_TRUE(MsiCabExtract(&c, "A", &out, &len) != 0); // still unpacked: free
+    EXPECT_TRUE(MsiCabExtract(&c, "B", &out, &len) == 0); // one byte past it
+    MsiCabClose(&c);
+}
+
 // A cache that describes another product must not decide what goes.
 void CacheOfAnotherProductRemovesNothing()
 {
@@ -1162,6 +1207,7 @@ int main()
     ChainsStayInsideTheFile();
     ALoopInTheDirectoryHidesNoTable();
     CabinetBlocksStayInsideTheCabinet();
+    AlternatingFoldersAreBounded();
     CacheOfAnotherProductRemovesNothing();
     InterruptedInstallRecovers();
     DamagedPackagesStayInBounds();
