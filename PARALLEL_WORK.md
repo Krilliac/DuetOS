@@ -907,13 +907,13 @@ Auto-managed by tools/parallel/claim.sh and release.sh — do not edit by hand.
 - **Claimed**: 2026-09-21T00:02:44Z
 - **Status**: COMPLETED @ 2026-09-22T02:28:06Z
 
-### [ACTIVE] desktop-1226-launcher
+### [DONE] desktop-1226-launcher
 - **Session**: `codex-duetos-desktop-1226`
 - **Branch**: `codex/desktop-1226-launcher`
 - **Files**: `kernel/drivers/video/widget.cpp,kernel/drivers/video/widget.h,kernel/drivers/video/quick_launcher.cpp,kernel/drivers/video/quick_launcher_index.h,tests/host/test_drive_index.cpp,wiki/kernel/Start-Menu.md`
 - **Description**: DuetOS desktop follow-up launcher
 - **Claimed**: 2026-12-26T07:39:10Z
-- **Status**: IN PROGRESS
+- **Status**: COMPLETED @ 2026-12-26T10:03:39Z
 
 ### [ACTIVE] desktop-1226-launcher-fixtures
 - **Session**: `codex-duetos-desktop-1226`
