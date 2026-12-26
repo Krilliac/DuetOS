@@ -156,6 +156,10 @@ bool WindowIsVisible(WindowHandle)
 {
     return false;
 }
+bool WindowHiddenByShowDesktop(WindowHandle)
+{
+    return false;
+}
 void StartMenuAppsAppendTo(MenuItem*, u32*, u32) {}
 // Both search overlays list a hidden window only when it is minimized or a
 // ring-3 program's, and add the main drive's names. No window is registered
