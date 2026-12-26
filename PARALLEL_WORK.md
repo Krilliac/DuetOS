@@ -914,3 +914,11 @@ Auto-managed by tools/parallel/claim.sh and release.sh — do not edit by hand.
 - **Description**: DuetOS desktop follow-up narrator
 - **Claimed**: 2026-12-26T07:39:19Z
 - **Status**: IN PROGRESS
+
+### [ACTIVE] desktop-1226-narrator-doc
+- **Session**: `codex-duetos-desktop-1226`
+- **Branch**: `codex/desktop-1226-narrator`
+- **Files**: `wiki/subsystems/Narrator-Speech.md`
+- **Description**: Document access to narrator speech rate and volume controls
+- **Claimed**: 2026-12-26T07:41:18Z
+- **Status**: IN PROGRESS
