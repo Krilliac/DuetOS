@@ -914,3 +914,11 @@ Auto-managed by tools/parallel/claim.sh and release.sh — do not edit by hand.
 - **Description**: DuetOS desktop follow-up launcher
 - **Claimed**: 2026-12-26T07:39:10Z
 - **Status**: IN PROGRESS
+
+### [ACTIVE] desktop-1226-launcher-fixtures
+- **Session**: `codex-duetos-desktop-1226`
+- **Branch**: `codex/desktop-1226-launcher`
+- **Files**: `tests/host/test_l07_overlay_line.cpp,tests/host/test_shell_overlay_handover.cpp`
+- **Description**: Update the two host fixtures that extract the Quick Launcher catalog verbatim
+- **Claimed**: 2026-12-26T07:41:06Z
+- **Status**: IN PROGRESS
