@@ -906,3 +906,11 @@ Auto-managed by tools/parallel/claim.sh and release.sh — do not edit by hand.
 - **Description**: Make line delivery and FAT32 persistence SMP-safe with a bounded MPMC handoff
 - **Claimed**: 2026-09-21T00:02:44Z
 - **Status**: COMPLETED @ 2026-09-22T02:28:06Z
+
+### [ACTIVE] top3-1226-swap-chain
+- **Session**: `codex-duetos-top3-1226`
+- **Branch**: `codex/top3-1226-swap-chain`
+- **Files**: `userland/libs/dx_shared.h,userland/libs/dxgi/dxgi.c,userland/libs/d3d11/d3d11.c,tests/host/test_w3eg4_dxgi_lifetime.c,tests/host/test_w3eg4_d3d11_lifetime.c,tests/host/test_w2n_dxgi.c,tests/host/test_w2n_d3d11.c,tests/host/test_d3d11_d2d_gl_wave25.cpp,tests/host/test_d3d11_opengl32_wave24.cpp,userland/apps/dxgi_smoke/dxgi_smoke.c,userland/apps/d3d11_smoke/d3d11_smoke.c,wiki/reference/Roadmap.md`
+- **Description**: DuetOS top-three fix swap-chain
+- **Claimed**: 2026-12-26T06:18:33Z
+- **Status**: IN PROGRESS
