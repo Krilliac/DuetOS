@@ -145,6 +145,24 @@ class RunnerTest(unittest.TestCase):
                 self.assertRegex(out, r"(?m)^TOTAL=2 PASS=0 FAIL=0 TIMEOUT=0 SKIP=2 ")
                 self.assertEqual({row["status"] for row in rows.values()}, {"SKIP"})
 
+    def test_skip_detection_preserves_output_stream_boundaries(self) -> None:
+        self.fake("stdout-skip", "import sys\nsys.stdout.write('SKIP: unavailable environment')\n"
+                  "sys.stderr.write('ordinary diagnostic')\n")
+        self.fake("stderr-skip", "import sys\nsys.stdout.write('ordinary diagnostic')\n"
+                  "sys.stderr.write('SKIP: unavailable environment')\n")
+        self.fake("both-skip", "import sys\nsys.stdout.write('SKIP: unavailable environment')\n"
+                  "sys.stderr.write('SKIP: unavailable tool')\n")
+        for jobs in ("1", "4"):
+            with self.subTest(jobs=jobs):
+                code, out, rows = self.run_all("--jobs", jobs)
+                self.assertEqual(code, 0, out)
+                self.assertEqual(rows["test-stdout-skip.py"]["status"], "PASS")
+                self.assertEqual(rows["test-stderr-skip.py"]["status"], "PASS")
+                self.assertEqual(rows["test-both-skip.py"]["status"], "SKIP")
+                self.assertEqual(rows["test-both-skip.py"]["tail"],
+                                 "SKIP: unavailable environment\nSKIP: unavailable tool")
+                self.assertRegex(out, r"(?m)^TOTAL=3 PASS=2 FAIL=0 TIMEOUT=0 SKIP=1 ")
+
     def test_a_skipped_test_is_not_retried(self) -> None:
         self.fake("good", "print('PASS')\n")
         self.fake("skipped", "import pathlib\np = pathlib.Path(__file__).with_suffix('.count')\n"

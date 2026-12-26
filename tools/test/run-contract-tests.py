@@ -77,7 +77,7 @@ def run_one(test: Path, timeout: int) -> dict:
             "tail": f"exceeded {timeout}s",
         }
 
-    output = (completed.stdout + completed.stderr).strip()
+    output = "\n".join(stream.strip() for stream in (completed.stdout, completed.stderr) if stream.strip())
     status = "PASS" if completed.returncode == 0 else "FAIL"
     lines = [line.strip() for line in output.splitlines() if line.strip()]
     if completed.returncode == 0 and lines and all(line.startswith("SKIP:") for line in lines):
