@@ -915,10 +915,10 @@ Auto-managed by tools/parallel/claim.sh and release.sh — do not edit by hand.
 - **Claimed**: 2026-12-26T06:18:33Z
 - **Status**: COMPLETED @ 2026-12-26T06:25:27Z
 
-### [ACTIVE] top3-1226-swap-smoke-link
+### [DONE] top3-1226-swap-smoke-link
 - **Session**: `codex-duetos-top3-1226`
 - **Branch**: `codex/top3-1226-swap-chain`
 - **Files**: `userland/apps/build-smokes.sh`
 - **Description**: Add the user32 import library to the D3D11 window sizing smoke only
 - **Claimed**: 2026-12-26T06:21:08Z
-- **Status**: IN PROGRESS
+- **Status**: COMPLETED @ 2026-12-26T06:25:32Z
