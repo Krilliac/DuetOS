@@ -1257,6 +1257,12 @@ has one outline with and without focus. Themes without a ring keep a
 square field with a 2 px outline for focus. Callers: the login password
 field and `AppInput`.
 
+`DialogControlFramePaint` uses the same theme check for Aurora dialog
+buttons and the input box. Their fill and 1 px border follow the ring
+radius even at rest. Without a ring they keep their 6 px corners.
+The input box always requests a glow, and buttons request it on focus
+or hover. Flat dialogs keep square controls.
+
 ### Soft-shadow seams (`shadow.cpp`)
 
 The straight edge strips and the corner pieces take their falloff from one

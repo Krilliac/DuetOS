@@ -5,6 +5,7 @@
 #include "drivers/input/ps2kbd.h"
 #include "drivers/video/chrome_text.h"
 #include "drivers/video/cursor.h"
+#include "drivers/video/field_frame.h"
 #include "drivers/video/framebuffer.h"
 #include "drivers/video/modal_input.h"
 #include "drivers/video/notify.h"
@@ -615,12 +616,7 @@ void PaintButtonAurora(const DialogRect& r, bool ok, bool focused, bool hovered,
         fill = ok ? BlendOver(pal.accent_rgb, 0x00FFFFFFu, 34u) : pal.control_hover_rgb;
     }
     const u32 border = (focused || hovered) ? pal.accent_rgb : pal.border_rgb;
-    if (focused || hovered)
-    {
-        WindowPaintFocusGlow(r.x, r.y, r.w, r.h, false);
-    }
-    FramebufferFillRoundRect(r.x, r.y, r.w, r.h, 6u, fill);
-    FramebufferDrawRoundRect(r.x, r.y, r.w, r.h, 6u, border);
+    DialogControlFramePaint(r, fill, border, focused || hovered);
     const char* label = ok ? (g_state.ok_label != nullptr ? g_state.ok_label : "OK")
                            : (g_state.cancel_label != nullptr ? g_state.cancel_label : "CANCEL");
     const auto weight = (focused || ok) ? ChromeTextWeight::Bold : ChromeTextWeight::Regular;
@@ -741,11 +737,7 @@ void DialogComposeBox()
 
         if (kind == DialogKind::Input)
         {
-            WindowPaintFocusGlow(lay.input_box.x, lay.input_box.y, lay.input_box.w, lay.input_box.h, false);
-            FramebufferFillRoundRect(lay.input_box.x, lay.input_box.y, lay.input_box.w, lay.input_box.h, 6u,
-                                     pal.input_bg_rgb);
-            FramebufferDrawRoundRect(lay.input_box.x, lay.input_box.y, lay.input_box.w, lay.input_box.h, 6u,
-                                     pal.accent_rgb);
+            DialogControlFramePaint(lay.input_box, pal.input_bg_rgb, pal.accent_rgb, /*highlighted=*/true);
             const u32 inner_w = (lay.input_box.w > 16u) ? (lay.input_box.w - 16u) : 0u;
             u32 shown_px = 0u;
             const char* slice = VisibleInputSlice(inner_w, true, &shown_px);

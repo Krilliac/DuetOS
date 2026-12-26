@@ -1,5 +1,6 @@
 #include "drivers/video/field_frame.h"
 
+#include "drivers/video/dialog.h"
 #include "drivers/video/framebuffer.h"
 #include "drivers/video/theme.h"
 #include "drivers/video/widget.h"
@@ -10,19 +11,18 @@ namespace duetos::drivers::video
 namespace
 {
 
-// True when WindowPaintFocusGlow would draw something on this theme. Kept
-// next to the radius so the two cannot disagree.
-bool ThemeDrawsFocusRing(const Theme& theme)
+struct FrameStyle
 {
-    return ThemeTactilityEffective() && theme.focus_glow_colour != 0U;
-}
+    bool ring;
+    u32 radius;
+};
 
-// Corner radius a field drawn now gets: the theme's window radius when the
-// theme draws a focus ring, else 0.
-u32 FieldFrameRadius()
+// Match WindowPaintFocusGlow even at rest, so focus never changes the shape.
+FrameStyle CurrentFrameStyle(u32 fallback_radius)
 {
     const Theme& theme = ThemeCurrent();
-    return ThemeDrawsFocusRing(theme) ? theme.window_radius : 0U;
+    const bool ring = ThemeTactilityEffective() && theme.focus_glow_colour != 0U;
+    return {ring, ring ? theme.window_radius : fallback_radius};
 }
 
 } // namespace
@@ -33,8 +33,7 @@ void FieldFramePaint(u32 x, u32 y, u32 w, u32 h, const FieldFrameColours& colour
     {
         return;
     }
-    const bool ring = ThemeDrawsFocusRing(ThemeCurrent());
-    const u32 radius = FieldFrameRadius();
+    const auto [ring, radius] = CurrentFrameStyle(0U);
     // A radius of 0 or 1 is a square corner to the round-rect primitives.
     const bool rounded = radius > 1U;
 
@@ -67,6 +66,17 @@ void FieldFramePaint(u32 x, u32 y, u32 w, u32 h, const FieldFrameColours& colour
     {
         FramebufferDrawRect(x, y, w, h, colours.border, 1U);
     }
+}
+
+void DialogControlFramePaint(const DialogRect& r, u32 fill, u32 border, bool highlighted)
+{
+    const auto [ring, radius] = CurrentFrameStyle(6U);
+    if (highlighted && ring)
+    {
+        WindowPaintFocusGlow(r.x, r.y, r.w, r.h, false);
+    }
+    FramebufferFillRoundRect(r.x, r.y, r.w, r.h, radius, fill);
+    FramebufferDrawRoundRect(r.x, r.y, r.w, r.h, radius, border);
 }
 
 } // namespace duetos::drivers::video
