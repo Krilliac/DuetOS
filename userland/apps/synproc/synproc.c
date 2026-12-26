@@ -619,31 +619,44 @@ static void sibling_waits(void)
 }
 
 // One signal for a process with two sleeping threads: the thread that runs the
-// handler gets -EINTR, the other one sleeps on.
+// handler gets -EINTR, the other one sleeps on. On a slow machine the signal
+// can come before both sleep and then ends neither call; that round proves
+// nothing and is played again.
 static int sibling_signal_probe(void)
 {
     static unsigned char stack[32768] __attribute__((aligned(16)));
     g_sibling_result = 99;
-    const i64 pid = sc1(kSysFork, 0);
-    if (pid == 0)
-    {
-        sleep_ms(500);
-        die(0);
-    }
-    if (pid < 0 || set_handler(14 /*SIGALRM*/, count_hit, 0) != 0)
+    if (set_handler(14 /*SIGALRM*/, count_hit, 0) != 0)
         return 1;
     if (start_thread_at(stack + sizeof(stack), sibling_waits) <= 0)
         return 2;
-    sleep_ms(50);
-    if (alarm_in_50_ms() != 0)
-        return 3;
-    const i64 waited = sc4(kSysWait4, (u64)pid, 0, 0, 0);
-    sleep_ms(50);
-    if (g_hits != 1)
-        return 4;
-    if (waited == -4)
-        return g_sibling_result == 99 ? 0 : 5;
-    return waited == pid && g_sibling_result == -4 ? 0 : 6;
+    for (int round = 1; round <= 8; ++round)
+    {
+        const i64 pid = sc1(kSysFork, 0);
+        if (pid == 0)
+        {
+            sleep_ms(500);
+            die(0);
+        }
+        if (pid < 0)
+            return 1;
+        sleep_ms(50);
+        if (alarm_in_50_ms() != 0)
+            return 3;
+        const i64 waited = sc4(kSysWait4, (u64)pid, 0, 0, 0);
+        if (waited != -4 && waited != pid)
+            return 6;
+        for (int i = 0; i < 40 && g_hits < round; ++i)
+            sleep_ms(50);
+        sleep_ms(200); // time for a second, wrong -EINTR to show
+        if (g_hits != round)
+            return 4;
+        if (waited == -4)
+            return g_sibling_result == 99 ? 0 : 5;
+        if (g_sibling_result != 99)
+            return g_sibling_result == -4 ? 0 : 7;
+    }
+    return 8;
 }
 
 // ---- runner ---------------------------------------------------------------
