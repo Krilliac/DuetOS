@@ -906,3 +906,11 @@ Auto-managed by tools/parallel/claim.sh and release.sh — do not edit by hand.
 - **Description**: Make line delivery and FAT32 persistence SMP-safe with a bounded MPMC handoff
 - **Claimed**: 2026-09-21T00:02:44Z
 - **Status**: COMPLETED @ 2026-09-22T02:28:06Z
+
+### [ACTIVE] netd-smoke-port-20261225
+- **Session**: `codex-duetos-persistent-1225`
+- **Branch**: `codex/netd-smoke-port-20261225`
+- **Files**: `userland/apps/synproc/synproc.c`
+- **Description**: Separate the synproc signal probe socket from the netd listener
+- **Claimed**: 2026-12-26T05:55:48Z
+- **Status**: IN PROGRESS
