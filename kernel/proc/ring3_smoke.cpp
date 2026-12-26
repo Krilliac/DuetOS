@@ -2530,7 +2530,7 @@ constexpr PeCompatEntry kPeCompatBattery[] = {
     // DirectX v0 smoke suite — d3d{9,11,12} Clear+Present pipelines
     // through real COM vtable calls plus the dinput8/xinput/xaudio2/
     // dsound/ddraw/d2d1/dwrite peripheral DLLs.
-    PE_COMPAT("ring3-d3d11-smoke", kBinD3d11SmokeBytes, BareMetal, true),
+    PE_COMPAT("ring3-d3d11-smoke", kBinD3d11SmokeBytes, Always, true),
     PE_COMPAT("ring3-d3d12-smoke", kBinD3d12SmokeBytes, BareMetal, true),
     PE_COMPAT("ring3-d3d9-smoke", kBinD3d9SmokeBytes, BareMetal, true),
     PE_COMPAT("ring3-dinput8-smoke", kBinDinput8SmokeBytes, BareMetal, true),

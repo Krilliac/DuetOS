@@ -349,6 +349,7 @@ case "${PROFILE}" in
         ;;
     ring3)
         scenario=(
+            "[ring3-d3d11-smoke] PASS"
             "DuetOS v0 (ramfs-seeded)"
             "Hello from ring 3!"
             'queued task name="ring3-smoke-A"'
