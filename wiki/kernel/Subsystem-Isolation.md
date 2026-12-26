@@ -33,7 +33,8 @@ Every subsystem TU and userland DLL must follow these:
    `ProcessHasCap`. Win32 token adjustment may reversibly disable a
    live bit, permanently remove it from the ceiling, or request a
    positive-duration broker lease; it never mutates capability storage
-   directly. Integrity levels and ACL-shaped probes remain facades.
+   directly. SeBackup and SeRestore are flags beside the file
+   capabilities: only their permanent removal lowers authority. Integrity levels and ACL-shaped probes remain facades.
 
 3. **Userland DLLs (`userland/libs/*`) are freestanding.** They do not
    include kernel headers and they do not assume kernel internals.

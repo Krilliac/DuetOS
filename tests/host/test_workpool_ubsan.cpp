@@ -10,11 +10,16 @@
 //   2. Multi-producer / multi-worker SMP stress test with dynamic lock-order
 //      checking (never inner -> lane.lock, never CondvarWait under lane.lock).
 //   3. Kernel boot WorkPoolSelfTest() under host sanitizers.
+//   4. ParallelRows: every row once, no shared slot, progress when all workers
+//      are blocked in a ParallelRows of their own, and a parallel blur that
+//      equals the serial one byte for byte.
+//   5. A task that hands out ParallelRows work keeps off the workers' CPUs.
 
 #include "host_test_helper.h"
 
 #include "arch/x86_64/smp.h"
 #include "core/panic.h"
+#include "drivers/video/backdrop_blur.h"
 #include "log/klog.h"
 #include "mm/kheap.h"
 #include "sched/sched.h"
@@ -31,14 +36,26 @@
 #include <memory>
 #include <mutex>
 #include <thread>
+#include <type_traits>
 #include <unordered_map>
 #include <vector>
+
+namespace duetos::sched
+{
+// Weak: the file also links against a tree without it and fails at run time.
+[[gnu::weak]] void SystemWorkPoolLeaveWorkerCpus();
+} // namespace duetos::sched
 
 namespace
 {
 
 using duetos::u32;
 using duetos::u64;
+
+// CPUs the workers were pinned to, and the mask the calling task asked for.
+std::atomic<u32> g_worker_cpus{0};
+std::atomic<u32> g_caller_mask{0};
+u32 g_caller_mask_calls = 0;
 
 struct WorkerExitSignal
 {
@@ -63,7 +80,47 @@ std::atomic<u32> g_worker_condvar_waiters{0};
 thread_local bool t_is_worker = false;
 thread_local bool t_woke_from_condvar = false;
 thread_local bool t_locked_inner_under_lane = false;
-thread_local std::vector<const void*> t_held_locks;
+
+// Locks this thread holds, oldest first. A fixed array on purpose: with
+// mingw-w64 (emutls + winpthreads) a thread_local destructor can run after the
+// thread's TLS block is gone. The std::vector that used to live here made this
+// test abort with STATUS_HEAP_CORRUPTION (0xc0000374) in 40 of 40 runs.
+struct HeldLocks
+{
+    static constexpr std::size_t kCap = 16;
+    const void* items[kCap];
+    std::size_t count;
+
+    void Clear() { count = 0; }
+    bool Empty() const { return count == 0; }
+    bool Contains(const void* lock) const { return std::find(items, items + count, lock) != items + count; }
+    bool HoldsOnly(const void* lock) const { return count == 1 && items[0] == lock; }
+    void Push(const void* lock)
+    {
+        if (count == kCap)
+        {
+            std::fprintf(stderr, "FAIL: a thread holds more than %zu locks\n", kCap);
+            std::abort();
+        }
+        items[count++] = lock;
+    }
+    // Drops the newest entry for `lock`; does nothing when it is not held.
+    void Remove(const void* lock)
+    {
+        for (std::size_t i = count; i > 0; --i)
+        {
+            if (items[i - 1] == lock)
+            {
+                std::copy(items + i, items + count, items + i - 1);
+                --count;
+                return;
+            }
+        }
+    }
+};
+static_assert(std::is_trivially_destructible_v<HeldLocks>,
+              "host-test thread_local must be trivially destructible (mingw emutls heap corruption)");
+thread_local HeldLocks t_held_locks = {};
 
 // Deterministic race-test choreography state (Test 1).
 std::mutex g_choreo_lock;
@@ -196,8 +253,23 @@ u64 SmpCpusOnline()
 namespace duetos::sched
 {
 
-bool SchedSetAffinity(Task*, u32)
+void SchedExemptCurrentFromHungTask() {}
+
+bool SchedSetAffinity(Task*, u32 cpu_id)
 {
+    g_worker_cpus.fetch_or(1u << cpu_id);
+    return true;
+}
+
+Task* CurrentTask()
+{
+    return nullptr;
+}
+
+bool SchedSetAffinityMask(Task*, u32 mask)
+{
+    g_caller_mask.store(mask);
+    ++g_caller_mask_calls;
     return true;
 }
 
@@ -216,7 +288,7 @@ TaskCreateResult SchedCreatePrepared(TaskEntry entry, void* arg, const char*, Ta
             t_worker_tag = tid;
             t_woke_from_condvar = false;
             t_locked_inner_under_lane = false;
-            t_held_locks.clear();
+            t_held_locks.Clear();
             try
             {
                 entry(arg);
@@ -249,14 +321,14 @@ void MutexLock(Mutex* m)
     {
         if (m != inner)
         {
-            if (std::find(t_held_locks.begin(), t_held_locks.end(), inner) != t_held_locks.end())
+            if (t_held_locks.Contains(inner))
             {
                 g_lock_order_violations.fetch_add(1, std::memory_order_relaxed);
             }
         }
         else
         {
-            if (!t_held_locks.empty())
+            if (!t_held_locks.Empty())
             {
                 t_locked_inner_under_lane = true;
                 if (g_arm_item3_race.load(std::memory_order_acquire) && !t_is_worker)
@@ -273,7 +345,7 @@ void MutexLock(Mutex* m)
     }
 
     HostMutexFor(m).lock();
-    t_held_locks.push_back(m);
+    t_held_locks.Push(m);
     if (inner != nullptr && m != inner)
     {
         t_locked_inner_under_lane = false;
@@ -283,12 +355,8 @@ void MutexLock(Mutex* m)
 void MutexUnlock(Mutex* m)
 {
     const void* inner = g_inner_mutex.load(std::memory_order_acquire);
-    auto it = std::find(t_held_locks.rbegin(), t_held_locks.rend(), m);
-    if (it != t_held_locks.rend())
-    {
-        t_held_locks.erase(std::next(it).base());
-    }
-    const bool held_empty_after = t_held_locks.empty();
+    t_held_locks.Remove(m);
+    const bool held_empty_after = t_held_locks.Empty();
     const bool locked_inner_during_hold = t_locked_inner_under_lane;
 
     HostMutexFor(m).unlock();
@@ -328,7 +396,7 @@ void MutexUnlock(Mutex* m)
 
 void CondvarWait(Condvar* cv, Mutex* m)
 {
-    if (t_held_locks.size() != 1u || t_held_locks.back() != m)
+    if (!t_held_locks.HoldsOnly(m))
     {
         g_condvar_wait_with_lane_lock.fetch_add(1, std::memory_order_relaxed);
     }
@@ -564,6 +632,201 @@ void TestKernelSelfTest()
     EXPECT_EQ(g_condvar_wait_with_lane_lock.load(std::memory_order_acquire), 0u);
 }
 
+// ---------------------------------------------------------------------------
+// Test 4: ParallelRows
+// ---------------------------------------------------------------------------
+struct RowLog
+{
+    std::vector<std::atomic<u32>> hits;
+    std::atomic<u32> slot_busy[duetos::sched::kParallelRowsMaxSlots] = {};
+    std::atomic<u32> bad{0};
+    explicit RowLog(u32 rows) : hits(rows) {}
+};
+
+void LogRows(void* ctx, u32 begin, u32 end, u32 slot)
+{
+    auto* log = static_cast<RowLog*>(ctx);
+    const bool in_range = slot < duetos::sched::kParallelRowsMaxSlots && begin < end && end <= log->hits.size();
+    if (!in_range || log->slot_busy[slot].fetch_add(1) != 0u)
+    {
+        log->bad.fetch_add(1);
+        return;
+    }
+    for (u32 y = begin; y < end; ++y)
+    {
+        log->hits[y].fetch_add(1);
+    }
+    log->slot_busy[slot].fetch_sub(1);
+}
+
+void CheckRowsOnce(duetos::sched::WorkPool* pool, u32 rows, u32 grain)
+{
+    RowLog log(rows + 7u);
+    duetos::sched::ParallelRows(pool, 3u, 3u + rows, grain, &LogRows, &log);
+    EXPECT_EQ(log.bad.load(), 0u);
+    for (u32 y = 0; y < rows + 7u; ++y)
+    {
+        EXPECT_EQ(log.hits[y].load(), (y >= 3u && y < 3u + rows) ? 1u : 0u);
+    }
+}
+
+struct BlurRows
+{
+    u32* px;
+    u32 w;
+    u32 h;
+    u32 strip;
+    std::vector<std::vector<u32>> scratch;
+};
+
+constexpr u32 kBlurR = 10u;
+
+// The two passes the wallpaper builder runs, over the pool.
+void ParallelBlur(duetos::sched::WorkPool* pool, u32* px, u32 w, u32 h, u32 passes)
+{
+    namespace video = duetos::drivers::video;
+    BlurRows job{px, w, h, video::BackdropBlurStripWidth(video::kBackdropBlurMaxLine, kBlurR), {}};
+    // One by one: libstdc++ 15 fills a range of vectors with a counter that wraps
+    // at its end, and this test is built with -fsanitize=unsigned-integer-overflow.
+    for (u32 slot = 0; slot < duetos::sched::ParallelRowsSlots(pool); ++slot)
+    {
+        job.scratch.emplace_back(video::kBackdropBlurMaxLine);
+    }
+    for (u32 pass = 0; pass < passes; ++pass)
+    {
+        duetos::sched::ParallelRows(
+            pool, 0u, h, 4u,
+            [](void* ctx, u32 y0, u32 y1, u32 slot)
+            {
+                auto* j = static_cast<BlurRows*>(ctx);
+                for (u32 y = y0; y < y1; ++y)
+                {
+                    video::BackdropBlurRow(j->px + static_cast<u64>(y) * j->w, j->w, kBlurR, j->scratch[slot].data());
+                }
+            },
+            &job);
+        duetos::sched::ParallelRows(
+            pool, 0u, (w + job.strip - 1u) / job.strip, 1u,
+            [](void* ctx, u32 s0, u32 s1, u32 slot)
+            {
+                auto* j = static_cast<BlurRows*>(ctx);
+                for (u32 s = s0; s < s1; ++s)
+                {
+                    const u32 x = s * j->strip;
+                    video::BackdropBlurColumns(j->px + x, j->w, std::min(j->strip, j->w - x), j->h, kBlurR, 0u, 0u,
+                                               j->scratch[slot].data());
+                }
+            },
+            &job);
+    }
+}
+
+void NestedItem(void* arg)
+{
+    auto* done = static_cast<std::atomic<u32>*>(arg);
+    duetos::sched::WorkPool* pool = duetos::sched::SystemWorkPool();
+    RowLog log(64u);
+    duetos::sched::ParallelRows(pool, 0u, 64u, 1u, &LogRows, &log);
+    bool once = log.bad.load() == 0u;
+    for (const auto& hit : log.hits)
+    {
+        once = once && hit.load() == 1u;
+    }
+    EXPECT_TRUE(once);
+    done->fetch_add(1);
+}
+
+void TestParallelRows()
+{
+    constexpr u32 kW = 611u;
+    constexpr u32 kH = 97u;
+    std::vector<u32> src(static_cast<std::size_t>(kW) * kH);
+    u32 v = 12345u;
+    for (u32& p : src)
+    {
+        v = static_cast<u32>((static_cast<u64>(v) * 1103515245u + 12345u) & 0x7FFFFFFFu);
+        p = (v >> 4) & 0x00FFFFFFu;
+    }
+    std::vector<u32> want = src;
+    std::vector<u32> line(duetos::drivers::video::kBackdropBlurMaxLine);
+    EXPECT_TRUE(duetos::drivers::video::BackdropBlurAndTintRect(want.data(), kW, kH, kW, 0u, 0u, kW, kH, kBlurR, 2u, 0u,
+                                                                line.data(), line.size())
+                    .applied);
+
+    // No pool: the caller does it all.
+    CheckRowsOnce(nullptr, 10u, 3u);
+    EXPECT_EQ(duetos::sched::ParallelRowsSlots(nullptr), 1u);
+
+    for (const u32 workers : {1u, 2u, 8u})
+    {
+        ResetInstrumentationForNewPool();
+        duetos::sched::WorkPool* pool = duetos::sched::WorkPoolCreate(workers, workers * 4u, "wp-rows");
+        EXPECT_NE(pool, nullptr);
+        if (pool == nullptr)
+        {
+            return;
+        }
+        EXPECT_EQ(duetos::sched::ParallelRowsSlots(pool), workers + 1u);
+        for (const u32 rows : {0u, 1u, 2u, 16u, 97u, 1000u})
+        {
+            for (const u32 grain : {0u, 1u, 7u, 5000u})
+            {
+                CheckRowsOnce(pool, rows, grain);
+            }
+        }
+        std::vector<u32> got = src;
+        ParallelBlur(pool, got.data(), kW, kH, 2u);
+        EXPECT_TRUE(got == want);
+        // Short calls back to back: helpers that start after their call has
+        // returned must find valid memory and nothing to do.
+        for (u32 i = 0; i < 300u; ++i)
+        {
+            CheckRowsOnce(pool, 4u, 1u);
+        }
+        duetos::sched::WorkPoolShutdown(pool);
+        JoinAllHostWorkers();
+        EXPECT_EQ(g_lock_order_violations.load(std::memory_order_acquire), 0u);
+        EXPECT_EQ(g_condvar_wait_with_lane_lock.load(std::memory_order_acquire), 0u);
+    }
+
+    // The system pool: 4 CPUs online here, so 3 workers. Every worker sits in
+    // a ParallelRows of its own and more wait in the queue: nobody deadlocks.
+    ResetInstrumentationForNewPool();
+    EXPECT_EQ(duetos::sched::SystemWorkPool(), nullptr);
+    const bool can_leave = &duetos::sched::SystemWorkPoolLeaveWorkerCpus != nullptr;
+    EXPECT_TRUE(can_leave);
+    if (can_leave)
+    {
+        duetos::sched::SystemWorkPoolLeaveWorkerCpus(); // no pool: the task may run anywhere
+    }
+    EXPECT_EQ(g_caller_mask_calls, 0u);
+    g_worker_cpus.store(0u);
+    duetos::sched::SystemWorkPoolInit();
+    duetos::sched::WorkPool* system = duetos::sched::SystemWorkPool();
+    EXPECT_NE(system, nullptr);
+    EXPECT_EQ(duetos::sched::WorkPoolWorkerCount(system), 3u);
+    duetos::sched::SystemWorkPoolInit();
+    EXPECT_EQ(duetos::sched::SystemWorkPool(), system);
+    // The workers are pinned. A caller on one of their CPUs would keep that
+    // worker waiting and leave the free CPU idle.
+    EXPECT_EQ(g_worker_cpus.load(), 0x7u);
+    if (can_leave)
+    {
+        duetos::sched::SystemWorkPoolLeaveWorkerCpus();
+    }
+    EXPECT_EQ(g_caller_mask_calls, 1u);
+    EXPECT_EQ(g_caller_mask.load() & 0xFu, 0x8u);
+    std::atomic<u32> done{0};
+    for (u32 i = 0; i < 40u; ++i)
+    {
+        duetos::sched::WorkPoolSubmit(system, &NestedItem, &done);
+    }
+    duetos::sched::WorkPoolDrain(system);
+    EXPECT_EQ(done.load(), 40u);
+    duetos::sched::WorkPoolShutdown(system); // last use; the kernel never does this
+    JoinAllHostWorkers();
+}
+
 } // namespace
 
 int main()
@@ -571,5 +834,6 @@ int main()
     TestDeterministicCountTotalRace();
     TestSmpStressAndLockOrder();
     TestKernelSelfTest();
+    TestParallelRows();
     return ::duetos_host_test::finish_main("workpool_ubsan");
 }

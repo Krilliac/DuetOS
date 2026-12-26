@@ -230,7 +230,8 @@ holds the volume lock and marks the volume for its lifetime. The volume lock
 is exclusive, so only FAT32 calls made by the scope's own task see the mark.
 The kernel's system-file writers take it: `SaveDiskExceptions`,
 tpm-baseline `SaveStore`, and the installer / updater ESP writers
-(`WriteSystemSentinel`, `StageFileVerified`, `StageBootArtifacts`,
+(`StageFallbackKernel`, `WriteSystemSentinel`, `InstallEvidenceRollback`,
+`StageFileVerified`, `StageBootArtifacts`,
 `PersistSlotStateWithRoot` (which the heartbeat, updater and shell
 `bootslot` reach through `PersistSlotState`), and the updater's
 `EnsureEspDirectory`). `Fat32Format` stamps every volume it formats as
@@ -327,6 +328,10 @@ formatter already chose larger ones, so an install to a disk over about
 `Fat32Format` now applies the mount path's own geometry check before its first
 write and refuses a device whose sector size is not 512 bytes (GAP: 4Kn
 disks), so it never destroys a disk it cannot use.
+It zeroes the root cluster before the FATs, so a format that dies half way over an
+older volume leaves an empty root instead of names whose clusters are gone. A
+device flush between the two keeps that order through a power cut on a disk with a
+volatile write cache; a device without a flush command gives no such promise.
 
 A directory holds at most 65536 records (2 MiB): 512 clusters of 4 KiB, but
 only 64 of 32 KiB or 32 of 64 KiB. `ReserveRunInDir` reports a directory of
@@ -442,27 +447,40 @@ read/write loop rejects clusters outside `[2, data_clusters + 2)`.
 size, so a snapshot whose file was deleted and whose clusters were reused fails
 with -1 instead of returning another file's bytes.
 
+A cache of file bytes outside the driver registers
+`Fat32RegisterFileChangedHook`. The hook runs under the volume's lock, in the
+hold that does the change, with the mount incarnation and the slot position (0
+= any file of the mount) for every write, append, truncate, create, delete and
+rename. Slot and generation alone do not show a write in place or a truncate,
+and the driver does not update write times. The one user is the side-by-side
+DLL cache; a write that bypasses the driver (raw block access) is not reported.
+
 For deliberate interop reads of foreign media (Windows ESP, Linux FAT, USB
 sticks), use the explicit opt-in read-only helpers:
 `Fat32MountForeignReadOnly(block_handle, &idx)` or
 `VfsMountForeignFat32ReadOnly(mount_point, block_handle, &idx)`. The shell
 reaches the latter (and the exFAT twin) through the admin-only
 `mount -t fat32|exfat <block-handle> <mount-point>`, which has no read-write
-option; `mount -u <mount-point>` detaches it and forgets the volume once no
-other mount point uses it (`kernel/shell/shell_netfs_mount.cpp`). Both helpers:
+option; `mount -u <mount-point>` detaches it and gives back its claim on the
+volume (`kernel/shell/shell_netfs_mount.cpp`). The shell knows its mounts by
+`mount_seq`: when `install --replace` took one away, the next `mount -t` or
+`mount -u` drops the row, and the path belongs to whoever mounted there since.
+Both helpers:
 
 1. Run full `ValidateGeometry` before touching the FAT or directory chains.
 2. Always register at a volume slot `>= 1` (**never slot 0**, even when no DuetOS-owned volume is present), so `Fat32Volume(0)` and boot persistence sinks can never target a foreign partition.
 3. Mark `Volume::read_only = true` (and `MountEntry::read_only = true`), causing every FAT32 write, create, delete, truncate, mkdir, rmdir, rename, replace, and TRIM entry point to refuse immediately.
 4. Never call `BlockOwnedRegionAdd`, keeping the block-layer owned-write chokepoint closed on the foreign partition.
 
+A device that is already mounted read-only is adopted, not mounted twice. Each successful `Fat32MountForeignReadOnly` takes one claim on the volume, counted under the mount guard; `Fat32ReleaseForeignVolume(index, incarnation)` gives one back and the last one forgets the volume. A `VfsMountForeign*ReadOnly` whose mount-table step fails and `mount -u` both release exactly their own claim, so neither can take the volume from another mount of the same handle. A volume that `Fat32Probe` handed out too (a write-protected DuetOS disk) stays. The exFAT twin is `ExfatReleaseForeignVolume(index, epoch)`.
+
 ## Known Limits / GAPs
 
 - **In-place + offset-write + append + create + delete + rename write paths
   shipped** — `Fat32WriteInPlace`, `Fat32AppendAtPath`,
-  `Fat32WriteAtPath`, `Fat32CreateAtPath`, `Fat32DeleteAtPath`,
-  `Fat32RenameAtPath` (files), `Fat32RenameDirAtPath` (folders, see
-  [Folder rename](#folder-rename-and-move)), exercised by Notes / Files / Screenshot /
+  `Fat32WriteAtPath`, `Fat32CreateAtPath`, `Fat32DeleteAtPath` (files only: a
+  directory is refused), `Fat32RenameAtPath` (files), `Fat32RenameDirAtPath`
+  (folders, see [Folder rename](#folder-rename-and-move)), exercised by Notes / Files / Screenshot /
   session restore. `Fat32WriteAtPath` may extend the cluster chain but
   rejects sparse writes (`offset > current size`). Every write computes
   its end with subtraction-first checked arithmetic and rejects anything

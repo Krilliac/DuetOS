@@ -273,6 +273,150 @@ bool SnapshotAuthorityIsCanonical(const AuthorizationContextSnapshot& snapshot)
            (snapshot.ceiling_bits & ~known) == 0;
 }
 
+constexpr u64 kMiB = 1024ULL * 1024;
+constexpr u64 kBurstCap = kAuthorizationFsWriteWindowByteCaps[0];
+// Files that existed before which a process may destroy in one window while it writes past the byte cap.
+constexpr u64 kFileCap = 8;
+
+AuthorizationContextKey FsContext()
+{
+    AuthorizationContextKey key = kInvalidAuthorizationContextKey;
+    EXPECT_TRUE(AuthorizationCreateSandbox(CapSetEmpty(), CapSetEmpty(), 100, &key));
+    return key;
+}
+
+bool Trips(AuthorizationContextKey key, u64 tick, FsChange kind, u64 amount)
+{
+    const auto r = AuthorizationRecordFsWrite(key, tick, amount, kind);
+    EXPECT_TRUE(r.resolved);
+    return r.action == AuthorizationAction::FsWriteRateExceeded;
+}
+
+// A copy, an unpack or a download writes new files and destroys nothing.
+void TestLargeCopyIsNotMassOverwrite()
+{
+    // 64 MiB inside one 1 s window, then on to 3 GiB: past every tier.
+    AuthorizationContextKey key = FsContext();
+    EXPECT_FALSE(Trips(key, 1, FsChange::NewData, 64 * kMiB));
+    for (u32 i = 0; i < 48; ++i)
+        EXPECT_FALSE(Trips(key, 2 + i, FsChange::NewData, 64 * kMiB));
+    EXPECT_EQ(Inspect(key, 1).fs_write_bytes_total, 49 * 64 * kMiB);
+    // It may replace a few files on the way (cp over a file, gzip, mv of one file).
+    for (u64 i = 0; i < kFileCap; ++i)
+        EXPECT_FALSE(Trips(key, 60, FsChange::ExistingFile, 1));
+    EXPECT_FALSE(Trips(key, 60, FsChange::NewData, 64 * kMiB));
+    ReleaseIfValid(key);
+
+    // Deleting many files writes nothing: rm -r is not this guard's business.
+    key = FsContext();
+    EXPECT_FALSE(Trips(key, 1, FsChange::ExistingFile, 50000));
+    EXPECT_FALSE(Trips(key, 1, FsChange::NewData, kBurstCap));
+    ReleaseIfValid(key);
+
+    // Zero changes nothing, of any kind, and starts no window.
+    key = FsContext();
+    EXPECT_FALSE(Trips(key, 5, FsChange::NewData, 0));
+    EXPECT_FALSE(Trips(key, 5, FsChange::ExistingFile, 0));
+    EXPECT_FALSE(Trips(key, 5, FsChange::Overwrite, 0));
+    EXPECT_FALSE(Inspect(key, 1).fs_write_window_initialized[0]);
+    ReleaseIfValid(key);
+}
+
+// What the guard is for, whichever way the old content goes and in whatever order.
+void TestMassOverwriteStillTrips()
+{
+    // In place: one byte past the cap.
+    AuthorizationContextKey key = FsContext();
+    EXPECT_FALSE(Trips(key, 1, FsChange::Overwrite, kBurstCap));
+    EXPECT_TRUE(Trips(key, 1, FsChange::Overwrite, 1));
+    ReleaseIfValid(key);
+
+    // Encrypted copies first, the originals deleted after: the 9th file trips.
+    key = FsContext();
+    EXPECT_FALSE(Trips(key, 1, FsChange::NewData, kBurstCap + 1));
+    for (u64 i = 0; i < kFileCap; ++i)
+        EXPECT_FALSE(Trips(key, 1, FsChange::ExistingFile, 1));
+    const auto last = AuthorizationRecordFsWrite(key, 1, 1, FsChange::ExistingFile);
+    EXPECT_EQ(last.action, AuthorizationAction::FsWriteRateExceeded);
+    EXPECT_EQ(last.fs_write_window, 0U);
+    // Latched: one action, but every later call still names the window.
+    const auto after = AuthorizationRecordFsWrite(key, 1, 1, FsChange::NewData);
+    EXPECT_EQ(after.action, AuthorizationAction::None);
+    EXPECT_EQ(after.fs_write_window, 0U);
+    ReleaseIfValid(key);
+
+    // The files first, the bytes after; the cap itself is still allowed.
+    key = FsContext();
+    EXPECT_FALSE(Trips(key, 1, FsChange::ExistingFile, kFileCap + 1));
+    EXPECT_FALSE(Trips(key, 1, FsChange::NewData, kBurstCap));
+    EXPECT_TRUE(Trips(key, 1, FsChange::NewData, 1));
+    ReleaseIfValid(key);
+
+    // Bytes of both kinds add up once more than a few files are gone.
+    key = FsContext();
+    EXPECT_FALSE(Trips(key, 1, FsChange::ExistingFile, kFileCap + 1));
+    EXPECT_FALSE(Trips(key, 1, FsChange::Overwrite, kBurstCap / 2));
+    EXPECT_FALSE(Trips(key, 1, FsChange::NewData, kBurstCap / 2));
+    EXPECT_TRUE(Trips(key, 1, FsChange::NewData, 1));
+    ReleaseIfValid(key);
+
+    // Paced under the burst cap, one file per 16 MiB copy: the 5 minute tier.
+    key = FsContext();
+    u32 rounds = 0;
+    AuthorizationActionResult slow{};
+    while (rounds < 64 && slow.action == AuthorizationAction::None)
+    {
+        const u64 tick = 1 + rounds * (kAuthorizationFsWriteWindowTicks[0] + 1);
+        EXPECT_FALSE(Trips(key, tick, FsChange::ExistingFile, 1));
+        slow = AuthorizationRecordFsWrite(key, tick, kBurstCap, FsChange::NewData);
+        ++rounds;
+    }
+    EXPECT_EQ(rounds, 17U);
+    EXPECT_EQ(slow.fs_write_window, 1U);
+    ReleaseIfValid(key);
+
+    // Files of an earlier window do not count against a later copy.
+    key = FsContext();
+    EXPECT_FALSE(Trips(key, 1, FsChange::ExistingFile, kFileCap + 1));
+    EXPECT_FALSE(Trips(key, 1 + kAuthorizationFsWriteWindowTicks[0], FsChange::NewData, 4 * kBurstCap));
+    ReleaseIfValid(key);
+
+    // Counters saturate and fail closed; a clock that runs back does too.
+    const u64 maximum = std::numeric_limits<u64>::max();
+    key = FsContext();
+    EXPECT_FALSE(Trips(key, 1, FsChange::ExistingFile, maximum));
+    const auto wrapped = AuthorizationRecordFsWrite(key, 1, 1, FsChange::ExistingFile);
+    EXPECT_TRUE(wrapped.arithmetic_overflow);
+    EXPECT_EQ(wrapped.action, AuthorizationAction::FsWriteRateExceeded);
+    ReleaseIfValid(key);
+    key = FsContext();
+    EXPECT_FALSE(Trips(key, 10, FsChange::NewData, 1));
+    EXPECT_TRUE(Trips(key, 9, FsChange::ExistingFile, 1));
+    ReleaseIfValid(key);
+}
+
+// One thread writes the copies, another deletes the originals: exactly one kill action.
+void TestFsChangeTwoCpus()
+{
+    const AuthorizationContextKey key = FsContext();
+    std::atomic<u32> actions{0};
+    const auto run = [&](FsChange kind, u64 amount, u32 count)
+    {
+        for (u32 i = 0; i < count; ++i)
+        {
+            if (AuthorizationRecordFsWrite(key, 1, amount, kind).action == AuthorizationAction::FsWriteRateExceeded)
+                actions.fetch_add(1);
+        }
+    };
+    std::thread copies(run, FsChange::NewData, 64 * 1024, 1000);
+    std::thread deletes(run, FsChange::ExistingFile, 1, 1000);
+    copies.join();
+    deletes.join();
+    EXPECT_EQ(actions.load(), 1U);
+    AuthorizationContextKey owned = key;
+    ReleaseIfValid(owned);
+}
+
 } // namespace
 
 int main()
@@ -587,6 +731,10 @@ int main()
     EXPECT_EQ(action.action, AuthorizationAction::None);
     EXPECT_TRUE(action.time_regression);
     ReleaseIfValid(windowed);
+
+    TestLargeCopyIsNotMassOverwrite();
+    TestMassOverwriteStillTrips();
+    TestFsChangeTwoCpus();
 
     // All arithmetic additions saturate and fail closed instead of wrapping.
     const u64 maximum = std::numeric_limits<u64>::max();

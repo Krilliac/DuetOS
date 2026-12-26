@@ -149,8 +149,9 @@ The current phase rebuilt the Win32 subsystem around real DLLs:
    [`Win32-Surface-Status`](../reference/Win32-Surface-Status.md) for
    the live inventory.
 
-Every Win32-imports process preloads the full set. Per-process cost:
-~96 frames.
+At that time every Win32-imports process preloaded the full set, at ~96
+frames per process. Since 2026-12 a launch maps only what it needs
+([Load Time](../subsystems/Win32-DLLs.md#load-time)).
 
 ---
 
@@ -2255,3 +2256,15 @@ Four parallel slices landed together, retiring 5 `// STUB:` markers (36 → 31):
 ### Fleet 2026-12-21 (c-pe32-cxx)
 
 - **32-bit programs catch C++ exceptions** (`userland/libs/common/duet_cxx_frame32.h`, `userland/libs/vcruntime140_32/`, `userland/apps/pe32_cxxeh/`, `tests/host/test_pe32_cxx_frame.cpp`) -- `__CxxFrameHandler3` for i386 with destructor unwinding, rethrow and nested catches; the fs:[0] dispatcher no longer stops at 64 frames and suits the C++ runtime linked into /MT programs.
+
+### Fleet 2026-12-23 (c-msi)
+
+- **Simple `.msi` packages install and uninstall** (`userland/libs/msi/`, `msiexec.exe`, `tests/host/test_msi_installer.cpp`): files, registry values and shortcuts of a package without custom actions, and an uninstall that never takes a failed lookup for "not there". See [Windows Installer](../subsystems/Windows-Installer.md).
+
+### Fleet 2026-12-21 (b1-high-memory)
+
+- **All RAM is usable, and caches give memory back** — RAM above 1 GiB has its own kernel map and holds user pages and the page cache (MEM-02); `mm/reclaim` drops unused DLL copies, clean file pages and the old wallpaper before a program is refused memory (MEM-07).
+
+### Fleet 2026-12-24 (owner-choices)
+
+- **A user's programs end with the user's turn at the desktop** (`kernel/proc/desktop_turn.{h,cpp}`, `kernel/core/desktop_logout.{h,cpp}`, `tests/host/test_desktop_turn.cpp`) -- LOG OUT or another account's sign-in at the local console closes them: WM_CLOSE first, the process kill after 5 seconds. A lock keeps them. See [Auth and Login](../security/Auth-and-Login.md#programs-at-a-user-switch).

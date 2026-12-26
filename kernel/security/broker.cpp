@@ -541,6 +541,9 @@ PromptResult RunPrompt(const char* reason, const char* origin, char* out_pw, u32
         CursorShow();
         CompositorUnlock();
     }
+    // The prompt read the keys itself: a key held when it came up was released
+    // out of the keyboard loop's sight and must not read as held afterwards.
+    WindowInputReleaseAllKeys();
     GuardPromptHoldOffEnd();
     return ok ? PromptResult::Answered : PromptResult::Cancelled;
 }

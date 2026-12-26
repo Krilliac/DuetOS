@@ -135,6 +135,11 @@ const Theme& ThemeCurrent()
     return *kThemes[static_cast<u32>(g_current)];
 }
 
+ThemeId ThemeCurrentId()
+{
+    return g_current;
+}
+
 // No runtime override in this fixture: the theme's own posture decides.
 bool ThemeTactilityEffective()
 {

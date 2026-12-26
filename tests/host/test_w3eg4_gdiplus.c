@@ -17,6 +17,13 @@ static void gp_heap_free(void* p)
 {
     free(p);
 }
+/* No kernel here: every call that needs one fails. */
+static long long gp_syscall(long long nr, long long a1, long long a2, long long a3, long long a4, long long a5,
+                            long long a6)
+{
+    (void)nr, (void)a1, (void)a2, (void)a3, (void)a4, (void)a5, (void)a6;
+    return 0;
+}
 
 #define DUETOS_GDIPLUS_HOST_TEST 1
 #define __declspec(x)

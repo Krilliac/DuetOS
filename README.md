@@ -60,8 +60,11 @@ No Linux kernel under this tree, no GNU userland, no Wine vendoring, no ReactOS 
 
 ```bash
 wget https://github.com/krilliac/duetos/releases/download/latest-release/duetos-release.iso
-qemu-system-x86_64 -bios /usr/share/ovmf/OVMF.fd -cdrom duetos-release.iso -serial stdio
+qemu-system-x86_64 -m 2G -smp 2 -bios /usr/share/ovmf/OVMF.fd -cdrom duetos-release.iso -serial stdio
 ```
+
+Keep the `-m`: QEMU gives a guest 128 MiB by default, and DuetOS then stops on
+a black screen after GRUB. It needs at least 512 MiB; 2 GiB is comfortable.
 
 Here OVMF supplies UEFI **firmware**; the hybrid ISO still runs GRUB, which
 hands the kernel over through Multiboot2. This is not the experimental direct

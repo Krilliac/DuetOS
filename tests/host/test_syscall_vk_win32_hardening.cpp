@@ -7,7 +7,7 @@
 //   - H2: Win32 custom policy write (kOpSetSystemDefault) kCapDebug gate
 //   - H3: Win32 registry sidecar non-destructive fault staging & buffer scrubbing
 //   - H4 / #202: Generated cap_table.def / syscall_idl_generated.def kCapInput
-//                static gates for cursor & clipboard syscalls + broker sequence handoff
+//                static gates for cursor syscalls (clipboard: handler) + broker sequence handoff
 //   - H5: Real kernel ParseBoundedDiskPath overflow & index bounding
 //   - M1: Signed iovec total validation & u64 short-transfer arithmetic
 //   - L1: Bounded audit drop/ring & APC zero-clearing semantics
@@ -190,7 +190,7 @@ void TestBoundedDiskPath()
 void TestGeneratedCapGatesAndIdl()
 {
     const duetos::u64 kExpectedMask = (1ULL << duetos::core::kCapInput);
-    const NativeSyscallId kTargets[] = {SYS_WIN_SET_CURSOR, SYS_WIN_CLIP_SET_TEXT, SYS_WIN_CLIP_GET_TEXT};
+    const NativeSyscallId kTargets[] = {SYS_WIN_GET_CURSOR, SYS_WIN_SET_CURSOR};
 
     for (NativeSyscallId target : kTargets)
     {
@@ -218,6 +218,20 @@ void TestGeneratedCapGatesAndIdl()
             }
         }
         EXPECT_TRUE(found_idl);
+    }
+
+    // Key state and the clipboard are decided in the handler (foreground owner
+    // or kCapInput; test_win32_input_access drives the rule), so the table must
+    // neither gate them nor mark them open.
+    for (NativeSyscallId target : {SYS_WIN_GET_KEYSTATE, SYS_WIN_CLIP_SET_TEXT, SYS_WIN_CLIP_GET_TEXT})
+    {
+        for (const CapTableRow& row : kCapRows)
+            EXPECT_NE(row.id, target);
+        for (const IdlRow& row : kIdlRows)
+        {
+            if (row.id == target)
+                EXPECT_EQ(row.auth, IdlAuthKind::Dynamic);
+        }
     }
 
     // SYS_VK_CALL keeps Dynamic IDL ownership so DoVkCall enforces its

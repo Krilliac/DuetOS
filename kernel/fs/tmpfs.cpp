@@ -2,6 +2,7 @@
 
 #include "arch/x86_64/serial.h"
 #include "core/boot_cmdline.h"
+#include "crypto/wipe.h"
 #include "fs/quota_hooks.h"
 #include "log/klog.h"
 #include "mm/frame_allocator.h"
@@ -21,12 +22,31 @@ struct TmpFsSlot
 {
     bool in_use;
     u32 length;
-    u64 owner; // 0 = public; else the caller key of a private file's creator
+    u64 owner;      // 0 = public; else the caller key of a private file's creator
+    u64 generation; // changes with every content change (TmpFsReadAt)
+    char* body;     // private file with length > 0: its KMalloc'd bytes, owned here
     char name[kTmpFsNameMax];
     char content[kTmpFsContentMax];
 };
 
 constinit TmpFsSlot g_slots[kTmpFsSlotCount] = {};
+constinit u64 g_generation = 0; // under g_flat_lock; 0 is never a file's
+
+// Lock held.
+const char* SlotBytes(const TmpFsSlot& s)
+{
+    return s.body != nullptr ? s.body : s.content;
+}
+
+// A private body holds a command's output. Never called under g_flat_lock.
+void WipeAndFree(char* body, u32 len)
+{
+    if (body != nullptr)
+    {
+        duetos::crypto::VolatileZero(body, len);
+        mm::KFree(body);
+    }
+}
 
 bool NameEq(const char* a, const char* b)
 {
@@ -115,7 +135,9 @@ TmpFsSlot* Find(const char* name, u64 me)
 // and other locks held). Hence an irqsave spinlock, and a LEAF lock:
 // nothing is called while it is held (no klog, no callback), so normal
 // code never takes it twice on one CPU or in an inverted order. Critical
-// sections are bounded: a 16-slot scan plus at most a 512-byte copy.
+// sections are bounded: a 16-slot scan plus at most a 512-byte copy
+// (TmpFsReadCopy copies its caller's cap). Private bodies are allocated,
+// filled, wiped and freed outside it.
 constinit sync::SpinLock g_flat_lock{};
 
 // Caller identity for private files (TmpFsSetCallerKeyFn). Read outside
@@ -180,6 +202,8 @@ TmpFsSlot* AllocSlot(const char* name, u64 owner)
             g_slots[i].in_use = true;
             g_slots[i].length = 0;
             g_slots[i].owner = owner;
+            g_slots[i].generation = ++g_generation;
+            g_slots[i].body = nullptr;
             CopyName(name, g_slots[i].name);
             g_slots[i].content[0] = '\0';
             return &g_slots[i];
@@ -272,6 +296,7 @@ bool TmpFsWrite(const char* name, const char* bytes, u32 len)
                 s->content[i] = bytes[i];
             }
             s->length = len;
+            s->generation = ++g_generation;
         }
     }
     if (full)
@@ -281,9 +306,35 @@ bool TmpFsWrite(const char* name, const char* bytes, u32 len)
     return !full;
 }
 
+namespace
+{
+
+// Lock held: `me`'s private file `name`, created when absent. nullptr when the
+// name is not `me`'s to take, or (and *full set) the table is exhausted.
+TmpFsSlot* FindOrAllocPrivate(const char* name, u64 me, bool* full)
+{
+    TmpFsSlot* s = Find(name, me); // never another caller's file
+    if (s != nullptr)
+    {
+        return s->owner == me ? s : nullptr; // a public file under the prefix is not ours
+    }
+    for (u32 i = 0; i < kTmpFsSlotCount; ++i)
+    {
+        if (g_slots[i].in_use && NameEq(g_slots[i].name, name))
+        {
+            return nullptr; // the name is another caller's private file
+        }
+    }
+    s = AllocSlot(name, me);
+    *full = s == nullptr;
+    return s;
+}
+
+} // namespace
+
 bool TmpFsWritePrivate(const char* name, const char* bytes, u32 len)
 {
-    if (!NameIsValid(name) || !IsPrivateName(name) || (bytes == nullptr && len > 0))
+    if (!NameIsValid(name) || !IsPrivateName(name) || (bytes == nullptr && len > 0) || len > kTmpFsPrivateContentMax)
     {
         return false;
     }
@@ -292,48 +343,44 @@ bool TmpFsWritePrivate(const char* name, const char* bytes, u32 len)
     {
         return false; // no caller identity: a private file could not stay private
     }
-    if (len > kTmpFsContentMax)
+    // The new body is built before the lock; `drop` is whichever block ends up
+    // unowned (the new one on failure, the replaced one on success).
+    char* body = nullptr;
+    if (len > 0)
     {
-        len = kTmpFsContentMax;
-    }
-    bool full = false;
-    {
-        FlatLockGuard guard;
-        if (!guard.Owned())
+        body = static_cast<char*>(mm::KMalloc(len));
+        if (body == nullptr)
         {
             return false;
         }
-        TmpFsSlot* s = Find(name, me); // never another caller's file
-        if (s != nullptr && s->owner != me)
+        for (u32 i = 0; i < len; ++i)
         {
-            return false; // a public file under the prefix: not ours to take over
-        }
-        if (s == nullptr)
-        {
-            for (u32 i = 0; i < kTmpFsSlotCount; ++i)
-            {
-                if (g_slots[i].in_use && NameEq(g_slots[i].name, name))
-                {
-                    return false; // the name is another caller's private file
-                }
-            }
-            s = AllocSlot(name, me);
-            full = s == nullptr;
-        }
-        if (s != nullptr)
-        {
-            for (u32 i = 0; i < len; ++i)
-            {
-                s->content[i] = bytes[i];
-            }
-            s->length = len;
+            body[i] = bytes[i];
         }
     }
+    char* drop = body;
+    u32 drop_len = len;
+    bool stored = false;
+    bool full = false;
+    {
+        FlatLockGuard guard;
+        TmpFsSlot* s = guard.Owned() ? FindOrAllocPrivate(name, me, &full) : nullptr;
+        if (s != nullptr)
+        {
+            drop = s->body;
+            drop_len = s->length;
+            s->body = body;
+            s->length = len;
+            s->generation = ++g_generation;
+            stored = true;
+        }
+    }
+    WipeAndFree(drop, drop_len);
     if (full)
     {
         WarnSlotTableFull();
     }
-    return !full;
+    return stored;
 }
 
 bool TmpFsAppend(const char* name, const char* bytes, u32 len)
@@ -359,6 +406,7 @@ bool TmpFsAppend(const char* name, const char* bytes, u32 len)
         while (s != nullptr && written < len && s->length < kTmpFsContentMax)
         {
             s->content[s->length++] = bytes[written++];
+            s->generation = ++g_generation;
         }
     }
     if (full)
@@ -379,7 +427,7 @@ bool TmpFsRead(const char* name, const char** bytes_out, u32* len_out)
     }
     if (bytes_out != nullptr)
     {
-        *bytes_out = s->content;
+        *bytes_out = SlotBytes(*s);
     }
     if (len_out != nullptr)
     {
@@ -400,7 +448,7 @@ bool TmpFsReadCopy(const char* name, char* out, u32 out_cap, u32* len_out)
     const u32 n = (out == nullptr) ? 0u : ((s->length < out_cap) ? s->length : out_cap);
     for (u32 i = 0; i < n; ++i)
     {
-        out[i] = s->content[i];
+        out[i] = SlotBytes(*s)[i];
     }
     if (len_out != nullptr)
     {
@@ -409,28 +457,62 @@ bool TmpFsReadCopy(const char* name, char* out, u32 out_cap, u32* len_out)
     return true;
 }
 
-bool TmpFsUnlink(const char* name)
+bool TmpFsReadAt(const char* name, u32 offset, char* out, u32 out_cap, u32* len_out, u64* generation)
 {
-    const u64 me = CallerKey();
-    FlatLockGuard guard;
-    TmpFsSlot* s = guard.Owned() ? Find(name, me) : nullptr;
-    if (s == nullptr)
+    if (len_out == nullptr || generation == nullptr || (out == nullptr && out_cap > 0))
     {
         return false;
     }
-    // Clear the whole slot: the next file allocated here must not
-    // inherit this one's bytes (pipe output, captured secrets).
-    for (u32 i = 0; i < kTmpFsContentMax; ++i)
+    *len_out = 0;
+    const u64 me = CallerKey();
+    FlatLockGuard guard;
+    const TmpFsSlot* s = guard.Owned() ? Find(name, me) : nullptr;
+    if (s == nullptr || (*generation != 0 && *generation != s->generation))
     {
-        s->content[i] = '\0';
+        return false;
     }
-    for (u32 i = 0; i < kTmpFsNameMax; ++i)
+    *generation = s->generation;
+    u32 n = offset < s->length ? s->length - offset : 0u;
+    n = n < out_cap ? n : out_cap;
+    n = n < kTmpFsContentMax ? n : kTmpFsContentMax;
+    for (u32 i = 0; i < n; ++i)
     {
-        s->name[i] = '\0';
+        out[i] = SlotBytes(*s)[offset + i];
     }
-    s->length = 0;
-    s->owner = 0;
-    s->in_use = false;
+    *len_out = n;
+    return true;
+}
+
+bool TmpFsUnlink(const char* name)
+{
+    const u64 me = CallerKey();
+    char* body = nullptr;
+    u32 body_len = 0;
+    {
+        FlatLockGuard guard;
+        TmpFsSlot* s = guard.Owned() ? Find(name, me) : nullptr;
+        if (s == nullptr)
+        {
+            return false;
+        }
+        body = s->body;
+        body_len = s->length;
+        // Clear the whole slot: the next file allocated here must not
+        // inherit this one's bytes (pipe output, captured secrets).
+        for (u32 i = 0; i < kTmpFsContentMax; ++i)
+        {
+            s->content[i] = '\0';
+        }
+        for (u32 i = 0; i < kTmpFsNameMax; ++i)
+        {
+            s->name[i] = '\0';
+        }
+        s->body = nullptr;
+        s->length = 0;
+        s->owner = 0;
+        s->in_use = false;
+    }
+    WipeAndFree(body, body_len);
     return true;
 }
 
@@ -1056,7 +1138,7 @@ bool RamFramePool::Refill()
     }
     while (m_count < m_charged)
     {
-        const mm::PhysAddr p = mm::AllocateFrame().value_or(mm::kNullFrame);
+        const mm::PhysAddr p = mm::AllocateUserFrame().value_or(mm::kNullFrame);
         if (p == mm::kNullFrame)
         {
             return false; // the destructor gives back what was taken

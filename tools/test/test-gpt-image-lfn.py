@@ -13,6 +13,10 @@ import unittest
 from unittest.mock import patch
 
 
+ROOT = Path(__file__).resolve().parents[2]
+BUILDER = ROOT / "tools/qemu/make-gpt-image.py"
+
+
 def load_builder(image_mb="16"):
     path = Path(__file__).resolve().parents[1] / "qemu" / "make-gpt-image.py"
     spec = importlib.util.spec_from_file_location(f"gpt_image_{image_mb}", path)
@@ -28,6 +32,53 @@ image = load_builder()
 
 def name_bytes(entry):
     return entry[1:11] + entry[14:26] + entry[28:32]
+
+
+class CrashDumpPartition(unittest.TestCase):
+    """DUETOS_NVME_CRASHDUMP=1 (run.sh) gives the disk the partition that the panic path writes to."""
+
+    HEADER = (ROOT / "kernel/fs/gpt.h").read_text(encoding="utf-8")
+
+    def build(self, image_mb, crash_dump):
+        env = {"DUETOS_IMAGE_MB": str(image_mb), "DUETOS_IMAGE_CRASHDUMP": "1" if crash_dump else ""}
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "disk.img"
+            subprocess.run([sys.executable, "-B", str(BUILDER), str(out)], check=True, env={**os.environ, **env})
+            return out.read_bytes()
+
+    @staticmethod
+    def partitions(disk):
+        table = disk[1024 : 1024 + 128 * 128]
+        found = []
+        for i in range(128):
+            entry = table[i * 128 : (i + 1) * 128]
+            if any(entry[:16]):
+                found.append((entry[:16], *struct.unpack_from("<QQ", entry, 32)))
+        return found
+
+    def test_layout(self):
+        body = self.HEADER.split("kDuetCrashDumpTypeGuid[kGuidBytes] = {")[1].split("};")[0]
+        code = "".join(line.split("//")[0] for line in body.splitlines())
+        kind = bytes(int(b, 16) for b in code.replace(",", " ").split())
+        self.assertEqual(len(kind), 16)
+        for image_mb in (16, 64):
+            with self.subTest(image_mb=image_mb):
+                disk = self.build(image_mb, crash_dump=True)
+                sectors = len(disk) // 512
+                self.assertEqual(sectors, image_mb * 2048)
+                data, dump = self.partitions(disk)
+                self.assertEqual(data[1], 2048)
+                self.assertEqual(dump[0], kind)
+                # GptCrashDumpRegionSane: 4 MiB, in front of the backup GPT.
+                self.assertEqual(dump[2] - dump[1] + 1, 8192)
+                self.assertEqual(data[2] + 1, dump[1])
+                self.assertLessEqual(dump[2], sectors - 34)
+                # The file system ends where its partition does.
+                self.assertEqual(struct.unpack_from("<I", disk, 2048 * 512 + 32)[0], data[2] - data[1] + 1)
+                self.assertFalse(any(disk[dump[1] * 512 :]))
+
+    def test_off_by_default(self):
+        self.assertEqual(len(self.partitions(self.build(16, crash_dump=False))), 1)
 
 
 class FatNames(unittest.TestCase):

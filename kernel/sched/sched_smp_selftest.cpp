@@ -13,11 +13,13 @@
  */
 
 #include "acpi/acpi.h"
+#include "arch/x86_64/cpu.h"
 #include "arch/x86_64/serial.h"
 #include "arch/x86_64/smp.h"
 #include "cpu/percpu.h"
 #include "diag/soft_lockup.h"
 #include "sched/sched.h"
+#include "time/timekeeper.h"
 
 namespace duetos::sched
 {
@@ -143,11 +145,17 @@ void SchedApBalanceSelfTest()
     }
 
     // 2. A pull lands on an AP. `light` and `heavy` each run a pinned hog, so
-    // neither goes idle and steals; six more hogs wait on `heavy`. Letting them
-    // run on `light` too and asking for a forced pass in the same breath leaves
-    // the next tick of `light` as the first thing that can move one.
+    // neither goes idle and steals; six more hogs wait on `heavy`. This task
+    // stays on `heavy` and keeps interrupts off there from the moment the six
+    // may run on `light` until one was pulled. Otherwise `heavy` can preempt
+    // some of them first, the wake path places those on `light`, and the two
+    // CPUs are too even for the forced pass to have anything to do.
     constexpr u32 kBacklog = 6;
     constexpr u32 kRounds = 5;
+    constexpr u64 kPullWindowNs = 30'000'000; // three ticks
+    Task* me = CurrentTask();
+    const u32 my_mask = SchedGetAffinityMask(me);
+    (void)SchedSetAffinity(me, heavy);
     u64 backlog[kBacklog] = {};
     bool started = StartPinned(&SpinUntilStopped, "baltest-light", light) != 0;
     started = StartPinned(&SpinUntilStopped, "baltest-heavy", heavy) != 0 && started;
@@ -165,12 +173,22 @@ void SchedApBalanceSelfTest()
             (void)SchedSetAffinityMaskByTid(tid, 1u << heavy);
         }
         SchedSleepTicks(10); // whatever sat on `light` goes back to `heavy`
+
+        arch::Cli();
         const u64 before = CountersOf(light).balance_pulls;
         for (const u64 tid : backlog)
         {
             (void)SchedSetAffinityMaskByTid(tid, (1u << heavy) | (1u << light));
         }
         SchedRequestActiveBalance();
+        const u64 start_ns = time::MonotonicNs();
+        while (pulls == 0 && time::MonotonicNs() - start_ns < kPullWindowNs)
+        {
+            asm volatile("pause");
+            pulls = CountersOf(light).balance_pulls - before;
+        }
+        arch::Sti();
+
         // A tick or two is enough; the rest is slack for a stalled vCPU.
         for (u32 t = 0; t < 20; ++t)
         {
@@ -181,8 +199,8 @@ void SchedApBalanceSelfTest()
                 break;
             }
         }
-        pulls = CountersOf(light).balance_pulls - before;
     }
+    (void)SchedSetAffinityMask(me, my_mask);
     StopWorkers();
 
     if (!started)

@@ -17,6 +17,8 @@
  *
  *   0x0000000000000000 .. 0x0000000040000000   identity map (1 GiB, boot only)
  *   ...                                          (low half — userland later)
+ *   0xFFFF888000000000 .. 0xFFFF890000000000   high map: RAM above 1 GiB (up to 512 GiB)
+ *   0xFFFFC00000000000 .. 0xFFFFC00010000000   poison allocator (mm/poison_alloc.h)
  *   0xFFFFFFFF80000000 .. 0xFFFFFFFFC0000000   higher-half direct map (1 GiB)
  *   0xFFFFFFFFC0000000 .. 0xFFFFFFFFE0000000   kernel MMIO arena (512 MiB)
  *   0xFFFFFFFFE0000000 .. 0xFFFFFFFFFFFFFFFF   reserved for future use
@@ -71,6 +73,12 @@ inline constexpr u64 kMmioArenaBytes = 512ULL * 1024 * 1024;
 /// Adopt the boot PML4, enable EFER.NXE so PageNoExecute mappings are
 /// honoured, and prime internal bookkeeping. Panics on failure.
 void PagingInit();
+
+/// Map all RAM above 1 GiB (mm/high_map.h) and give its frames to
+/// AllocateUserFrame. Call once, on the boot CPU, after PagingInit and before
+/// the first AddressSpace: address spaces copy the kernel's PML4 slots when
+/// they are created. Does nothing on a machine without such RAM.
+void PagingMapHighMemory();
 
 /// Boot PML4 — installed by boot.S and adopted by PagingInit. Exposed
 /// for `mm::AddressSpace` so it can copy the kernel-half PML4 entries

@@ -629,7 +629,7 @@ i64 IoUringCreateRing(core::Process* owner, u32 entries, IoUringParams* params, 
     ReclaimFrames alloc{};
     for (u32 i = 0; i < ring_pages; ++i)
     {
-        const mm::PhysAddr f = mm::AllocateFrame().value_or(mm::kNullFrame);
+        const mm::PhysAddr f = mm::AllocateUserFrame().value_or(mm::kNullFrame);
         if (f == mm::kNullFrame)
         {
             FreeReclaimedFrames(alloc);
@@ -644,7 +644,7 @@ i64 IoUringCreateRing(core::Process* owner, u32 entries, IoUringParams* params, 
     }
     for (u32 i = 0; i < sqe_pages; ++i)
     {
-        const mm::PhysAddr f = mm::AllocateFrame().value_or(mm::kNullFrame);
+        const mm::PhysAddr f = mm::AllocateUserFrame().value_or(mm::kNullFrame);
         if (f == mm::kNullFrame)
         {
             FreeReclaimedFrames(alloc);

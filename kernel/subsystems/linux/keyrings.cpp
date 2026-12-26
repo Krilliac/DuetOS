@@ -23,7 +23,7 @@
  * Locking & lifecycle:
  *   - All reads and writes to `g_keyrings[]` serialize on `g_keyring_lock`
  *     (IRQ-save SpinLock). User-memory copies (`CopyFromUser`/`CopyToUser`)
- *     and diagnostic logging (`KLOG`/`SerialWrite`) always happen outside
+ *     and diagnostic logging (`KLOG`) always happen outside
  *     `g_keyring_lock` using stack staging buffers.
  *   - Process teardown calls `LinuxKeyringReleaseProcess(pid)` from
  *     `TeardownProcessRuntimeResources`, scrubbing key payloads and returning
@@ -41,7 +41,6 @@
 
 #include "subsystems/linux/syscall_internal.h"
 
-#include "arch/x86_64/serial.h"
 #include "log/klog.h"
 #include "mm/paging.h"
 #include "proc/process.h"
@@ -262,13 +261,10 @@ i64 DoAddKey(u64 user_type, u64 user_desc, u64 user_payload, u64 plen, u64 keyri
     if (!inserted)
         return -28; // -ENOSPC
 
-    arch::SerialWrite("[linux/keyring] add type=\"");
-    arch::SerialWrite(type);
-    arch::SerialWrite("\" desc=\"");
-    arch::SerialWrite(desc);
-    arch::SerialWrite("\" id=");
-    arch::SerialWriteHex(new_id);
-    arch::SerialWrite("\n");
+    // The id only. add_key needs no capability, and type and description are
+    // the caller's bytes: on COM1 a newline in them starts a line that reads
+    // like the kernel's own, and a logon key's description names its secret.
+    KLOG_DEBUG_V("subsystems/linux/keyrings", "key added, id", new_id);
     return new_id;
 }
 

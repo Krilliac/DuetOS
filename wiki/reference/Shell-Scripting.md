@@ -56,7 +56,8 @@ echo $?       # prints 127
 - Lines starting with `#` are comments. There are no end-of-line
   comments — `echo hi # nope` will pass `# nope` as args to `echo`.
 - Empty lines are skipped.
-- Lines longer than 63 bytes are truncated, with a klog warning.
+- A line longer than 63 bytes that is not a comment stops `source` before
+  anything runs (`SOURCE: LINE n TOO LONG`).
 
 ## Variables and substitution
 
@@ -140,8 +141,8 @@ denial, parse error, file not found, no-match) are wired today —
 `true` / `false` / `RequireAdmin` / `expr` / file commands like
 `cat` / `head` / `tail` / `grep` / `sort` / `uniq` /
 `touch` / `rm` / `cp` / `mv`, plus everything in the extended
-`shell_extra.cpp` set. `cmp`, `wc`, `sha256sum`, `crc32`, `base64`, `xxd`,
-`tr`, `dd`, `tee` and `wget` leave 0 on their own errors.
+`shell_extra.cpp` set. A file command that cannot read its whole file sets
+1 (`cmp`: 2); see [Shell-Commands](Shell-Commands.md#whole-files-or-an-error).
 
 ## Built-ins useful in scripts
 
@@ -166,11 +167,12 @@ denial, parse error, file not found, no-match) are wired today —
 
 ## Limits (intentional v0)
 
-- **512 bytes per script file** (`source` reads that much and drops
-  the rest without a message).
-- **64 lines per script**, **64 bytes per line**. Files bigger than
-  that get a `SOURCE: WARNING — script exceeded line cap` and the
-  trailing lines are ignored.
+- **256 KiB and 4096 lines per script file**, **63 bytes per command
+  line**. `source` runs nothing of a script over a limit.
+- **16 open `if` / `while` / `for` blocks**, all kinds together, counting the
+  blocks open around a `source` against the script it runs. A script that
+  would need more runs none of its lines (`SCRIPT: BLOCKS NEST DEEPER THAN
+  16, NOTHING RUN`, `$?` = 2).
 - **No functions.** Aliases (`alias name cmd`) cover the common
   one-line cases; functions land when scripts genuinely need them.
 - **Quoting without escapes.** `"..."` and `'...'` keep blanks, `|`

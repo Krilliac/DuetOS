@@ -1,6 +1,7 @@
 #pragma once
 
 #include "subsystems/graphics/d2d_dwrite.h"
+#include "subsystems/graphics/d2d_glyph.h"
 #include "subsystems/graphics/vk_depth_rt.h"
 #include "util/types.h"
 
@@ -38,6 +39,7 @@ enum class D2dCmdKind : u8
     FillPath = 7,
     DrawText = 8,
     EndDraw = 9,
+    DrawRoundedRect = 10,
 };
 
 enum class D2dValidationError : u8
@@ -69,6 +71,7 @@ struct D2dCommand
     Fx16_16 p3 = kFxZero;
     Fx16_16 p4 = kFxZero;
     Fx16_16 p5 = kFxZero;
+    Fx16_16 stroke_width = kFxZero; // DrawRoundedRect; DrawLine keeps its own in p4
     u16 pool_offset = 0u;
     u16 pool_length = 0u;
     D2dFillRule fill_rule = D2dFillRule::NonZero;
@@ -104,6 +107,8 @@ struct D2dCommandList
     bool FillRect(Fx16_16 x, Fx16_16 y, Fx16_16 w, Fx16_16 h, const D2dRadialGradientBrush& radial_brush) noexcept;
     bool FillRoundedRect(Fx16_16 x, Fx16_16 y, Fx16_16 w, Fx16_16 h, Fx16_16 rx, Fx16_16 ry,
                          const D2dBrush& brush) noexcept;
+    bool DrawRoundedRect(Fx16_16 x, Fx16_16 y, Fx16_16 w, Fx16_16 h, Fx16_16 rx, Fx16_16 ry, const D2dBrush& brush,
+                         Fx16_16 stroke_width) noexcept;
     bool DrawLine(Fx16_16 x0, Fx16_16 y0, Fx16_16 x1, Fx16_16 y1, const D2dBrush& brush,
                   Fx16_16 stroke_width = kFxOne) noexcept;
     bool FillPath(const D2dPathBuilder& path, const D2dBrush& brush, D2dFillRule rule = D2dFillRule::NonZero,
@@ -126,6 +131,8 @@ struct D2dBridgeScratch
     D2dPolyline polyline;
     DWriteFontMetrics font_metrics;
     DWriteTextLayout text_layout;
+    D2dFontTable font;
+    D2dGlyphScratch glyph;
     D2dValidationError last_error = D2dValidationError::Ok;
     u32 commands_executed = 0u;
     u32 glyphs_rendered = 0u;

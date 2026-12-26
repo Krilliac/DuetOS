@@ -378,11 +378,18 @@ struct D2dClipStack
     D2dRect root_bounds;
 };
 
+/// A killed thread draws at most this much more, plus one row.
+inline constexpr u32 kPixelsPerStopCheck = 64u * 1024u;
+
 struct D2dRenderTarget
 {
     D2dSurfaceView surface;
     D2dClipStack clip;
     u64 pixels_blended;
+    u64 pixels_visited;             // looked at by a shape or letter, blended or not
+    u64 next_stop_check;            // Visit asks should_stop when pixels_visited gets here
+    D2dRect touched;                // bounds of every pixel written since Init; empty when none was
+    bool (*should_stop)() noexcept; // null, or asked between and inside commands; true ends the drawing
 
     bool Init(D2dSurfaceView view) noexcept;
     void Clear(u32 argb) noexcept;
@@ -390,6 +397,11 @@ struct D2dRenderTarget
     bool PopClip() noexcept;
     D2dRect CurrentClip() const noexcept;
     void BlendPixel(i32 x, i32 y, u32 argb, u8 coverage = 255u) noexcept;
+    void Touch(D2dRect r) noexcept;
+    /// Count the pixels a shape is about to look at. False when the drawing must end;
+    /// should_stop is asked once per kPixelsPerStopCheck of them.
+    bool Visit(u32 count) noexcept;
+    bool Stopped() const noexcept { return should_stop != nullptr && should_stop(); }
 };
 
 /// Push a bounded clip rectangle (intersected with the active clip) onto
@@ -561,6 +573,12 @@ bool D2dFillRect(D2dRenderTarget& rt, Fx16_16 x, Fx16_16 y, Fx16_16 w, Fx16_16 h
 bool D2dFillRoundedRect(D2dRenderTarget& rt, Fx16_16 x, Fx16_16 y, Fx16_16 w, Fx16_16 h, Fx16_16 rx, Fx16_16 ry,
                         const D2dBrush& brush) noexcept;
 
+/// Antialiased outline of the same shape, `stroke_width` wide and centred on its
+/// edge. One pass: a translucent brush is blended once per pixel. With rx or ry
+/// 0 the corners are round on the outside.
+bool D2dDrawRoundedRect(D2dRenderTarget& rt, Fx16_16 x, Fx16_16 y, Fx16_16 w, Fx16_16 h, Fx16_16 rx, Fx16_16 ry,
+                        const D2dBrush& brush, Fx16_16 stroke_width) noexcept;
+
 /// Antialiased 1px Xiaolin Wu line stroke in fixed-point.
 bool D2dDrawLineWu(D2dRenderTarget& rt, Fx16_16 x0, Fx16_16 y0, Fx16_16 x1, Fx16_16 y1, const D2dBrush& brush) noexcept;
 
@@ -603,6 +621,8 @@ struct DWriteFontMetrics
     Fx16_16 default_advance;
     bool monospace;
     Fx16_16 ascii_advances[kDWriteAsciiTableSize];
+    bool has_high_advances; // else bytes from 0x80 on get the default advance, or that of 'i'
+    Fx16_16 high_advances[256u - kDWriteAsciiTableSize];
     DWriteKerningPair kerning_pairs[kDWriteMaxKerningPairs];
     u32 kerning_pair_count;
 

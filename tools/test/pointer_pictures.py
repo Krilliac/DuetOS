@@ -14,7 +14,7 @@ import zlib
 from pathlib import Path
 
 OUTLINE, FILL = 1, 2  # kPxOutline, kPxFill; the other kinds are blended with what is below
-PANIC = re.compile(rb"PANIC|TRIPLE|kernel oops|KASSERT|DUETOS CRASH")
+PANIC = re.compile(rb"\[panic-precis|CPU EXCEPTION|DOUBLE FAULT|wild-kernel-rip|PANIC|TRIPLE|kernel oops|KASSERT|DUETOS CRASH")
 
 
 class Picture:

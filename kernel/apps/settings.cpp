@@ -16,6 +16,7 @@
 #include "drivers/video/notify.h"
 #include "drivers/video/theme.h"
 #include "drivers/video/widget.h"
+#include "core/desktop_logout.h"
 #include "core/session_restore.h"
 #include "power/reboot.h"
 #include "security/auth.h"
@@ -137,18 +138,7 @@ void DoDefault()
 
 void DoLogOut()
 {
-    // Persist theme + window positions before the gate goes up
-    // so the next login lands in the same layout the user left.
-    duetos::core::SessionRestoreSave();
-    // A desktop logout ends only a session opened at the local console, and
-    // only the one it checked (LoginDesktopLogout); a COM1 / drsh session
-    // stays and the refusal is shown. The gate goes up in GUI mode: the
-    // stored mode can be a stale Tty, and only the GUI gate holds back
-    // desktop mouse input.
-    const char* refusal =
-        duetos::core::DesktopLogoutRefusalText(duetos::core::LoginDesktopLogout(duetos::core::LoginMode::Gui));
-    if (refusal != nullptr)
-        duetos::drivers::video::NotifyShowKind(refusal, duetos::drivers::video::NotifyKind::Warning);
+    duetos::core::DesktopLogoutRequest();
 }
 
 void DoTzDown()
@@ -358,7 +348,6 @@ AppThemeSurface SettingsSurface()
 
 void ApplySettingsPalette()
 {
-    using duetos::drivers::video::BlendOver;
     using duetos::drivers::video::app_widgets::HasFlag;
     using duetos::drivers::video::app_widgets::WidgetStateFlags;
 
@@ -375,11 +364,9 @@ void ApplySettingsPalette()
         const bool hovered = HasFlag(btn->state.flags, WidgetStateFlags::Hover);
         if (surf.aurora)
         {
-            u32 bg = active ? surf.sel_bg : surf.surface_recess;
-            if (hovered && !active)
-                bg = BlendOver(bg, surf.header_fg, 36U);
-            btn->bg_rgb = bg;
-            btn->fg_rgb = active ? surf.sel_fg : (hovered ? surf.fg : surf.fg_muted);
+            btn->bg_rgb = active ? surf.sel_bg : surf.surface_recess; // AppButton adds the hover wash
+            // Under the wash only the full ink reads, on the active tab too.
+            btn->fg_rgb = hovered ? surf.fg : (active ? surf.sel_fg : surf.fg_muted);
         }
         else
         {

@@ -35,6 +35,7 @@
 #include <map>
 #include <sstream>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace
@@ -161,6 +162,13 @@ std::string ReadRepoFile(const char* rel)
 
 } // namespace
 
+namespace
+{
+// The disk on a handle is replaced right after this many answers of
+// BlockDeviceGeneration from now (0: never).
+u32 g_swap_at_generation_read = 0;
+} // namespace
+
 namespace duetos::drivers::storage
 {
 
@@ -184,7 +192,10 @@ u64 BlockDeviceSectorCount(u32 handle)
 }
 u32 BlockDeviceGeneration(u32 handle)
 {
-    return (handle < kMaxDisks && g_disks[handle].alive) ? g_disks[handle].generation : 0u;
+    const u32 now = (handle < kMaxDisks && g_disks[handle].alive) ? g_disks[handle].generation : 0u;
+    if (g_swap_at_generation_read != 0 && handle < kMaxDisks && --g_swap_at_generation_read == 0)
+        g_disks[handle].generation += 2u; // detach, reattach
+    return now;
 }
 bool BlockDeviceIsAlive(u32 handle)
 {
@@ -322,10 +333,16 @@ bool ValidMountPoint(const char* p)
     return p != nullptr && p[0] == '/';
 }
 u64 g_mount_asked_for = 0; // incarnation the last mount was tied to
+// What another CPU does while the mount table is asked, once.
+void (*g_meanwhile)() = nullptr;
+MountId g_mount_answer = kInvalidMountId;
 MountId MountPinnedImpl(const char*, FsType, u32, u32, u64 expected_mount_incarnation, bool)
 {
     g_mount_asked_for = expected_mount_incarnation;
-    return kInvalidMountId;
+    const MountId answer = g_mount_answer;
+    if (void (*other)() = std::exchange(g_meanwhile, nullptr); other != nullptr)
+        other();
+    return answer;
 }
 } // namespace
 const MountEntry* VfsMountFind(const char*)
@@ -866,6 +883,117 @@ void TestFailedForeignMountBesideALatchedVolumeFreesItsSlot()
     EXPECT_TRUE(Fat32Volume(writable) != nullptr);
 }
 
+// storage-3: whether the volume was there before is the backend's answer,
+// given under its own guard. The disk is swapped at every point where the
+// mount looks at the handle: a volume of the new disk can only be this call's,
+// and the failed mount gives it back.
+void TestFailedForeignMountAfterASwapFreesItsSlot()
+{
+    u32 swaps = 0;
+    for (u32 at = 1; at <= 32; ++at)
+    {
+        ResetAll();
+        const u32 h = MakeDisk(0u, kBpbSectors);
+        EXPECT_TRUE(Fat32Format(h, kBpbSectors));
+        u32 idx = 0;
+        EXPECT_TRUE(Fat32MountForeignReadOnly(h, &idx));
+        const u32 new_generation = g_disks[h].generation + 2u;
+        g_swap_at_generation_read = at;
+        EXPECT_EQ(duetos::fs::VfsMountForeignFat32ReadOnly("/mnt/x", h), duetos::fs::kInvalidMountId);
+        const bool swapped = g_swap_at_generation_read == 0;
+        g_swap_at_generation_read = 0;
+        if (!swapped)
+            break; // the mount looks at the handle fewer times than that
+        ++swaps;
+        for (u32 i = 0; i < kMaxVolumes; ++i)
+            EXPECT_TRUE(Fat32Volume(i) == nullptr || Fat32Volume(i)->block_generation != new_generation);
+    }
+    EXPECT_TRUE(swaps >= 1u);
+}
+
+// A second mount of the handle, on another CPU, adopts the volume while the
+// first one is still at the mount table. The first then fails: the volume is
+// the second one's now and stays.
+u32 g_second_slot = 0;
+duetos::fs::MountId g_second_mount = duetos::fs::kInvalidMountId;
+void MountTheSameDiskAgain()
+{
+    duetos::fs::g_mount_answer = 5u;
+    g_second_mount = duetos::fs::VfsMountForeignFat32ReadOnly("/mnt/y", 0u, &g_second_slot);
+    duetos::fs::g_mount_answer = duetos::fs::kInvalidMountId;
+}
+void TestFailedForeignMountKeepsAnAdoptedVolume()
+{
+    ResetAll();
+    const u32 h = MakeDisk(0u, kBpbSectors);
+    EXPECT_EQ(h, 0u);
+    EXPECT_TRUE(Fat32Format(h, kBpbSectors));
+    g_second_slot = 0;
+    duetos::fs::g_meanwhile = &MountTheSameDiskAgain;
+    EXPECT_EQ(duetos::fs::VfsMountForeignFat32ReadOnly("/mnt/x", h), duetos::fs::kInvalidMountId);
+    EXPECT_EQ(g_second_mount, 5u);
+    EXPECT_TRUE(g_second_slot >= 1u);
+    EXPECT_TRUE(Fat32Volume(g_second_slot) != nullptr);
+
+    // The second one's unmount is the last claim. Another incarnation has none.
+    const u64 incarnation = Fat32VolumeMountIncarnation(Fat32Volume(g_second_slot));
+    EXPECT_FALSE(Fat32ReleaseForeignVolume(g_second_slot, incarnation + 1u));
+    EXPECT_TRUE(Fat32Volume(g_second_slot) != nullptr);
+    EXPECT_TRUE(Fat32ReleaseForeignVolume(g_second_slot, incarnation));
+    EXPECT_TRUE(Fat32Volume(g_second_slot) == nullptr);
+    EXPECT_FALSE(Fat32ReleaseForeignVolume(g_second_slot, incarnation));
+}
+
+// Three mounts share one volume: it goes with the last of them. One that the
+// probe handed out (a write-protected DuetOS disk, beside the system volume)
+// outlives every foreign mount of it, in whichever order the two came.
+void TestSharedForeignVolumeGoesWithTheLastMount()
+{
+    ResetAll();
+    const u32 h0 = MakeDisk(0u, kBpbSectors);
+    const u32 h = MakeDisk(1u, kBpbSectors);
+    EXPECT_TRUE(Fat32Format(h0, kBpbSectors));
+    EXPECT_TRUE(Fat32Format(h, kBpbSectors));
+    u32 first = 99u;
+    EXPECT_TRUE(Fat32Probe(h0, &first));
+    EXPECT_EQ(first, 0u);
+
+    u32 slot = 0;
+    u64 incarnation = 0;
+    for (u32 i = 0; i < 3u; ++i)
+    {
+        u32 again = 0;
+        u64 inc = 0;
+        EXPECT_TRUE(Fat32MountForeignReadOnly(h, &again, &inc));
+        EXPECT_TRUE(i == 0u || (again == slot && inc == incarnation));
+        slot = again;
+        incarnation = inc;
+    }
+    EXPECT_TRUE(incarnation != 0u);
+    for (u32 i = 0; i < 3u; ++i)
+    {
+        EXPECT_TRUE(Fat32Volume(slot) != nullptr);
+        EXPECT_TRUE(Fat32ReleaseForeignVolume(slot, incarnation));
+    }
+    EXPECT_TRUE(Fat32Volume(slot) == nullptr);
+
+    g_disks[h].writable = false;
+    for (const bool probe_first : {true, false})
+    {
+        u32 probed = 99u;
+        if (probe_first)
+            EXPECT_TRUE(Fat32Probe(h, &probed));
+        EXPECT_TRUE(Fat32MountForeignReadOnly(h, &slot, &incarnation));
+        if (!probe_first)
+            EXPECT_TRUE(Fat32Probe(h, &probed));
+        EXPECT_EQ(probed, slot);
+        EXPECT_TRUE(Fat32ReleaseForeignVolume(slot, incarnation));
+        EXPECT_TRUE(Fat32Volume(slot) != nullptr);
+        EXPECT_FALSE(Fat32ReleaseForeignVolume(slot, incarnation));
+        EXPECT_TRUE(Fat32ForgetVolume(h));
+    }
+}
+
 } // namespace
 
 int main(int argc, char** argv)
@@ -891,6 +1019,12 @@ int main(int argc, char** argv)
         TestFailedForeignMountFreesItsSlot();
     if (want("failed_foreign_mount_latched"))
         TestFailedForeignMountBesideALatchedVolumeFreesItsSlot();
+    if (want("failed_foreign_mount_swap"))
+        TestFailedForeignMountAfterASwapFreesItsSlot();
+    if (want("foreign_adopted"))
+        TestFailedForeignMountKeepsAnAdoptedVolume();
+    if (want("foreign_shared"))
+        TestSharedForeignVolumeGoesWithTheLastMount();
 
     return duetos_host_test::finish_main("dp_fat32_security");
 }

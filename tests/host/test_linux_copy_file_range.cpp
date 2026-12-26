@@ -108,7 +108,7 @@ u64 RecordSandboxDenial(Cap)
 {
     return 0;
 }
-void RecordFsWrite(Process*, u64) {}
+void RecordFsChange(Process*, FsChange, u64) {}
 bool LinuxFdAcquire(Process*, u32 fd, u8, LinuxFdAcquired* out)
 {
     if (fd >= 16 || g_fds[fd].state == 0)

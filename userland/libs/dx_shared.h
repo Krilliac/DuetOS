@@ -507,31 +507,42 @@ static inline void dx_bb_clear_rgba(DxBackBuffer* bb, float r, float g, float b,
     if (!bb || !bb->pixels)
         return;
     /* clamp + 0..255 quantize */
-    if (r < 0.f)
+    if (!(r > 0.f)) /* NaN too */
         r = 0.f;
     else if (r > 1.f)
         r = 1.f;
-    if (g < 0.f)
+    if (!(g > 0.f))
         g = 0.f;
     else if (g > 1.f)
         g = 1.f;
-    if (b < 0.f)
+    if (!(b > 0.f))
         b = 0.f;
     else if (b > 1.f)
         b = 1.f;
-    if (a < 0.f)
+    if (!(a > 0.f))
         a = 0.f;
     else if (a > 1.f)
         a = 1.f;
-    BYTE br = (BYTE)(r * 255.f);
-    BYTE bg = (BYTE)(g * 255.f);
-    BYTE bb_ = (BYTE)(b * 255.f);
-    BYTE ba = (BYTE)(a * 255.f);
+    /* The rounding of dxr_unorm8 in dx_raster.h, so that a clear and a draw of
+     * one colour agree. */
+    BYTE br = (BYTE)(r * 255.f + 0.49f);
+    BYTE bg = (BYTE)(g * 255.f + 0.49f);
+    BYTE bb_ = (BYTE)(b * 255.f + 0.49f);
+    BYTE ba = (BYTE)(a * 255.f + 0.49f);
     DWORD packed = ((DWORD)ba << 24) | ((DWORD)br << 16) | ((DWORD)bg << 8) | (DWORD)bb_;
     DWORD* p = (DWORD*)bb->pixels;
     UINT count = bb->width * bb->height;
     for (UINT i = 0; i < count; ++i)
         p[i] = packed;
+}
+
+/* How much of a back buffer goes to a window with a client area of this height.
+ * The kernel reads tightly packed rows, so the width stays that of the buffer;
+ * the compositor cuts what lies beyond the client area. */
+static inline void dx_present_size(const DxBackBuffer* bb, int client_h, int* w, int* h)
+{
+    *w = (int)bb->width;
+    *h = (client_h > 0 && client_h < (int)bb->height) ? client_h : (int)bb->height;
 }
 
 /* Push back buffer to its owning HWND. Returns 1 on success.
@@ -548,14 +559,11 @@ static inline int dx_bb_present(const DxBackBuffer* bb)
      * rectangle. Dropping whole rows at the bottom is safe and saves the copy. */
     DxRect r;
     dx_memzero(&r, sizeof(r));
-    int h = (int)bb->height;
-    if (dx_win_get_rect(bb->hwnd, &r))
-    {
-        int ch = r.bottom - r.top;
-        if (ch > 0 && ch < h)
-            h = ch;
-    }
-    return dx_gdi_bitblt(bb->hwnd, 0, 0, (int)bb->width, h, bb->pixels);
+    int w = 0, h = 0;
+    if (!dx_win_get_rect(bb->hwnd, &r))
+        dx_memzero(&r, sizeof(r));
+    dx_present_size(bb, r.bottom - r.top, &w, &h);
+    return dx_gdi_bitblt(bb->hwnd, 0, 0, w, h, bb->pixels);
 }
 
 #endif /* DUETOS_DX_SHARED_H */

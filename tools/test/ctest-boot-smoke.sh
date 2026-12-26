@@ -228,8 +228,10 @@ fi
 # kind-cross / class collision on a clean boot path is a real bug:
 # exit 1, never retried.
 LOCKDEP_GATE_ARGS=()
-LOCKDEP_BANNER="$(grep -aF '[boot] DuetOS build flavor:' "${SERIAL_LOG}" | head -1 || true)"
-if [[ "${LOCKDEP_BANNER}" == *"+selftests"* ]] && grep -aqF 'boot : metrics bringup-complete' "${SERIAL_LOG}"; then
+# shellcheck source=tools/test/boot-flavor.sh
+source "${REPO_ROOT}/tools/test/boot-flavor.sh"
+read_boot_flavor "${SERIAL_LOG}"
+if [[ "${SELFTESTS}" == on ]] && grep -aqF 'boot : metrics bringup-complete' "${SERIAL_LOG}"; then
     LOCKDEP_GATE_ARGS=(--require "selftest-A selftest-B")
 fi
 if ! bash "${REPO_ROOT}/tools/test/lockdep-pairs.sh" --check "${SERIAL_LOG}" ${LOCKDEP_GATE_ARGS[@]+"${LOCKDEP_GATE_ARGS[@]}"}; then
@@ -433,13 +435,13 @@ allowed_unresolved=(
 # expected signatures that only appear when their corresponding
 # build knob is on. Lets the same smoke driver run uniformly
 # against debug, release, and every flavor preset.
-banner=$(grep -aF '[boot] DuetOS build flavor:' "${SERIAL_LOG}" | head -1 || true)
-selftests_on=0
-if [[ "${banner}" == *"+selftests"* ]]; then
-    selftests_on=1
+banner="${FLAVOR_BANNER}"
+selftests_on=1
+if [[ "${SELFTESTS}" == off ]]; then
+    selftests_on=0
 fi
-echo "smoke: detected banner: ${banner:-<missing>}"
-echo "smoke: selftests_on=${selftests_on}"
+echo "smoke: detected banner: ${banner:-<missing or torn>}"
+echo "smoke: selftests=${SELFTESTS}"
 
 # A missing banner means we never captured the kernel's serial stream at
 # all. Grading signatures against that log reports EVERY expected
@@ -491,6 +493,11 @@ selftest_sigs=(
 )
 
 fail=0
+if [[ "${SELFTESTS}" == unknown ]]; then
+    echo "MISSING: a whole '[boot] DuetOS build flavor:' line (without it nothing says whether the self-tests were built in)"
+    grep -aF '[boot] DuetOS build flavor:' "${SERIAL_LOG}" | head -3 || true
+    fail=1
+fi
 for sig in "${expected[@]}"; do
     # Skip selftest signatures when this build had selftests off.
     if [[ ${selftests_on} -eq 0 ]]; then

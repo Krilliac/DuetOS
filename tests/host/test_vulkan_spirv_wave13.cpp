@@ -144,7 +144,10 @@ void* KMalloc(u64 size)
     const std::size_t n = (size == 0) ? 1u : static_cast<std::size_t>(size);
     void* p = std::malloc(n);
     if (p != nullptr)
+    {
+        std::memset(p, 0x3F, n); // what the last owner of the block left
         g_live_kmallocs.fetch_add(1, std::memory_order_relaxed);
+    }
     return p;
 }
 

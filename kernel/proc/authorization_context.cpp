@@ -48,6 +48,8 @@ struct AuthorizationRow
 
     u64 fs_write_bytes_total;
     u64 fs_write_window_bytes[kAuthorizationFsWriteWindowCount];
+    u64 fs_write_window_new_bytes[kAuthorizationFsWriteWindowCount];
+    u64 fs_write_window_files[kAuthorizationFsWriteWindowCount];
     u64 fs_write_window_start_tick[kAuthorizationFsWriteWindowCount];
     bool fs_write_window_initialized[kAuthorizationFsWriteWindowCount];
     u64 last_fs_write_tick;
@@ -183,6 +185,8 @@ AuthorizationContextKey AllocateLocked(AuthorizationLaunchProfile provenance, u6
         for (u32 index = 0; index < kAuthorizationFsWriteWindowCount; ++index)
         {
             row.fs_write_window_bytes[index] = 0;
+            row.fs_write_window_new_bytes[index] = 0;
+            row.fs_write_window_files[index] = 0;
             row.fs_write_window_start_tick[index] = 0;
             row.fs_write_window_initialized[index] = false;
         }
@@ -267,6 +271,8 @@ void CopySnapshotLocked(const AuthorizationRow& row, AuthorizationContextSnapsho
     for (u32 index = 0; index < kAuthorizationFsWriteWindowCount; ++index)
     {
         snapshot.fs_write_window_bytes[index] = row.fs_write_window_bytes[index];
+        snapshot.fs_write_window_new_bytes[index] = row.fs_write_window_new_bytes[index];
+        snapshot.fs_write_window_files[index] = row.fs_write_window_files[index];
         snapshot.fs_write_window_start_tick[index] = row.fs_write_window_start_tick[index];
         snapshot.fs_write_window_initialized[index] = row.fs_write_window_initialized[index];
     }
@@ -453,7 +459,7 @@ bool GrantLeaseImpl(AuthorizationContextKey key, Cap cap, AuthorizationClockFn c
 }
 
 AuthorizationActionResult RecordFsWriteImpl(AuthorizationContextKey key, AuthorizationClockFn clock, u64 now_tick,
-                                            u64 bytes)
+                                            u64 amount, FsChange kind)
 {
     sync::SpinLockGuard guard(g_authorization_lock);
     AuthorizationRow* row = ResolveExactLocked(key);
@@ -463,15 +469,18 @@ AuthorizationActionResult RecordFsWriteImpl(AuthorizationContextKey key, Authori
     }
 
     AuthorizationActionResult result = ResolvedActionResult(row->fs_write_bytes_total);
-    if (bytes == 0)
+    if (amount == 0)
     {
         return result;
     }
 
-    u64 lifetime = 0;
-    result.arithmetic_overflow = !AddSaturating(row->fs_write_bytes_total, bytes, &lifetime);
-    row->fs_write_bytes_total = lifetime;
-    result.value = lifetime;
+    if (kind != FsChange::ExistingFile)
+    {
+        u64 lifetime = 0;
+        result.arithmetic_overflow = !AddSaturating(row->fs_write_bytes_total, amount, &lifetime);
+        row->fs_write_bytes_total = lifetime;
+        result.value = lifetime;
+    }
 
     const u64 sample_tick = (clock != nullptr) ? clock() : now_tick;
     if (row->fs_write_clock_initialized && sample_tick < row->last_fs_write_tick)
@@ -485,21 +494,30 @@ AuthorizationActionResult RecordFsWriteImpl(AuthorizationContextKey key, Authori
         row->fs_write_clock_initialized = true;
         for (u32 level = 0; level < kAuthorizationFsWriteWindowCount; ++level)
         {
-            u64 window_bytes = bytes;
             if (!row->fs_write_window_initialized[level] ||
                 sample_tick - row->fs_write_window_start_tick[level] >= kAuthorizationFsWriteWindowTicks[level])
             {
                 row->fs_write_window_initialized[level] = true;
                 row->fs_write_window_start_tick[level] = sample_tick;
+                row->fs_write_window_bytes[level] = 0;
+                row->fs_write_window_new_bytes[level] = 0;
+                row->fs_write_window_files[level] = 0;
             }
-            else
-            {
-                const bool added = AddSaturating(row->fs_write_window_bytes[level], bytes, &window_bytes);
-                result.arithmetic_overflow = !added || result.arithmetic_overflow;
-            }
-            row->fs_write_window_bytes[level] = window_bytes;
-            if (result.fs_write_window == kAuthorizationNoFsWriteWindow &&
-                window_bytes > kAuthorizationFsWriteWindowByteCaps[level])
+            u64& counter = kind == FsChange::ExistingFile ? row->fs_write_window_files[level]
+                           : kind == FsChange::NewData    ? row->fs_write_window_new_bytes[level]
+                                                          : row->fs_write_window_bytes[level];
+            u64 sum = 0;
+            const bool added = AddSaturating(counter, amount, &sum);
+            result.arithmetic_overflow = !added || result.arithmetic_overflow;
+            counter = sum;
+
+            u64 all_bytes = 0;
+            (void)AddSaturating(row->fs_write_window_bytes[level], row->fs_write_window_new_bytes[level], &all_bytes);
+            const u64 cap = kAuthorizationFsWriteWindowByteCaps[level];
+            const bool mass_overwrite =
+                row->fs_write_window_bytes[level] > cap ||
+                (all_bytes > cap && row->fs_write_window_files[level] > kAuthorizationFsExistingFileCap);
+            if (result.fs_write_window == kAuthorizationNoFsWriteWindow && mass_overwrite)
             {
                 result.fs_write_window = level;
             }
@@ -817,19 +835,20 @@ AuthorizationActionResult AuthorizationRecordDenial(AuthorizationContextKey key)
     return result;
 }
 
-AuthorizationActionResult AuthorizationRecordFsWrite(AuthorizationContextKey key, u64 now_tick, u64 bytes)
+AuthorizationActionResult AuthorizationRecordFsWrite(AuthorizationContextKey key, u64 now_tick, u64 amount,
+                                                     FsChange kind)
 {
-    return RecordFsWriteImpl(key, nullptr, now_tick, bytes);
+    return RecordFsWriteImpl(key, nullptr, now_tick, amount, kind);
 }
 
 AuthorizationActionResult AuthorizationRecordFsWriteWithClock(AuthorizationContextKey key, AuthorizationClockFn clock,
-                                                              u64 bytes)
+                                                              u64 amount, FsChange kind)
 {
     if (clock == nullptr)
     {
         return UnresolvedActionResult();
     }
-    return RecordFsWriteImpl(key, clock, 0, bytes);
+    return RecordFsWriteImpl(key, clock, 0, amount, kind);
 }
 
 bool AuthorizationSelfTest()

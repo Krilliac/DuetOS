@@ -5,22 +5,25 @@
 /*
  * kernel/diag/panic_wait.h
  *
- * "Wait for debugger" gate that the panic / triple-fault paths
- * consult instead of immediately calling arch::Halt(). When the
- * boot cmdline contains `panic_wait=gdb`, the kernel emits a
- * loud sentinel + INT3 instead of halting, so an attached GDB
+ * "Wait for debugger" gate that the panic path consults before
+ * its end. When the boot cmdline contains `panic_wait=gdb`, the
+ * kernel emits a loud sentinel + INT3 first, so an attached GDB
  * stub (QEMU `-s` or the kernel's own KGDB) catches the panic
- * state interactively. After the GDB session continues, the
- * fallback HALT loop keeps the box from rebooting.
+ * state interactively. After the GDB session continues, or with
+ * no stub there, the panic ends as always: the wait for the
+ * key on the panic screen, or a halt. The chipset watchdog stays
+ * held, so the box does not reboot by itself.
  *
  * Cost of the feature when disabled: a single byte-load on the
  * panic path — irrelevant compared to the serial-dump work
  * that already happens before this gate.
  *
  * Used by: core/panic.cpp (Panic / PanicWithValue / recursive
- * panic short-circuit), arch/x86_64/traps.cpp (triple-fault /
- * unhandled-vector terminal paths).
+ * panic short-circuit).
  */
+
+// GAP: a kernel CPU exception (end of TrapDispatch) does not ask this gate -- revisit when that path gets the panic
+// screen.
 
 namespace duetos::diag
 {
@@ -39,11 +42,13 @@ bool PanicWaitArmed();
 
 /// Wait-for-debugger entry. Emits a sentinel line to the panic-
 /// mode serial console, executes INT3 once so an attached GDB
-/// stub gets control, then falls through into a cli/hlt loop
-/// (which the user's `gdb continue` will resume out of).
+/// stub gets control, and returns when the debugger continues.
+/// The kernel's own stub (DUETOS_GDB_SERVER) waits here for a
+/// debugger to attach; without a stub this returns at once. The
+/// caller then ends the panic.
 ///
-/// NEVER returns. Safe at any interrupt level. Idempotent —
+/// Safe at any interrupt level. Idempotent —
 /// recursive panic short-circuits via PanicInProgress already.
-[[noreturn]] void PanicWaitForDebugger();
+void PanicWaitForDebugger();
 
 } // namespace duetos::diag

@@ -454,7 +454,7 @@ void TestRegExpLookaroundBackrefAndUnicodeProps()
     CHECK_JS_ERR("/(?=a)+/u;", ErrorCode::InvalidArgument, cfg);
 
     // Hostile ReDoS inside lookahead/lookbehind/backreference terminates cleanly.
-    CHECK_JS("/(?=(a+)+$)a/.test('aaaaaaaaaaaaaaaaaaaaaaaaaaaa!');", "false");
+    CHECK_JS("try { /(?=(a+)+$)a/.test('aaaaaaaaaaaaaaaaaaaaaaaaaaaa!') } catch (e) { e.name }", "RangeError");
     CHECK_JS("/(?<=(a+)+)b/.test('!aaaaaaaaaaaaaaaaaaaaaaaaaaaa');", "false");
 
     // Hostile malformed UTF-8 in exact malloc buffers under lookbehind + \p{...}/\P{...} (ASan OOB guard).
@@ -746,7 +746,8 @@ void TestSecurityAndFidelityRegressions()
     CHECK_JS("typeof (0x8000000000000000 % -1);", "number");
     CHECK_JS("typeof (parseInt('0x8000000000000000') % -1);", "number");
     CHECK_JS("Math.abs(-9007199254740991);", "9007199254740991");
-    CHECK_JS("isNaN(parseInt('10', 4294967296));", "true");
+    // The radix is taken modulo 2^32 (ToInt32): 2^32 is 0, which means 10.
+    CHECK_JS("parseInt('10', 4294967296) + ',' + parseInt('10', 4294967298) + ',' + parseInt('11', 37);", "10,2,NaN");
     CHECK_JS("new Array(-0.0).length;", "0");
 
     // S1-B7f: Trailing backslash at EOF in exact malloc'd buffers (ASan OOB test).

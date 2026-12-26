@@ -57,7 +57,14 @@
  *           click() — capture + target + bubble phases, once + passive
  *           listener options, stopPropagation / preventDefault, and an
  *           event object exposing type / target / currentTarget /
- *           defaultPrevented / bubbles / key / keyCode.
+ *           defaultPrevented / bubbles / key / code / keyCode / which and the
+ *           modifier flags.
+ *   Properties (js_dom_props.cpp): those that mirror an attribute (href, src,
+ *           hidden, disabled, title, ...), on<event> handlers as property and
+ *           as attribute, nodeType / nodeName / nodeValue / data /
+ *           ownerDocument, append / prepend / replaceChildren / before /
+ *           after / replaceWith, insertAdjacentHTML / Element / Text,
+ *           createDocumentFragment.
  *
  * GAP (deliberately out of scope for this slice):
  *   - At most 512 live event listeners and 64 pending timers per context: the
@@ -72,12 +79,12 @@
  *     computed values come from the last layout (no forced reflow).
  *   - Network (fetch / XMLHttpRequest): Promise exists (web/js/promise.h) but
  *     there is no fetch() yet (a ring-0 network surface needs an embedder hook).
- *   - async/await and generators are not parsed; an unhandled rejection is
- *     dropped silently.
+ *   - An unhandled rejection is dropped silently (also the one of an async
+ *     function that throws and whose promise nobody reads).
  *   - setTimeout/setInterval do not forward extra arguments to the callback
  *     and take no string-eval form (the callback must be a function).
  *   - The rest of the HTMLElement property surface (offsetTop/Left,
- *     scrollTop, ...).
+ *     scrollTop, value, checked, ...).
  */
 
 #include "util/result.h"
@@ -235,7 +242,32 @@ bool JsDomContextDispatchClick(JsDomContext* ctx, Node* target);
  * listener called preventDefault().
  */
 bool JsDomContextDispatchEvent(JsDomContext* ctx, Node* target, const char* type);
-bool JsDomContextDispatchKey(JsDomContext* ctx, Node* target, const char* type, const char* key, u32 keyCode);
+/*
+ * A keyboard event; a null `target` means the page's <body>. The strings are
+ * copied. JsDomContextHasListener tells whether any listener for `type` is
+ * registered: the browser asks before it dispatches, so a key press on a page
+ * that does not listen costs nothing.
+ */
+struct JsDomKeyInfo
+{
+    const char* code = ""; // KeyboardEvent.code
+    bool ctrl = false;
+    bool shift = false;
+    bool alt = false;
+    bool meta = false;
+};
+bool JsDomContextDispatchKey(JsDomContext* ctx, Node* target, const char* type, const char* key, u32 keyCode,
+                             const JsDomKeyInfo& info = {});
+bool JsDomContextHasListener(const JsDomContext* ctx, const char* type);
+
+/*
+ * How `a.href` and `img.src` become absolute: the embedder writes the address
+ * that `ref` (never null) names on the current page to `out`, NUL-terminated,
+ * and returns true. False (not a web address, or longer than `cap`): the script
+ * reads the attribute as it is. Without a resolver it always does.
+ */
+using JsDomUrlResolver = bool (*)(const char* ref, char* out, u32 cap);
+void JsDomContextSetUrlResolver(JsDomContext* ctx, JsDomUrlResolver resolver);
 
 /*
  * Timers. The embedder (the browser event loop) owns time: it passes a

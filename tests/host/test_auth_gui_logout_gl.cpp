@@ -10,7 +10,8 @@
 //     CopyName). They compile in a shim namespace over a stand-in for
 //     login.cpp's gate state, whose AuthCurrentSession can run an injected
 //     login right after the real snapshot is taken;
-//   - apps/settings.cpp DoLogOut (Settings "Log out"), the desktop caller.
+//   - apps/settings.cpp DoLogOut (Settings "Log out"), the desktop caller, and
+//     core/desktop_logout.cpp, which it shares with the menus' LOG OUT.
 // LoginStart is a recording stand-in (painting is not under test): it
 // records the mode the gate went up in and stores it like the real one.
 //
@@ -43,6 +44,9 @@
 #include "test_auth_persist_wave22.cpp"
 #pragma GCC diagnostic pop
 
+#if __has_include("core/desktop_logout.h")
+#include "core/desktop_logout.h"
+#endif
 #include "drivers/video/notify.h"
 #include "drivers/video/widget.h"
 #include "security/login.h"
@@ -117,6 +121,10 @@ struct State
     const char* status;
     bool locked;
     char locked_user[kUsernameFieldMax];
+    char desktop_owner[kUsernameFieldMax];
+    duetos::u64 desktop_generation;
+    duetos::u64 gate_generation;
+    bool desktop_bound;
 };
 State g_login = {};
 u32 g_repaints = 0;
@@ -538,6 +546,11 @@ void TestRefusalText()
 
 } // namespace
 
+#if defined(GL_HAVE_DESKTOP_LOGOUT)
+#include "auth_desktop_account_cases.h"
+#include "auth_desktop_turn_cases.h"
+#endif
+
 namespace duetos::security
 {
 void SetHostTestArgon2idProfile(u32 memory_kib, u32 time_cost); // password_hash.cpp, DUETOS_HOST_TEST only
@@ -560,6 +573,8 @@ int main()
     TestSwitchUserRefusedForCom1Session();
     TestSwitchUserIgnoredFromRemoteLine();
     TestRefusalText();
+    RunDesktopAccountCases();
+    RunDesktopTurnCases();
 #else
     // A tree without LoginDesktopLogout has no desktop logout rule to test.
     EXPECT_TRUE(false);

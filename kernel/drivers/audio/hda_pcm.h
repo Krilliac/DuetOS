@@ -420,6 +420,7 @@ struct HdaPcmStats
     bool routed;     // codec route programmed successfully
     bool irq_driven; // IOC interrupts enabled on this stream
     bool running;
+    u32 watched_jacks; // playback: analog jacks that report plug changes
 };
 
 /// Open a stream: allocate ring + BDL, arm a stream descriptor, enable IOC
@@ -435,6 +436,24 @@ struct HdaPcmStats
 /// once per ring period while running. Also drains queued codec
 /// unsolicited responses.
 void HdaPcmService(HdaPcmHandle h);
+
+/// Follow the headphone jack: when the best output pin changed and stayed
+/// changed for kHdaJackDebounceNs, program the new route, then silence the old
+/// pin. Jacks are re-read on an unsolicited response and every
+/// kHdaJackResenseNs, for codecs that send none. A route that times out leaves
+/// the sound where it was and is not tried again for kHdaJackRetryNs. Returns
+/// true when the output moved. Task context, playback streams only; call it a
+/// few times a second with a monotonic clock.
+bool HdaPcmJackService(HdaPcmHandle h, u64 now_ns);
+
+/// Milliseconds to wait before the next HdaPcmJackService call: short while the
+/// stream plays or a switch waits out its debounce, long otherwise.
+u32 HdaPcmJackPollMs(HdaPcmHandle h);
+inline constexpr u32 kHdaJackPollMs = 250u;
+inline constexpr u32 kHdaJackIdlePollMs = 1000u;
+inline constexpr u64 kHdaJackDebounceNs = 200ULL * 1000 * 1000;
+inline constexpr u64 kHdaJackResenseNs = 2000ULL * 1000 * 1000;
+inline constexpr u64 kHdaJackRetryNs = 10000ULL * 1000 * 1000;
 
 /// Non-blocking playback write of interleaved S16 frames; returns frames
 /// accepted (bounded by ring space).

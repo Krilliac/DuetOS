@@ -36,6 +36,7 @@
 
 #include "core/sys_checkpoint_livepatch.h"
 #include "drivers/input/input_source.h"
+#include "drivers/video/clipboard_utf8.h"
 #include "drivers/video/console_mux.h"
 #include "drivers/video/widget.h"
 #include "proc/checkpoint_io.h"
@@ -2273,6 +2274,19 @@ void TestL07ClipboardHistoryKeepsOrigin()
     TerminalPasteClipboard();
     L07LocalEnterRuns("halt drsh-picked", AuthChannel::Remote);
 
+    // Texts that fill the clipboard, one of them too long: both survive the
+    // scrub of the stack copies, whole and cut to size.
+    video::WindowClipboardClear();
+    video::WindowClipboardSetText(std::string(video::kWindowClipboardMax - 1, 'a').c_str());
+    video::WindowClipboardSetText(std::string(2 * video::kWindowClipboardMax, 'b').c_str());
+    for (const char expected : {'a', 'b', 'a'})
+    {
+        char full[video::kWindowClipboardMax + 8] = {};
+        EXPECT_TRUE(video::WindowClipboardHistoryRotate());
+        EXPECT_EQ(video::WindowClipboardGetText(full, sizeof(full)), video::kWindowClipboardMax - 1);
+        EXPECT_TRUE(std::string(full) == std::string(video::kWindowClipboardMax - 1, expected));
+    }
+
     // The handover scrub drops the origin with the text.
     video::WindowClipboardClear();
     EXPECT_FALSE(video::WindowClipboardIsRemoteOrigin());
@@ -2341,6 +2355,15 @@ void TestStaleInterruptDoesNotStopTheNextLine()
 }
 
 } // namespace
+
+// Ctrl+C asks the chain's stop hook first (shell_depth.cpp): one task here.
+namespace duetos::core::shell::internal
+{
+duetos::u64 ShellChainKey()
+{
+    return 1;
+}
+} // namespace duetos::core::shell::internal
 
 int main()
 {

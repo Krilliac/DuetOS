@@ -82,6 +82,8 @@ enum class Ast : u8
     // link with op == Optional ends the chain when its object is null or
     // undefined; the result is then undefined, or true for `delete` (boolVal).
     OptChain,
+    Yield, // `yield a` (a nullable); boolVal: `yield* a`. Only in a generator body.
+    Await, // `await a`. Only in an async function body.
 };
 
 // Operator tag shared by Unary/Binary/Logical/Assign.
@@ -151,18 +153,21 @@ enum class Op : u8
 inline constexpr u8 kFnUsesArguments = 1;
 // A function expression that spells its own name (here nested functions count).
 inline constexpr u8 kFnUsesSelfName = 2;
+// `function*` and `async function` / async arrow / async method. A call of
+// such a function runs its body as a coroutine (interp.h, Coroutine).
+inline constexpr u8 kFnIsGenerator = 4;
+inline constexpr u8 kFnIsAsync = 8;
 
 struct AstNode
 {
     Ast kind;
     Op op;
-    u32 line;
-
     // literal payloads
     bool numIsInt;
-    i64 numI;
-    Sf32 numF;
     bool boolVal;
+    u32 line;
+    i64 numI;
+    Sf64 numF;
     const char* str; // ident name / string-lit value / object key text / regex pattern
     u32 strLen;
 

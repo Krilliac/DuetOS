@@ -162,6 +162,7 @@
 #include "generated_stackgrow_smoke_pe.h"
 #include "generated_stackguard_smoke_pe.h"
 #include "generated_guard_smoke_pe.h"
+#include "generated_gl_thread_smoke_pe.h"
 #include "generated_dpi_smoke_pe.h"
 #include "generated_console_smoke_pe.h"
 #include "generated_critsec_smoke_pe.h"
@@ -244,6 +245,7 @@
 #include "generated_thread3_smoke_pe.h"
 #include "generated_wait_smoke_pe.h"
 #include "generated_pe32_wait_pe.h"
+#include "generated_pe32_gl_thread_pe.h"
 #include "generated_console3_smoke_pe.h"
 #include "generated_console4_smoke_pe.h"
 #include "generated_disp_smoke_pe.h"
@@ -259,6 +261,7 @@
 #include "generated_fs3_smoke_pe.h"
 #include "generated_proc3_smoke_pe.h"
 #include "generated_reg3_smoke_pe.h"
+#include "generated_msi_smoke_pe.h"
 #include "generated_wstr2_smoke_pe.h"
 #include "generated_xml_smoke_pe.h"
 #include "generated_cap_smoke_pe.h"
@@ -2253,7 +2256,9 @@ bool SpawnOnDemand(const char* kind)
 //             or timed out without a verdict (one detail line per
 //             failure follows the summary).
 //   skipped = rows gated off this boot (emulator / profile / blob
-//             not built) + the no-verdict-by-design images.
+//             not built) + the no-verdict-by-design images + rows
+//             whose PE printed "[label] SKIP reason" because its
+//             checks could not run (e.g. login gate up).
 //
 // WHY A TABLE
 //   The spawn set and the aggregator's expected set derive from the
@@ -2348,6 +2353,15 @@ constexpr PeCompatEntry kPeCompatBattery[] = {
     // image gets the user-launch cap set and sandbox root, never trusted
     // authority. Skipped (not failed) when the fixture is not on the volume.
     PE_COMPAT_DISK("ring3-sxs", "SXSTEST.EXE", Always, true),
+    // The same at run time: SXSHOST.EXE imports kernel32 alone and loads
+    // SXSPLUG.DLL, which imports oleaut32.dll, a DLL the launch left out. It
+    // also loads built-in DLLs by name and by API-set name from the sandbox
+    // root. Without the import closure in SYS_DLL_LOAD_FROM_PATH the plugin
+    // loads but its oleaut32 calls return 0.
+    PE_COMPAT_DISK("ring3-sxs-plugin", "SXSHOST.EXE", Always, true),
+    //   msi_smoke - msi.dll install + uninstall of a generated package: files,
+    //                registry value and Uninstall key appear, then go.
+    PE_COMPAT("ring3-msi-smoke", kBinMsiSmokeBytes, Always, true),
     // Surface-coverage zoo — bare metal only. Each Win32-imports PE
     // pays a ~38-DLL preload + entry-point run; 130+ of them under
     // TCG would overflow any sane CI wall budget. Each prints its
@@ -2370,7 +2384,7 @@ constexpr PeCompatEntry kPeCompatBattery[] = {
     PE_COMPAT("ring3-debug-smoke", kBinDebugSmokeBytes, BareMetal, true),
     PE_COMPAT("ring3-codepage-smoke", kBinCodepageSmokeBytes, BareMetal, true),
     PE_COMPAT("ring3-rng-smoke", kBinRngSmokeBytes, BareMetal, true),
-    PE_COMPAT("ring3-version-smoke", kBinVersionSmokeBytes, BareMetal, true),
+    PE_COMPAT("ring3-version-smoke", kBinVersionSmokeBytes, Always, true),
     PE_COMPAT("ring3-com-smoke", kBinComSmokeBytes, BareMetal, true),
     PE_COMPAT("ring3-dbghelp-smoke", kBinDbghelpSmokeBytes, BareMetal, true),
     PE_COMPAT("ring3-winhttp-smoke", kBinWinhttpSmokeBytes, BareMetal, true),
@@ -2397,6 +2411,11 @@ constexpr PeCompatEntry kPeCompatBattery[] = {
     // (0x80000001), verifies the exception record, and confirms the
     // guard is one-shot.
     PE_COMPAT("ring3-guard-smoke", kBinGuardSmokeBytes, Always, true),
+    // OpenGL contexts and threads, 64-bit and 32-bit: a thread ends with a
+    // context current and another one takes it. Always: nothing else runs the
+    // thread-block slot, the kernel mutex and the waits of duet_gl_thread.h.
+    PE_COMPAT("ring3-gl-thread-smoke", kBinGlThreadSmokeBytes, Always, true),
+    PE_COMPAT("ring3-pe32-gl-thread", kBinPe32GlThreadBytes, Always, true),
     // Win32 DPI awareness (L09 C6): one kernel-held per-process value that
     // user32 and shcore share; a manifest-less PE starts unaware, the first
     // Set* wins, and every later Set* is refused.
@@ -2454,7 +2473,9 @@ constexpr PeCompatEntry kPeCompatBattery[] = {
     PE_COMPAT("ring3-mbcs-smoke", kBinMbcsSmokeBytes, BareMetal, true),
     PE_COMPAT("ring3-fpcontrol-smoke", kBinFpcontrolSmokeBytes, BareMetal, true),
     PE_COMPAT("ring3-locale2-smoke", kBinLocale2SmokeBytes, BareMetal, true),
-    PE_COMPAT("ring3-gdiplus-smoke", kBinGdiplusSmokeBytes, BareMetal, true),
+    // Always: it reads back what GDI+ drew on a memory DC and on a window,
+    // which no host test can show (g-win-draw).
+    PE_COMPAT("ring3-gdiplus-smoke", kBinGdiplusSmokeBytes, Always, true),
     PE_COMPAT("ring3-dde-smoke", kBinDdeSmokeBytes, BareMetal, true),
     PE_COMPAT("ring3-stream-smoke", kBinStreamSmokeBytes, BareMetal, true),
     PE_COMPAT("ring3-setupapi-smoke", kBinSetupapiSmokeBytes, BareMetal, true),
@@ -2517,7 +2538,9 @@ constexpr PeCompatEntry kPeCompatBattery[] = {
     PE_COMPAT("ring3-xaudio2-smoke", kBinXaudio2SmokeBytes, BareMetal, true),
     PE_COMPAT("ring3-dsound-smoke", kBinDsoundSmokeBytes, BareMetal, true),
     PE_COMPAT("ring3-ddraw-smoke", kBinDdrawSmokeBytes, BareMetal, true),
-    PE_COMPAT("ring3-d2d1-smoke", kBinD2d1SmokeBytes, BareMetal, true),
+    // Always: the only run of a large Direct2D target on real page frames and
+    // a real frame budget (g-win-draw).
+    PE_COMPAT("ring3-d2d1-smoke", kBinD2d1SmokeBytes, Always, true),
     PE_COMPAT("ring3-dwrite-smoke", kBinDwriteSmokeBytes, BareMetal, true),
     // dx_demo: pre-transforms a 24-vertex cube to clip space,
     // rasterizes it through D3D9/D3D11/D3D12, reads back the back-
@@ -2562,7 +2585,7 @@ constexpr u64 kPeCompatLabelMax = 48;
 ///     or ceiling.
 enum class PeCompatState : u8
 {
-    Skipped = 0,  // gate off / blob not built — never spawned
+    Skipped = 0,  // gate off / blob not built, or "[label] SKIP ..." observed
     NoVerdict,    // spawned, but the image never reports by design
     Awaiting,     // spawned; no verdict line seen yet
     Pass,         // "[label] PASS" observed
@@ -3132,7 +3155,7 @@ void PeCompatSmokeObserve(const char* buf, u64 len)
         {
             continue;
         }
-        // Bounded scan for the closing bracket of "[<label>] PASS|FAIL".
+        // Bounded scan for the closing bracket of "[<label>] PASS|FAIL|SKIP".
         const u64 hard_stop = pos + 1 + kPeCompatLabelMax;
         const u64 close_limit = (hard_stop < len) ? hard_stop : len;
         u64 close = pos + 1;
@@ -3152,7 +3175,8 @@ void PeCompatSmokeObserve(const char* buf, u64 len)
         const char* tok = buf + close + 2;
         const bool is_pass = tok[0] == 'P' && tok[1] == 'A' && tok[2] == 'S' && tok[3] == 'S';
         const bool is_fail = tok[0] == 'F' && tok[1] == 'A' && tok[2] == 'I' && tok[3] == 'L';
-        if (!is_pass && !is_fail)
+        const bool is_skip = tok[0] == 'S' && tok[1] == 'K' && tok[2] == 'I' && tok[3] == 'P';
+        if (!is_pass && !is_fail && !is_skip)
         {
             continue;
         }
@@ -3173,7 +3197,9 @@ void PeCompatSmokeObserve(const char* buf, u64 len)
             {
                 continue;
             }
-            const u8 verdict = static_cast<u8>(is_pass ? PeCompatState::Pass : PeCompatState::FailReported);
+            const u8 verdict = static_cast<u8>(is_pass   ? PeCompatState::Pass
+                                               : is_skip ? PeCompatState::Skipped
+                                                         : PeCompatState::FailReported);
             while (cur == static_cast<u8>(PeCompatState::Awaiting) || cur == static_cast<u8>(PeCompatState::Pending))
             {
                 if (__atomic_compare_exchange_n(&g_pe_compat_state[e], &cur, verdict, false, __ATOMIC_ACQ_REL,
@@ -3513,10 +3539,9 @@ void StartRing3SmokeTask()
         // module_smoke exercises LoadLibraryW for both the
         // already-preloaded fast path (kernel32.dll) and the
         // disk-load slow path (customdll2.dll via
-        // SYS_DLL_LOAD_FROM_PATH + /lib/customdll2.dll). Under
-        // emulator customdll2 is NOT in the preload set
-        // (essential=false) so the second LoadLibraryW call
-        // genuinely triggers the new syscall.
+        // SYS_DLL_LOAD_FROM_PATH). Nothing imports customdll2, so the
+        // launch leaves it out and the second LoadLibraryW call
+        // genuinely triggers the syscall.
         SpawnPeFile("ring3-module-smoke", fs::generated::kBinModuleSmokeBytes, fs::generated::kBinModuleSmokeBytes_len,
                     CapSetTrusted(), fs::RamfsTrustedRoot(), mm::kFrameBudgetTrusted, kTickBudgetTrusted);
     }

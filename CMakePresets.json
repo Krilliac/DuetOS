@@ -35,7 +35,8 @@
             "displayName": "x86_64 kernel + userland, release",
             "inherits": "x86_64-base",
             "cacheVariables": {
-                "CMAKE_BUILD_TYPE": "Release"
+                "CMAKE_BUILD_TYPE": "Release",
+                "DUETOS_INSTALLER_KERNEL_EMBED": "ON"
             }
         },
         {

@@ -16,6 +16,8 @@
  */
 #include "smoke_common.h"
 
+#include <commctrl.h>
+
 /* ------------------------------------------------------------------ */
 /*  Helpers                                                           */
 /* ------------------------------------------------------------------ */
@@ -253,17 +255,31 @@ void __cdecl mainCRTStartup(void)
 
     /* --- Report sub-checks ------------------------------------ */
 
-    SmokeOut("[dialog_smoke] WM_INITDIALOG fired    = ");
-    SmokeExpect(g_initFired, "PASS\r\n", "FAIL\r\n");
+    SmokeCheck("[dialog_smoke] WM_INITDIALOG fired    = ", g_initFired, "PASS\r\n", "FAIL\r\n");
 
-    SmokeOut("[dialog_smoke] GetDlgItem(IDOK)       = ");
-    SmokeExpect(g_getDlgItemOk, "PASS\r\n", "FAIL\r\n");
+    SmokeCheck("[dialog_smoke] GetDlgItem(IDOK)       = ", g_getDlgItemOk, "PASS\r\n", "FAIL\r\n");
 
-    SmokeOut("[dialog_smoke] GetDlgItem(100)        = ");
-    SmokeExpect(g_getDlgItemStatic, "PASS\r\n", "FAIL\r\n");
+    SmokeCheck("[dialog_smoke] GetDlgItem(100)        = ", g_getDlgItemStatic, "PASS\r\n", "FAIL\r\n");
 
-    SmokeOut("[dialog_smoke] DialogBox returned IDOK = ");
-    SmokeExpect(ret == IDOK, "PASS\r\n", "FAIL\r\n");
+    SmokeCheck("[dialog_smoke] DialogBox returned IDOK = ", ret == IDOK, "PASS\r\n", "FAIL\r\n");
+
+    /* A task dialog with custom buttons cannot be shown yet. It must fail
+     * instead of answering OK for the user. */
+    {
+        typedef HRESULT(WINAPI * TaskDialogIndirectFn)(const void*, int*, int*, BOOL*);
+        InitCommonControls(); /* a static import, so the loader maps comctl32 under emulation too */
+        HMODULE dll = LoadLibraryA("comctl32.dll");
+        TaskDialogIndirectFn ask = dll ? (TaskDialogIndirectFn)(void*)GetProcAddress(dll, "TaskDialogIndirect") : NULL;
+        /* TASKDIALOGCONFIG (packed, 160 bytes): cbSize at 0, cButtons at 60. */
+        static unsigned char config[160];
+        int pressed = -1;
+        DWORD off = 0;
+        PutDword(config, &off, sizeof(config));
+        off = 60;
+        PutDword(config, &off, 2);
+        SmokeCheck("[dialog_smoke] TaskDialogIndirect custom buttons refused = ",
+                   ask != NULL && FAILED(ask(config, &pressed, NULL, NULL)) && pressed != IDOK, "PASS\r\n", "FAIL\r\n");
+    }
 
     /* --- Final verdict ---------------------------------------- */
 

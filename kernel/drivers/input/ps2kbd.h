@@ -232,7 +232,7 @@ struct Ps2Stats
 {
     u64 irqs_seen;      // total IRQ 1 deliveries
     u64 bytes_buffered; // bytes that made it into the ring
-    u64 bytes_dropped;  // bytes lost to buffer-full condition
+    u64 bytes_dropped;  // scan codes lost to a full ring, and key events lost to a full look-ahead
 };
 Ps2Stats Ps2KeyboardStats();
 

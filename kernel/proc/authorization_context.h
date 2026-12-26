@@ -58,6 +58,28 @@ inline constexpr u64 kAuthorizationFsWriteWindowByteCaps[kAuthorizationFsWriteWi
     2ULL * 1024 * 1024 * 1024,
 };
 
+/// The guard is against programs that destroy many files' content at speed, not
+/// against speed. A window trips on overwritten bytes above its cap, or on all
+/// bytes above its cap once more than this many existing files were destroyed
+/// in it ("write an encrypted copy, delete the original"). New files alone
+/// never trip it: a copy, an unpack or a download costs nobody any data. The
+/// number leaves room for a person's own work (move or compress a file, save
+/// over a few); past the byte cap it is also the most files a program gets.
+inline constexpr u64 kAuthorizationFsExistingFileCap = 8;
+
+/// What a process did to files, as the mass-overwrite guard counts it.
+enum class FsChange : u8
+{
+    // amount = bytes written to a file that held data when it was opened.
+    Overwrite = 0,
+    // amount = bytes written to a file that was empty when it was opened:
+    // a new file, or one that the open cut to nothing.
+    NewData,
+    // amount = files that existed before and were deleted, replaced, cut
+    // short, or opened to be written in place.
+    ExistingFile,
+};
+
 struct AuthorizationContextKey
 {
     u32 slot;
@@ -137,7 +159,9 @@ struct AuthorizationContextSnapshot
     bool denial_threshold_latched;
 
     u64 fs_write_bytes_total;
-    u64 fs_write_window_bytes[kAuthorizationFsWriteWindowCount];
+    u64 fs_write_window_bytes[kAuthorizationFsWriteWindowCount];     // FsChange::Overwrite
+    u64 fs_write_window_new_bytes[kAuthorizationFsWriteWindowCount]; // FsChange::NewData
+    u64 fs_write_window_files[kAuthorizationFsWriteWindowCount];     // FsChange::ExistingFile
     u64 fs_write_window_start_tick[kAuthorizationFsWriteWindowCount];
     bool fs_write_window_initialized[kAuthorizationFsWriteWindowCount];
     u64 last_fs_write_tick;
@@ -258,16 +282,18 @@ AuthorizationActionResult AuthorizationChargeTick(AuthorizationContextKey key, u
 /// subsequent calls continue saturating the diagnostic count.
 AuthorizationActionResult AuthorizationRecordDenial(AuthorizationContextKey key);
 
-/// Record a completed filesystem write.  now_tick must be sampled before
-/// entry.  Counter overflow and time regression both trigger one fail-closed
-/// FsWriteRateExceeded action; normal windows trip strictly above their cap.
-AuthorizationActionResult AuthorizationRecordFsWrite(AuthorizationContextKey key, u64 now_tick, u64 bytes);
+/// Record a completed change to files (FsChange).  now_tick must be sampled
+/// before entry.  Counter overflow and time regression both trigger one
+/// fail-closed FsWriteRateExceeded action; normal windows trip strictly above
+/// their caps (kAuthorizationFsExistingFileCap has the rule).
+AuthorizationActionResult AuthorizationRecordFsWrite(AuthorizationContextKey key, u64 now_tick, u64 amount,
+                                                     FsChange kind = FsChange::Overwrite);
 
 /// Production variant of AuthorizationRecordFsWrite that samples `clock` under
-/// g_authorization_lock (only when the row is live and bytes != 0).  A null
+/// g_authorization_lock (only when the row is live and amount != 0).  A null
 /// clock returns an unresolved result without mutation.
 AuthorizationActionResult AuthorizationRecordFsWriteWithClock(AuthorizationContextKey key, AuthorizationClockFn clock,
-                                                              u64 bytes);
+                                                              u64 amount, FsChange kind = FsChange::Overwrite);
 
 /// Allocation-free boot regression covering construction, spawn derivation,
 /// lease replay rejection, irreversible drop, thresholds, and exact release.

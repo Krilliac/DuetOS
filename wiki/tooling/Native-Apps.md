@@ -115,7 +115,17 @@ cell grid -> BGRA pixel buffer -> one SYS_GDI_BITBLT per changed frame
   `SYS_WIN_GET_KEYSTATE`; serial marker `[ui] ^C -> ring-3 window`) and
   is sent to the PTY as `0x03`. The same holds for any focused ring-3
   window: the kernel shell is interrupted by `Ctrl+C` only while a
-  kernel-owned window, or none, has the focus.
+  kernel-owned window, or none, has the focus, while the quake shell is
+  open, or in text mode. Under any other overlay the chord is dropped.
+- **A paste never submits.** Any program that was in front once can have
+  written the clipboard, so line breaks and tabs arrive as blanks and every
+  other control byte, `0x7F` and `U+0080..U+009F` are dropped, and so is
+  malformed UTF-8 (a raw `0x9B`, overlong forms, a cut-off character), which
+  the kernel clipboard stores as given. A program that
+  asked for bracketed paste gets line breaks (as `CR`) and tabs inside the
+  `ESC[200~` / `ESC[201~` pair, still without other controls. Any
+  text the clipboard can hold (32 KiB) is pasted whole; only when earlier
+  input still fills the output queue is a paste not sent, never cut short.
 - **Shell children & line editor (`userland/shell/shell.c`):** `usershell` passes
   the stdio it inherited on to the programs it starts, so their output appears in
   the same terminal. Interactive line editing uses a 255-byte input limit with a
@@ -129,6 +139,7 @@ cell grid -> BGRA pixel buffer -> one SYS_GDI_BITBLT per changed frame
   `exit`) remain unquoted command names.
 - **Tests:** `tests/host/test_duet_term_vt_lg.cpp` (the shipped `vt.h`,
   including a seeded random stream under the sanitizers),
+  `tests/host/test_duet_term_paste.c` (the bytes `Shift+Insert` queues),
   `tests/host/test_duet_term_font_lg.cpp` (the generated glyph table
   equals `Font8x8Lookup` for all 256 codes),
   `tests/host/test_devpts_native_lg.cpp` (the handle route), and the boot
@@ -166,12 +177,17 @@ Limits:
   global shortcut table before any window sees them.
 - GAP: no Start-menu or taskbar entry, and one instance (it is a service
   row). Starting it takes an administrator kernel shell; the console
-  `usershell` cannot start it, because the programs it starts run with
-  the least-privilege profile (`DUET_SPAWN_FLAG_LEAST_PRIV`), which has
-  no `kCapInput`. The kernel's built-in `Terminal` app is unchanged and remains the
+  `usershell` cannot start it, because there is no `/bin/duet-term` node
+  and the programs it starts run with the least-privilege profile
+  (`DUET_SPAWN_FLAG_LEAST_PRIV`). The kernel's built-in `Terminal` app is unchanged and remains the
   default terminal.
 - It runs with the trusted service profile, as every legacy manifest row
-  does; it needs `kCapInput` for modifier state and the clipboard.
+  does. Modifier state and the clipboard do not need `kCapInput`: both are
+  served to the program that owns the active window.
+- GAP: a program that turned bracketed paste on and exited without turning it
+  off leaves it on. `usershell` never resets it, so a pasted line break then
+  reaches the shell as Enter. Revisit when the shell sets the mode at each
+  prompt.
 
 ## Adding a new portable app
 

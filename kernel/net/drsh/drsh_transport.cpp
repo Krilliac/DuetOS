@@ -39,6 +39,11 @@ struct SocketCtx
     volatile bool* stop_requested;
     bool authenticated;
     bool closed;
+    // Bytes WriteSoon took that the socket has not taken yet: soon[soon_at,
+    // soon_len). They go out before anything else is written.
+    u8 soon_at;
+    u8 soon_len;
+    u8 soon[kDrshSoonBytes];
 };
 
 constexpr u32 kReadsInClientHelloFrame = 3; // header, payload, MAC.
@@ -123,11 +128,10 @@ bool SocketReadExact(void* opaque, u8* buf, u32 len)
     return true;
 }
 
-bool SocketWriteAll(void* opaque, const u8* buf, u32 len)
+// Writes all of `buf`, sleeping a tick at a time while the socket takes
+// nothing, up to the stall limit.
+bool WriteWaiting(SocketCtx* ctx, const u8* buf, u32 len)
 {
-    auto* ctx = reinterpret_cast<SocketCtx*>(opaque);
-    if (ctx == nullptr || ctx->closed)
-        return false;
     u32 sent = 0;
     u32 stall_ticks = 0;
     while (sent < len)
@@ -169,6 +173,73 @@ bool SocketWriteAll(void* opaque, const u8* buf, u32 len)
     return true;
 }
 
+bool SocketWriteAll(void* opaque, const u8* buf, u32 len)
+{
+    auto* ctx = reinterpret_cast<SocketCtx*>(opaque);
+    if (ctx == nullptr || ctx->closed)
+        return false;
+    if (ctx->soon_at < ctx->soon_len)
+    {
+        // What WriteSoon took comes first, or the frames would interleave.
+        if (!WriteWaiting(ctx, ctx->soon + ctx->soon_at, static_cast<u32>(ctx->soon_len - ctx->soon_at)))
+            return false;
+        ctx->soon_at = 0;
+        ctx->soon_len = 0;
+    }
+    return WriteWaiting(ctx, buf, len);
+}
+
+// Hands the socket what is left of the WriteSoon bytes without waiting. True
+// once nothing is left. A dead link marks the transport closed.
+bool PushSoonBytes(SocketCtx* ctx)
+{
+    while (ctx->soon_at < ctx->soon_len)
+    {
+        const i64 w = duetos::net::SocketSendStreamNonblocking(ctx->socket_idx, ctx->soon + ctx->soon_at,
+                                                               static_cast<u32>(ctx->soon_len - ctx->soon_at));
+        if (w == 0 || w == -11) // no room now
+            return false;
+        if (w < 0)
+        {
+            ctx->closed = true;
+            return false;
+        }
+        ctx->soon_at = static_cast<u8>(ctx->soon_at + w);
+    }
+    ctx->soon_at = 0;
+    ctx->soon_len = 0;
+    return true;
+}
+
+bool SocketWriteSoon(void* opaque, const u8* buf, u32 len)
+{
+    auto* ctx = reinterpret_cast<SocketCtx*>(opaque);
+    if (ctx == nullptr || ctx->closed || buf == nullptr || len == 0 || len > sizeof(ctx->soon))
+        return false;
+    if (!PushSoonBytes(ctx))
+        return false; // the earlier bytes still wait, or the link is gone
+    for (u32 i = 0; i < len; ++i)
+        ctx->soon[i] = buf[i];
+    ctx->soon_len = static_cast<u8>(len);
+    (void)PushSoonBytes(ctx);
+    return !ctx->closed;
+}
+
+bool SocketPeerFinished(void* opaque)
+{
+    const auto* ctx = reinterpret_cast<const SocketCtx*>(opaque);
+    if (ctx == nullptr || ctx->closed)
+        return false;
+    duetos::net::SocketPollState state{};
+    return duetos::net::SocketPollStateRead(ctx->socket_idx, &state) && state.peer_finished;
+}
+
+bool SocketPeerGone(void* opaque)
+{
+    const auto* ctx = reinterpret_cast<const SocketCtx*>(opaque);
+    return ctx == nullptr || ctx->closed || duetos::net::SocketConnectionGone(ctx->socket_idx);
+}
+
 void SocketCloseTransport(void* opaque)
 {
     auto* ctx = reinterpret_cast<SocketCtx*>(opaque);
@@ -197,10 +268,15 @@ bool MakeSocketTransport(u32 socket_idx, volatile bool* stop_requested, DrshTran
     ctx->stop_requested = stop_requested;
     ctx->authenticated = false;
     ctx->closed = false;
+    ctx->soon_at = 0;
+    ctx->soon_len = 0;
     out.ctx = ctx;
     out.ReadExact = &SocketReadExact;
     out.WriteAll = &SocketWriteAll;
     out.Close = &SocketCloseTransport;
+    out.PeerClosed = &SocketPeerGone;
+    out.PeerFinished = &SocketPeerFinished;
+    out.WriteSoon = &SocketWriteSoon;
     return true;
 }
 

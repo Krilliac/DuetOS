@@ -907,7 +907,10 @@ void HostVtFeedParser(util::vt::Parser& p, const u8* bytes, u32 len)
 }
 #endif
 
-void VtFeed(util::vt::Parser& p, const u8* bytes, u32 len)
+// Parser state has one owner: whoever holds the grid lock. Every function that
+// feeds, resets or sets up a parser takes the held guard, so a call without
+// the lock does not compile.
+void VtFeed(const GridGuard& /*held*/, util::vt::Parser& p, const u8* bytes, u32 len)
 {
 #if defined(DUETOS_HOST_TEST)
     HostVtFeedParser(p, bytes, len);
@@ -930,11 +933,11 @@ void FeedSession(SessionState& s, const u8* bytes, u32 len)
     {
         const u32 left = len - at;
         const GridGuard guard;
-        VtFeed(s.parser, bytes + at, (left < kFeedChunk) ? left : kFeedChunk);
+        VtFeed(guard, s.parser, bytes + at, (left < kFeedChunk) ? left : kFeedChunk);
     }
 }
 
-void InitSessionParser(SessionState& s)
+void InitSessionParser(const GridGuard& /*held*/, SessionState& s)
 {
     util::vt::Callbacks cb = {};
     cb.cookie = &s;
@@ -949,7 +952,7 @@ void InitSessionParser(SessionState& s)
 #endif
 }
 
-void ResetSessionState(SessionState& s)
+void ResetSessionState(const GridGuard& /*held*/, SessionState& s)
 {
     s.cur_x = 0;
     s.cur_y = 0;
@@ -1485,8 +1488,11 @@ void TerminalInit(WindowHandle handle)
     s0.scrollback_head = 0;
     s0.scrollback_count = 0;
     s0.scroll_offset = 0;
-    ClearAll(s0);
-    InitSessionParser(s0);
+    {
+        const GridGuard guard;
+        ClearAll(s0);
+        InitSessionParser(guard, s0);
+    }
 
     // Pre-populate from whatever's already in the kernel shell's
     // backing buffer (boot log + first prompt), then bind session 0's
@@ -1733,7 +1739,7 @@ void TerminalReset()
 {
     SessionState& s = Active();
     const GridGuard guard;
-    ResetSessionState(s);
+    ResetSessionState(guard, s);
 }
 
 void TerminalResetForLogout()
@@ -1770,7 +1776,7 @@ void TerminalResetForLogout()
         volatile u8* params = reinterpret_cast<volatile u8*>(s.parser.params);
         for (u32 b = 0; b < sizeof(s.parser.params); ++b)
             params[b] = 0;
-        ResetSessionState(s);
+        ResetSessionState(guard, s);
     }
     // The copy of the screen last painted. The caller holds the compositor lock, which guards it.
     volatile u8* view = reinterpret_cast<volatile u8*>(&g_viewport);
@@ -1844,34 +1850,38 @@ void TerminalSelfTest()
     }
 
     g_active_slot = 0u;
-    saved = g_sessions[0];
-    g_sessions[0] = {};
-    g_sessions[0].in_use = true;
-    g_sessions[0].session_id = duetos::drivers::video::kConsoleSessionDefault;
-    g_sessions[0].pty_master = duetos::drivers::tty::kInvalidDevPtsHandle;
-    g_sessions[0].pty_owned = false;
-    ResetUsershellState(g_sessions[0]);
-    g_sessions[0].cols = 16;
-    g_sessions[0].rows = 4;
-    g_sessions[0].cur_visible = false;
-    InitSessionParser(g_sessions[0]);
+    {
+        // Output of another task may already reach this session.
+        const GridGuard guard;
+        saved = g_sessions[0];
+        g_sessions[0] = {};
+        InitSessionParser(guard, g_sessions[0]);
+        g_sessions[0].in_use = true;
+        g_sessions[0].session_id = duetos::drivers::video::kConsoleSessionDefault;
+        g_sessions[0].pty_master = duetos::drivers::tty::kInvalidDevPtsHandle;
+        g_sessions[0].pty_owned = false;
+        ResetUsershellState(g_sessions[0]);
+        g_sessions[0].cols = 16;
+        g_sessions[0].rows = 4;
+        g_sessions[0].cur_visible = false;
+    }
 
     SessionState& s = g_sessions[0];
     bool ok = true;
 
     // 1. Plain print + LF.
     const u8 t1[] = {'A', 'B', '\r', '\n', 'C'};
-    VtFeed(s.parser, t1, 5);
+    FeedSession(s, t1, 5);
     ok &= ExpectCell(s, 0, 0, 'A', "row0col0");
     ok &= ExpectCell(s, 1, 0, 'B', "row0col1");
     ok &= ExpectCell(s, 0, 1, 'C', "row1col0");
 
     // 2. CSI CUP: move to (1,1) one-based -> (0,0).
-    VtFeed(s.parser, reinterpret_cast<const u8*>("\x1b[1;1H"), 6);
+    FeedSession(s, reinterpret_cast<const u8*>("\x1b[1;1H"), 6);
     ok &= ExpectCursor(s, 0, 0, "cup-1-1");
 
     // 3. CSI CUP: move to (3,5).
-    VtFeed(s.parser, reinterpret_cast<const u8*>("\x1b[3;5H"), 6);
+    FeedSession(s, reinterpret_cast<const u8*>("\x1b[3;5H"), 6);
     ok &= ExpectCursor(s, 4, 2, "cup-3-5");
 
     // 4. Scroll on overflow.
@@ -1882,7 +1892,7 @@ void TerminalSelfTest()
     for (u32 i = 0; i < 5; ++i)
     {
         const u8 line[] = {static_cast<u8>('0' + i), '\r', '\n'};
-        VtFeed(s.parser, line, 3);
+        FeedSession(s, line, 3);
     }
     ok &= ExpectCell(s, 0, 0, '2', "scroll-row0");
     ok &= ExpectCell(s, 0, 1, '3', "scroll-row1");
@@ -1890,7 +1900,7 @@ void TerminalSelfTest()
     ok &= ExpectCell(s, 0, 3, 0, "scroll-row3-blank");
 
     // 5. Erase in display mode 2 — full clear.
-    VtFeed(s.parser, reinterpret_cast<const u8*>("\x1b[2J"), 4);
+    FeedSession(s, reinterpret_cast<const u8*>("\x1b[2J"), 4);
     ok &= ExpectCell(s, 0, 0, 0, "ed2-clears");
 
     // 6. SGR colours — red fg, then white-on-blue, then reset, then
@@ -1899,17 +1909,17 @@ void TerminalSelfTest()
     s.cols = 16;
     s.rows = 4;
     s.cur_visible = false;
-    VtFeed(s.parser, reinterpret_cast<const u8*>("\x1b[31mR"), 6);
+    FeedSession(s, reinterpret_cast<const u8*>("\x1b[31mR"), 6);
     ok &= ExpectCellAttrs(s, 0, 0, /*fg=*/1u, kColorDefault, /*attr=*/0u, "sgr-31-red-fg");
-    VtFeed(s.parser, reinterpret_cast<const u8*>("\x1b[37;44mB"), 9);
+    FeedSession(s, reinterpret_cast<const u8*>("\x1b[37;44mB"), 9);
     ok &= ExpectCellAttrs(s, 1, 0, /*fg=*/7u, /*bg=*/4u, /*attr=*/0u, "sgr-37;44-white-on-blue");
-    VtFeed(s.parser, reinterpret_cast<const u8*>("\x1b[0mN"), 5);
+    FeedSession(s, reinterpret_cast<const u8*>("\x1b[0mN"), 5);
     ok &= ExpectCellAttrs(s, 2, 0, kColorDefault, kColorDefault, 0u, "sgr-0-resets-colour");
-    VtFeed(s.parser, reinterpret_cast<const u8*>("\x1b[92mG"), 6);
+    FeedSession(s, reinterpret_cast<const u8*>("\x1b[92mG"), 6);
     ok &= ExpectCellAttrs(s, 3, 0, /*fg=*/10u, kColorDefault, 0u, "sgr-92-bright-green");
 
     // 7. Bold mid-sequence preserves prior colour selection.
-    VtFeed(s.parser, reinterpret_cast<const u8*>("\x1b[33;1mY"), 8);
+    FeedSession(s, reinterpret_cast<const u8*>("\x1b[33;1mY"), 8);
     ok &= ExpectCellAttrs(s, 4, 0, /*fg=*/3u, kColorDefault, kAttrBold, "sgr-33;1-yellow-bold");
 
     // 8. 256-colour selector consumes its sub-params so a trailing
@@ -1918,14 +1928,14 @@ void TerminalSelfTest()
     s.cols = 16;
     s.rows = 4;
     s.cur_visible = false;
-    VtFeed(s.parser, reinterpret_cast<const u8*>("\x1b[38;5;208;1mX"), 14);
+    FeedSession(s, reinterpret_cast<const u8*>("\x1b[38;5;208;1mX"), 14);
     ok &= ExpectCellAttrs(s, 0, 0, kColorDefault, kColorDefault, kAttrBold, "sgr-38;5;N;1-consumes-and-bolds");
 
     // 9. Default-colour codes (39 fg-default / 49 bg-default).
-    VtFeed(s.parser, reinterpret_cast<const u8*>("\x1b[31;44mr"), 9);
-    VtFeed(s.parser, reinterpret_cast<const u8*>("\x1b[39md"), 6);
+    FeedSession(s, reinterpret_cast<const u8*>("\x1b[31;44mr"), 9);
+    FeedSession(s, reinterpret_cast<const u8*>("\x1b[39md"), 6);
     ok &= ExpectCellAttrs(s, 2, 0, kColorDefault, /*bg=*/4u, kAttrBold, "sgr-39-fg-default-bg-stays");
-    VtFeed(s.parser, reinterpret_cast<const u8*>("\x1b[49me"), 6);
+    FeedSession(s, reinterpret_cast<const u8*>("\x1b[49me"), 6);
     ok &= ExpectCellAttrs(s, 3, 0, kColorDefault, kColorDefault, kAttrBold, "sgr-49-bg-default");
 
     // 10. Scrollback — write enough lines to retire one into the
@@ -1934,7 +1944,7 @@ void TerminalSelfTest()
     s.cols = 4;
     s.rows = 2;
     s.cur_visible = false;
-    VtFeed(s.parser, reinterpret_cast<const u8*>("AA\r\nBB\r\nCC"), 10);
+    FeedSession(s, reinterpret_cast<const u8*>("AA\r\nBB\r\nCC"), 10);
     if (s.scrollback_count != 1)
     {
         arch::SerialWrite("[terminal-selftest] FAIL sb-count\n");
@@ -2045,7 +2055,7 @@ void TerminalSelfTest()
         for (u32 i = 0; i < 8; ++i)
         {
             const u8 ln[] = {static_cast<u8>('0' + i), '\r', '\n'};
-            VtFeed(s.parser, ln, 3);
+            FeedSession(s, ln, 3);
         }
         const u32 sb = s.scrollback_count;
         OnWheel(1, 0U);
@@ -2188,7 +2198,10 @@ void TerminalSelfTest()
         }
     }
 
-    g_sessions[0] = saved;
+    {
+        const GridGuard guard;
+        g_sessions[0] = saved;
+    }
     g_active_slot = saved_slot;
     for (u32 i = 0u; i < sizeof(g_term_header); ++i)
     {
@@ -2401,8 +2414,8 @@ duetos::drivers::video::ConsoleSessionId TerminalCreateSession(const char* name)
     s.cur_visible = true;
     {
         const GridGuard guard;
-        InitSessionParser(s);
-        ResetSessionState(s);
+        InitSessionParser(guard, s);
+        ResetSessionState(guard, s);
     }
     (void)duetos::drivers::video::ConsoleMuxRegisterSink(sid, &MuxSinkCallback, &s);
     return sid;

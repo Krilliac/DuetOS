@@ -469,12 +469,114 @@ Env* EnvNew(Arena& a, Env* parent)
     return e;
 }
 
-bool EnvGet(const Env* e, const char* key, u32 keyLen, JsValue& out, PropWork* work)
+// A value copied out of an Env slot: its string is no longer referenced by
+// that slot alone (JsOwnedStr in object.h).
+static void Disown(const JsValue& v)
+{
+    if (v.type == JsType::String && v.as.str)
+        v.as.str->owned = 0;
+}
+
+bool EnvPeek(const Env* e, const char* key, u32 keyLen, JsValue& out, PropWork* work)
 {
     for (const Env* s = e; s; s = s->parent)
         if (ChunkGet(s->head, key, keyLen, out, work))
             return true;
     return false;
+}
+
+bool EnvGet(const Env* e, const char* key, u32 keyLen, JsValue& out, PropWork* work)
+{
+    if (!EnvPeek(e, key, keyLen, out, work))
+        return false;
+    Disown(out);
+    return true;
+}
+
+// WTF-8 lone surrogates: ED A0..AF xx is a high one, ED B0..BF xx a low one.
+static bool EndsWithHighSurrogate(const JsString* s)
+{
+    return s->len >= 3 && static_cast<u8>(s->data[s->len - 3]) == 0xEDu &&
+           (static_cast<u8>(s->data[s->len - 2]) & 0xF0u) == 0xA0u;
+}
+
+static bool StartsWithLowSurrogate(const JsString* s)
+{
+    return s->len >= 3 && static_cast<u8>(s->data[0]) == 0xEDu && (static_cast<u8>(s->data[1]) & 0xF0u) == 0xB0u;
+}
+
+EnvAppend EnvAppendString(Env* e, Arena& a, const char* key, u32 keyLen, const JsString* cur, const JsString* add,
+                          JsValue& out, u64& copied, PropWork* work)
+{
+    copied = 0;
+    Prop* slot = nullptr;
+    for (Env* s = e; s && !slot; s = s->parent)
+    {
+        bool found = false;
+        Prop* p = FindSlot(s->head, key, keyLen, found, work);
+        if (found)
+            slot = p;
+    }
+    if (!slot || (slot->attrs & kPropReadOnly) || slot->value.type != JsType::String || slot->value.as.str != cur)
+        return EnvAppend::NotApplicable;
+    if (EndsWithHighSurrogate(cur) && StartsWithLowSurrogate(add))
+        return EnvAppend::NotApplicable; // ConcatStrings fuses the pair
+    const u64 total = static_cast<u64>(cur->len) + add->len;
+    if (total > 0xFFFFFFFFULL - 1u)
+        return EnvAppend::OutOfMemory;
+
+    JsOwnedStr* os = cur->owned ? reinterpret_cast<JsOwnedStr*>(slot->value.as.str) : nullptr;
+    if (os && os->owner != slot)
+    {
+        // Cannot happen while the invariant holds; an ordinary string is always safe.
+        os->s.owned = 0;
+        os = nullptr;
+    }
+    char* dst = nullptr;
+    if (os && total + 1u <= os->cap)
+    {
+        // In place: no pointer is stored, so no scope is kept for it.
+        dst = const_cast<char*>(os->s.data);
+        copied = add->len;
+    }
+    else
+    {
+        u64 cap = total + 1u;
+        if (os && total * 2u + 1u <= a.Available() && total * 2u + 1u <= 0xFFFFFFFFULL)
+            cap = total * 2u + 1u;
+        dst = static_cast<char*>(a.Alloc(cap, 1));
+        if (!dst)
+            return EnvAppend::OutOfMemory;
+        if (!os)
+        {
+            os = a.New<JsOwnedStr>();
+            if (!os)
+                return EnvAppend::OutOfMemory;
+            os->owner = slot;
+            os->s.owned = 1;
+            a.NoteMutation(slot); // DP-13: the slot reaches a younger string
+            slot->value = JsValue::Str(&os->s);
+        }
+        else
+        {
+            a.NoteMutation(os); // DP-13: the header reaches a younger buffer
+        }
+        for (u32 i = 0; i < cur->len; ++i)
+            dst[i] = cur->data[i];
+        os->s.data = dst;
+        os->cap = static_cast<u32>(cap);
+        copied = total;
+    }
+    for (u32 i = 0; i < add->len; ++i)
+        dst[cur->len + i] = add->data[i];
+    dst[total] = '\0';
+    os->s.len = static_cast<u32>(total);
+    os->s.unitLen = 0;
+    os->s.unitState = 0;
+    os->s.seekUnit = 0;
+    os->s.seekByte = 0;
+    out = slot->value;
+    return EnvAppend::Done;
 }
 
 bool EnvHasOwn(const Env* e, const char* key, u32 keyLen, PropWork* work)
@@ -548,6 +650,7 @@ Env* EnvCloneOwn(Arena& a, const Env* src, Env* parent)
             dp.used = true;
             dp.attrs = sp.attrs;
             dp.value = sp.value;
+            Disown(sp.value); // two slots hold it now
             ++dst->count;
         }
         *tail = dc;
@@ -578,6 +681,7 @@ void EnvCopyValues(Arena& a, Env* dst, const Env* src)
                 if (HoldsPointer(v) && !samePtr)
                     a.NoteMutation(&dc->slots[i]); // DP-13 write barrier
                 dstVal = v;
+                Disown(v); // two slots hold it now
             }
         }
         dc = dc->next;

@@ -57,8 +57,13 @@ sources:
 3. **ACPI** — `AcpiReadBattery`, `AcpiReadAcOnline` and `AcpiReadLid`
    fill in battery, AC and lid data at init and on each read.
 
-The `PowerSnapshot` struct is updated dynamically via `PowerSnapshotRead()`
-and `PowerPolicyEvaluate()` under `g_power_lock`. If ACPI power methods
+Reading and sampling are separate. `PowerSnapshotRead()` copies the last
+published snapshot under `g_power_lock` and is what the taskbar and the tray
+flyout call while composing; it never evaluates AML. `PowerSnapshotRefresh()`
+and `PowerPolicyEvaluate()` take a full sample (EC port I/O on a laptop) and
+publish it: `env-monitor` does so once per pass (about every 2 s, or on a
+power event) and the shell commands `power` and `hwmon` do so on request.
+`PowerRefreshCount()` counts the samples; `power` prints it as `SAMPLES`. If ACPI power methods
 (`_BST`/`_PSR`/`_LID`) were unavailable at `PowerInit()` (latching
 `backend_is_stub = true`), `SampleAndEvaluate()` performs a rate-limited
 periodic EC + ACPI re-probe (every 5 seconds or 16 polls) and transitions
@@ -71,6 +76,50 @@ PolicyEvaluation power::PowerPolicyEvaluate();
 
 Consumers: the taskbar, the tray flyout, the environment monitor and
 the shell.
+
+## Laptop Power Events
+
+Battery, charger, lid and control-method power button events come in as ACPI
+device `Notify()` calls or embedded-controller queries. env-monitor collects
+them (`kernel/env/power_actions.cpp`), takes one fresh sample and acts on what
+changed. The decisions are a pure table, `drivers/power/power_events.h`.
+
+| Event | Device | Action |
+|---|---|---|
+| Battery reaches 20 % / 7 % on battery | `PNP0C0A` | Notification, once per level |
+| Charger plugged in or pulled | `ACPI0003` | Notification |
+| Lid closed | `PNP0C0D` | Lock the session, display off |
+| Lid opened, or any input | `PNP0C0D` | Display on |
+| Power button, `Notify(0x80)` | `PNP0C0C` | Orderly shutdown, as the fixed button |
+| Power button during a sleep transition, or up to 3 s after it | both buttons | Nothing: the press woke the machine |
+
+- The device is classified by `_HID`, then `_CID`. A battery warning that
+  comes up before the desktop is on screen waits for it.
+- Firmware may send Notify storms: one event per device kind and second is
+  accepted. State always comes from a sample, so the 2 s poll covers the rest.
+- Firmware without a readable charger state (`_PSR`): a battery that reports
+  "discharging" counts as on battery, so the two warnings still come.
+- A critical battery does not shut the machine down.
+- Both power buttons end in `PowerButtonPressed` (`env/power_actions.cpp`),
+  which calls `core::KernelHalt()`: the shutdown hooks run as for the menus
+  and the shell. It asks for no session; whoever can reach the button may
+  use it. Some firmware sends `Notify(0x80)` instead of `0x02` for the press
+  that wakes the machine, so a suspend participant marks the transition and
+  `PowerButtonIsRequest` drops presses until 3 s after env-monitor's first
+  pass that follows it (after S3 that pass can be seconds after the resume
+  hooks ran). A press that was already waiting when the sleep ended is
+  dropped too. It prints `[env/sci] power button press belongs to a wake -> ignored`.
+- Without a login session (lab `autologin=1`) a closed lid only darkens the
+  display, like the idle lock.
+- `tools/test/acpi-battery-smoke.sh` runs all of this in QEMU with an SSDT
+  from `tools/test/gen-power-ssdt.py`. Not proven on a real laptop.
+- `GetSystemPowerStatus` in kernel32 still returns fixed values.
+
+## Hardware Watchdog
+
+The chipset watchdog (`watchdog=1`) has its own page:
+[Hardware Watchdog](Watchdog.md). It is stopped by the last shutdown hook and
+before S3 / S0ix, and started again on resume.
 
 ## Terminal Paths: Reboot and Halt
 
@@ -121,6 +170,7 @@ Serial sentinels (one line each): `[shutdown] prepare kind=reboot|poweroff`,
 `[shutdown] block-flush flushed=F failed=X unsupported=U`,
 `[nvme] shutdown-notify ctrl=N shst=2`,
 `[ahci] shutdown quiesce ports=P flushed=F standby=S`,
+`[tpm] shutdown clear rc=0` (only with a TPM),
 `[shutdown] prepare done hooks=N`. `tools/test/shutdown-flush-smoke.sh`
 presses the ACPI power button over QMP and requires them, in that order,
 before the S5 write. Host test: `tests/host/test_power_shutdown.cpp`.
@@ -453,7 +503,7 @@ in `cpufreq_ctl.cpp`).
 evaluates `ThermalBand` (`Normal`/`Warm`/`Hot`/`Critical`) and
 `BatteryBand` (`Healthy`/`Low`/`Critical`, suppressed on AC online /
 charging to eliminate alert flapping) with explicit exit hysteresis,
-updated on `PowerInit()`, `PowerSnapshotRead()`, and
+updated on `PowerInit()`, `PowerSnapshotRefresh()`, and
 `PowerPolicyEvaluate()`, and registered under fault domain
 `drivers/power` (`PowerShutdown` + `PowerInit`). Covered by
 `tests/host/test_thermal_battery_policy.cpp`.
@@ -492,7 +542,7 @@ window=<lo>..<hi> tune=<on|off>` on every boot;
   unapproved surface — the P-state slice did not open it.
 - **No EC region writes / thermtrip overrides.** ACPI `_BST`/`_BIF`/`_PSR`/`_LID`
   and EC reads are live via `acpi_power.cpp` and `ec.cpp`, and periodic
-  `PowerSnapshotRead()` evaluates thermal + battery hysteresis bands;
+  `PowerSnapshotRefresh()` evaluates thermal + battery hysteresis bands;
   without ACPI power AML (e.g. QEMU) there are no battery readings.
 - **S3 suspend/resume: core landed, gated.** The wake trampoline, the
   CPU architectural save/restore, the FACS waking-vector handshake and
@@ -556,6 +606,13 @@ opt out with `PowerSuspendVeto(name, reason, scope)`. `scope` is
 in S0ix, where the device stays powered). `PowerSuspendLastRefuser()`
 names whoever refused the last attempt, and the UI Sleep notice shows it
 ("This computer can't sleep right now. Refused by: xhci").
+
+Drivers register from their own tasks (the boot thread, the i2c-hid task,
+the heartbeat for the watchdog, env-monitor for the power button), so
+`PowerSuspendRegister` is lock-free: a compare-exchange on the slot's name
+claims it, and the count the suspend path reads covers only filled slots.
+Two registrations at the same moment both land (`test_suspend_register_race`,
+which CI's thread-sanitizer run covers).
 
 Before any participant prepares, S3 and S0ix run the storage flush
 (`PowerFlushStorage`: the shutdown `Filesystem` and `BlockFlush` hooks,
@@ -657,7 +714,7 @@ budget is. Before, fixed 1 s windows used up the 16 spurious retries at about
 budget is not rounded up to 1 s. With RTC wake armed, a cycle that times out
 can run up to about 1.25 s past a fractional-second budget.
 GAP: the LAPIC tick still wakes MWAIT every 10 ms (re-idled, not tickless).
-GAP: PM1 fixed-feature power button and RTC only; HW-reduced ACPI and control-method (FADT PWR_BUTTON) power buttons are not attributed -- revisit with PNP0C0C Notify(0x80) routing. On those platforms `AcpiSciInit` leaves the SCI inactive, so `AcpiSciBeginWakeCapture` does nothing.
+GAP: PM1 fixed-feature power button and RTC only; HW-reduced ACPI and control-method (FADT PWR_BUTTON) power buttons are not attributed -- revisit with PNP0C0C Notify(0x80) routing. On those platforms `AcpiSciInit` leaves the SCI inactive, so `AcpiSciBeginWakeCapture` does nothing. Such a press is not recorded as the wake cause, but it no longer shuts the machine down: see `PowerButtonPressed` under [Laptop Power Events](#laptop-power-events).
 RTC wake is attributed only when `PowerEnterS0ix` really armed the alarm (`S0ixSetDeepIdleRtcAlarmArmed`): alarm registers left over from an earlier cycle set the CMOS AF flag too, and must not read as a wake. S3 (`PowerSuspendToRam`) brackets its sleep with the same capture and `AcpiSciEndWakeCapture` acks a PWRBTN_STS still latched, so the press that wakes S3 is the wake cause and not a shutdown request. A press captured as a wake prints `[env/sci] PWRBTN_STS wake` (a shutdown-bound press still prints `latched`).
 There is no QEMU S0ix path (the q35 FADT lacks `LOW_POWER_S0_IDLE_CAPABLE`),
 so this is covered by host tests (`test_s0ix_wake_attr_l21a`,

@@ -137,8 +137,8 @@ EnvPowerPolicy EnvironmentPowerPolicy();
 /// publish the new snapshot. Returns true iff any observable field
 /// changed. Called by the `env-monitor` task; exposed for the
 /// self-test. Safe from task context (takes the publish lock; the
-/// underlying reads — PowerSnapshotRead etc. — are process-context
-/// safe).
+/// underlying reads are copies of published state, so it is cheap and
+/// safe there).
 bool EnvironmentRecompose();
 
 /// Spawn the `env-monitor` kernel thread (timed poll → recompose →

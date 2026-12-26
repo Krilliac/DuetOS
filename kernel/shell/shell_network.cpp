@@ -2238,7 +2238,8 @@ void CmdFirewall(u32 argc, char** argv)
         u32 idx = 0;
         if (!fw::FwExceptionFromDenial(seq, &idx))
         {
-            ConsoleWriteln("FIREWALL EXCEPT: NO SUCH DENIAL (aged out of the log?) OR TABLE FULL");
+            ConsoleWriteln("FIREWALL EXCEPT: NO SUCH DENIAL (aged out of the log?), NOT AN IPV4 ICMP/TCP/UDP");
+            ConsoleWriteln("PACKET (use 'firewall except add'), OR TABLE FULL");
             return;
         }
         ConsoleWrite("FIREWALL EXCEPT: denial ");

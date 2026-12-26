@@ -229,6 +229,14 @@ sync::SpinLock g_allowlist_lock;
 } // namespace w2r_guard
 
 // installer.cpp's ESP writers, verbatim. No embedded RAMFS blobs on host.
+namespace duetos::sched
+{
+u64 SchedNowTicks()
+{
+    return 0;
+}
+} // namespace duetos::sched
+
 namespace duetos::fs
 {
 const u8* RamfsBootX64EfiBytes()
@@ -264,6 +272,7 @@ namespace duetos::fs::installer
 #include "w2r_inst_ensure_esp_dir.inc"
 #include "w2r_inst_write_esp_boot_skeleton.inc"
 #include "w2r_inst_stage_file_verified.inc"
+#include "w2r_inst_stage_file_with_progress.inc"
 #include "w2r_inst_has_boot_layout.inc"
 #include "w2r_inst_generate_grub_cfg.inc"
 #include "w2r_inst_persist_slot_state_with_root.inc"

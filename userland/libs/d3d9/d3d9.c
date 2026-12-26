@@ -1,15 +1,18 @@
 /*
  * userland/libs/d3d9/d3d9.c — DuetOS D3D9 v0.
  *
- * Real IDirect3D9 + IDirect3DDevice9 with a working Clear-and-
- * Present pipeline. Higher-level state (texture stages, vertex
- * shaders, etc.) returns D3DERR-style codes via DX_HSTUB.
+ * Real IDirect3D9 + IDirect3DDevice9: the fixed-function pipeline for
+ * FVF vertices, drawn by the shared rasterizer in dx_raster.h with near
+ * clipping, a depth buffer, culling, blending and the stage 0 texture
+ * modulated with the diffuse colour. Vertex and pixel shaders, lighting
+ * and the texture stage states return D3DERR-style codes via DX_HSTUB.
  *
  * Build: tools/build/build-stub-dll.sh (base 0x10120000).
  */
 
 #include "../dx_shared.h"
 #include "../dx_raster.h"
+#include "../dx_sdk_layout.h"
 
 /* IIDs */
 static const DxGuid kIID_IDirect3D9 = {0x81bdcbca, 0x64d4, 0x426d, {0xae, 0x8d, 0xad, 0x01, 0x47, 0xf4, 0x27, 0x5c}};
@@ -21,6 +24,10 @@ static const DxGuid kIID_IDirect3DVertexBuffer9 = {
     0xb64bb1b5, 0xfd70, 0x4df6, {0xbf, 0x91, 0x19, 0xd0, 0xa1, 0x24, 0x55, 0xe3}};
 static const DxGuid kIID_IDirect3DIndexBuffer9 = {
     0x7c9dd65e, 0xd3f7, 0x4529, {0xac, 0xee, 0x78, 0x58, 0x30, 0xac, 0xde, 0x35}};
+static const DxGuid kIID_IDirect3DSwapChain9 = {
+    0x794950f2, 0xadfc, 0x458a, {0x90, 0x5e, 0x10, 0xa1, 0x0b, 0x0b, 0x50, 0x3b}};
+static const DxGuid kIID_IDirect3DSurface9 = {
+    0x0cfbaf3a, 0x9ff6, 0x429a, {0x99, 0xb3, 0xa2, 0x79, 0x6a, 0xf8, 0xb8, 0x9b}};
 static const DxGuid kIID_IDirect3DTexture9 = {
     0x85c31227, 0x3de5, 0x4f00, {0x9b, 0x3a, 0xf1, 0x1a, 0xc3, 0x8c, 0x18, 0xb5}};
 
@@ -40,6 +47,10 @@ static const DxGuid kIID_IDirect3DTexture9 = {
  * ---------------------------------------------------------------- */
 
 #define D9_BUF_VTBL_SLOTS 16
+#define D9_TEX_VTBL_SLOTS 22 /* IDirect3DTexture9: 0..21, AddDirtyRect last */
+#define D9_TEXTURE_MAX 8192u /* D3DCAPS9.MaxTextureWidth, so the byte count fits a UINT */
+#define D9_FMT_A8R8G8B8 21u
+#define D9_FMT_X8R8G8B8 22u
 #define D9_D3DERR_INVALIDCALL 0x8876086cUL  /* MAKE_D3DHRESULT(2156) */
 #define D9_D3DERR_NOTAVAILABLE 0x8876086aUL /* MAKE_D3DHRESULT(2154) */
 
@@ -58,7 +69,7 @@ typedef struct D9BufImpl
 
 static void* g_d9_vb_vtbl[D9_BUF_VTBL_SLOTS];
 static void* g_d9_ib_vtbl[D9_BUF_VTBL_SLOTS];
-static void* g_d9_tex_vtbl[D9_BUF_VTBL_SLOTS];
+static void* g_d9_tex_vtbl[D9_TEX_VTBL_SLOTS];
 
 static HRESULT d9buf_QueryInterface(D9BufImpl* self, REFIID riid, void** out)
 {
@@ -154,6 +165,58 @@ static HRESULT d9ib_GetDesc(D9BufImpl* self, void* desc)
     return DX_S_OK;
 }
 
+/* IDirect3DTexture9. */
+// GAP: one level, and no GetSurfaceLevel — revisit with IDirect3DSurface9 objects.
+static DWORD d9tex_GetLevelCount(D9BufImpl* self)
+{
+    (void)self;
+    return 1;
+}
+
+/* D3DSURFACE_DESC: Format, Type, Usage, Pool, MultiSampleType,
+ * MultiSampleQuality, Width, Height = 32 bytes. */
+static HRESULT d9tex_GetLevelDesc(D9BufImpl* self, UINT level, void* desc)
+{
+    if (!desc || level != 0)
+        return D9_D3DERR_INVALIDCALL;
+    DWORD* d = (DWORD*)desc;
+    dx_memzero(d, 32);
+    d[0] = self->format_fvf;
+    d[1] = 3; /* D3DRTYPE_TEXTURE */
+    d[3] = 1; /* D3DPOOL_MANAGED */
+    d[6] = self->width;
+    d[7] = self->height;
+    return DX_S_OK;
+}
+
+/* LockRect(level, D3DLOCKED_RECT*, RECT*, flags) -- slot 19. D3DLOCKED_RECT is
+ * INT Pitch, then void* pBits at offset 8. The bits start at the rect's corner. */
+static HRESULT d9tex_LockRect(D9BufImpl* self, UINT level, void* locked, const LONG* rect, DWORD flags)
+{
+    (void)flags;
+    if (!locked)
+        return D9_D3DERR_INVALIDCALL;
+    dx_memzero(locked, 16);
+    if (level != 0)
+        return D9_D3DERR_INVALIDCALL;
+    SIZE_T at = 0;
+    if (rect)
+    {
+        if (rect[0] < 0 || rect[1] < 0 || rect[2] <= rect[0] || rect[3] <= rect[1] || (UINT)rect[2] > self->width ||
+            (UINT)rect[3] > self->height)
+            return D9_D3DERR_INVALIDCALL;
+        at = (SIZE_T)(UINT)rect[1] * self->stride + (SIZE_T)(UINT)rect[0] * 4u;
+    }
+    *(INT*)locked = (INT)self->stride;
+    *(void**)((BYTE*)locked + 8) = self->storage + at;
+    return DX_S_OK;
+}
+static HRESULT d9tex_UnlockRect(D9BufImpl* self, UINT level)
+{
+    (void)self;
+    return level == 0 ? DX_S_OK : D9_D3DERR_INVALIDCALL;
+}
+
 static void d9buf_init_vtbl_once(void)
 {
     static int g_inited = 0;
@@ -164,8 +227,9 @@ static void d9buf_init_vtbl_once(void)
     {
         g_d9_vb_vtbl[i] = DX_HSTUB;
         g_d9_ib_vtbl[i] = DX_HSTUB;
-        g_d9_tex_vtbl[i] = DX_HSTUB;
     }
+    for (int i = 0; i < D9_TEX_VTBL_SLOTS; ++i)
+        g_d9_tex_vtbl[i] = DX_HSTUB;
     g_d9_vb_vtbl[0] = (void*)d9buf_QueryInterface;
     g_d9_vb_vtbl[1] = (void*)d9buf_AddRef;
     g_d9_vb_vtbl[2] = (void*)d9buf_Release;
@@ -181,6 +245,10 @@ static void d9buf_init_vtbl_once(void)
     g_d9_tex_vtbl[0] = (void*)d9buf_QueryInterface;
     g_d9_tex_vtbl[1] = (void*)d9buf_AddRef;
     g_d9_tex_vtbl[2] = (void*)d9buf_Release;
+    g_d9_tex_vtbl[13] = (void*)d9tex_GetLevelCount;
+    g_d9_tex_vtbl[17] = (void*)d9tex_GetLevelDesc;
+    g_d9_tex_vtbl[19] = (void*)d9tex_LockRect;
+    g_d9_tex_vtbl[20] = (void*)d9tex_UnlockRect;
 }
 
 static D9BufImpl* d9_buf_alloc(UINT kind, UINT bytes, UINT stride, UINT format_fvf)
@@ -224,6 +292,8 @@ static D9BufImpl* d9_buf_alloc(UINT kind, UINT bytes, UINT stride, UINT format_f
  *   57    SetRenderState                                           *
  *   58    GetRenderState                                           *
  *   65    SetTexture                                               *
+ *   68    GetSamplerState                                          *
+ *   69    SetSamplerState                                          *
  *   81    DrawPrimitive                                            *
  *   82    DrawIndexedPrimitive                                     *
  *   83    DrawPrimitiveUP                                          *
@@ -238,18 +308,45 @@ static D9BufImpl* d9_buf_alloc(UINT kind, UINT bytes, UINT stride, UINT format_f
 #define DEV9_VTBL_SLOTS 119
 #define D9_RENDERSTATE_MAX 256
 
+/* D3DRENDERSTATETYPE values the draw path reads. */
+#define D9_RS_ZENABLE 7u
+#define D9_RS_ZWRITEENABLE 14u
+#define D9_RS_SRCBLEND 19u
+#define D9_RS_DESTBLEND 20u
+#define D9_RS_CULLMODE 22u
+#define D9_RS_ZFUNC 23u
+#define D9_RS_ALPHABLENDENABLE 27u
+#define D9_RS_BLENDOP 171u
+/* D3DSAMPLERSTATETYPE: 1 ADDRESSU, 2 ADDRESSV, 5 MAGFILTER; 13 is the last. */
+#define D9_SAMPLERSTATE_MAX 14u
+
 typedef struct D9DeviceImpl D9DeviceImpl;
+
+/* The implicit swap chain and its back buffer live inside the device, so they
+ * keep their identity across calls. Each reference on one also holds the
+ * device; the device frees all three with its last reference. */
+typedef struct D9ImplicitObject
+{
+    void* const* lpVtbl;
+    ULONG refcount;
+    D9DeviceImpl* device;
+} D9ImplicitObject;
+
 struct D9DeviceImpl
 {
     void* const* lpVtbl;
     ULONG refcount;
+    D9ImplicitObject swap_chain;
+    D9ImplicitObject back_buffer;
+    SdkD3DPresentParameters present; /* as created / reset, sizes and format filled in */
     HWND hwnd;
     DxBackBuffer* bb;
 
     /* Fixed-function pipeline state. Transforms are 4x4 row-major
-     * (D3D9 uses row vectors: out = in * M). Render states are kept
-     * by index in a small array; only the FVF / stream source / index
-     * buffer / world matrix are read by the draw path in v0. */
+     * (D3D9 uses row vectors: out = in * M). Render and sampler states are
+     * kept by index; the draw path reads the D9_RS_* ones, the stage 0
+     * texture with its address modes and magnification filter, the FVF,
+     * stream 0, the index buffer and the three transforms. */
     DxMat4 transform_world;
     DxMat4 transform_view;
     DxMat4 transform_proj;
@@ -259,7 +356,11 @@ struct D9DeviceImpl
     UINT stream_offset;
     UINT stream_stride;
     D9BufImpl* index_buffer;
+    D9BufImpl* texture; /* stage 0 */
+    DWORD sampler_state[D9_SAMPLERSTATE_MAX];
+    BOOL auto_depth; /* D3DPRESENT_PARAMETERS.EnableAutoDepthStencil: bb->depth is the depth buffer */
     int viewport_x, viewport_y, viewport_w, viewport_h;
+    float viewport_min_z, viewport_max_z;
 };
 
 static HRESULT d9d_QueryInterface(D9DeviceImpl* self, REFIID riid, void** out)
@@ -288,6 +389,8 @@ static ULONG d9d_Release(D9DeviceImpl* self)
             d9buf_Release(self->stream_vb);
         if (self->index_buffer)
             d9buf_Release(self->index_buffer);
+        if (self->texture)
+            d9buf_Release(self->texture);
         if (self->bb)
             dx_bb_destroy(self->bb);
         dx_heap_free(self);
@@ -308,25 +411,33 @@ static HRESULT d9d_EndScene(D9DeviceImpl* self)
 }
 
 /* Clear(count, rects, flags, color, z, stencil). Color is a packed
- * D3DCOLOR (0xAARRGGBB). */
+ * D3DCOLOR (0xAARRGGBB). flags: 1 = D3DCLEAR_TARGET, 2 = ZBUFFER, 4 = STENCIL. */
+// GAP: the rectangles are not read (the whole target is cleared) and there is no stencil buffer — revisit with scissor
+// and stencil support.
 static HRESULT d9d_Clear(D9DeviceImpl* self, DWORD count, const void* rects, DWORD flags, DWORD color, float z,
                          DWORD stencil)
 {
     (void)count;
     (void)rects;
-    (void)flags;
-    (void)z;
     (void)stencil;
     if (!self)
         return DX_E_POINTER;
     if (!self->bb)
         return DX_E_INVALIDARG;
-    /* Convert D3DCOLOR ARGB → BGRA float and reuse dx_bb_clear_rgba. */
-    BYTE a = (BYTE)((color >> 24) & 0xFF);
-    BYTE r = (BYTE)((color >> 16) & 0xFF);
-    BYTE g = (BYTE)((color >> 8) & 0xFF);
-    BYTE b = (BYTE)(color & 0xFF);
-    dx_bb_clear_rgba(self->bb, (float)r / 255.0f, (float)g / 255.0f, (float)b / 255.0f, (float)a / 255.0f);
+    if ((flags & 1u) && self->bb->pixels)
+    {
+        /* A D3DCOLOR is the back buffer's own BGRA8 word. */
+        DWORD* px = (DWORD*)self->bb->pixels;
+        const UINT pixels = self->bb->width * self->bb->height;
+        for (UINT i = 0; i < pixels; ++i)
+            px[i] = color;
+    }
+    if ((flags & 2u) && self->auto_depth && self->bb->depth)
+    {
+        const float depth = dxbc_clamp01(z); /* a NaN clears to 0 */
+        for (UINT i = 0; i < self->bb->depth_count; ++i)
+            self->bb->depth[i] = depth;
+    }
     return DX_S_OK;
 }
 
@@ -390,6 +501,11 @@ static HRESULT d9d_CreateTexture(D9DeviceImpl* self, UINT w, UINT h, UINT levels
     (void)shared;
     if (!pptex)
         return DX_E_POINTER;
+    *pptex = NULL;
+    if (w == 0 || h == 0 || w > D9_TEXTURE_MAX || h > D9_TEXTURE_MAX)
+        return D9_D3DERR_INVALIDCALL;
+    // GAP: every format is stored as four bytes a texel, and only A8R8G8B8 and X8R8G8B8 are sampled — revisit with
+    // the 16-bit and DXT formats.
     UINT bytes = w * h * 4;
     D9BufImpl* t = d9_buf_alloc(2, bytes, w * 4, format);
     if (!t)
@@ -448,6 +564,10 @@ static HRESULT d9d_SetViewport(D9DeviceImpl* self, const void* vp)
     self->viewport_y = (int)v[1];
     self->viewport_w = (int)v[2];
     self->viewport_h = (int)v[3];
+    float z[2];
+    dx_memcpy(z, v + 4, sizeof(z));
+    self->viewport_min_z = dxbc_clamp01(z[0]);
+    self->viewport_max_z = dxbc_clamp01(z[1]);
     return DX_S_OK;
 }
 
@@ -521,117 +641,229 @@ static HRESULT d9d_SetIndices(D9DeviceImpl* self, D9BufImpl* ib)
     return DX_S_OK;
 }
 
-/* SetTexture(stage, tex) — slot 65. v0 doesn't sample textures; the
- * binding is a no-op. */
+/* SetTexture(stage, tex) — slot 65. Holds a COM reference like
+ * SetStreamSource. */
+// GAP: stages 1..7 are accepted and ignored, and stage 0 is always texture x diffuse — revisit with
+// SetTextureStageState.
 static HRESULT d9d_SetTexture(D9DeviceImpl* self, DWORD stage, D9BufImpl* tex)
 {
-    (void)self;
-    (void)stage;
-    (void)tex;
+    if (!self)
+        return DX_E_POINTER;
+    if (stage >= 8u) /* D3DCAPS9.MaxTextureBlendStages */
+        return D9_D3DERR_INVALIDCALL;
+    if (stage != 0)
+        return DX_S_OK;
+    D9BufImpl* ntex = (tex && tex->lpVtbl == g_d9_tex_vtbl) ? tex : NULL;
+    if (ntex)
+        d9buf_AddRef(ntex);
+    if (self->texture)
+        d9buf_Release(self->texture);
+    self->texture = ntex;
     return DX_S_OK;
 }
 
-/* FVF helpers — figure out POSITION + COLOR offsets. The bottom 3
- * bits encode position type:
- *   D3DFVF_XYZ    = 0x002 → 12 B at offset 0
- *   D3DFVF_XYZRHW = 0x004 → 16 B (homogeneous, pre-transformed) at 0
- * D3DFVF_DIFFUSE = 0x040 → DWORD ARGB next.
- * We compute positions and colours starting from offset 0. */
-static int d9_fvf_has_diffuse(DWORD fvf)
+/* GetSamplerState / SetSamplerState — slots 68 / 69. Stage 0 is kept. */
+static HRESULT d9d_SetSamplerState(D9DeviceImpl* self, DWORD sampler, DWORD type, DWORD value)
 {
-    return (fvf & 0x40) != 0;
+    if (!self)
+        return DX_E_POINTER;
+    if (sampler == 0 && type < D9_SAMPLERSTATE_MAX)
+        self->sampler_state[type] = value;
+    return DX_S_OK;
 }
-static int d9_fvf_pos_bytes(DWORD fvf)
+static HRESULT d9d_GetSamplerState(D9DeviceImpl* self, DWORD sampler, DWORD type, DWORD* out)
 {
-    if (fvf & 0x004)
-        return 16; /* XYZRHW */
-    if (fvf & 0x002)
-        return 12; /* XYZ */
-    return 0;
+    if (!self || !out)
+        return DX_E_POINTER;
+    *out = (sampler == 0 && type < D9_SAMPLERSTATE_MAX) ? self->sampler_state[type] : 0;
+    return DX_S_OK;
 }
 
-/* Project a single vertex through the world * view * projection
- * matrices (or pass-through if all are identity / FVF is XYZRHW)
- * and viewport-map. Returns 0 if the vertex is behind the near
- * plane. Honours the bound viewport; falls back to the full back
- * buffer if SetViewport was never called. */
-static int d9_project_vertex(D9DeviceImpl* self, const float* xyz, BOOL pretransformed, int* out_x, int* out_y)
+/* Where the draw path finds what it reads in a vertex of an FVF:
+ *   position   D3DFVF_XYZ 0x002 (12 bytes), XYZRHW 0x004 (16, already in
+ *              target pixels), XYZB1..5 0x006..0x00E (12 + 4 per weight; the
+ *              weights are skipped), XYZW 0x4002 (16)
+ *   D3DFVF_NORMAL 0x010 (12), PSIZE 0x020 (4), DIFFUSE 0x040 (D3DCOLOR),
+ *   SPECULAR 0x080 (4), then the texture coordinate sets, of which the
+ *   first is read when it has two floats or more. */
+typedef struct D9FvfLayout
 {
-    DxVec4 v;
-    if (pretransformed)
+    UINT pos_floats; /* 0 = no position: nothing can be drawn */
+    BOOL pretransformed;
+    UINT diffuse_at; /* 0 = none; a position is in front of it */
+    UINT uv_at;      /* 0 = none */
+    UINT bytes;      /* the last byte read, plus one */
+} D9FvfLayout;
+
+static D9FvfLayout d9_fvf_layout(DWORD fvf)
+{
+    D9FvfLayout l;
+    dx_memzero(&l, sizeof(l));
+    const DWORD pos = fvf & 0x400Eu;
+    UINT at;
+    if (pos == 0x004u)
     {
-        v.x = xyz[0];
-        v.y = xyz[1];
-        v.z = xyz[2];
-        v.w = xyz[3];
+        l.pos_floats = 4;
+        l.pretransformed = 1;
+        at = 16;
+    }
+    else if (pos == 0x4002u)
+    {
+        l.pos_floats = 4;
+        at = 16;
+    }
+    else if (pos >= 0x002u && pos <= 0x00Eu)
+    {
+        l.pos_floats = 3;
+        at = pos == 0x002u ? 12u : 12u + (pos - 4u) * 2u; /* 0x006 is one weight, 0x00E is five */
+    }
+    else
+        return l;
+    l.bytes = l.pos_floats * 4u;
+    if (fvf & 0x010u)
+        at += 12;
+    if (fvf & 0x020u)
+        at += 4;
+    if (fvf & 0x040u)
+    {
+        l.diffuse_at = at;
+        at += 4;
+        l.bytes = at;
+    }
+    if (fvf & 0x080u)
+        at += 4;
+    /* D3DFVF_TEXCOORDSIZEn(0): 0 = two floats, 1 = three, 2 = four, 3 = one. */
+    if (((fvf >> 8) & 0xFu) != 0 && ((fvf >> 16) & 3u) != 3u)
+    {
+        l.uv_at = at;
+        l.bytes = at + 8u;
+    }
+    return l;
+}
+
+/* What one draw call needs of the device state. */
+typedef struct D9Draw
+{
+    D9FvfLayout fvf;
+    DxMat4 wvp; /* world x view x projection, multiplied once */
+    DxrPipelineState pipe;
+} D9Draw;
+
+/* 0 when the FVF has no position or there is no target. */
+static int d9_begin_draw(D9DeviceImpl* self, D9Draw* draw)
+{
+    if (!self->bb || !self->bb->pixels)
+        return 0;
+    draw->fvf = d9_fvf_layout(self->fvf);
+    if (draw->fvf.pos_floats == 0)
+        return 0;
+    const DxMat4 wv = dxr_mat_mul(&self->transform_world, &self->transform_view);
+    draw->wvp = dxr_mat_mul(&wv, &self->transform_proj);
+
+    DxrPipelineState* pipe = &draw->pipe;
+    dx_memzero(pipe, sizeof(*pipe));
+    /* Vertices in target pixels are not clipped to the viewport. */
+    if (draw->fvf.pretransformed || self->viewport_w <= 0 || self->viewport_h <= 0)
+    {
+        pipe->vp_w = (int)self->bb->width;
+        pipe->vp_h = (int)self->bb->height;
     }
     else
     {
-        v.x = xyz[0];
-        v.y = xyz[1];
-        v.z = xyz[2];
-        v.w = 1.0f;
-        DxMat4 wv = dxr_mat_mul(&self->transform_world, &self->transform_view);
-        DxMat4 wvp = dxr_mat_mul(&wv, &self->transform_proj);
-        v = dxr_vec_mul_mat(&v, &wvp);
+        pipe->vp_x = self->viewport_x;
+        pipe->vp_y = self->viewport_y;
+        pipe->vp_w = self->viewport_w;
+        pipe->vp_h = self->viewport_h;
     }
-    int vp_x = self->viewport_x, vp_y = self->viewport_y;
-    int vp_w = self->viewport_w, vp_h = self->viewport_h;
-    if (vp_w <= 0 || vp_h <= 0)
+    /* The depth of vertices in target pixels is not scaled either. */
+    pipe->vp_z_range = !draw->fvf.pretransformed;
+    pipe->vp_min_z = self->viewport_min_z;
+    pipe->vp_max_z = self->viewport_max_z;
+    const DWORD* rs = self->render_state;
+    pipe->depth.enable = self->auto_depth && self->bb->depth && rs[D9_RS_ZENABLE] != 0;
+    pipe->depth.write_enable = rs[D9_RS_ZWRITEENABLE] != 0;
+    pipe->depth.func = rs[D9_RS_ZFUNC]; /* D3DCMPFUNC has the numbers of DXR_CMP_* */
+    /* D3DCULL: 1 none, 2 clockwise, 3 counter-clockwise. Clockwise is the front. */
+    pipe->cull_mode = rs[D9_RS_CULLMODE] == 3u ? 1 : (rs[D9_RS_CULLMODE] == 2u ? 2 : 0);
+    pipe->blend.enable = rs[D9_RS_ALPHABLENDENABLE] != 0;
+    /* D3DBLEND 1..11 and D3DBLENDOP have the numbers of DXR_BLEND_*. */
+    // GAP: the alpha channel blends like the colours — revisit with D3DRS_SEPARATEALPHABLENDENABLE.
+    pipe->blend.src_blend = pipe->blend.src_blend_alpha = rs[D9_RS_SRCBLEND];
+    pipe->blend.dst_blend = pipe->blend.dst_blend_alpha = rs[D9_RS_DESTBLEND];
+    pipe->blend.blend_op = pipe->blend.blend_op_alpha = rs[D9_RS_BLENDOP];
+    const D9BufImpl* tex = self->texture;
+    if (tex && draw->fvf.uv_at != 0 && (tex->format_fvf == D9_FMT_A8R8G8B8 || tex->format_fvf == D9_FMT_X8R8G8B8))
     {
-        if (!self->bb)
-            return 0;
-        vp_x = 0;
-        vp_y = 0;
-        vp_w = (int)self->bb->width;
-        vp_h = (int)self->bb->height;
+        pipe->ps_tex[0].pixels = tex->storage;
+        pipe->ps_tex[0].width = tex->width;
+        pipe->ps_tex[0].height = tex->height;
+        pipe->ps_tex[0].pitch_bytes = tex->stride;
+        pipe->ps_tex[0].format = tex->format_fvf == D9_FMT_X8R8G8B8 ? 88u : 87u; /* DXGI B8G8R8X8 / A8 */
+        /* D3DTADDRESS 1..3 are DXBC_ADDR_WRAP, MIRROR and CLAMP. D3DTEXF_NONE and _POINT (0, 1) take one texel;
+         * the rest, LINEAR and ANISOTROPIC (2, 3) first, mix four. */
+        const DWORD u = self->sampler_state[1], v = self->sampler_state[2];
+        pipe->ps_samp[0].addr_u = (u == DXBC_ADDR_MIRROR || u == DXBC_ADDR_CLAMP) ? u : DXBC_ADDR_WRAP;
+        pipe->ps_samp[0].addr_v = (v == DXBC_ADDR_MIRROR || v == DXBC_ADDR_CLAMP) ? v : DXBC_ADDR_WRAP;
+        pipe->ps_samp[0].filter = self->sampler_state[5] >= 2u ? DXBC_FILTER_BILINEAR : DXBC_FILTER_NEAREST;
     }
-    if (pretransformed)
-    {
-        /* XYZRHW vertices are already in screen space; viewport-map
-         * is a passthrough except for the y flip. */
-        *out_x = vp_x + (int)v.x;
-        *out_y = vp_y + (int)v.y;
-        return 1;
-    }
-    return dxr_project(&v, vp_x, vp_y, vp_w, vp_h, out_x, out_y);
+    return 1;
 }
 
-/* Pull (x, y, color) for a vertex from raw bytes via the bound FVF.
- * `limit` is the number of readable bytes at `base` (the bound vertex
- * buffer past its stream offset); a vertex whose bytes do not fit is
- * refused, so an index or start vertex past the end never reads outside
- * the buffer. limit == 0 means caller-owned memory of unknown size
- * (DrawPrimitiveUP), which the caller sized from primcount. */
-static int d9_read_vertex(D9DeviceImpl* self, const BYTE* base, SIZE_T limit, UINT idx, UINT stride, int* out_x,
-                          int* out_y, DWORD* out_color)
+/* Read vertex `idx` and bring it to clip space with its colour and texture
+ * coordinate. `limit` is the number of readable bytes at `base` (the bound
+ * vertex buffer past its stream offset, or the array of DrawPrimitiveUP); a
+ * vertex whose bytes do not fit is refused, so an index, a start vertex or a
+ * format longer than the stride never reads past the end. */
+static int d9_read_vertex(const D9Draw* draw, const BYTE* base, SIZE_T limit, UINT idx, UINT stride, DxrShaderVert* out)
 {
-    BOOL pretransformed = (self->fvf & 0x004) != 0;
-    int pos_bytes = d9_fvf_pos_bytes(self->fvf);
-    if (pos_bytes == 0)
-        return 0;
-    const SIZE_T need = (SIZE_T)pos_bytes + (d9_fvf_has_diffuse(self->fvf) ? 4u : 0u);
     const SIZE_T at = (SIZE_T)idx * (SIZE_T)stride;
-    if (limit != 0 && (at > limit || limit - at < need))
+    if (at > limit || limit - at < draw->fvf.bytes)
         return 0;
     const BYTE* p = base + at;
-    float xyz[4] = {0};
-    dx_memcpy(xyz, p, pos_bytes);
-    if (!d9_project_vertex(self, xyz, pretransformed, out_x, out_y))
-        return 0;
-    if (out_color)
+    float pos[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+    dx_memcpy(pos, p, draw->fvf.pos_floats * 4u);
+    dx_memzero(out, sizeof(*out));
+    const float vp_w = (float)draw->pipe.vp_w, vp_h = (float)draw->pipe.vp_h;
+    DxVec4 clip;
+    if (draw->fvf.pretransformed)
     {
-        if (d9_fvf_has_diffuse(self->fvf))
-        {
-            DWORD argb;
-            dx_memcpy(&argb, p + pos_bytes, 4);
-            *out_color = dxr_pack_d3dcolor(argb);
-        }
-        else
-        {
-            *out_color = 0xFFFFFFFFu;
-        }
+        /* x and y are target pixels, z is the depth and the fourth is 1/w.
+         * Back to clip space, so that the one rasterizer interpolates with w. */
+        const float w = (dxbc_isfinite(pos[3]) && pos[3] > 0.0f) ? 1.0f / pos[3] : 1.0f;
+        clip.x = (pos[0] / vp_w * 2.0f - 1.0f) * w;
+        clip.y = (1.0f - pos[1] / vp_h * 2.0f) * w;
+        clip.z = dxbc_clamp01(pos[2]) * w;
+        clip.w = w;
     }
+    else
+    {
+        const DxVec4 v = {pos[0], pos[1], pos[2], pos[3]};
+        clip = dxr_vec_mul_mat(&v, &draw->wvp);
+    }
+    /* Direct3D 9 has its pixel centres at whole numbers, the rasterizer at
+     * halves: half a pixel right and down. */
+    out->pos.c[0] = clip.x + clip.w / vp_w;
+    out->pos.c[1] = clip.y - clip.w / vp_h;
+    out->pos.c[2] = clip.z;
+    out->pos.c[3] = clip.w;
+    for (int k = 0; k < 4; ++k)
+    {
+        if (!dxbc_isfinite(out->pos.c[k]))
+            return 0; /* no number: nothing to draw from */
+    }
+    out->attr[0].c[0] = out->attr[0].c[1] = out->attr[0].c[2] = out->attr[0].c[3] = 1.0f;
+    if (draw->fvf.diffuse_at != 0)
+    {
+        DWORD argb;
+        dx_memcpy(&argb, p + draw->fvf.diffuse_at, 4);
+        out->attr[0].c[0] = (float)((argb >> 16) & 0xFFu) / 255.0f;
+        out->attr[0].c[1] = (float)((argb >> 8) & 0xFFu) / 255.0f;
+        out->attr[0].c[2] = (float)(argb & 0xFFu) / 255.0f;
+        out->attr[0].c[3] = (float)(argb >> 24) / 255.0f;
+    }
+    if (draw->fvf.uv_at != 0)
+        dx_memcpy(out->attr[1].c, p + draw->fvf.uv_at, 8);
+    out->attr_count = 2;
     return 1;
 }
 
@@ -652,117 +884,78 @@ static UINT d9_primcount_to_indexcount(UINT type, UINT primcount)
     return 0;
 }
 
+/* Entry `at` of the index buffer, or `at` itself without one. 0 when it is
+ * past the buffer's end. */
+static int d9_index(const void* indices, UINT index_stride, UINT idx_count, UINT at, UINT* out)
+{
+    *out = at;
+    if (!indices)
+        return 1;
+    if (at >= idx_count)
+        return 0;
+    *out = index_stride == 4 ? ((const UINT*)indices)[at] : ((const WORD*)indices)[at];
+    return 1;
+}
+
 /* Walk a primitive batch, calling raster on each triangle. base is
- * the pointer to the first vertex (vb_limit readable bytes, 0 = unknown);
+ * the pointer to the first vertex (vb_limit readable bytes);
  * `indices` (idx_count entries) maps a primitive-local index to a
  * vertex-buffer-relative index. A primitive with an index past idx_count
  * or a vertex past vb_limit is skipped. */
 static void d9_emit_prims(D9DeviceImpl* self, const BYTE* base, SIZE_T vb_limit, UINT stride, UINT type, UINT vstart,
                           UINT primcount, const void* indices, UINT index_stride, UINT idx_count)
 {
-    UINT v0_off = vstart;
-    if (!self->bb)
+    D9Draw draw;
+    if (d9_primcount_to_indexcount(type, primcount) == 0 || !d9_begin_draw(self, &draw))
         return;
     DxBackBuffer* bb = self->bb;
-
-    UINT total_idx = d9_primcount_to_indexcount(type, primcount);
-    if (total_idx == 0)
-        return;
-
-    if (type == 4 || type == 5 || type == 6) /* triangles */
+    const UINT corners = (type == 2 || type == 3) ? 2u : 3u;
+    if (type < 2 || type > 6)
+        return; // GAP: point lists draw nothing — revisit with point sprites.
+    for (UINT t = 0; t < primcount; ++t)
     {
-        UINT triangles = primcount;
-        for (UINT t = 0; t < triangles; ++t)
+        UINT at[3] = {t, t + 1, t + 2}; /* strips */
+        if (type == 4 || type == 2)     /* lists */
         {
-            UINT a, b, c;
-            if (type == 4)
-            {
-                a = t * 3;
-                b = t * 3 + 1;
-                c = t * 3 + 2;
-            }
-            else if (type == 5) /* strip */
-            {
-                a = t;
-                b = t + 1;
-                c = t + 2;
-                if (t & 1)
-                {
-                    UINT tmp = b;
-                    b = c;
-                    c = tmp;
-                }
-            }
-            else /* fan */
-            {
-                a = 0;
-                b = t + 1;
-                c = t + 2;
-            }
-            UINT ia = a, ib = b, ic = c;
-            if (indices)
-            {
-                if (a >= idx_count || b >= idx_count || c >= idx_count)
-                    continue;
-                if (index_stride == 4)
-                {
-                    ia = ((const UINT*)indices)[a];
-                    ib = ((const UINT*)indices)[b];
-                    ic = ((const UINT*)indices)[c];
-                }
-                else
-                {
-                    ia = ((const WORD*)indices)[a];
-                    ib = ((const WORD*)indices)[b];
-                    ic = ((const WORD*)indices)[c];
-                }
-            }
-            int x0, y0, x1, y1, x2, y2;
-            DWORD c0, c1, c2;
-            if (!d9_read_vertex(self, base, vb_limit, ia + v0_off, stride, &x0, &y0, &c0))
-                continue;
-            if (!d9_read_vertex(self, base, vb_limit, ib + v0_off, stride, &x1, &y1, &c1))
-                continue;
-            if (!d9_read_vertex(self, base, vb_limit, ic + v0_off, stride, &x2, &y2, &c2))
-                continue;
-            if (c0 == c1 && c1 == c2)
-                dxr_fill_tri(bb, x0, y0, x1, y1, x2, y2, c0);
-            else
-                dxr_shade_tri(bb, x0, y0, x1, y1, x2, y2, c0, c1, c2);
+            at[0] = t * corners;
+            at[1] = at[0] + 1;
+            at[2] = at[0] + 2;
         }
-    }
-    else if (type == 2 || type == 3) /* lines */
-    {
-        UINT lines = primcount;
-        for (UINT l = 0; l < lines; ++l)
+        else if (type == 6) /* fan */
+            at[0] = 0;
+        else if (type == 5 && (t & 1)) /* every other triangle of a strip runs the other way round */
         {
-            UINT a = (type == 2) ? l * 2 : l;
-            UINT b = a + 1;
-            UINT ia = a, ib = b;
-            if (indices)
-            {
-                if (a >= idx_count || b >= idx_count)
-                    continue;
-                if (index_stride == 4)
-                {
-                    ia = ((const UINT*)indices)[a];
-                    ib = ((const UINT*)indices)[b];
-                }
-                else
-                {
-                    ia = ((const WORD*)indices)[a];
-                    ib = ((const WORD*)indices)[b];
-                }
-            }
-            int x0, y0, x1, y1;
-            DWORD c0, c1;
-            if (!d9_read_vertex(self, base, vb_limit, ia + v0_off, stride, &x0, &y0, &c0))
-                continue;
-            if (!d9_read_vertex(self, base, vb_limit, ib + v0_off, stride, &x1, &y1, &c1))
-                continue;
-            (void)c1;
-            dxr_line(bb, x0, y0, x1, y1, c0);
+            at[1] = t + 2;
+            at[2] = t + 1;
         }
+        DxrShaderVert v[3];
+        UINT ok = 1;
+        for (UINT i = 0; ok && i < corners; ++i)
+        {
+            UINT idx;
+            ok = d9_index(indices, index_stride, idx_count, at[i], &idx) &&
+                 d9_read_vertex(&draw, base, vb_limit, idx + vstart, stride, &v[i]);
+        }
+        if (!ok)
+            continue;
+        if (corners == 3)
+        {
+            dxr_raster_shader_tri(bb, &draw.pipe, &v[0], &v[1], &v[2]);
+            continue;
+        }
+        // GAP: lines have the colour of their first vertex and no depth test, blending or clipping against the near
+        // plane — revisit with a line rasterizer for shaded vertices.
+        int x[2], y[2];
+        for (UINT i = 0; ok && i < 2; ++i)
+        {
+            /* Refuses an end behind the eye or far outside the viewport. */
+            const DxVec4 clip = {v[i].pos.c[0], v[i].pos.c[1], v[i].pos.c[2], v[i].pos.c[3]};
+            ok = dxr_project_z(&clip, draw.pipe.vp_x, draw.pipe.vp_y, draw.pipe.vp_w, draw.pipe.vp_h, &x[i], &y[i],
+                               NULL);
+        }
+        if (ok)
+            dxr_line(bb, x[0], y[0], x[1], y[1],
+                     dxr_pack_rgba(v[0].attr[0].c[0], v[0].attr[0].c[1], v[0].attr[0].c[2], v[0].attr[0].c[3]));
     }
 }
 
@@ -814,7 +1007,8 @@ static HRESULT d9d_DrawPrimitiveUP(D9DeviceImpl* self, UINT type, UINT primcount
         return DX_E_POINTER;
     if (!data || stride == 0)
         return DX_E_INVALIDARG;
-    d9_emit_prims(self, (const BYTE*)data, 0, stride, type, 0, primcount, NULL, 0, 0);
+    const SIZE_T bytes = (SIZE_T)d9_primcount_to_indexcount(type, primcount) * stride;
+    d9_emit_prims(self, (const BYTE*)data, bytes, stride, type, 0, primcount, NULL, 0, 0);
     return DX_S_OK;
 }
 
@@ -1025,22 +1219,198 @@ static HRESULT d9d_GetCreationParameters(D9DeviceImpl* self, void* params)
     return DX_S_OK;
 }
 
-/* GetSwapChain — slot 14. v0 has a single implicit swap chain
- * per device; we return the device itself as the "swap chain"
- * (the IDirect3DSwapChain9 vtable shares enough slot prefix with
- * IDirect3DDevice9 that AddRef / Release / Present all land on
- * working methods). Apps that QueryInterface for IDirect3DSwapChain9
- * also reach a working path. */
+/* ---- Implicit swap chain and back buffer ---- */
+
+static HRESULT d9d_GetRasterStatus(D9DeviceImpl* self, UINT swap_chain, void* status);
+
+static ULONG d9obj_AddRef(D9ImplicitObject* self)
+{
+    d9d_AddRef(self->device);
+    return ++self->refcount;
+}
+static ULONG d9obj_Release(D9ImplicitObject* self)
+{
+    if (self->refcount == 0)
+        return 0; /* over-released: the reference is not ours to drop */
+    const ULONG left = --self->refcount;
+    d9d_Release(self->device); /* may free `self` */
+    return left;
+}
+static HRESULT d9obj_GetDevice(D9ImplicitObject* self, void** out)
+{
+    if (!out)
+        return DX_E_POINTER;
+    d9d_AddRef(self->device);
+    *out = self->device;
+    return DX_S_OK;
+}
+static HRESULT d9obj_handout(D9ImplicitObject* obj, void** out)
+{
+    d9obj_AddRef(obj);
+    *out = obj;
+    return DX_S_OK;
+}
+
+static HRESULT d9swap_QueryInterface(D9ImplicitObject* self, REFIID riid, void** out)
+{
+    if (!out)
+        return DX_E_POINTER;
+    *out = NULL;
+    if (dx_guid_eq(riid, &kIID_IUnknown) || dx_guid_eq(riid, &kIID_IDirect3DSwapChain9))
+        return d9obj_handout(self, out);
+    return DX_E_NOINTERFACE;
+}
+static HRESULT d9swap_Present(D9ImplicitObject* self, const void* src, const void* dst, HWND hwnd_override,
+                              const void* dirty, DWORD flags)
+{
+    (void)flags;
+    return d9d_Present(self->device, src, dst, hwnd_override, dirty);
+}
+static HRESULT d9swap_GetBackBuffer(D9ImplicitObject* self, UINT idx, UINT type, void** surf)
+{
+    (void)type;
+    if (!surf)
+        return DX_E_POINTER;
+    *surf = NULL;
+    if (idx != 0)
+        return (HRESULT)D9_D3DERR_INVALIDCALL;
+    return d9obj_handout(&self->device->back_buffer, surf);
+}
+static HRESULT d9swap_GetRasterStatus(D9ImplicitObject* self, void* status)
+{
+    return d9d_GetRasterStatus(self->device, 0, status);
+}
+static HRESULT d9swap_GetDisplayMode(D9ImplicitObject* self, void* mode)
+{
+    return d9d_GetDisplayMode(self->device, 0, mode);
+}
+static HRESULT d9swap_GetPresentParameters(D9ImplicitObject* self, void* params)
+{
+    if (!params)
+        return DX_E_POINTER;
+    *(SdkD3DPresentParameters*)params = self->device->present;
+    return DX_S_OK;
+}
+
+static HRESULT d9surf_QueryInterface(D9ImplicitObject* self, REFIID riid, void** out)
+{
+    if (!out)
+        return DX_E_POINTER;
+    *out = NULL;
+    if (dx_guid_eq(riid, &kIID_IUnknown) || dx_guid_eq(riid, &kIID_IDirect3DResource9) ||
+        dx_guid_eq(riid, &kIID_IDirect3DSurface9))
+        return d9obj_handout(self, out);
+    return DX_E_NOINTERFACE;
+}
+static UINT d9surf_GetType(D9ImplicitObject* self)
+{
+    (void)self;
+    return 1; /* D3DRTYPE_SURFACE */
+}
+/* The back buffer's container is its swap chain. */
+static HRESULT d9surf_GetContainer(D9ImplicitObject* self, REFIID riid, void** out)
+{
+    return d9swap_QueryInterface(&self->device->swap_chain, riid, out);
+}
+static HRESULT d9surf_GetDesc(D9ImplicitObject* self, void* desc)
+{
+    if (!desc)
+        return DX_E_POINTER;
+    SdkD3DSurfaceDesc* d = (SdkD3DSurfaceDesc*)desc;
+    dx_memzero(d, sizeof(*d));
+    d->Format = self->device->present.BackBufferFormat;
+    d->Type = 1;  /* D3DRTYPE_SURFACE */
+    d->Usage = 1; /* D3DUSAGE_RENDERTARGET */
+    d->Width = self->device->present.BackBufferWidth;
+    d->Height = self->device->present.BackBufferHeight;
+    return DX_S_OK;
+}
+/* The pointer stays valid until the device is reset or destroyed. */
+static HRESULT d9surf_LockRect(D9ImplicitObject* self, void* locked, const void* rect, DWORD flags)
+{
+    (void)flags;
+    SdkD3DLockedRect* l = (SdkD3DLockedRect*)locked;
+    const int* r = (const int*)rect; /* RECT */
+    const DxBackBuffer* bb = self->device->bb;
+    if (!l)
+        return DX_E_POINTER;
+    l->Pitch = 0;
+    l->pBits = NULL;
+    if (!bb || !bb->pixels)
+        return (HRESULT)D9_D3DERR_INVALIDCALL;
+    if (r &&
+        (r[0] < 0 || r[1] < 0 || r[2] <= r[0] || r[3] <= r[1] || (UINT)r[2] > bb->width || (UINT)r[3] > bb->height))
+        return (HRESULT)D9_D3DERR_INVALIDCALL;
+    l->Pitch = (int)bb->pitch_bytes;
+    l->pBits = bb->pixels + (r ? (SIZE_T)r[1] * bb->pitch_bytes + (SIZE_T)r[0] * 4u : 0u);
+    return DX_S_OK;
+}
+static HRESULT d9surf_UnlockRect(D9ImplicitObject* self)
+{
+    (void)self;
+    return DX_S_OK;
+}
+
+#define D9_SWAP_VTBL_SLOTS 10
+#define D9_SURF_VTBL_SLOTS 17
+static void* g_d9_swap_vtbl[D9_SWAP_VTBL_SLOTS];
+static void* g_d9_surf_vtbl[D9_SURF_VTBL_SLOTS];
+static void d9obj_init_vtbl_once(void)
+{
+    static int g_inited = 0;
+    if (g_inited)
+        return;
+    g_inited = 1;
+    for (int i = 0; i < D9_SWAP_VTBL_SLOTS; ++i)
+        g_d9_swap_vtbl[i] = DX_HSTUB;
+    for (int i = 0; i < D9_SURF_VTBL_SLOTS; ++i)
+        g_d9_surf_vtbl[i] = DX_HSTUB;
+    g_d9_swap_vtbl[0] = (void*)d9swap_QueryInterface;
+    g_d9_swap_vtbl[1] = (void*)d9obj_AddRef;
+    g_d9_swap_vtbl[2] = (void*)d9obj_Release;
+    g_d9_swap_vtbl[3] = (void*)d9swap_Present;
+    /* 4 GetFrontBufferData */
+    g_d9_swap_vtbl[5] = (void*)d9swap_GetBackBuffer;
+    g_d9_swap_vtbl[6] = (void*)d9swap_GetRasterStatus;
+    g_d9_swap_vtbl[7] = (void*)d9swap_GetDisplayMode;
+    g_d9_swap_vtbl[8] = (void*)d9obj_GetDevice;
+    g_d9_swap_vtbl[9] = (void*)d9swap_GetPresentParameters;
+    g_d9_surf_vtbl[0] = (void*)d9surf_QueryInterface;
+    g_d9_surf_vtbl[1] = (void*)d9obj_AddRef;
+    g_d9_surf_vtbl[2] = (void*)d9obj_Release;
+    g_d9_surf_vtbl[3] = (void*)d9obj_GetDevice;
+    /* 4..6 private data, 7..8 priority */
+    g_d9_surf_vtbl[9] = (void*)DX_VSTUB; /* PreLoad */
+    g_d9_surf_vtbl[10] = (void*)d9surf_GetType;
+    g_d9_surf_vtbl[11] = (void*)d9surf_GetContainer;
+    g_d9_surf_vtbl[12] = (void*)d9surf_GetDesc;
+    g_d9_surf_vtbl[13] = (void*)d9surf_LockRect;
+    g_d9_surf_vtbl[14] = (void*)d9surf_UnlockRect;
+    /* 15 GetDC, 16 ReleaseDC */
+}
+
+/* Remember what the swap chain was made with. `params` may be NULL. */
+static void d9d_note_present(D9DeviceImpl* self, const void* params, UINT w, UINT h)
+{
+    if (params)
+        self->present = *(const SdkD3DPresentParameters*)params;
+    self->present.BackBufferWidth = w;
+    self->present.BackBufferHeight = h;
+    if (self->present.BackBufferCount == 0)
+        self->present.BackBufferCount = 1;
+    self->present.BackBufferFormat = 22; /* the pixels are always D3DFMT_X8R8G8B8 */
+    self->present.hDeviceWindow = self->hwnd;
+}
+
+/* GetSwapChain - slot 14. One implicit swap chain per device. */
 static HRESULT d9d_GetSwapChain(D9DeviceImpl* self, UINT idx, void** swap)
 {
     if (!swap)
         return DX_E_POINTER;
     *swap = NULL;
     if (idx != 0)
-        return DX_E_INVALIDARG;
-    self->refcount++;
-    *swap = self;
-    return DX_S_OK;
+        return (HRESULT)D9_D3DERR_INVALIDCALL;
+    return d9obj_handout(&self->swap_chain, swap);
 }
 
 /* GetNumberOfSwapChains — slot 15. */
@@ -1050,18 +1420,52 @@ static UINT d9d_GetNumberOfSwapChains(D9DeviceImpl* self)
     return 1;
 }
 
+/* The state of a device after CreateDevice and after Reset: nothing bound,
+ * identity transforms, and the documented defaults, of which ZENABLE follows
+ * EnableAutoDepthStencil and the viewport the size of the back buffer. */
+static void d9d_default_state(D9DeviceImpl* self, BOOL auto_depth, UINT w, UINT h)
+{
+    (void)d9d_SetStreamSource(self, 0, NULL, 0, 0);
+    (void)d9d_SetIndices(self, NULL);
+    (void)d9d_SetTexture(self, 0, NULL);
+    self->fvf = 0;
+    self->transform_world = dxr_mat_identity();
+    self->transform_view = dxr_mat_identity();
+    self->transform_proj = dxr_mat_identity();
+    // GAP: the depth buffer is the automatic one or none (no CreateDepthStencilSurface), in 32-bit float whatever
+    // format was asked for — revisit with IDirect3DSurface9.
+    self->auto_depth = auto_depth;
+    dx_memzero(self->render_state, sizeof(self->render_state));
+    self->render_state[D9_RS_ZENABLE] = auto_depth ? 1u : 0u;
+    self->render_state[D9_RS_ZWRITEENABLE] = 1u;
+    self->render_state[D9_RS_ZFUNC] = DXR_CMP_LESS_EQUAL;
+    self->render_state[D9_RS_CULLMODE] = 3u; /* D3DCULL_CCW */
+    self->render_state[D9_RS_SRCBLEND] = DXR_BLEND_ONE;
+    self->render_state[D9_RS_DESTBLEND] = DXR_BLEND_ZERO;
+    self->render_state[D9_RS_BLENDOP] = DXR_BLEND_OP_ADD;
+    dx_memzero(self->sampler_state, sizeof(self->sampler_state));
+    self->sampler_state[1] = self->sampler_state[2] = DXBC_ADDR_WRAP;
+    self->sampler_state[5] = self->sampler_state[6] = 1u; /* D3DTEXF_POINT */
+    self->viewport_x = 0;
+    self->viewport_y = 0;
+    self->viewport_w = (int)w;
+    self->viewport_h = (int)h;
+    self->viewport_min_z = 0.0f;
+    self->viewport_max_z = 1.0f;
+}
+
 /* Reset — slot 16. Re-create the back-buffer at the size given
  * in the D3DPRESENT_PARAMETERS struct so a window resize doesn't
- * leave stale dimensions. v0 reads BackBufferWidth (@0) and
- * BackBufferHeight (@4); zero means "match the focus window's
- * client rect". */
+ * leave stale dimensions. v0 reads BackBufferWidth, BackBufferHeight
+ * and EnableAutoDepthStencil; a size of zero means "match the focus
+ * window's client rect". Every state goes back to its default. */
 static HRESULT d9d_Reset(D9DeviceImpl* self, void* params)
 {
     if (!params)
         return DX_E_POINTER;
-    const BYTE* p = (const BYTE*)params;
-    UINT w = *(const UINT*)(p + 0);
-    UINT h = *(const UINT*)(p + 4);
+    const SdkD3DPresentParameters* p = (const SdkD3DPresentParameters*)params;
+    UINT w = p->BackBufferWidth;
+    UINT h = p->BackBufferHeight;
     if ((w == 0 || h == 0) && self->hwnd)
     {
         DxRect r;
@@ -1086,27 +1490,23 @@ static HRESULT d9d_Reset(D9DeviceImpl* self, void* params)
     self->bb = dx_bb_create(self->hwnd, w, h);
     if (!self->bb)
         return DX_E_OUTOFMEMORY;
-    self->viewport_w = (int)w;
-    self->viewport_h = (int)h;
+    d9d_note_present(self, params, w, h); /* the new buffer stays, also when the depth buffer below fails */
+    const BOOL auto_depth = p->EnableAutoDepthStencil != 0;
+    d9d_default_state(self, auto_depth, w, h);
+    if (auto_depth && !dx_bb_ensure_depth(self->bb))
+        return DX_E_OUTOFMEMORY;
     return DX_S_OK;
 }
 
-/* GetBackBuffer — slot 18. v0 returns the device itself as the
- * back-buffer surface; the IDirect3DSurface9 vtable prefix
- * matches enough (AddRef / Release / GetDC / LockRect) that
- * callers can poke at the surface without crashing. */
+/* GetBackBuffer - slot 18. */
 static HRESULT d9d_GetBackBuffer(D9DeviceImpl* self, UINT swap_chain, UINT idx, UINT type, void** surf)
 {
-    (void)swap_chain;
-    (void)type;
     if (!surf)
         return DX_E_POINTER;
     *surf = NULL;
-    if (idx != 0)
-        return DX_E_INVALIDARG;
-    self->refcount++;
-    *surf = self;
-    return DX_S_OK;
+    if (swap_chain != 0)
+        return (HRESULT)D9_D3DERR_INVALIDCALL;
+    return d9swap_GetBackBuffer(&self->swap_chain, idx, type, surf);
 }
 
 /* GetRasterStatus — slot 19. v0 reports "not in vblank" with
@@ -1168,6 +1568,8 @@ static void d9d_init_vtbl_once(void)
     g_d9d_vtbl[57] = (void*)d9d_SetRenderState;
     g_d9d_vtbl[58] = (void*)d9d_GetRenderState;
     g_d9d_vtbl[65] = (void*)d9d_SetTexture;
+    g_d9d_vtbl[68] = (void*)d9d_GetSamplerState;
+    g_d9d_vtbl[69] = (void*)d9d_SetSamplerState;
     g_d9d_vtbl[81] = (void*)d9d_DrawPrimitive;
     g_d9d_vtbl[82] = (void*)d9d_DrawIndexedPrimitive;
     g_d9d_vtbl[83] = (void*)d9d_DrawPrimitiveUP;
@@ -1256,18 +1658,17 @@ static HRESULT d9_CreateDevice(D9Impl* self, UINT adapter, UINT dev_type, HWND f
     *out = NULL;
     UINT w = 640, h = 480;
     HWND hwnd = focus;
+    BOOL auto_depth = 0;
     if (present_params)
     {
-        const BYTE* p = (const BYTE*)present_params;
-        UINT bw = *(const UINT*)(p + 0);
-        UINT bh = *(const UINT*)(p + 4);
-        if (bw)
-            w = bw;
-        if (bh)
-            h = bh;
-        HWND hp = *(const HWND*)(p + 32);
-        if (hp)
-            hwnd = hp;
+        const SdkD3DPresentParameters* p = (const SdkD3DPresentParameters*)present_params;
+        if (p->BackBufferWidth)
+            w = p->BackBufferWidth;
+        if (p->BackBufferHeight)
+            h = p->BackBufferHeight;
+        if (p->hDeviceWindow)
+            hwnd = (HWND)p->hDeviceWindow;
+        auto_depth = p->EnableAutoDepthStencil != 0;
     }
     d9d_init_vtbl_once();
     D9DeviceImpl* d = (D9DeviceImpl*)dx_heap_alloc(sizeof(*d));
@@ -1277,15 +1678,21 @@ static HRESULT d9_CreateDevice(D9Impl* self, UINT adapter, UINT dev_type, HWND f
     d->lpVtbl = g_d9d_vtbl;
     d->refcount = 1;
     d->hwnd = hwnd;
-    d->transform_world = dxr_mat_identity();
-    d->transform_view = dxr_mat_identity();
-    d->transform_proj = dxr_mat_identity();
+    d9d_default_state(d, auto_depth, w, h);
     d->bb = dx_bb_create(hwnd, w, h);
-    if (!d->bb)
+    if (!d->bb || (auto_depth && !dx_bb_ensure_depth(d->bb)))
     {
+        if (d->bb)
+            dx_bb_destroy(d->bb);
         dx_heap_free(d);
         return DX_E_OUTOFMEMORY;
     }
+    d9obj_init_vtbl_once();
+    d->swap_chain.lpVtbl = g_d9_swap_vtbl;
+    d->swap_chain.device = d;
+    d->back_buffer.lpVtbl = g_d9_surf_vtbl;
+    d->back_buffer.device = d;
+    d9d_note_present(d, present_params, w, h);
     *out = d;
     return DX_S_OK;
 }

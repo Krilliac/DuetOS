@@ -34,37 +34,46 @@ namespace duetos::core::shell::internal
 
 inline constexpr u32 kDispatchChainSlots = 16;
 // Most nested Dispatch frames one chain may hold. Measured with
-// -fstack-usage on the x86_64-debug build (KASAN + UBSAN, the largest
-// frames; re-measured 2026-12-19 with the quote-aware tokenizer): Dispatch
-// 1880 B (its argv stays kMaxArgs; the kMaxLineTokens argv and the fold
-// buffer of echo / set / alias sit in the leaf DispatchFreeText, 920 B,
-// once per chain); per level it adds its wrapper, CmdSource 4776 (at most
-// 8 levels, kMaxSourceDepth), the multi-ABI pipeline 3880 or the builtin
-// pipe stage 1416 (together at most 8, kMaxPipeDepth), CmdScript 920,
-// CmdRepeat 904, CmdWatch 888, CmdAssert 664, CmdTime 344. Worst mix at
-// 16: 8 x (1880 + 4776) + 8 x (1880 + 3880) = 99,328 B of the 131,072 B
-// task stack (kKernelStackPages = 32), leaving ~31 KiB for the frames
-// below the shell, the innermost command and interrupts. 24 leaves too
-// little (worst mix 121,728 B, ~9 KiB free). 16 still holds the largest
-// legitimate chain: a full pipe (9 frames) under `source` and a wrapper
-// (11).
-// A `source` level also holds the script interpreter's frames, which the
-// mix above leaves out: ScriptExecute 40 + ExecuteRange 104, and per open
-// control block ExecuteForBlock 920 / ExecuteIfBlock 200 /
-// ExecuteWhileBlock 168 plus one more ExecuteRange. One `for` around the
-// inner `source` at all 8 levels adds 8 x 1168 = 9,344 B (108,672 B).
-// GAP: script control blocks nest without a cap (a 64-line script can open
-// ~31 `for` blocks, ~32 KiB per `source` level), so a hostile script can
-// still exceed the budget above - revisit: cap block nesting in
-// shell_script.cpp and count it in this mix.
+// -fstack-usage on the x86_64-debug build (KASAN + UBSAN; 2026-12-23):
+// Dispatch 2040 B (its argv stays kMaxArgs; the kMaxLineTokens argv and the
+// fold buffer of echo / set / alias sit in the leaf DispatchFreeText, 920 B,
+// once per chain). Each level adds what it recurses through:
+//   - `source` (at most 8, kMaxSourceDepth): CmdSource 584 + ScriptExecute 72
+//     + ExecuteRange 184 + ExecuteOneCommand 216 = 1056
+//   - a pipe (at most 8, kMaxPipeDepth): the multi-ABI pipeline 3880, or the
+//     builtin stage 872 + CaptureAndPublish 152
+//   - another wrapper: CmdRepeat 904, CmdTime 344 (CmdScript, CmdWatch and
+//     CmdAssert: under 1 KiB when last measured)
+// Script control blocks add, across the whole chain and not per level, at most
+// kMaxScriptBlockDepth x (ExecuteForBlock 984 + ExecuteRange 184) = 18,688 B
+// (ExecuteIfBlock 280 and ExecuteWhileBlock 232 are smaller).
+// Worst mix at 16: 8 x (2040 + 1056) + 8 x (2040 + 3880) + 18,688 = 90,816 B
+// of the 131,072 B task stack (kKernelStackPages = 32), leaving ~39 KiB. On a
+// drsh task ShellChannelService's frame and line / output buffers take about
+// 16.4 KiB of that, so about 23 KiB is left for the other frames below the
+// shell, the innermost command and interrupts. 16 holds
+// the largest legitimate chain: a full pipe (9 frames) under `source` and a
+// wrapper (11).
 inline constexpr u32 kMaxDispatchNesting = 16;
+
+// Script control blocks (`if` / `while` / `for`, all kinds together) one chain
+// may hold open, `source`d scripts included. A script that would need more
+// runs none of its lines (shell_script.cpp).
+inline constexpr u32 kMaxScriptBlockDepth = 16;
 
 struct DispatchDepths
 {
     u32 history; // nested `!` history recalls
     u32 pipe;    // nested pipe stages
     u32 source;  // nested `source` scripts
+    u32 blocks;  // open script control blocks
 };
+
+/// Answers whether the command running on the installing task's chain must end
+/// (ShellStopRequested). Called on that task, possibly while it holds a
+/// filesystem guard: it may take spinlocks only (drsh asks the socket layer
+/// and hands it a probe frame without waiting), never block or print.
+using ShellStopHookFn = bool (*)(void* ctx);
 
 class DispatchChain
 {
@@ -87,8 +96,31 @@ class DispatchChain
     u32 Nesting() const;
 
   private:
+    friend class DispatchStopHook;
     struct Slot* m_slot;
 };
+
+/// Installs a stop hook on the calling task's chain for the object's lifetime
+/// (drsh, around Dispatch). The chain it holds is not a nesting level. When no
+/// chain slot is free nothing is installed and Installed() is false: the
+/// caller must not run the command, which nothing could stop.
+/// Task context; used only by the constructing task; `ctx` is borrowed.
+class DispatchStopHook
+{
+  public:
+    DispatchStopHook(ShellStopHookFn hook, void* ctx);
+    ~DispatchStopHook();
+    DispatchStopHook(const DispatchStopHook&) = delete;
+    DispatchStopHook& operator=(const DispatchStopHook&) = delete;
+
+    bool Installed() const { return m_chain.Ok(); }
+
+  private:
+    DispatchChain m_chain;
+};
+
+/// True when the calling task's chain has a stop hook and it says stop.
+bool ShellChainStopRequested();
 
 /// Key identifying the calling task (never 0). Kernel: derived from
 /// sched::CurrentTaskId(); hosted tests provide their own definition.

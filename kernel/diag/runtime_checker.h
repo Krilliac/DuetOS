@@ -181,10 +181,11 @@ enum class HealthIssue : u32
     IrqStorm,
 
     // A user process pushed past the burst-window FS write cap
-    // (1 s / `kFsWriteWindowByteCapByLevel[0]`). Defends against
+    // (1 s / `kFsWriteWindowByteCapByLevel[0]`) while destroying
+    // old content; new files alone never count. Defends against
     // ransomware-style mass file rewrites by a trusted-but-
     // compromised process. Counted globally; the kill itself is
-    // enacted at the syscall site (see `RecordFsWrite` in
+    // enacted at the syscall site (see `RecordFsChange` in
     // kernel/proc/process.cpp), so this finding's purpose is
     // operator visibility — every increment represents one
     // ransomware-style burst the kernel actively shut down.
@@ -491,7 +492,7 @@ class BootSectorInstallWindow
 };
 
 /// Note that a process has just crossed an FS write-rate cap.
-/// Called from `RecordFsWrite` (kernel/proc/process.cpp) when
+/// Called from `RecordFsChange` (kernel/proc/process.cpp) when
 /// the per-process window byte count exceeds the cap for the
 /// indicated level. `level_index` selects which HealthIssue is
 /// bumped:
@@ -503,7 +504,7 @@ class BootSectorInstallWindow
 ///
 /// Safe from any context: bumps a counter and writes a log line.
 /// Does NOT itself flag the calling task — kill enforcement is
-/// the caller's responsibility (see `RecordFsWrite`).
+/// the caller's responsibility (see `RecordFsChange`).
 void RuntimeCheckerNoteFsWriteRateExceeded(u32 level_index);
 
 /// Note that a canary path has been touched. Called from

@@ -212,7 +212,8 @@ class NetProtocolStateSyncContractTests(unittest.TestCase):
 
     def test_firewall_single_lock_and_deferred_notification(self) -> None:
         for token in (
-            "ConntrackInsertOrRefreshLocked",
+            "ConntrackTrackEgressLocked",
+            "ConntrackTrackEgressV6Locked",
             "ConntrackLookupReverseLocked",
             "ConntrackResetLocked",
             "LogDenialLocked",

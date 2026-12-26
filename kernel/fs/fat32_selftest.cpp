@@ -21,6 +21,7 @@
 #include "fs/vfs.h"
 #include "log/klog.h"
 #include "proc/process.h"
+#include "proc/selftest_authorization.h"
 #include "sched/sched.h"
 
 namespace duetos::fs::fat32
@@ -65,6 +66,7 @@ void ExerciseEmptyFileRoute(const Volume* volume, u32 volume_idx)
 
     static Process process{};
     process.pid = 0xF32EU;
+    const ::duetos::core::ScopedSelfTestAuthorization process_authorization(process);
     process.root = RamfsTrustedRoot();
     for (u32 i = 0; i < Process::kWin32HandleCap; ++i)
     {
@@ -133,6 +135,7 @@ void ExerciseTruncateRaceRoute(const Volume* volume, u32 volume_idx)
 
     static Process process{};
     process.pid = 0xF33EU;
+    const ::duetos::core::ScopedSelfTestAuthorization process_authorization(process);
     process.root = RamfsTrustedRoot();
     for (u32 i = 0; i < Process::kWin32HandleCap; ++i)
     {

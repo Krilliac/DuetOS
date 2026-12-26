@@ -16,7 +16,7 @@
  *   - StrictEquals / LooseEquals              (=== and == semantics)
  *   - ParseNumberText                          (numeric-literal parse)
  *
- * See value.h for the tagged-number (int / Sf32) model and its GAP.
+ * See value.h for the two stored forms of a number.
  */
 
 namespace duetos::web::js
@@ -76,63 +76,6 @@ static u32 WriteI64(i64 v, char* out, u32 cap)
         out[o++] = '-';
     while (t && o < cap)
         out[o++] = tmp[--t];
-    return o;
-}
-
-// Write an Sf32 in a simple fixed/decimal form. Not spec-exact (GAP)
-// but readable: integer part + up to 6 fractional digits, trimmed.
-static u32 WriteSf32(Sf32 v, char* out, u32 cap)
-{
-    if (Sf32IsNaN(v))
-    {
-        const char* s = "NaN";
-        u32 i = 0;
-        for (; s[i] && i < cap; ++i)
-            out[i] = s[i];
-        return i;
-    }
-    if (Sf32IsInf(v))
-    {
-        const char* s = Sf32IsNegative(v) ? "-Infinity" : "Infinity";
-        u32 i = 0;
-        for (; s[i] && i < cap; ++i)
-            out[i] = s[i];
-        return i;
-    }
-    u32 o = 0;
-    bool neg = Sf32IsNegative(v) && !Sf32IsZero(v);
-    if (neg && o < cap)
-        out[o++] = '-';
-    Sf32 a = Sf32Abs(v);
-    i32 ip = Sf32ToI32(Sf32Floor(a));
-    o += WriteI64(ip, out + o, cap - o);
-    // fractional part
-    Sf32 frac = Sf32Sub(a, Sf32Floor(a));
-    if (!Sf32IsZero(frac))
-    {
-        if (o < cap)
-            out[o++] = '.';
-        Sf32 ten = Sf32FromI32(10);
-        u32 digits = 0;
-        // up to 6 digits, stop when frac becomes ~0
-        while (digits < 6 && !Sf32IsZero(frac) && o < cap)
-        {
-            frac = Sf32Mul(frac, ten);
-            i32 d = Sf32ToI32(Sf32Floor(frac));
-            if (d < 0)
-                d = 0;
-            if (d > 9)
-                d = 9;
-            out[o++] = char('0' + d);
-            frac = Sf32Sub(frac, Sf32FromI32(d));
-            digits++;
-        }
-        // trim trailing zeros
-        while (o > 0 && out[o - 1] == '0')
-            o--;
-        if (o > 0 && out[o - 1] == '.')
-            o--;
-    }
     return o;
 }
 
@@ -321,7 +264,7 @@ static u32 ValueToCharsRec(const JsValue& v, char* out, u32 cap, const JsObject*
     case JsType::Number:
         if (v.as.num.isInt)
             return WriteI64(v.as.num.ival, out, cap);
-        return WriteSf32(v.as.num.fval, out, cap);
+        return WriteNumberText(v.as.num.fval, out, cap);
     case JsType::String:
     {
         if (!v.as.str)
@@ -426,6 +369,8 @@ Result<JsString*> ToJsStringResult(Interp& I, const JsValue& v)
             return Err{ErrorCode::OutOfMemory};
         return prim.as.str;
     }
+    if (prim.type == JsType::Number && !prim.as.num.isInt)
+        I.ChargeBulk(kNumberTextItems);
     char buf[256];
     u32 n = ValueToChars(prim, buf, static_cast<u32>(sizeof(buf)));
     JsString* s = MakeString(I.arena, buf, n);
@@ -458,6 +403,8 @@ JsString* ToJsString(Interp& I, const JsValue& v)
     }
     if (prim.type == JsType::String)
         return prim.as.str;
+    if (prim.type == JsType::Number && !prim.as.num.isInt)
+        I.ChargeBulk(kNumberTextItems);
     char buf[256];
     u32 n = ValueToChars(prim, buf, static_cast<u32>(sizeof(buf)));
     return MakeString(I.arena, buf, n);
@@ -615,60 +562,48 @@ bool LooseEquals(Interp& I, const JsValue& a, const JsValue& b)
 
 // ----------------------- number-text parse & ToNumber -----------------------
 
-static bool IsAsciiJsSpace(char c)
+// Bytes of the white space or line terminator (ECMA-262 12.2, 12.3) that
+// begins at `s`, 0 for anything else.
+static u32 JsSpaceBytes(const char* s, u32 len)
 {
-    return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == '\v';
+    if (len == 0)
+        return 0;
+    const u8 a = static_cast<u8>(s[0]);
+    if (a == ' ' || (a >= '\t' && a <= '\r'))
+        return 1;
+    if (len >= 2 && a == 0xC2u && static_cast<u8>(s[1]) == 0xA0u)
+        return 2; // U+00A0
+    if (len < 3)
+        return 0;
+    const u32 seq =
+        (static_cast<u32>(a) << 16) | (static_cast<u32>(static_cast<u8>(s[1])) << 8) | static_cast<u8>(s[2]);
+    const bool space = (seq >= 0xE28080u && seq <= 0xE2808Au) || // U+2000 .. U+200A
+                       seq == 0xE280A8u || seq == 0xE280A9u ||   // U+2028, U+2029
+                       seq == 0xE280AFu || seq == 0xE2819Fu ||   // U+202F, U+205F
+                       seq == 0xE19A80u || seq == 0xE38080u ||   // U+1680, U+3000
+                       seq == 0xEFBBBFu;                         // U+FEFF
+    return space ? 3 : 0;
 }
 
-static void TrimJsSpace(const char* s, u32 len, u32& i, u32& e)
+u32 LeadingJsSpace(const char* s, u32 len)
 {
-    i = 0;
+    u32 i = 0;
+    while (const u32 n = JsSpaceBytes(s + i, len - i))
+        i += n;
+    return i;
+}
+
+void TrimJsSpace(const char* s, u32 len, u32& i, u32& e)
+{
+    i = LeadingJsSpace(s, len);
     e = len;
-    while (i < e)
+    for (u32 n = 1; n != 0;)
     {
-        if (IsAsciiJsSpace(s[i]))
-        {
-            ++i;
-            continue;
-        }
-        // UTF-8 NBSP (C2 A0)
-        if (i + 1 < e && static_cast<u8>(s[i]) == 0xC2u && static_cast<u8>(s[i + 1]) == 0xA0u)
-        {
-            i += 2;
-            continue;
-        }
-        // UTF-8 BOM (EF BB BF) or LS/PS (E2 80 A8 / A9)
-        if (i + 2 < e && ((static_cast<u8>(s[i]) == 0xEFu && static_cast<u8>(s[i + 1]) == 0xBBu &&
-                           static_cast<u8>(s[i + 2]) == 0xBFu) ||
-                          (static_cast<u8>(s[i]) == 0xE2u && static_cast<u8>(s[i + 1]) == 0x80u &&
-                           (static_cast<u8>(s[i + 2]) == 0xA8u || static_cast<u8>(s[i + 2]) == 0xA9u))))
-        {
-            i += 3;
-            continue;
-        }
-        break;
-    }
-    while (e > i)
-    {
-        if (IsAsciiJsSpace(s[e - 1]))
-        {
-            --e;
-            continue;
-        }
-        if (e >= i + 2 && static_cast<u8>(s[e - 2]) == 0xC2u && static_cast<u8>(s[e - 1]) == 0xA0u)
-        {
-            e -= 2;
-            continue;
-        }
-        if (e >= i + 3 && ((static_cast<u8>(s[e - 3]) == 0xEFu && static_cast<u8>(s[e - 2]) == 0xBBu &&
-                            static_cast<u8>(s[e - 1]) == 0xBFu) ||
-                           (static_cast<u8>(s[e - 3]) == 0xE2u && static_cast<u8>(s[e - 2]) == 0x80u &&
-                            (static_cast<u8>(s[e - 1]) == 0xA8u || static_cast<u8>(s[e - 1]) == 0xA9u))))
-        {
-            e -= 3;
-            continue;
-        }
-        break;
+        n = 0;
+        for (u32 k = 1; k <= 3 && k <= e - i; ++k)
+            if (JsSpaceBytes(s + e - k, k) == k)
+                n = k;
+        e -= n;
     }
 }
 
@@ -683,79 +618,73 @@ static bool SliceEqLit(const char* s, u32 len, const char* lit)
     return true;
 }
 
-static bool ParseRadixInt(const char* s, u32 start, u32 end, u32 radix, bool& isInt, i64& iv, Sf32& fv)
+static u32 DigitOf(char c)
+{
+    if (c >= '0' && c <= '9')
+        return static_cast<u32>(c - '0');
+    if (c >= 'a' && c <= 'z')
+        return static_cast<u32>(c - 'a' + 10);
+    if (c >= 'A' && c <= 'Z')
+        return static_cast<u32>(c - 'A' + 10);
+    return 0xFFu;
+}
+
+Sf64 DigitsToF64(const char* s, u32 len, u32 radix)
+{
+    if (radix == 10)
+        return Sf64FromDecimal(s, len, 0);
+    // v holds the leading digits. Once it is full, digits of a power of two
+    // only move the exponent, and a lost bit that is set makes v odd: with at
+    // least 58 bits in v that decides the rounding correctly.
+    const bool exact = (radix & (radix - 1u)) == 0;
+    const u32 bits = 31u - static_cast<u32>(__builtin_clz(radix));
+    u64 v = 0;
+    u64 shift = 0;
+    Sf64 f = kSf64Zero;
+    bool full = false;
+    for (u32 i = 0; i < len; ++i)
+    {
+        const u32 d = DigitOf(s[i]);
+        if (!full && v < (1ULL << 58))
+        {
+            v = v * radix + d;
+            continue;
+        }
+        if (exact)
+        {
+            v |= d != 0 ? 1u : 0u;
+            shift += bits;
+        }
+        else
+        {
+            // GAP: one rounding per digit past 2^58 in a base that is neither
+            // 10 nor a power of two -- ECMA-262 allows it.
+            f = Sf64Add(Sf64Mul(full ? f : Sf64FromU64(v), Sf64FromU64(radix)), Sf64FromU64(d));
+            if (Sf64IsInf(f))
+                return f;
+        }
+        full = true;
+    }
+    if (!full || !exact)
+        return full ? f : Sf64FromU64(v);
+    if (shift > 1023) // v is at least 2^58
+        return kSf64Inf;
+    return Sf64Mul(Sf64FromU64(v), Sf64{(shift + 1023u) << 52});
+}
+
+// Digits [start, end) of `radix`; false when one is missing or out of range.
+static bool ParseRadixInt(const char* s, u32 start, u32 end, u32 radix, JsValue& out)
 {
     if (start >= end)
         return false;
-    static constexpr u64 kSafeMax = (u64(1) << 53);
-    u64 v = 0;
-    bool overflow = false;
-    Sf32 sf = Sf32Zero();
-    Sf32 radF = Sf32FromU32(radix);
     for (u32 k = start; k < end; ++k)
-    {
-        char c = s[k];
-        u32 d = 0;
-        if (c >= '0' && c <= '9')
-            d = static_cast<u32>(c - '0');
-        else if (c >= 'a' && c <= 'f')
-            d = static_cast<u32>(c - 'a' + 10);
-        else if (c >= 'A' && c <= 'F')
-            d = static_cast<u32>(c - 'A' + 10);
-        else
+        if (DigitOf(s[k]) >= radix)
             return false;
-        if (d >= radix)
-            return false;
-        if (!overflow)
-        {
-            if (v > (kSafeMax - d) / radix)
-            {
-                overflow = true;
-                sf = NumberToSf32(JsValue::Int(static_cast<i64>(v)));
-                sf = Sf32Add(Sf32Mul(sf, radF), Sf32FromU32(d));
-            }
-            else
-            {
-                v = v * radix + d;
-            }
-        }
-        else if (!Sf32IsInf(sf)) // stays infinite: no soft-float work for the rest of a long text
-        {
-            sf = Sf32Add(Sf32Mul(sf, radF), Sf32FromU32(d));
-        }
-    }
-    if (!overflow)
-    {
-        isInt = true;
-        iv = static_cast<i64>(v);
-    }
-    else
-    {
-        isInt = false;
-        fv = sf;
-    }
+    out = JsValue::Float(DigitsToF64(s + start, end - start, radix));
     return true;
 }
 
-// num / den rounded once, to nearest even. `num` must not be 0 and `den` is at
-// most 10^9, so the result is always a normal number.
-static Sf32 DivideRounded(u64 num, u32 den)
-{
-    i32 exp = 0;
-    for (; (num >> 63) == 0; --exp)
-        num <<= 1;
-    u64 q = num / den;
-    u32 sticky = (num % den) != 0 ? 1u : 0u;
-    for (; (q >> 32) != 0; ++exp)
-    {
-        sticky |= static_cast<u32>(q & 1u);
-        q >>= 1;
-    }
-    // q keeps 32 bits; Sf32FromU32 rounds them, and a power of two scales exactly.
-    return Sf32Mul(Sf32FromU32(static_cast<u32>(q) | sticky), Sf32FromBits(static_cast<u32>(127 + exp) << 23));
-}
-
-bool ParseNumberText(const char* s, u32 len, bool& isInt, i64& iv, Sf32& fv)
+bool ParseNumberText(const char* s, u32 len, JsValue& out)
 {
     if (!s)
         return false;
@@ -765,165 +694,82 @@ bool ParseNumberText(const char* s, u32 len, bool& isInt, i64& iv, Sf32& fv)
     if (i >= e)
         return false;
 
-    bool sawSign = false;
-    bool neg = false;
-    if (s[i] == '+' || s[i] == '-')
-    {
-        sawSign = true;
-        neg = (s[i] == '-');
-        i++;
-    }
-    if (i >= e)
-        return false;
-
-    // Infinity / +Infinity / -Infinity
+    const bool sawSign = s[i] == '+' || s[i] == '-';
+    const bool neg = s[i] == '-';
+    if (sawSign)
+        ++i;
     if (SliceEqLit(s + i, e - i, "Infinity"))
     {
-        isInt = false;
-        fv = neg ? Sf32Neg(Sf32Inf()) : Sf32Inf();
+        out = JsValue::Float(neg ? Sf64Neg(kSf64Inf) : kSf64Inf);
         return true;
     }
 
     // Unsigned 0x/0X (hex), 0b/0B (binary), 0o/0O (octal) per ES2023 StringNumericLiteral.
     if (!sawSign && e - i > 2 && s[i] == '0')
     {
-        char p = s[i + 1];
+        const char p = s[i + 1];
         if (p == 'x' || p == 'X')
-            return ParseRadixInt(s, i + 2, e, 16, isInt, iv, fv);
+            return ParseRadixInt(s, i + 2, e, 16, out);
         if (p == 'b' || p == 'B')
-            return ParseRadixInt(s, i + 2, e, 2, isInt, iv, fv);
+            return ParseRadixInt(s, i + 2, e, 2, out);
         if (p == 'o' || p == 'O')
-            return ParseRadixInt(s, i + 2, e, 8, isInt, iv, fv);
+            return ParseRadixInt(s, i + 2, e, 8, out);
     }
 
-    static constexpr u64 kSafeMax = (u64(1) << 53);
+    // Digits with at most one '.', then an exponent.
+    const u32 start = i;
     bool sawDot = false;
-    bool sawExp = false;
-    bool sawMantissaDigit = false;
-    bool sawExpDigit = false;
-    bool intOverflow = false;
-    u64 intPart = 0;
-    Sf32 intFloat = Sf32Zero();
-    bool fractional = false;
-    // Fraction digits as an integer over a power of ten. Nine significant ones
-    // cover binary32 and 10^9 is an exact binary32 value; the leading zeros of a
-    // small number do not count, they move into `fracShift` instead.
-    u32 fracNum = 0;
-    u32 fracDen = 1;
-    i64 fracShift = 0;
-    Sf32 ten = Sf32FromI32(10);
-
-    int expSign = 1;
-    i64 expVal = 0;
-
-    for (u32 k = i; k < e; ++k)
+    u32 digits = 0;
+    u64 small = 0; // the value while it is an integer below 10^15
+    for (; i < e; ++i)
     {
-        char c = s[k];
-        if (c >= '0' && c <= '9')
-        {
-            u32 d = static_cast<u32>(c - '0');
-            if (sawExp)
-            {
-                sawExpDigit = true;
-                if (expVal < 1000)
-                    expVal = expVal * 10 + static_cast<i64>(d);
-            }
-            else if (sawDot)
-            {
-                sawMantissaDigit = true;
-                if (fracDen < 1000000000u)
-                {
-                    fracNum = fracNum * 10u + d;
-                    fracDen *= 10u;
-                }
-                else if (intPart == 0 && !intOverflow && fracNum < 100000000u)
-                {
-                    fracNum = fracNum * 10u + d;
-                    --fracShift;
-                }
-                if (d != 0)
-                    fractional = true;
-            }
-            else
-            {
-                sawMantissaDigit = true;
-                if (!intOverflow)
-                {
-                    if (intPart > (kSafeMax - d) / 10u)
-                    {
-                        intOverflow = true;
-                        intFloat = NumberToSf32(JsValue::Int(static_cast<i64>(intPart)));
-                        intFloat = Sf32Add(Sf32Mul(intFloat, ten), Sf32FromU32(d));
-                    }
-                    else
-                    {
-                        intPart = intPart * 10u + d;
-                    }
-                }
-                else if (!Sf32IsInf(intFloat))
-                {
-                    intFloat = Sf32Add(Sf32Mul(intFloat, ten), Sf32FromU32(d));
-                }
-            }
-        }
-        else if (c == '.' && !sawDot && !sawExp)
+        const char c = s[i];
+        if (c == '.' && !sawDot)
         {
             sawDot = true;
+            continue;
         }
-        else if ((c == 'e' || c == 'E') && !sawExp && sawMantissaDigit)
-        {
-            sawExp = true;
-            if (k + 1 < e && (s[k + 1] == '+' || s[k + 1] == '-'))
-            {
-                expSign = (s[k + 1] == '-') ? -1 : 1;
-                ++k;
-            }
-        }
-        else
-        {
-            return false;
-        }
+        if (c < '0' || c > '9')
+            break;
+        ++digits;
+        if (digits <= 15)
+            small = small * 10u + static_cast<u64>(c - '0');
     }
-    if (!sawMantissaDigit || (sawExp && !sawExpDigit))
+    if (digits == 0)
         return false;
-
-    if (!sawDot && !sawExp && !fractional && !intOverflow)
+    const u32 mantissaEnd = i;
+    i64 exp10 = 0;
+    if (i < e)
     {
-        isInt = true;
-        iv = neg ? -static_cast<i64>(intPart) : static_cast<i64>(intPart);
+        if (s[i] != 'e' && s[i] != 'E')
+            return false;
+        ++i;
+        const bool expNeg = i < e && s[i] == '-';
+        if (i < e && (s[i] == '+' || s[i] == '-'))
+            ++i;
+        if (i >= e)
+            return false;
+        for (; i < e; ++i)
+        {
+            if (s[i] < '0' || s[i] > '9')
+                return false;
+            // The text may have up to 2^32 digits, so an exponent is only
+            // known to decide the result far beyond that.
+            if (exp10 < (1LL << 40))
+                exp10 = exp10 * 10 + static_cast<i64>(s[i] - '0');
+        }
+        if (expNeg)
+            exp10 = -exp10;
+    }
+    if (!sawDot && exp10 == 0 && digits <= 15)
+    {
+        out = JsValue::Int(static_cast<i64>(small));
+        if (neg)
+            out = NumNeg(out);
         return true;
     }
-
-    // Float path
-    Sf32 baseInt = intOverflow ? intFloat : NumberToSf32(JsValue::Int(static_cast<i64>(intPart)));
-    Sf32 val = baseInt;
-    if (fracNum != 0)
-    {
-        // One division of the whole decimal while it is exact as an integer.
-        if (!intOverflow && intPart <= (kSafeMax - fracNum) / fracDen)
-            val = DivideRounded(intPart * fracDen + fracNum, fracDen);
-        else
-            val = Sf32Add(baseInt, Sf32Div(Sf32FromU32(fracNum), Sf32FromU32(fracDen)));
-    }
-    const i64 exp10 = expSign * expVal + fracShift;
-    if (exp10 != 0 && !Sf32IsZero(val))
-    {
-        // Scale iteratively rather than computing 10^expVal into a single
-        // factor: 10^39 overflows binary32 to +Inf even when the final scaled
-        // value (e.g. 1e10 * 1e-40 = 1e-30 or 1e-10 * 1e40 = 1e30) fits.
-        const i64 absExp = exp10 < 0 ? -exp10 : exp10;
-        const i64 steps = absExp > 100 ? 100 : absExp;
-        for (i64 q = 0; q < steps; ++q)
-        {
-            val = (exp10 < 0) ? Sf32Div(val, ten) : Sf32Mul(val, ten);
-            if (Sf32IsZero(val) || Sf32IsInf(val))
-                break;
-        }
-    }
-    if (neg)
-        val = Sf32Neg(val);
-    isInt = false;
-    fv = val;
+    const Sf64 mag = Sf64FromDecimal(s + start, mantissaEnd - start, exp10);
+    out = JsValue::Float(neg ? Sf64Neg(mag) : mag);
     return true;
 }
 
@@ -940,12 +786,11 @@ static JsValue StringToNumberValue(Interp& I, const JsString* str)
     // ES2023 §7.1.4.1.1: empty or whitespace-only string coerces to +0.
     if (i >= e)
         return JsValue::Int(0);
-    bool isInt = false;
-    i64 iv = 0;
-    Sf32 fv = Sf32Zero();
-    if (ParseNumberText(s + i, e - i, isInt, iv, fv))
-        return isInt ? JsValue::Int(iv) : JsValue::Float(fv);
-    return JsValue::Float(Sf32QNaN());
+    JsValue out;
+    if (!ParseNumberText(s + i, e - i, out))
+        return JsValue::Float(kSf64NaN);
+    I.ChargeBulk(BigDigitItems(e - i));
+    return out;
 }
 
 Result<JsValue> ToNumber(Interp& I, const JsValue& v)
@@ -956,7 +801,7 @@ Result<JsValue> ToNumber(Interp& I, const JsValue& v)
         return v;
     case JsType::Undefined:
     case JsType::Function:
-        return JsValue::Float(Sf32QNaN());
+        return JsValue::Float(kSf64NaN);
     case JsType::Null:
         return JsValue::Int(0);
     case JsType::Boolean:
@@ -971,7 +816,7 @@ Result<JsValue> ToNumber(Interp& I, const JsValue& v)
         return ToNumber(I, prim);
     }
     }
-    return JsValue::Float(Sf32QNaN());
+    return JsValue::Float(kSf64NaN);
 }
 
 } // namespace duetos::web::js

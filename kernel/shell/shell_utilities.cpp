@@ -162,8 +162,11 @@ void CmdMem()
     ConsoleWrite(" FRAMES (");
     WriteU64Dec(total * kPageKiB);
     ConsoleWriteln(" KIB)");
+    // Firmware ranges and alignment always cost a few MiB. Only a larger gap
+    // means that RAM is out of the kernel's reach.
+    constexpr u64 kUsualGapDivisor = 64;
     const u64 installed = duetos::mm::InstalledFrames();
-    if (installed > total)
+    if (installed > total && installed - total > installed / kUsualGapDivisor)
     {
         ConsoleWrite("FITTED ");
         WriteU64Dec(installed);
@@ -447,9 +450,8 @@ void CmdUuid(u32 argc, char** argv)
 // FNV-1a 32-bit. Fast, no allocation, good enough for shell-level "did this
 // file change" sanity. The multiply wraps by design; only this helper is
 // exempt from the integer sanitizer, not CmdChecksum.
-DUETOS_NO_SANITIZE_UWRAP static u32 Fnv1a32(const char* data, u32 n)
+DUETOS_NO_SANITIZE_UWRAP static u32 Fnv1a32(const char* data, u32 n, u32 h)
 {
-    u32 h = 0x811C9DC5u;
     for (u32 i = 0; i < n; ++i)
     {
         h ^= static_cast<u8>(data[i]);
@@ -458,6 +460,18 @@ DUETOS_NO_SANITIZE_UWRAP static u32 Fnv1a32(const char* data, u32 n)
     return h;
 }
 
+namespace
+{
+
+bool ChecksumChunkCb(const u8* data, u64 len, void* ctx)
+{
+    auto* h = static_cast<u32*>(ctx);
+    *h = Fnv1a32(reinterpret_cast<const char*>(data), static_cast<u32>(len), *h);
+    return true;
+}
+
+} // namespace
+
 void CmdChecksum(u32 argc, char** argv)
 {
     if (argc < 2)
@@ -465,15 +479,13 @@ void CmdChecksum(u32 argc, char** argv)
         ConsoleWriteln("CHECKSUM: USAGE: CHECKSUM PATH");
         return;
     }
-    char scratch[duetos::fs::kTmpFsContentMax];
-    const u32 n = ReadFileToBuf(argv[1], scratch, sizeof(scratch));
-    if (n == static_cast<u32>(-1))
+    u32 h = 0x811c9dc5u; // FNV-1a offset basis
+    const ShellReadStatus status = ShellStreamFile(argv[1], &ChecksumChunkCb, &h, ShellLookup::MountTable);
+    if (status != ShellReadStatus::Ok)
     {
-        ConsoleWrite("CHECKSUM: NO SUCH FILE: ");
-        ConsoleWriteln(argv[1]);
+        ShellReportRead("CHECKSUM", argv[1], status);
         return;
     }
-    const u32 h = Fnv1a32(scratch, n);
     ConsoleWrite("FNV1A32 ");
     WriteU64Hex(h, 8);
     ConsoleWriteChar(' ');
@@ -504,30 +516,76 @@ void CmdTac(u32 argc, char** argv)
         ConsoleWriteln("TAC: USAGE: TAC PATH");
         return;
     }
-    char scratch[duetos::fs::kTmpFsContentMax];
-    const u32 n = ReadFileToBuf(argv[1], scratch, sizeof(scratch));
-    if (n == static_cast<u32>(-1))
+    ShellFileBody body;
+    ShellLineTable table;
+    if (!body.Load("TAC", argv[1], kShellFileMax, ShellLookup::MountTable) ||
+        !table.Build("TAC", argv[1], body.Text(), body.Size()))
     {
-        ConsoleWrite("TAC: NO SUCH FILE: ");
-        ConsoleWriteln(argv[1]);
         return;
     }
-    constexpr u32 kMaxLines = 128;
-    u32 offs[kMaxLines];
-    u32 lens[kMaxLines];
-    const u32 count = SliceLines(scratch, n, offs, lens, kMaxLines);
-    // Print lines in reverse order. Each line is a range
-    // (offs[i], lens[i]) inside the original scratch.
-    for (u32 i = count; i > 0; --i)
+    // Print lines in reverse order, each a range inside the body.
+    for (u32 i = table.Count(); i > 0; --i)
     {
-        const u32 idx = i - 1;
-        for (u32 k = 0; k < lens[idx]; ++k)
+        if (!ShellPrintBytes(body.Text() + table.Offset(i - 1), table.Length(i - 1)))
         {
-            ConsoleWriteChar(scratch[offs[idx] + k]);
+            return;
         }
         ConsoleWriteChar('\n');
     }
 }
+
+namespace
+{
+
+struct NlCtx
+{
+    u32 line_num;
+    bool pending; // the next line's number is not printed yet
+};
+
+// Right-align the line number in a 5-col field to match standard `nl` output.
+void NlNumber(NlCtx& nl)
+{
+    char num[10];
+    u32 nn = 0;
+    u32 v = nl.line_num;
+    do
+    {
+        num[nn++] = static_cast<char>('0' + (v % 10));
+        v /= 10;
+    } while (v > 0);
+    for (u32 pad = nn; pad < 5; ++pad)
+    {
+        ConsoleWriteChar(' ');
+    }
+    for (u32 k = nn; k > 0; --k)
+    {
+        ConsoleWriteChar(num[k - 1]);
+    }
+    ConsoleWrite("  ");
+    nl.pending = false;
+}
+
+bool NlChunkCb(const u8* data, u64 len, void* ctx)
+{
+    auto* nl = static_cast<NlCtx*>(ctx);
+    for (u64 i = 0; i < len; ++i)
+    {
+        if (nl->pending)
+        {
+            NlNumber(*nl);
+        }
+        ConsoleWriteChar(static_cast<char>(data[i]));
+        if (data[i] == '\n')
+        {
+            ++nl->line_num;
+            nl->pending = true;
+        }
+    }
+    return !duetos::drivers::video::ConsoleCaptureFull();
+}
+
+} // namespace
 
 void CmdNl(u32 argc, char** argv)
 {
@@ -536,57 +594,18 @@ void CmdNl(u32 argc, char** argv)
         ConsoleWriteln("NL: USAGE: NL PATH");
         return;
     }
-    char scratch[duetos::fs::kTmpFsContentMax];
-    const u32 n = ReadFileToBuf(argv[1], scratch, sizeof(scratch));
-    if (n == static_cast<u32>(-1))
+    NlCtx nl{1, true};
+    const ShellReadStatus status = ShellStreamFile(argv[1], &NlChunkCb, &nl, ShellLookup::MountTable);
+    if (status != ShellReadStatus::Ok)
     {
-        ConsoleWrite("NL: NO SUCH FILE: ");
-        ConsoleWriteln(argv[1]);
+        ShellReportRead("NL", argv[1], status);
         return;
     }
-    u32 line_num = 1;
-    u32 start = 0;
-    for (u32 i = 0; i <= n; ++i)
+    if (nl.pending)
     {
-        const bool at_end = (i == n);
-        if (at_end || scratch[i] == '\n')
-        {
-            const u32 len = i - start;
-            // Right-align the line number in a 5-col field
-            // to match standard `nl` output.
-            char num[8];
-            u32 nn = 0;
-            u32 v = line_num;
-            if (v == 0)
-            {
-                num[nn++] = '0';
-            }
-            else
-            {
-                while (v > 0)
-                {
-                    num[nn++] = static_cast<char>('0' + (v % 10));
-                    v /= 10;
-                }
-            }
-            for (u32 pad = nn; pad < 5; ++pad)
-            {
-                ConsoleWriteChar(' ');
-            }
-            for (u32 k = nn; k > 0; --k)
-            {
-                ConsoleWriteChar(num[k - 1]);
-            }
-            ConsoleWrite("  ");
-            for (u32 k = 0; k < len; ++k)
-            {
-                ConsoleWriteChar(scratch[start + k]);
-            }
-            ConsoleWriteChar('\n');
-            ++line_num;
-            start = i + 1;
-        }
+        NlNumber(nl);
     }
+    ConsoleWriteChar('\n');
 }
 
 void CmdRev(u32 argc, char** argv)
@@ -596,14 +615,13 @@ void CmdRev(u32 argc, char** argv)
         ConsoleWriteln("REV: USAGE: REV PATH");
         return;
     }
-    char scratch[duetos::fs::kTmpFsContentMax];
-    const u32 n = ReadFileToBuf(argv[1], scratch, sizeof(scratch));
-    if (n == static_cast<u32>(-1))
+    ShellFileBody body;
+    if (!body.Load("REV", argv[1], kShellFileMax, ShellLookup::MountTable))
     {
-        ConsoleWrite("REV: NO SUCH FILE: ");
-        ConsoleWriteln(argv[1]);
         return;
     }
+    const char* scratch = body.Text();
+    const u32 n = body.Size();
     u32 start = 0;
     for (u32 i = 0; i <= n; ++i)
     {
@@ -613,6 +631,10 @@ void CmdRev(u32 argc, char** argv)
             const u32 len = i - start;
             for (u32 k = len; k > 0; --k)
             {
+                if ((len - k) % 512 == 0 && ShellStopRequested())
+                {
+                    return;
+                }
                 ConsoleWriteChar(scratch[start + k - 1]);
             }
             ConsoleWriteChar('\n');
@@ -710,17 +732,20 @@ void CmdHexdump(u32 argc, char** argv)
         ConsoleWriteln("HEXDUMP: USAGE: HEXDUMP PATH");
         return;
     }
-    char scratch[duetos::fs::kTmpFsContentMax];
-    const u32 n = ReadFileToBuf(argv[1], scratch, sizeof(scratch));
-    if (n == static_cast<u32>(-1))
+    ShellFileBody body;
+    if (!body.Load("HEXDUMP", argv[1], kShellFileMax, ShellLookup::MountTable))
     {
-        ConsoleWrite("HEXDUMP: NO SUCH FILE: ");
-        ConsoleWriteln(argv[1]);
         return;
     }
+    const char* scratch = body.Text();
+    const u32 n = body.Size();
     // Classic 16-byte row: "OFFSET  HH HH HH ... HH  |ascii...|".
     for (u32 row = 0; row < n; row += 16)
     {
+        if (row % 512 == 0 && ShellStopRequested())
+        {
+            return;
+        }
         WriteU64Hex(row, 8);
         ConsoleWrite("  ");
         for (u32 i = 0; i < 16; ++i)
@@ -1175,18 +1200,34 @@ void CmdMan(u32 argc, char** argv)
 
     if (leaf_ok)
     {
-        char scratch[duetos::fs::kTmpFsContentMax];
-        const u32 n = ReadFileToBuf(path, scratch, sizeof(scratch));
-        if (n != static_cast<u32>(-1))
-        {
-            for (u32 i = 0; i < n; ++i)
+        u8 last = 0;
+        const ShellReadStatus status = ShellStreamFile(
+            path,
+            [](const u8* data, u64 len, void* cx) -> bool
             {
-                ConsoleWriteChar(scratch[i]);
-            }
-            if (n == 0 || scratch[n - 1] != '\n')
+                for (u64 i = 0; i < len; ++i)
+                {
+                    ConsoleWriteChar(static_cast<char>(data[i]));
+                }
+                if (len > 0)
+                {
+                    *static_cast<u8*>(cx) = data[len - 1];
+                }
+                return !duetos::drivers::video::ConsoleCaptureFull();
+            },
+            &last, ShellLookup::MountTable);
+        if (status == ShellReadStatus::Ok)
+        {
+            if (last != '\n')
             {
                 ConsoleWriteChar('\n');
             }
+            return;
+        }
+        // No page: the usage line below. A page that cannot be read says so.
+        if (status != ShellReadStatus::NotFound)
+        {
+            ShellReportRead("MAN", path, status);
             return;
         }
     }

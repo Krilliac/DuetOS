@@ -4,11 +4,11 @@
  *   IsAppThemed
  *   IsThemeActive
  *   GetCurrentThemeName
- *   OpenThemeData (skipped — needs HWND)
+ *   OpenThemeData / DrawThemeBackground
  *   GetThemeAppProperties
  *
- * v0: themes not implemented; expect FAIL across the board
- * but verify it doesn't trap.
+ * There is no theme painter: a program must be told so (NULL theme
+ * handle, failing draw call), or it leaves its controls blank.
  */
 #include "smoke_common.h"
 #include <uxtheme.h>
@@ -20,7 +20,6 @@ void __cdecl mainCRTStartup(void)
     BOOL themed = IsAppThemed();
     SmokeOut("[uxtheme_smoke] IsAppThemed          = ");
     SmokeOut("returned\r\n");
-    (void)themed;
 
     BOOL active = IsThemeActive();
     SmokeOut("[uxtheme_smoke] IsThemeActive        = ");
@@ -33,8 +32,16 @@ void __cdecl mainCRTStartup(void)
         WCHAR color[64] = {0};
         WCHAR size[64] = {0};
         HRESULT hr = GetCurrentThemeName(fname, 260, color, 64, size, 64);
-        SmokeOut("[uxtheme_smoke] GetCurrentThemeName  = ");
-        SmokeExpect(SUCCEEDED(hr) || hr == E_NOTIMPL, "PASS\r\n", "FAIL\r\n");
+        SmokeCheck("[uxtheme_smoke] GetCurrentThemeName  = ", SUCCEEDED(hr) || hr == E_NOTIMPL, "PASS\r\n", "FAIL\r\n");
+    }
+
+    /* A handle may exist only while themes are on; without one, drawing must fail. */
+    {
+        HTHEME theme = OpenThemeData(NULL, L"Button");
+        SmokeCheck("[uxtheme_smoke] OpenThemeData        = ", themed || theme == NULL, "PASS\r\n", "FAIL\r\n");
+        RECT rc = {0, 0, 80, 24};
+        HRESULT hr = DrawThemeBackground(NULL, NULL, 1, 1, &rc, NULL);
+        SmokeCheck("[uxtheme_smoke] DrawThemeBackground  = ", FAILED(hr), "PASS\r\n", "FAIL\r\n");
     }
 
     /* GetThemeAppProperties. */

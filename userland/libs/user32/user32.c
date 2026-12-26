@@ -35,6 +35,8 @@ typedef void* HANDLE;
  * the two in sync is a manual discipline shared with every other
  * DLL here. Compile-time drift is caught by the stubs' runtime
  * behaviour diverging from spec. */
+#define SYS_HEAP_ALLOC 11
+#define SYS_HEAP_FREE 12
 #define SYS_GETPID 1 /* Duet task id / Win32 thread id */
 #define SYS_WIN_CREATE 58
 #define SYS_WIN_DESTROY 59
@@ -93,6 +95,7 @@ typedef void* HANDLE;
 #define SYS_WIN_SET_LONG 86
 #define SYS_WIN_INVALIDATE 87
 #define SYS_WIN_VALIDATE 88
+#define SYS_WIN_BEGIN_PAINT 103
 #define SYS_WIN_GET_ACTIVE 89
 #define SYS_WIN_SET_ACTIVE 90
 #define SYS_WIN_GET_METRIC 91
@@ -1555,8 +1558,20 @@ __declspec(dllexport) HANDLE BeginPaint(HANDLE hwnd, void* ps)
         p->fRestore = 0;
         p->fIncUpdate = 0;
     }
-    /* Clear the dirty bit now — the caller promises to paint. */
-    ValidateRect(hwnd, 0);
+    /* The kernel drops the last frame's drawing and the dirty bit: the whole
+     * client is repainted now. Without the drop every paint piles up until
+     * the window's blit pool is full and further blits vanish. It fills a
+     * PAINTSTRUCT of its own (72 bytes), which only estimates the client
+     * rect, so ours above stays. Child controls are not kernel windows. */
+    unsigned long long kernel_ps[9];
+    long long begun;
+    __asm__ volatile("int $0x80"
+                     : "=a"(begun)
+                     : "a"((long long)SYS_WIN_BEGIN_PAINT), "D"((long long)(unsigned long long)hwnd),
+                       "S"((long long)(unsigned long long)kernel_ps)
+                     : "memory");
+    if (!begun)
+        ValidateRect(hwnd, 0);
     return hdc;
 }
 __declspec(dllexport) BOOL EndPaint(HANDLE hwnd, const void* ps)
@@ -2141,34 +2156,6 @@ static int win32_msgbox_core(const char* text, const char* caption)
     return (int)rv;
 }
 
-/* Map uType to a sensible default return code. No modal UI in
- * v1 — the MessageBox serial-logs the text and returns a
- * button ID that matches Win32's "default button" convention:
- *   MB_OK            → IDOK
- *   MB_OKCANCEL      → IDOK (user clicked OK)
- *   MB_YESNO         → IDYES
- *   MB_YESNOCANCEL   → IDYES
- *   MB_RETRYCANCEL   → IDRETRY
- *   MB_ABORTRETRYIGNORE → IDRETRY */
-static int user32_msgbox_result(UINT type)
-{
-    switch (type & 0xF)
-    {
-    case MB_OKCANCEL:
-        return IDOK;
-    case MB_YESNO:
-    case MB_YESNOCANCEL:
-        return IDYES;
-    case MB_RETRYCANCEL:
-        return IDRETRY;
-    case MB_ABORTRETRYIGNORE:
-        return IDRETRY;
-    case MB_OK:
-    default:
-        return IDOK;
-    }
-}
-
 #define USER32_SYS_SLEEP_MS 19
 #define USER32_SYS_GDI_FILL_RECT 65
 #define USER32_SYS_GDI_TEXT_OUT 66
@@ -2424,14 +2411,26 @@ struct msgbox_btn
     const char* label;
 };
 
-static int user32_msgbox_build_buttons(UINT type, int win_w, int win_h, struct msgbox_btn btns[3])
+/* One centred row near the bottom of the client area. */
+static void user32_msgbox_place_buttons(struct msgbox_btn* btns, int count, int win_w, int win_h)
 {
     const int bw = 84;
-    const int bh = 28;
-    /* Account for the compositor's 22px title bar + border so buttons sit
-     * comfortably inside the client area with bottom padding. */
-    const int by = win_h - 68;
     const int gap = 14;
+    int bx = (win_w - (count * bw + (count - 1) * gap)) / 2;
+    for (int i = 0; i < count; ++i)
+    {
+        btns[i].x = bx;
+        /* Account for the compositor's 22px title bar + border so buttons sit
+         * comfortably inside the client area with bottom padding. */
+        btns[i].y = win_h - 68;
+        btns[i].w = bw;
+        btns[i].h = 28;
+        bx += bw + gap;
+    }
+}
+
+static int user32_msgbox_build_buttons(UINT type, int win_w, int win_h, struct msgbox_btn btns[3])
+{
     int count = 1;
     switch (type & 0xFu)
     {
@@ -2481,109 +2480,165 @@ static int user32_msgbox_build_buttons(UINT type, int win_w, int win_h, struct m
         btns[0].label = "OK";
         break;
     }
-    const int total_w = count * bw + (count - 1) * gap;
-    int bx = (win_w - total_w) / 2;
-    for (int i = 0; i < count; ++i)
-    {
-        btns[i].x = bx;
-        btns[i].y = by;
-        btns[i].w = bw;
-        btns[i].h = bh;
-        bx += bw + gap;
-    }
+    user32_msgbox_place_buttons(btns, count, win_w, win_h);
     return count;
 }
 
-static void user32_msgbox_paint(HANDLE hwnd, int w, int h, const char* caption, const char* text,
-                                const struct msgbox_btn* btns, int btn_count)
+/* A modal prompt: message box or task dialog. */
+struct user32_prompt
 {
-    user32_gdi_fill_rect(hwnd, 0, 0, w, h, USER32_RGB(0xF0, 0xF2, 0xF5));
-    user32_gdi_fill_rect(hwnd, 0, 0, w, 28, USER32_RGB(0x20, 0x56, 0xC8));
-    const char* title = (caption && caption[0]) ? caption : "Message";
-    unsigned tlen = 0;
-    while (title[tlen] && tlen < 48)
-        ++tlen;
-    user32_gdi_text_out(hwnd, 12, 8, title, tlen, USER32_RGB(0xFF, 0xFF, 0xFF));
+    const char* title;
+    const char* text;
+    int accent_len; /* leading characters drawn as the main instruction */
+    struct msgbox_btn* btns;
+    int count;
+    int def;       /* index of the default button */
+    int cancel_id; /* answer for Esc / close; 0 = those are ignored */
+    int max_polls; /* 50 ms polls before the default is taken; 0 = wait for the user */
+    int w;
+    int h;
+};
 
-    const char* body = text ? text : "";
-    int y = 44;
-    int pos = 0;
-    for (int line = 0; line < 4 && body[pos] != '\0'; ++line)
+#define USER32_PROMPT_LINE_H 18
+#define USER32_PROMPT_BASE_LINES 4 /* what a 200 px prompt holds */
+
+/* The next line of `s` from *pos, wrapped at a space. Returns its length
+ * and start, and steps over the break; -1 at the end of the text. */
+static int user32_prompt_line(const char* s, int cols, int* pos, int* start)
+{
+    int at = *pos;
+    int len = 0;
+    if (s[at] == '\0')
+        return -1;
+    *start = at;
+    while (len < cols && s[at + len] != '\0' && s[at + len] != '\n' && s[at + len] != '\r')
+        ++len;
+    if (len == cols && s[at + len] != '\0' && s[at + len] != '\n' && s[at + len] != '\r')
     {
-        int start = pos;
-        int len = 0;
-        while (body[pos] != '\0' && body[pos] != '\n' && body[pos] != '\r' && len < 48)
-        {
-            ++pos;
-            ++len;
-        }
+        int cut = len;
+        while (cut > 0 && s[at + cut] != ' ')
+            --cut;
+        if (cut > 0)
+            len = cut;
+    }
+    at += len;
+    if (s[at] == ' ')
+        ++at;
+    if (s[at] == '\r')
+        ++at;
+    if (s[at] == '\n')
+        ++at;
+    *pos = at;
+    return len;
+}
+
+/* Grow the prompt for a long text, within the screen, and place the buttons. */
+static void user32_prompt_size(struct user32_prompt* p, int scr_h)
+{
+    const int row = p->count * 98 + 26;
+    int lines = 0;
+    int pos = 0;
+    int start = 0;
+    p->w = (row > 420) ? row : 420;
+    while (user32_prompt_line(p->text, (p->w - 32) / 8, &pos, &start) >= 0)
+        ++lines;
+    p->h = 200;
+    if (lines > USER32_PROMPT_BASE_LINES)
+        p->h += (lines - USER32_PROMPT_BASE_LINES) * USER32_PROMPT_LINE_H;
+    if (scr_h > 260 && p->h > scr_h - 60)
+        p->h = scr_h - 60;
+    user32_msgbox_place_buttons(p->btns, p->count, p->w, p->h);
+}
+
+static void user32_prompt_paint(HANDLE hwnd, const struct user32_prompt* p, int focus)
+{
+    const int cols = (p->w - 32) / 8;
+    user32_gdi_fill_rect(hwnd, 0, 0, p->w, p->h, USER32_RGB(0xF0, 0xF2, 0xF5));
+    user32_gdi_fill_rect(hwnd, 0, 0, p->w, 28, USER32_RGB(0x20, 0x56, 0xC8));
+    unsigned tlen = 0;
+    while (p->title[tlen] && tlen < 48)
+        ++tlen;
+    user32_gdi_text_out(hwnd, 12, 8, p->title, tlen, USER32_RGB(0xFF, 0xFF, 0xFF));
+
+    int pos = 0;
+    int start = 0;
+    int len;
+    /* The last line ends above the buttons (h - 68). */
+    for (int y = 44;
+         y + USER32_PROMPT_LINE_H <= p->h - 68 && (len = user32_prompt_line(p->text, cols, &pos, &start)) >= 0;
+         y += USER32_PROMPT_LINE_H)
+    {
         if (len > 0)
-            user32_gdi_text_out(hwnd, 16, y, body + start, (unsigned)len, USER32_RGB(0x18, 0x1A, 0x20));
-        while (body[pos] == '\r' || body[pos] == '\n')
-            ++pos;
-        y += 18;
+            user32_gdi_text_out(hwnd, 16, y, p->text + start, (unsigned)len,
+                                (start < p->accent_len) ? USER32_RGB(0x00, 0x33, 0x99) : USER32_RGB(0x18, 0x1A, 0x20));
     }
 
-    for (int i = 0; i < btn_count; ++i)
+    for (int i = 0; i < p->count; ++i)
     {
-        unsigned fill = (i == 0) ? USER32_RGB(0x20, 0x56, 0xC8) : USER32_RGB(0xE2, 0xE6, 0xEC);
-        unsigned fg = (i == 0) ? USER32_RGB(0xFF, 0xFF, 0xFF) : USER32_RGB(0x18, 0x1A, 0x20);
-        if (i != 0)
-            user32_gdi_fill_rect(hwnd, btns[i].x - 1, btns[i].y - 1, btns[i].w + 2, btns[i].h + 2,
-                                 USER32_RGB(0x88, 0x90, 0x9E));
-        user32_gdi_fill_rect(hwnd, btns[i].x, btns[i].y, btns[i].w, btns[i].h, fill);
+        const struct msgbox_btn* b = &p->btns[i];
+        unsigned fill = (i == focus) ? USER32_RGB(0x20, 0x56, 0xC8) : USER32_RGB(0xE2, 0xE6, 0xEC);
+        unsigned fg = (i == focus) ? USER32_RGB(0xFF, 0xFF, 0xFF) : USER32_RGB(0x18, 0x1A, 0x20);
+        if (i != focus)
+            user32_gdi_fill_rect(hwnd, b->x - 1, b->y - 1, b->w + 2, b->h + 2, USER32_RGB(0x88, 0x90, 0x9E));
+        user32_gdi_fill_rect(hwnd, b->x, b->y, b->w, b->h, fill);
         unsigned llen = 0;
-        while (btns[i].label[llen])
+        while (b->label[llen])
             ++llen;
-        int tx = btns[i].x + (btns[i].w - (int)llen * 8) / 2;
-        int ty = btns[i].y + (btns[i].h - 8) / 2;
-        if (tx < btns[i].x + 4)
-            tx = btns[i].x + 4;
-        user32_gdi_text_out(hwnd, tx, ty, btns[i].label, llen, fg);
+        int tx = b->x + (b->w - (int)llen * 8) / 2;
+        int ty = b->y + (b->h - 8) / 2;
+        if (tx < b->x + 4)
+            tx = b->x + 4;
+        user32_gdi_text_out(hwnd, tx, ty, b->label, llen, fg);
     }
 }
 
-static int user32_msgbox_modal(const char* text, const char* caption, UINT type)
+static int user32_prompt_has(const struct user32_prompt* p, int id)
 {
-    (void)win32_msgbox_core(text, caption);
-    const int def_res = user32_msgbox_result(type);
-    const int kW = 420;
-    const int kH = 200;
-    const char* title = (caption && caption[0]) ? caption : "Message";
+    for (int i = 0; i < p->count; ++i)
+        if (p->btns[i].id == id)
+            return 1;
+    return 0;
+}
+
+/* Show the prompt and wait for its answer. Returns the button id, or 0 when
+ * the prompt could not be shown or went away without an answer. Only input
+ * to the prompt's own window counts: the thread's other windows keep being
+ * served, but their mouse, keyboard and close messages are dropped, as for
+ * an owner disabled by a modal dialog. */
+static int user32_prompt_run(struct user32_prompt* p)
+{
     int scr_w = GetSystemMetrics(0 /* SM_CXSCREEN */);
     int scr_h = GetSystemMetrics(1 /* SM_CYSCREEN */);
-    int wx = (scr_w > kW) ? (scr_w - kW) / 2 : 120;
-    int wy = (scr_h > kH) ? (scr_h - kH) / 2 : 120;
+    user32_prompt_size(p, scr_h);
+    int wx = (scr_w > p->w) ? (scr_w - p->w) / 2 : 120;
+    int wy = (scr_h > p->h) ? (scr_h - p->h) / 2 : 120;
 
-    register long long r10_h __asm__("r10") = (long long)(unsigned)kH;
-    register long long r8_t __asm__("r8") = (long long)(unsigned long long)title;
+    register long long r10_h __asm__("r10") = (long long)(unsigned)p->h;
+    register long long r8_t __asm__("r8") = (long long)(unsigned long long)p->title;
     long long hrv;
     __asm__ volatile("int $0x80"
                      : "=a"(hrv)
                      : "a"((long long)SYS_WIN_CREATE), "D"((long long)(unsigned)wx), "S"((long long)(unsigned)wy),
-                       "d"((long long)(unsigned)kW), "r"(r10_h), "r"(r8_t)
+                       "d"((long long)(unsigned)p->w), "r"(r10_h), "r"(r8_t)
                      : "memory");
+    if (hrv <= 0)
+        return 0;
     HANDLE hwnd = (HANDLE)(unsigned long long)hrv;
-    if (!hwnd)
-        return def_res;
 
-    struct msgbox_btn btns[3];
-    const int btn_count = user32_msgbox_build_buttons(type, kW, kH, btns);
+    int focus = p->def;
     ShowWindow(hwnd, 5 /* SW_SHOW */);
-    user32_msgbox_paint(hwnd, kW, kH, title, text, btns, btn_count);
+    user32_prompt_paint(hwnd, p, focus);
 
-    /* Bounded interactive modal pump: immediate click/key dismissal, plus a
-     * short timeout for MB_OK (keeps headless smokes fast) and a wider window
-     * for multi-button prompts (git-askyesno QMP verification). */
-    const int kTicks = ((type & 0xFu) == MB_OK) ? 24 : 160; /* 1.2s vs 8.0s @ 50ms */
-    int result = def_res;
+    int result = p->btns[p->def].id;
     int done = 0;
+    int quit = 0;
+    int quit_code = 0;
     struct user32_msg_wire m;
-    for (int t = 0; t < kTicks && !done; ++t)
+    for (int t = 0; (p->max_polls == 0 || t < p->max_polls) && !done; t = p->max_polls ? t + 1 : 0)
     {
         user32_dispatch_inbound_sends();
         int repaint = 0;
-        for (;;)
+        while (!done)
         {
             long long prv;
             __asm__ volatile("int $0x80"
@@ -2593,56 +2648,83 @@ static int user32_msgbox_modal(const char* text, const char* caption, UINT type)
                              : "memory");
             if (prv <= 0)
                 break;
-            if (m.message == WM_QUIT || m.message == WM_CLOSE || m.message == WM_DESTROY)
+            if (m.message == WM_QUIT)
             {
-                result = ((type & 0xFu) == MB_YESNO) ? IDNO : (((type & 0xFu) == MB_OK) ? IDOK : IDCANCEL);
+                quit = 1;
+                quit_code = (int)m.wParam;
+                result = p->cancel_id;
                 done = 1;
-                break;
             }
-            if (m.message == 0x0201 /* WM_LBUTTONDOWN */)
+            else if (m.hwnd != hwnd)
+            {
+                const int input = (m.message >= 0x0100u && m.message <= 0x0109u) /* keyboard */ ||
+                                  (m.message >= 0x0200u && m.message <= 0x020Eu) /* mouse */ || m.message == WM_CLOSE;
+                if (!input)
+                    (void)user32_dispatch_core(&m);
+            }
+            else if (m.message == WM_CLOSE)
+            {
+                if (p->cancel_id != 0)
+                {
+                    result = p->cancel_id;
+                    done = 1;
+                }
+            }
+            else if (m.message == WM_DESTROY)
+            {
+                result = p->cancel_id;
+                done = 1;
+            }
+            else if (m.message == 0x0201 /* WM_LBUTTONDOWN */)
             {
                 int cx = (int)(short)(m.lParam & 0xFFFFu);
                 int cy = (int)(short)((m.lParam >> 16) & 0xFFFFu);
-                for (int i = 0; i < btn_count; ++i)
+                for (int i = 0; i < p->count && !done; ++i)
                 {
-                    if (cx >= btns[i].x && cx < btns[i].x + btns[i].w && cy >= btns[i].y && cy < btns[i].y + btns[i].h)
+                    const struct msgbox_btn* b = &p->btns[i];
+                    if (cx >= b->x && cx < b->x + b->w && cy >= b->y && cy < b->y + b->h)
                     {
-                        result = btns[i].id;
+                        result = b->id;
                         done = 1;
-                        break;
                     }
                 }
             }
             else if (m.message == 0x0100 /* WM_KEYDOWN */ || m.message == 0x0102 /* WM_CHAR */)
             {
                 unsigned vk = (unsigned)(m.wParam & 0xFFu);
+                const int down = m.message == 0x0100;
                 if (vk == 0x0Du /* VK_RETURN */)
                 {
-                    result = def_res;
+                    result = p->btns[focus].id;
                     done = 1;
                 }
                 else if (vk == 0x1Bu /* VK_ESCAPE */)
                 {
-                    result = ((type & 0xFu) == MB_YESNO) ? IDNO : (((type & 0xFu) == MB_OK) ? IDOK : IDCANCEL);
+                    if (p->cancel_id != 0)
+                    {
+                        result = p->cancel_id;
+                        done = 1;
+                    }
+                }
+                else if (down && (vk == 0x09u /* VK_TAB */ || vk == 0x27u /* VK_RIGHT */))
+                {
+                    focus = (focus + 1) % p->count;
+                    repaint = 1;
+                }
+                else if (down && vk == 0x25u /* VK_LEFT */)
+                {
+                    focus = (focus + p->count - 1) % p->count;
+                    repaint = 1;
+                }
+                else if ((vk == 'Y' || vk == 'y') && user32_prompt_has(p, IDYES))
+                {
+                    result = IDYES;
                     done = 1;
                 }
-                else if (vk == 'Y' || vk == 'y')
+                else if ((vk == 'N' || vk == 'n') && user32_prompt_has(p, IDNO))
                 {
-                    for (int i = 0; i < btn_count; ++i)
-                        if (btns[i].id == IDYES)
-                        {
-                            result = IDYES;
-                            done = 1;
-                        }
-                }
-                else if (vk == 'N' || vk == 'n')
-                {
-                    for (int i = 0; i < btn_count; ++i)
-                        if (btns[i].id == IDNO)
-                        {
-                            result = IDNO;
-                            done = 1;
-                        }
+                    result = IDNO;
+                    done = 1;
                 }
             }
             else
@@ -2653,12 +2735,103 @@ static int user32_msgbox_modal(const char* text, const char* caption, UINT type)
         if (!done)
         {
             if (repaint)
-                user32_msgbox_paint(hwnd, kW, kH, title, text, btns, btn_count);
+                user32_prompt_paint(hwnd, p, focus);
             user32_sleep_ms(50);
         }
     }
     DestroyWindow(hwnd);
+    /* The program's own message loop must still see WM_QUIT. */
+    if (quit)
+        PostQuitMessage(quit_code);
     return result;
+}
+
+static int user32_msgbox_modal(const char* text, const char* caption, UINT type)
+{
+    (void)win32_msgbox_core(text, caption);
+    struct msgbox_btn btns[3];
+    struct user32_prompt p;
+    const UINT kind = type & 0xFu;
+    p.title = (caption && caption[0]) ? caption : "Message";
+    p.text = text ? text : "";
+    p.accent_len = 0;
+    p.btns = btns;
+    p.count = user32_msgbox_build_buttons(type, 420, 200, btns);
+    p.def = (int)((type >> 8) & 3u); /* MB_DEFBUTTON1..4 */
+    if (p.def >= p.count)
+        p.def = 0;
+    if (p.def == 0 && kind == MB_ABORTRETRYIGNORE)
+        p.def = 1; /* Retry */
+    p.cancel_id = (kind == MB_YESNO) ? IDNO : ((kind == MB_OK) ? IDOK : IDCANCEL);
+    /* Bounded wait: a short timeout for MB_OK (keeps headless smokes fast)
+     * and a wider one for multi-button prompts (git-askyesno QMP check). */
+    p.max_polls = (kind == MB_OK) ? 24 : 160; /* 1.2 s vs 8.0 s @ 50 ms */
+    const int answer = user32_prompt_run(&p);
+    return answer != 0 ? answer : btns[p.def].id;
+}
+
+/* Common-button task dialog for comctl32!TaskDialog, which finds this export
+ * by name. Never answers for the user: it waits, and returns E_FAIL when the
+ * dialog could not be shown or was torn down without an answer.
+ *   buttons     TDCBF_* mask (0 = OK)
+ *   default_id  button id Enter picks; 0 or absent = the first button
+ *   cancellable Esc / close answer IDCANCEL even without a Cancel button */
+__declspec(dllexport) int DuetOsTaskDialog(HANDLE owner, const wchar_t16* title, const wchar_t16* instruction,
+                                           const wchar_t16* content, unsigned buttons, int default_id, int cancellable,
+                                           int* pressed)
+{
+    static const struct
+    {
+        unsigned flag;
+        int id;
+        const char* label;
+    } kCommon[] = {{0x01u, IDOK, "OK"},       {0x02u, IDYES, "Yes"},       {0x04u, IDNO, "No"},
+                   {0x10u, IDRETRY, "Retry"}, {0x08u, IDCANCEL, "Cancel"}, {0x20u, 8 /* IDCLOSE */, "Close"}};
+    struct msgbox_btn btns[6];
+    struct user32_prompt p;
+    char title_a[WIN_TITLE_MAX];
+    char text[1024];
+    unsigned at = 0;
+    (void)owner; /* GAP: not centred over the owner - revisit with owned windows. */
+
+    win32_w_to_ascii(title, title_a, WIN_TITLE_MAX);
+    win32_w_to_ascii(instruction, text, 256);
+    while (text[at])
+        ++at;
+    p.accent_len = (int)at;
+    if (at != 0 && content && content[0])
+    {
+        text[at++] = '\n';
+        text[at++] = '\n';
+    }
+    win32_w_to_ascii(content, text + at, (unsigned)sizeof(text) - at);
+
+    if ((buttons & 0x3Fu) == 0u)
+        buttons = 0x01u;
+    p.count = 0;
+    p.def = 0;
+    for (unsigned i = 0; i < sizeof(kCommon) / sizeof(kCommon[0]); ++i)
+    {
+        if ((buttons & kCommon[i].flag) == 0u)
+            continue;
+        if (kCommon[i].id == default_id)
+            p.def = p.count;
+        btns[p.count].id = kCommon[i].id;
+        btns[p.count].label = kCommon[i].label;
+        ++p.count;
+    }
+    p.title = title_a[0] ? title_a : "Message";
+    p.text = text;
+    p.btns = btns;
+    p.cancel_id = (cancellable || (buttons & 0x08u) != 0u) ? IDCANCEL : 0;
+    p.max_polls = 0;
+    (void)win32_msgbox_core(text, p.title);
+    const int answer = user32_prompt_run(&p);
+    if (answer == 0)
+        return (int)0x80004005u; /* E_FAIL */
+    if (pressed)
+        *pressed = answer;
+    return 0; /* S_OK */
 }
 
 __declspec(dllexport) int MessageBoxA(HANDLE h, const char* text, const char* caption, UINT type)
@@ -5195,7 +5368,7 @@ __declspec(dllexport) BOOL GetCursorPos(void* p)
                      : "=a"(rv)
                      : "a"((long long)SYS_WIN_GET_CURSOR), "D"((long long)(unsigned long long)p)
                      : "memory");
-    return rv ? 1 : 0;
+    return rv > 0; /* a refusal is negative */
 }
 __declspec(dllexport) BOOL SetCursorPos(int x, int y)
 {
@@ -5204,7 +5377,7 @@ __declspec(dllexport) BOOL SetCursorPos(int x, int y)
                      : "=a"(rv)
                      : "a"((long long)SYS_WIN_SET_CURSOR), "D"((long long)(unsigned)x), "S"((long long)(unsigned)y)
                      : "memory");
-    return rv ? 1 : 0;
+    return rv > 0;
 }
 /* SetCursor — translate the HCURSOR (IDC_* sentinel) into a
  * GdiCursorShape and issue SYS_GDI_SET_CURSOR. Return value is
@@ -5360,15 +5533,53 @@ __declspec(dllexport) HANDLE CreateCursor(HANDLE hInstance, int xHot, int yHot, 
 }
 
 /* --- Clipboard --- */
-/* v1: Win32's OpenClipboard / Close / Empty pattern is
- * effectively stateless — we don't reference-count owners, so
- * Open always "succeeds" and Empty wipes the text. Only the
- * CF_TEXT format is bridged; other formats return null. */
-#define CF_TEXT 1
+/* The kernel owns one system-wide text clipboard and serves it to the
+ * foreground program (or a kCapInput holder); everyone else reads "empty".
+ * Open / Close only satisfy the Win32 protocol: owners are not tracked.
+ * GAP: text formats only (CF_TEXT, CF_UNICODETEXT) - revisit when the kernel
+ * clipboard can carry typed blobs. */
+static int user32_clip_sys_set(const char* utf8)
+{
+    long long rv;
+    __asm__ volatile("int $0x80"
+                     : "=a"(rv)
+                     : "a"((long long)SYS_WIN_CLIP_SET_TEXT), "D"((long long)(unsigned long long)utf8)
+                     : "memory");
+    return (int)rv;
+}
+static int user32_clip_sys_get(char* dst, unsigned cap)
+{
+    long long rv;
+    __asm__ volatile("int $0x80"
+                     : "=a"(rv)
+                     : "a"((long long)SYS_WIN_CLIP_GET_TEXT), "D"((long long)(unsigned long long)dst),
+                       "S"((long long)cap)
+                     : "memory");
+    return (int)rv;
+}
+static void* user32_heap_alloc(unsigned bytes)
+{
+    long long rv;
+    __asm__ volatile("int $0x80" : "=a"(rv) : "a"((long long)SYS_HEAP_ALLOC), "D"((long long)bytes) : "memory");
+    return (rv > 0) ? (void*)rv : (void*)0;
+}
+static void user32_heap_free(void* p)
+{
+    long long rv;
+    __asm__ volatile("int $0x80"
+                     : "=a"(rv)
+                     : "a"((long long)SYS_HEAP_FREE), "D"((long long)(unsigned long long)p)
+                     : "memory");
+    (void)rv;
+}
+#define user32_clip_heap_alloc user32_heap_alloc
+#define user32_clip_heap_free user32_heap_free
+#include "user32_clip_impl.h"
 
 __declspec(dllexport) BOOL OpenClipboard(HANDLE owner)
 {
     (void)owner;
+    user32_clip_new_session();
     return 1;
 }
 __declspec(dllexport) BOOL CloseClipboard(void)
@@ -5377,46 +5588,33 @@ __declspec(dllexport) BOOL CloseClipboard(void)
 }
 __declspec(dllexport) BOOL EmptyClipboard(void)
 {
-    long long rv;
-    __asm__ volatile("int $0x80"
-                     : "=a"(rv)
-                     : "a"((long long)SYS_WIN_CLIP_SET_TEXT), "D"((long long)(unsigned long long)"")
-                     : "memory");
-    (void)rv;
-    return 1;
+    user32_clip_new_session();
+    return user32_clip_sys_set("") > 0;
 }
-/* GetClipboardData returns an HGLOBAL that points at a buffer
- * the caller can read. v1 synthesises a thread-local 1-KiB
- * buffer and fills it from the kernel's copy; callers are
- * expected to copy out before any subsequent GetClipboardData
- * call (matches Win32's "don't free this handle" convention). */
-static char s_clipboard_shadow[1024];
+/* The returned HGLOBAL is a process-heap block owned by user32: the caller
+ * copies it out and does not free it, as on Windows. */
 __declspec(dllexport) HANDLE GetClipboardData(UINT fmt)
 {
-    if (fmt != CF_TEXT)
-        return (HANDLE)0;
-    long long rv;
-    __asm__ volatile("int $0x80"
-                     : "=a"(rv)
-                     : "a"((long long)SYS_WIN_CLIP_GET_TEXT), "D"((long long)(unsigned long long)s_clipboard_shadow),
-                       "S"((long long)sizeof(s_clipboard_shadow))
-                     : "memory");
-    (void)rv;
-    /* Always return the shadow — empty clipboard reads as an
-     * empty C string, which most callers handle via strlen. */
-    return (HANDLE)s_clipboard_shadow;
+    return (HANDLE)user32_clip_get(fmt);
 }
 __declspec(dllexport) HANDLE SetClipboardData(UINT fmt, HANDLE h)
 {
-    if (fmt != CF_TEXT || !h)
-        return (HANDLE)0;
-    long long rv;
-    __asm__ volatile("int $0x80"
-                     : "=a"(rv)
-                     : "a"((long long)SYS_WIN_CLIP_SET_TEXT), "D"((long long)(unsigned long long)h)
-                     : "memory");
-    (void)rv;
-    return h;
+    return user32_clip_set(fmt, (const void*)h) ? h : (HANDLE)0;
+}
+__declspec(dllexport) BOOL IsClipboardFormatAvailable(UINT format)
+{
+    return user32_clip_available(format);
+}
+/* Text is always offered in both formats, the richer one first. */
+__declspec(dllexport) int CountClipboardFormats(void)
+{
+    return user32_clip_available(USER32_CF_UNICODETEXT) ? 2 : 0;
+}
+__declspec(dllexport) UINT EnumClipboardFormats(UINT format)
+{
+    if (format == 0u && user32_clip_available(USER32_CF_UNICODETEXT))
+        return USER32_CF_UNICODETEXT;
+    return (format == USER32_CF_UNICODETEXT) ? USER32_CF_TEXT : 0u;
 }
 
 /* --- Keyboard state --- */
@@ -5427,7 +5625,7 @@ __declspec(dllexport) short GetKeyState(int vk)
                      : "=a"(rv)
                      : "a"((long long)SYS_WIN_GET_KEYSTATE), "D"((long long)(unsigned)vk)
                      : "memory");
-    return (short)rv;
+    return user32_keystate_from_syscall(rv);
 }
 __declspec(dllexport) short GetAsyncKeyState(int vk)
 {
@@ -6692,18 +6890,14 @@ __declspec(dllexport) BOOL InsertMenuA(HANDLE menu, UINT pos, UINT flags, unsign
     struct user32_menu* m = user32_menu_resolve(menu);
     if (!m || m->count >= USER32_MENU_ITEM_CAP)
         return 0;
-    /* MF_BYPOSITION (0x400) — `pos` is an index. v0 ignores
-     * MF_BYCOMMAND lookup and always treats pos as an index,
-     * clamped. */
-    unsigned at = pos;
-    if (at > m->count)
-        at = m->count;
-    /* Shift items to make room at `at`. */
-    for (unsigned i = m->count; i > at; --i)
-        m->items[i] = m->items[i - 1];
-    ++m->count;
-    /* Reuse Append's translation by rewriting in place. */
-    --m->count;
+    /* MF_BYPOSITION (0x400): `pos` is an index, past the end appends.
+     * Otherwise it names the item to insert before; unknown ids append. */
+    unsigned at = 0;
+    if ((flags & 0x400) != 0)
+        at = (pos < m->count) ? pos : m->count;
+    else
+        while (at < m->count && m->items[at].action_id != pos)
+            ++at;
     BOOL ok = AppendMenuA(menu, flags, item_id, text); /* appends at old end */
     if (!ok)
         return 0;
@@ -7547,7 +7741,28 @@ __declspec(dllexport) DWORD GetWindowThreadProcessId(HANDLE hwnd, DWORD* pid)
     return (DWORD)owner[1];
 }
 
-/* Multi-monitor enumeration — single-monitor sentinel. */
+/* Multi-monitor enumeration: one monitor (handle 0x9001), the size of the
+ * current mode. */
+#include "user32_spi_core.h"
+
+static void user32_spi_env(User32SpiEnv* env); /* defined with the SPI calls */
+
+/* MONITORINFO: rcMonitor, rcWork, dwFlags. LONG is 32-bit. */
+static void user32_monitor_fill(DWORD* p)
+{
+    User32SpiEnv env;
+    int* l = (int*)(p + 1);
+    user32_spi_env(&env);
+    l[0] = 0;
+    l[1] = 0;
+    l[2] = env.screen_w;
+    l[3] = env.screen_h;
+    l[4] = env.work_left;
+    l[5] = env.work_top;
+    l[6] = env.work_right;
+    l[7] = env.work_bottom;
+    p[9] = 1; /* MONITORINFOF_PRIMARY */
+}
 
 __declspec(dllexport) BOOL EnumDisplayMonitors(void* dc, const void* clip, void* fn, long long lparam)
 {
@@ -7556,7 +7771,9 @@ __declspec(dllexport) BOOL EnumDisplayMonitors(void* dc, const void* clip, void*
     cb_t cb = (cb_t)fn;
     if (cb == (cb_t)0)
         return 1;
-    long rect[4] = {0, 0, 1024, 768};
+    User32SpiEnv env;
+    user32_spi_env(&env);
+    int rect[4] = {0, 0, env.screen_w, env.screen_h};
     cb((void*)(unsigned long long)0x9001, dc, rect, lparam);
     return 1;
 }
@@ -7588,16 +7805,7 @@ __declspec(dllexport) BOOL GetMonitorInfoW(void* m, void* info)
     DWORD* p = (DWORD*)info;
     if (p[0] < 40)
         return 0;
-    long* l = (long*)(p + 1);
-    l[0] = 0;
-    l[1] = 0;
-    l[2] = 1024;
-    l[3] = 768;
-    l[4] = 0;
-    l[5] = 0;
-    l[6] = 1024;
-    l[7] = 768;
-    p[9] = 1; /* MONITORINFOF_PRIMARY */
+    user32_monitor_fill(p);
     if (p[0] >= 104u)
     {
         wchar_t16* dev = (wchar_t16*)((unsigned char*)info + 40);
@@ -7817,25 +8025,66 @@ __declspec(dllexport) BOOL GetClassInfoExW(void* hInst, const wchar_t16* class_n
     return 1;
 }
 
-/* CreateAcceleratorTableW — sentinel handle. */
+/* Accelerator tables built at run time. The handle is a heap block: an
+ * ACCEL_TABLE header followed by its rows in the 8-byte resource layout
+ * (fVirt, key, cmd, padding) TranslateAccelerator walks. The caller's ACCEL
+ * array is 6 bytes per row: BYTE fVirt, padding, WORD key, WORD cmd. */
+#define USER32_ACCEL_MAX_ROWS 4096
+
 __declspec(dllexport) void* CreateAcceleratorTableW(void* accels, int n)
 {
-    (void)accels;
-    if (n <= 0)
+    const unsigned char* src = (const unsigned char*)accels;
+    if (!src || n <= 0 || n > USER32_ACCEL_MAX_ROWS)
         return (void*)0;
-    return (void*)(unsigned long long)0xACE10001;
+    ACCEL_TABLE* tbl = (ACCEL_TABLE*)user32_heap_alloc((unsigned)sizeof(ACCEL_TABLE) + (unsigned)n * 8u);
+    if (!tbl)
+        return (void*)0;
+    unsigned char* rows = (unsigned char*)(tbl + 1);
+    for (int i = 0; i < n; ++i)
+    {
+        unsigned char* row = rows + i * 8;
+        row[0] = src[i * 6];
+        row[1] = 0;
+        for (int b = 2; b < 6; ++b)
+            row[b] = src[i * 6 + b];
+        row[6] = 0;
+        row[7] = 0;
+    }
+    tbl->count = (unsigned)n;
+    tbl->entries = rows;
+    return tbl;
 }
 
+__declspec(dllexport) void* CreateAcceleratorTableA(void* accels, int n)
+{
+    return CreateAcceleratorTableW(accels, n);
+}
+
+/* Without a buffer: the number of rows. Otherwise copies up to `n` rows. */
 __declspec(dllexport) int CopyAcceleratorTableW(void* h, void* dst, int n)
 {
-    (void)h;
-    (void)dst;
-    return n; /* return requested count */
+    const ACCEL_TABLE* tbl = (const ACCEL_TABLE*)h;
+    unsigned char* out = (unsigned char*)dst;
+    if (!tbl)
+        return 0;
+    if (!out)
+        return (int)tbl->count;
+    int i = 0;
+    for (; i < n && (unsigned)i < tbl->count; ++i)
+        for (int b = 0; b < 6; ++b)
+            out[i * 6 + b] = (b == 1) ? 0 : tbl->entries[i * 8 + b];
+    return i;
 }
 
 __declspec(dllexport) BOOL DestroyAcceleratorTable(void* h)
 {
-    (void)h;
+    ACCEL_TABLE* tbl = (ACCEL_TABLE*)h;
+    if (!tbl)
+        return 0;
+    /* A table loaded from resources lives in the static pool. */
+    if (tbl >= g_accel_pool && tbl < g_accel_pool + USER32_MAX_ACCEL_TABLES)
+        return 1;
+    user32_heap_free(tbl);
     return 1;
 }
 
@@ -7950,8 +8199,7 @@ static int user32_spi_reg(unsigned op, user32_spi_word a1, user32_spi_word a2, u
     return (int)rv;
 }
 
-/* Screen geometry for the SPI model. The compositor does not report
- * its work area to user mode, so the work area is the whole screen. */
+/* Screen and work-area geometry, for the SPI model and the monitor calls. */
 static void user32_spi_env(User32SpiEnv* env)
 {
     int w = GetSystemMetrics(0 /* SM_CXSCREEN */);
@@ -7962,10 +8210,8 @@ static void user32_spi_env(User32SpiEnv* env)
         h = 768;
     env->screen_w = w;
     env->screen_h = h;
-    env->work_left = 0;
-    env->work_top = 0;
-    env->work_right = w;
-    env->work_bottom = h;
+    user32_spi_set_work_area(env, (unsigned int)GetSystemMetrics(USER32_METRIC_WORK_LT),
+                             (unsigned int)GetSystemMetrics(USER32_METRIC_WORK_RB));
     env->ptr_size = (unsigned)sizeof(void*);
 }
 
@@ -7991,16 +8237,7 @@ __declspec(dllexport) BOOL GetMonitorInfoA(void* m, void* info)
     DWORD* p = (DWORD*)info;
     if (p[0] < 40)
         return 0;
-    long* l = (long*)(p + 1);
-    l[0] = 0;
-    l[1] = 0;
-    l[2] = 1024;
-    l[3] = 768;
-    l[4] = 0;
-    l[5] = 0;
-    l[6] = 1024;
-    l[7] = 768;
-    p[9] = 1;
+    user32_monitor_fill(p);
     if (p[0] >= 72)
     {
         char* dev = (char*)((unsigned char*)info + 40);
@@ -10026,12 +10263,6 @@ __declspec(dllexport) BOOL SetRect(int* lprc, int xLeft, int yTop, int xRight, i
     return 1;
 }
 
-__declspec(dllexport) BOOL IsClipboardFormatAvailable(UINT format)
-{
-    (void)format;
-    return 0;
-}
-
 __declspec(dllexport) HANDLE GetPropA(HANDLE hwnd, const char* lpString)
 {
     if (!hwnd || !lpString)
@@ -10083,36 +10314,92 @@ __declspec(dllexport) HANDLE RemovePropA(HANDLE hwnd, const char* lpString)
     return RemovePropW(hwnd, w);
 }
 
+/* Window DCs are HWND | this tag (GetDC / BeginPaint here and in gdi32);
+ * memory DCs are bare kernel handles (kGdiTagMemDC). */
+#define USER32_WINDOW_DC_TAG 0xDC00000000ULL
+#define USER32_KGDI_TAG_MASK 0x0F000000ULL
+#define USER32_KGDI_TAG_MEMDC 0x01000000ULL
+
+/* gdi32's export, or NULL when the process has no gdi32. Brushes are gdi32
+ * objects, so a program holding a real one always has it loaded. */
+static void* user32_gdi32_export(const char* name)
+{
+    static const char kGdi32[] = "gdi32.dll";
+    long long base;
+    long long fn;
+    __asm__ volatile("int $0x80"
+                     : "=a"(base)
+                     : "a"((long long)SYS_DLL_BASE_BY_NAME), "D"((long long)(unsigned long long)kGdi32),
+                       "S"((long long)(sizeof(kGdi32) - 1))
+                     : "memory");
+    if (base <= 0)
+        return (void*)0;
+    __asm__ volatile("int $0x80"
+                     : "=a"(fn)
+                     : "a"(57LL /* SYS_DLL_PROC_ADDRESS */), "D"(base), "S"((long long)(unsigned long long)name)
+                     : "memory");
+    return (fn > 0) ? (void*)fn : (void*)0;
+}
+
 __declspec(dllexport) int FillRect(HANDLE hdc, const int* lprc, HANDLE hbr)
 {
+    typedef int (*fill_fn)(HANDLE, const void*, HANDLE);
+    typedef int (*get_object_fn)(HANDLE, int, void*);
+    static fill_fn s_gdi_fill;
+    static get_object_fn s_gdi_get_object;
+    const unsigned long long dc = (unsigned long long)hdc;
+    const unsigned long long br = (unsigned long long)hbr;
+    const int window_dc = (dc & USER32_WINDOW_DC_TAG) == USER32_WINDOW_DC_TAG;
+    DWORD colour = 0x00FFFFFFu;
+    long long rv = 0;
     if (!hdc || !lprc)
         return 0;
-    int w = lprc[2] - lprc[0];
-    int h = lprc[3] - lprc[1];
-    if (w <= 0 || h <= 0)
+    if (lprc[2] <= lprc[0] || lprc[3] <= lprc[1])
         return 1;
-    unsigned long long hdc_v = (unsigned long long)hdc;
-    unsigned long long hwnd_v = hdc_v & ~0x47440000ULL;
-    DWORD colour = 0x00FFFFFFu;
-    unsigned long long br_v = (unsigned long long)hbr;
-    if (br_v > 0 && br_v <= 32)
-        colour = GetSysColor((int)(br_v - 1));
-    else if ((br_v & 0xFFFF000000000000ULL) == 0x0001000000000000ULL)
-        colour = (DWORD)(br_v & 0x00FFFFFFu);
-    if (hwnd_v != 0)
+    if (br > 0 && br <= 32)
     {
-        register long long r10 __asm__("r10") = (long long)w;
-        register long long r8 __asm__("r8") = (long long)h;
+        colour = GetSysColor((int)(br - 1)); /* the COLOR_x + 1 form */
+    }
+    else if (window_dc)
+    {
+        /* gdi32 knows the brush's colour and the DC's clip region. */
+        if (!s_gdi_fill)
+            s_gdi_fill = (fill_fn)user32_gdi32_export("FillRect");
+        if (s_gdi_fill)
+            return s_gdi_fill(hdc, lprc, hbr);
+    }
+    else
+    {
+        unsigned logbrush[4] = {0, 0, 0, 0}; /* LOGBRUSH: lbStyle, lbColor, lbHatch */
+        if (!s_gdi_get_object)
+            s_gdi_get_object = (get_object_fn)user32_gdi32_export("GetObjectA");
+        if (s_gdi_get_object && s_gdi_get_object(hbr, (int)sizeof(logbrush), logbrush) > 0)
+        {
+            if (logbrush[0] == 1u) /* BS_NULL */
+                return 1;
+            colour = logbrush[1];
+        }
+    }
+    if (window_dc)
+    {
+        register long long r10 __asm__("r10") = (long long)lprc[2] - lprc[0];
+        register long long r8 __asm__("r8") = (long long)lprc[3] - lprc[1];
         register long long r9 __asm__("r9") = (long long)(unsigned long long)colour;
-        long long rv;
         __asm__ volatile("int $0x80"
                          : "=a"(rv)
-                         : "a"((long long)USER32_SYS_GDI_FILL_RECT), "D"((long long)hwnd_v), "S"((long long)lprc[0]),
-                           "d"((long long)lprc[1]), "r"(r10), "r"(r8), "r"(r9)
+                         : "a"((long long)USER32_SYS_GDI_FILL_RECT), "D"((long long)(dc & ~USER32_WINDOW_DC_TAG)),
+                           "S"((long long)lprc[0]), "d"((long long)lprc[1]), "r"(r10), "r"(r8), "r"(r9)
                          : "memory");
-        (void)rv;
     }
-    return 1;
+    else if ((dc & USER32_KGDI_TAG_MASK) == USER32_KGDI_TAG_MEMDC)
+    {
+        __asm__ volatile("int $0x80"
+                         : "=a"(rv)
+                         : "a"(105LL /* SYS_GDI_FILL_RECT_USER */), "D"((long long)dc),
+                           "S"((long long)(unsigned long long)lprc), "d"((long long)(unsigned long long)colour)
+                         : "memory");
+    }
+    return rv > 0;
 }
 
 /* Pointer input stubs for modern UnityPlayer / Godot4 (no touch/pen hardware). */

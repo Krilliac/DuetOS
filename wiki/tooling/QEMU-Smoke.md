@@ -286,7 +286,9 @@ phase-named message instead of timing out the full wall budget.
 | Fail  | `0x40\|ord`| `0x81`..`0x99`| a `RunPhase` callback returned Err |
 | Panic | `0x70\|ord`| `0xE1`..`0xF9`| kernel panic (incl. boot selftest) |
 
-Hung / Fail / Panic only `TestExit` under a smoke profile; bare-metal
+Hung / Fail / Panic only `TestExit` under a smoke profile (a panic on a
+machine without `isa-debug-exit` then ends as any other: watchdog
+countdown, key wait); bare-metal
 / interactive boots keep BSoD-and-halt and the existing init-wedge
 escalation.
 
@@ -369,7 +371,8 @@ types into the login form; the script reads the `[boot] login gate up` line),
 3 is `bringup-complete` never appearing. CI runs it as the `gfx-clean-smoke`
 job in `build.yml` (needs `build-debug`: the smoke boots with autologin=1,
 which release kernels will not honour) and uploads `gfx-clean.serial.log` on
-failure. `gfx stats` and `gfx recompose` are ungated because COM1 is never an
+failure. The rolling channels wait for it (`publish-rolling` and the download
+snapshot before it), since it passed in ten main runs in a row. `gfx stats` and `gfx recompose` are ungated because COM1 is never an
 admin line; bare `gfx` stays admin-only. Kernel log records can land in the
 middle of a reply, so the script cuts them out before it matches.
 `tools/test/test-gfx-clean-smoke-contract.py` pins the gates, runs the script's

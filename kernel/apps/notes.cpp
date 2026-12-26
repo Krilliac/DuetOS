@@ -121,6 +121,7 @@ inline bool RegisterNotesA11y(u32 a11y_win_id, u32 locale_session_id = 0u)
 #include "drivers/video/theme.h"
 #include "fs/fat32.h"
 #include "i18n/live_ui_hooks.h"
+#include "security/auth.h"
 #include "security/login.h"
 
 namespace duetos::apps::notes
@@ -380,6 +381,7 @@ constinit char g_status_text[80] = {};
 using duetos::drivers::video::ChromeTextRole;
 using duetos::drivers::video::ChromeTextWeight;
 using duetos::drivers::video::app_widgets::AppButton;
+using duetos::drivers::video::app_widgets::AppButtonWidthFor;
 using duetos::drivers::video::app_widgets::AppLabel;
 using duetos::drivers::video::app_widgets::AppToolbar;
 using duetos::drivers::video::app_widgets::Compose;
@@ -472,10 +474,21 @@ void RebindToolbarBounds(u32 cx, u32 cy, u32 cw, u32 ch)
         &g_notes.chain.tail.tail.tail.head,
         &g_notes.chain.tail.tail.tail.tail.head,
     };
+    // Each key as wide as its word, as in Files. In a window too narrow for
+    // that the keys share one width and AppButton shrinks or cuts the words.
+    u32 key_w[4];
+    u32 total = 2U * kToolbarPadX + 3U * kToolbarBtnGap;
     for (u32 i = 0; i < 4; ++i)
     {
-        buttons[i]->bounds = Rect{cx + kToolbarPadX + i * (kToolbarBtnW + kToolbarBtnGap), cy + kToolbarPadY,
-                                  kToolbarBtnW, kToolbarBtnH};
+        key_w[i] = AppButtonWidthFor(buttons[i]->label, buttons[i]->weight, kToolbarBtnW);
+        total += key_w[i];
+    }
+    u32 key_x = cx + kToolbarPadX;
+    for (u32 i = 0; i < 4; ++i)
+    {
+        const u32 w = (total <= cw) ? key_w[i] : kToolbarBtnW;
+        buttons[i]->bounds = Rect{key_x, cy + kToolbarPadY, w, kToolbarBtnH};
+        key_x += w + kToolbarBtnGap;
     }
 
     auto& label = g_notes.chain.tail.tail.tail.tail.tail.head;
@@ -1392,8 +1405,18 @@ bool NotesOnDrop(const duetos::drivers::video::DndPayload& payload, u32 /*cx*/, 
     bool lossy = false;
     u64 slot_pos = 0;
     u64 slot_gen = 0;
+    const u64 session = duetos::core::AuthCurrentSession().generation;
     const bool ok = detail::StageLoadFromPath(name, staged, detail::kBufCap, &staged_len, &lossy, &slot_pos, &slot_gen);
     duetos::drivers::video::CompositorLock();
+    if (duetos::core::AuthCurrentSession().generation != session)
+    {
+        // The desktop changed hands during the read and Notes was scrubbed.
+        duetos::drivers::video::CompositorUnlock();
+        volatile char* text = staged;
+        for (u32 i = 0; i < sizeof(staged); ++i)
+            text[i] = '\0';
+        return false;
+    }
     if (ok)
     {
         // A dropped file is an opened file: Save asks, then writes it back

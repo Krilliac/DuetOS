@@ -65,7 +65,9 @@ typedef int VkResult;
 #define VK_ERROR_OUT_OF_HOST_MEMORY (-1)
 #define VK_ERROR_OUT_OF_DEVICE_MEMORY (-2)
 #define VK_ERROR_INITIALIZATION_FAILED (-3)
+#define VK_ERROR_DEVICE_LOST (-4)
 #define VK_ERROR_EXTENSION_NOT_PRESENT (-7)
+#define VK_ERROR_FEATURE_NOT_PRESENT (-8)
 #define VK_ERROR_OUT_OF_DATE_KHR (-1000001004)
 
 /* SYS_VK_CALL VkOp_WaitForFences ABI. Mirrors
@@ -102,6 +104,7 @@ typedef unsigned long long VkQueue;
 
 #define DV_NO_BUILTIN __attribute__((no_builtin("memset", "memcpy", "memcmp", "memmove")))
 
+#ifndef DUETOS_VK_HOST_SYSCALLS /* tests/host/vulkan_1_host.c brings its own */
 static DV_NO_BUILTIN inline long long vk_syscall2(long long op, long long a1, long long a2)
 {
     long long rv;
@@ -142,6 +145,7 @@ static DV_NO_BUILTIN inline long long vk_syscall5(long long op, long long a1, lo
                      : "memory");
     return rv;
 }
+#endif
 
 /* SYS_VK_CALL op-codes — must stay in sync with VkOp in
  * kernel/syscall/syscall.h. */
@@ -228,9 +232,10 @@ enum
     VkOp_ResetCommandPool = 78,
     VkOp_QueueSubmitWithFence = 79,
     VkOp_CmdPushConstants = 80,
-    VkOp_SetVertexInputDuet = 81,
+    VkOp_SetPipelineState = 81,
     VkOp_PresentClient = 82,
     VkOp_UpdateDescriptorSetSampled = 83,
+    VkOp_CmdDrawInstanced = 84,
 };
 
 /* Additional Vulkan types we need for the create paths. */
@@ -255,6 +260,13 @@ typedef unsigned long long VkPipeline;
 typedef unsigned long long VkDescriptorSetLayout;
 typedef unsigned long long VkDescriptorPool;
 typedef unsigned long long VkDescriptorSet;
+
+/* Two u32 values in one syscall register. Unsigned: shifting a large value into
+ * the sign bit of a long long is undefined. */
+static inline long long dv_pack32(UINT32 hi, UINT32 lo)
+{
+    return (long long)(((UINT64)hi << 32) | (UINT64)lo);
+}
 
 static DV_NO_BUILTIN void dv_zero(void* dst, SIZE_T n)
 {
@@ -839,13 +851,11 @@ static UINT32 dv_pack_clear_argb(const float* color)
     for (int i = 0; i < 4; ++i)
     {
         float c = color[i];
-        if (c < 0.f)
+        if (!(c > 0.f)) /* NaN too */
             c = 0.f;
         else if (c > 1.f)
             c = 1.f;
-        UINT32 q = (UINT32)(c * 255.f);
-        if (q > 255u)
-            q = 255u;
+        const UINT32 q = (UINT32)(c * 255.f + 0.49f); /* as dxr_unorm8 in dx_raster.h */
         const int sh = (i == 0) ? 16 : (i == 1) ? 8 : (i == 2) ? 0 : 24;
         argb |= (q << sh);
     }
@@ -885,16 +895,18 @@ VkResult vkQueueSubmit(VkQueue queue, UINT32 submitCount, const void* pSubmits, 
         const UINT64 f = (i + 1u == submitCount) ? fence : 0u;
         const long long ok = vk_syscall5(VkOp_QueueSubmitWithFence, 0, (long long)queue, (long long)cb_count,
                                          (long long)(SIZE_T)cbs, (long long)f);
+        if (ok == 2) /* the commands were cut short: work budget of one submit */
+            return VK_ERROR_DEVICE_LOST;
         if (ok != 1)
             return VK_ERROR_INITIALIZATION_FAILED;
     }
     return VK_SUCCESS;
 }
 
-/* Pipeline / render pass / draw. v0 ignores most of the
- * pCreateInfo fields — only the handles in the per-op signature
- * are honoured (descriptor set layouts, render pass attachments,
- * shader stages, vertex input descriptions). The pipeline-layout
+/* Pipeline / render pass / draw. A graphics pipeline carries its
+ * fixed state to the kernel (dv_translate_pipeline_state); layouts
+ * and render passes are still handles only (descriptor set layouts,
+ * render pass attachments). The pipeline-layout
  * + render-pass + pipeline handles still flow through so a real
  * Vulkan PE's create chain compiles cleanly. */
 
@@ -937,52 +949,231 @@ void vkDestroyRenderPass(VkDevice device, VkRenderPass renderPass, const void* p
     (void)vk_syscall3(VkOp_DestroyRenderPass, 0, (long long)device, (long long)renderPass);
 }
 
-struct dv_vtx_attr_duet
+/* Argument block of VkOp_SetPipelineState: VkPipelineStateDuet in
+ * kernel/subsystems/graphics/graphics.h. All members are 32 bits wide; floats
+ * travel as their bits. */
+struct dv_pipeline_state
 {
-    UINT32 location;
-    UINT32 binding;
-    UINT32 offset_bytes;
-    UINT32 byte_size;
-};
-
-struct dv_set_vertex_input_args
-{
-    UINT32 binding;
-    UINT32 stride_bytes;
+    UINT32 size;
+    UINT32 flags; /* DV_PIPE_* */
+    UINT32 topology;
+    UINT32 cull_mode;
+    UINT32 front_face;
+    UINT32 depth_compare;
+    UINT32 stencil_front[7]; /* VkStencilOpState */
+    UINT32 stencil_back[7];
+    UINT32 blend[6]; /* src colour, dst colour, colour op, src alpha, dst alpha, alpha op */
+    UINT32 color_write_mask;
+    UINT32 viewport[6]; /* VkViewport */
+    UINT32 scissor[4];  /* VkRect2D */
+    UINT32 binding_count;
     UINT32 attribute_count;
-    UINT32 pad;
-    struct dv_vtx_attr_duet attrs[8];
+    UINT32 bindings[4][3];   /* VkVertexInputBindingDescription */
+    UINT32 attributes[8][4]; /* VkVertexInputAttributeDescription */
 };
+_Static_assert(sizeof(struct dv_pipeline_state) == 332, "VkPipelineStateDuet");
 
-static UINT32 dv_vk_format_bytes(UINT32 fmt)
+#define DV_PIPE_RASTER_DISCARD 0x01u
+#define DV_PIPE_PRIMITIVE_RESTART 0x02u
+#define DV_PIPE_DEPTH_TEST 0x04u
+#define DV_PIPE_DEPTH_WRITE 0x08u
+#define DV_PIPE_STENCIL_TEST 0x10u
+#define DV_PIPE_BLEND 0x20u
+#define DV_PIPE_DYNAMIC_VIEWPORT 0x40u
+#define DV_PIPE_DYNAMIC_SCISSOR 0x80u
+
+static inline UINT32 dv_rd32(const BYTE* base, UINT32 offset)
 {
-    switch (fmt)
+    return *(const UINT32*)(base + offset);
+}
+
+static inline const BYTE* dv_rdptr(const BYTE* base, UINT32 offset)
+{
+    return *(const BYTE* const*)(base + offset);
+}
+
+static DV_NO_BUILTIN void dv_copy_u32(UINT32* dst, const BYTE* src, UINT32 count)
+{
+    for (UINT32 i = 0; i < count; ++i)
+        dst[i] = dv_rd32(src, i * 4u);
+}
+
+/* VkPipelineDynamicStateCreateInfo: dynamicStateCount@20, pDynamicStates@24.
+ * Sets *stencil when a stencil mask or reference is dynamic. 0 for a state that
+ * has no command here. */
+static int dv_read_dynamic_state(const BYTE* dyn, struct dv_pipeline_state* s, int* stencil)
+{
+    const UINT32 count = dv_rd32(dyn, 20);
+    const BYTE* states = dv_rdptr(dyn, 24);
+    if (count > 0u && states == NULL)
+        return 0;
+    for (UINT32 i = 0; i < count; ++i)
     {
-    case 98:
-    case 99:
-    case 100: /* R32_* */
-    case 37:
-    case 44: /* R8G8B8A8 / B8G8R8A8 */
-        return 4u;
-    case 101:
-    case 102:
-    case 103: /* R32G32_* */
-        return 8u;
-    case 104:
-    case 105:
-    case 106: /* R32G32B32_* */
-        return 12u;
-    case 107:
-    case 108:
-    case 109: /* R32G32B32A32_* */
-    default:
-        return 16u;
+        switch (dv_rd32(states, i * 4u))
+        {
+        case 0: /* VIEWPORT */
+            s->flags |= DV_PIPE_DYNAMIC_VIEWPORT;
+            break;
+        case 1: /* SCISSOR */
+            s->flags |= DV_PIPE_DYNAMIC_SCISSOR;
+            break;
+        case 2: /* LINE_WIDTH: triangles only */
+        case 3: /* DEPTH_BIAS, BLEND_CONSTANTS, DEPTH_BOUNDS: a pipeline */
+        case 4: /* that uses one of them is refused anyway */
+        case 5:
+            break;
+        case 6: /* STENCIL_COMPARE_MASK, _WRITE_MASK, _REFERENCE */
+        case 7:
+        case 8:
+            *stencil = 1;
+            break;
+        default:
+            return 0;
+        }
     }
+    return 1;
+}
+
+/* VkPipelineVertexInputStateCreateInfo: bindingCount@20, pBindings@24 (12 bytes
+ * each), attributeCount@32, pAttributes@40 (16 bytes each). */
+static int dv_read_vertex_input(const BYTE* vi, struct dv_pipeline_state* s)
+{
+    const UINT32 binding_count = dv_rd32(vi, 20);
+    const BYTE* bindings = dv_rdptr(vi, 24);
+    const UINT32 attribute_count = dv_rd32(vi, 32);
+    const BYTE* attributes = dv_rdptr(vi, 40);
+    if (binding_count > 4u || attribute_count > 8u || (binding_count > 0u && bindings == NULL) ||
+        (attribute_count > 0u && attributes == NULL))
+        return 0;
+    s->binding_count = binding_count;
+    s->attribute_count = attribute_count;
+    for (UINT32 i = 0; i < binding_count; ++i)
+        dv_copy_u32(s->bindings[i], bindings + i * 12u, 3u);
+    for (UINT32 i = 0; i < attribute_count; ++i)
+        dv_copy_u32(s->attributes[i], attributes + i * 16u, 4u);
+    return 1;
+}
+
+/* The state a pipeline draws pixels with; not read when the rasterizer discards.
+ * ci is the VkGraphicsPipelineCreateInfo: pViewportState@56, pMultisampleState@72,
+ * pDepthStencilState@80, pColorBlendState@88. */
+static int dv_read_raster_state(const BYTE* ci, struct dv_pipeline_state* s, int dynamic_stencil)
+{
+    /* VkPipelineViewportStateCreateInfo: viewportCount@20, pViewports@24,
+     * scissorCount@32, pScissors@40. Draws use viewport 0 and scissor 0. */
+    const BYTE* vp = dv_rdptr(ci, 56);
+    if (vp != NULL && (dv_rd32(vp, 20) > 1u || dv_rd32(vp, 32) > 1u))
+        return 0;
+    if ((s->flags & DV_PIPE_DYNAMIC_VIEWPORT) == 0u)
+    {
+        if (vp == NULL || dv_rd32(vp, 20) != 1u || dv_rdptr(vp, 24) == NULL)
+            return 0;
+        dv_copy_u32(s->viewport, dv_rdptr(vp, 24), 6u);
+    }
+    if ((s->flags & DV_PIPE_DYNAMIC_SCISSOR) == 0u)
+    {
+        if (vp == NULL || dv_rd32(vp, 32) != 1u || dv_rdptr(vp, 40) == NULL)
+            return 0;
+        dv_copy_u32(s->scissor, dv_rdptr(vp, 40), 4u);
+    }
+    /* VkPipelineMultisampleStateCreateInfo: rasterizationSamples@20,
+     * pSampleMask@32, alphaToCoverageEnable@40, alphaToOneEnable@44. */
+    const BYTE* ms = dv_rdptr(ci, 72);
+    if (ms != NULL)
+    {
+        const BYTE* mask = dv_rdptr(ms, 32);
+        if (dv_rd32(ms, 20) != 1u || dv_rd32(ms, 40) != 0u || dv_rd32(ms, 44) != 0u ||
+            (mask != NULL && (dv_rd32(mask, 0) & 1u) == 0u))
+            return 0;
+    }
+    /* VkPipelineDepthStencilStateCreateInfo: depthTestEnable@20, depthWriteEnable@24,
+     * depthCompareOp@28, depthBoundsTestEnable@32, stencilTestEnable@36, front@40,
+     * back@68. Without it there is no depth or stencil attachment. */
+    const BYTE* ds = dv_rdptr(ci, 80);
+    if (ds != NULL)
+    {
+        if (dv_rd32(ds, 32) != 0u)
+            return 0;
+        if (dv_rd32(ds, 20) != 0u)
+            s->flags |= DV_PIPE_DEPTH_TEST;
+        if (dv_rd32(ds, 24) != 0u)
+            s->flags |= DV_PIPE_DEPTH_WRITE;
+        s->depth_compare = dv_rd32(ds, 28);
+        if (dv_rd32(ds, 36) != 0u)
+        {
+            /* vkCmdSetStencil* do not exist here, so the numbers must be fixed. */
+            if (dynamic_stencil)
+                return 0;
+            s->flags |= DV_PIPE_STENCIL_TEST;
+        }
+        dv_copy_u32(s->stencil_front, ds + 40, 7u);
+        dv_copy_u32(s->stencil_back, ds + 68, 7u);
+    }
+    /* VkPipelineColorBlendStateCreateInfo: logicOpEnable@20, attachmentCount@28,
+     * pAttachments@32 (32 bytes each: blendEnable, six factors and ops,
+     * colorWriteMask). One colour attachment. */
+    s->color_write_mask = 0xFu;
+    const BYTE* cb = dv_rdptr(ci, 88);
+    if (cb != NULL)
+    {
+        const BYTE* att = dv_rdptr(cb, 32);
+        if (dv_rd32(cb, 20) != 0u || dv_rd32(cb, 28) > 1u)
+            return 0;
+        if (dv_rd32(cb, 28) == 1u)
+        {
+            if (att == NULL)
+                return 0;
+            if (dv_rd32(att, 0) != 0u)
+                s->flags |= DV_PIPE_BLEND;
+            dv_copy_u32(s->blend, att + 4, 6u);
+            s->color_write_mask = dv_rd32(att, 28) & 0xFu;
+        }
+    }
+    return 1;
+}
+
+/* Translate a VkGraphicsPipelineCreateInfo (144 bytes): pVertexInputState@32,
+ * pInputAssemblyState@40, pRasterizationState@64, pDynamicState@96, and the
+ * states dv_read_raster_state takes. 0 for state that cannot be drawn: the
+ * kernel checks the numbers it is given, and what it has no number for (wire
+ * frame, depth bias, several samples, ...) is refused here, so that a program
+ * hears it at creation instead of seeing a wrong picture. */
+static int dv_translate_pipeline_state(const BYTE* ci, struct dv_pipeline_state* s)
+{
+    dv_zero(s, sizeof(*s));
+    s->size = (UINT32)sizeof(*s);
+    const BYTE* vi = dv_rdptr(ci, 32);
+    const BYTE* ia = dv_rdptr(ci, 40);
+    const BYTE* rs = dv_rdptr(ci, 64);
+    const BYTE* dyn = dv_rdptr(ci, 96);
+    if (ia == NULL || rs == NULL)
+        return 0;
+    /* VkPipelineInputAssemblyStateCreateInfo: topology@20, primitiveRestartEnable@24. */
+    s->topology = dv_rd32(ia, 20);
+    if (dv_rd32(ia, 24) != 0u)
+        s->flags |= DV_PIPE_PRIMITIVE_RESTART;
+    /* VkPipelineRasterizationStateCreateInfo: depthClampEnable@20,
+     * rasterizerDiscardEnable@24, polygonMode@28, cullMode@32, frontFace@36,
+     * depthBiasEnable@40. */
+    if (dv_rd32(rs, 20) != 0u || dv_rd32(rs, 28) != 0u || dv_rd32(rs, 40) != 0u)
+        return 0;
+    if (dv_rd32(rs, 24) != 0u)
+        s->flags |= DV_PIPE_RASTER_DISCARD;
+    s->cull_mode = dv_rd32(rs, 32);
+    s->front_face = dv_rd32(rs, 36);
+    int dynamic_stencil = 0;
+    if (dyn != NULL && !dv_read_dynamic_state(dyn, s, &dynamic_stencil))
+        return 0;
+    if (vi != NULL && !dv_read_vertex_input(vi, s))
+        return 0;
+    if ((s->flags & DV_PIPE_RASTER_DISCARD) != 0u)
+        return 1;
+    return dv_read_raster_state(ci, s, dynamic_stencil);
 }
 
 /* vkCreateGraphicsPipelines — VkGraphicsPipelineCreateInfo (144 bytes):
  * stageCount@20, pStages@24 (contiguous VkPipelineShaderStageCreateInfo[], stride 48:
- * stage@20, module@24), pVertexInputState@32, layout@104. */
+ * stage@20, module@24), layout@104; the rest in dv_translate_pipeline_state. */
 VkResult vkCreateGraphicsPipelines(VkDevice device, UINT64 pipelineCache, UINT32 createInfoCount,
                                    const void* pCreateInfos, const void* pAllocator, VkPipeline* pPipelines)
 {
@@ -993,18 +1184,17 @@ VkResult vkCreateGraphicsPipelines(VkDevice device, UINT64 pipelineCache, UINT32
     const BYTE* infos = (const BYTE*)pCreateInfos;
     for (UINT32 p = 0; p < createInfoCount; ++p)
     {
-        const BYTE* ci = infos + p * 144u;
-        const UINT32 stage_count = *(const UINT32*)(ci + 20);
-        const BYTE* p_stages = *(const BYTE* const*)(ci + 24);
-        const BYTE* p_vert_in = *(const BYTE* const*)(ci + 32);
+        const BYTE* ci = infos + (SIZE_T)p * 144u;
+        const UINT32 stage_count = dv_rd32(ci, 20);
+        const BYTE* p_stages = dv_rdptr(ci, 24);
         const VkPipelineLayout layout = *(const VkPipelineLayout*)(ci + 104);
         VkShaderModule vs = 0, fs = 0;
         if (p_stages != NULL)
         {
             for (UINT32 i = 0; i < stage_count; ++i)
             {
-                const BYTE* st = p_stages + i * 48u;
-                const UINT32 stage_bits = *(const UINT32*)(st + 20);
+                const BYTE* st = p_stages + (SIZE_T)i * 48u;
+                const UINT32 stage_bits = dv_rd32(st, 20);
                 const VkShaderModule m = *(const VkShaderModule*)(st + 24);
                 if (stage_bits == 0x01u)
                     vs = m;
@@ -1012,44 +1202,28 @@ VkResult vkCreateGraphicsPipelines(VkDevice device, UINT64 pipelineCache, UINT32
                     fs = m;
             }
         }
-        const long long h = vk_syscall5(VkOp_CreateGraphicsPipeline, 0, (long long)device, (long long)layout,
-                                        (long long)vs, (long long)fs);
+        struct dv_pipeline_state state;
+        VkResult result = VK_ERROR_FEATURE_NOT_PRESENT;
+        long long h = 0;
+        if (dv_translate_pipeline_state(ci, &state))
+        {
+            result = VK_ERROR_INITIALIZATION_FAILED;
+            h = vk_syscall5(VkOp_CreateGraphicsPipeline, 0, (long long)device, (long long)layout, (long long)vs,
+                            (long long)fs);
+            if (h != 0 && vk_syscall3(VkOp_SetPipelineState, 0, h, (long long)(SIZE_T)&state) != 1)
+            {
+                (void)vk_syscall3(VkOp_DestroyPipeline, 0, (long long)device, h);
+                h = 0;
+                result = VK_ERROR_FEATURE_NOT_PRESENT;
+            }
+        }
         if (h == 0)
         {
             for (UINT32 k = p; k < createInfoCount; ++k)
                 pPipelines[k] = 0;
-            return VK_ERROR_INITIALIZATION_FAILED;
+            return result;
         }
         pPipelines[p] = (VkPipeline)h;
-        if (p_vert_in != NULL)
-        {
-            const UINT32 bind_cnt = *(const UINT32*)(p_vert_in + 20);
-            const BYTE* p_binds = *(const BYTE* const*)(p_vert_in + 24);
-            const UINT32 attr_cnt = *(const UINT32*)(p_vert_in + 32);
-            const BYTE* p_attrs = *(const BYTE* const*)(p_vert_in + 40);
-            if (bind_cnt > 0u && p_binds != NULL)
-            {
-                struct dv_set_vertex_input_args vargs;
-                dv_zero(&vargs, sizeof(vargs));
-                vargs.binding = *(const UINT32*)(p_binds + 0);
-                vargs.stride_bytes = *(const UINT32*)(p_binds + 4);
-                UINT32 ac = attr_cnt;
-                if (ac > 8u)
-                    ac = 8u;
-                if (p_attrs == NULL)
-                    ac = 0u;
-                vargs.attribute_count = ac;
-                for (UINT32 a = 0; a < ac; ++a)
-                {
-                    const BYTE* at = p_attrs + a * 16u;
-                    vargs.attrs[a].location = *(const UINT32*)(at + 0);
-                    vargs.attrs[a].binding = *(const UINT32*)(at + 4);
-                    vargs.attrs[a].byte_size = dv_vk_format_bytes(*(const UINT32*)(at + 8));
-                    vargs.attrs[a].offset_bytes = *(const UINT32*)(at + 12);
-                }
-                (void)vk_syscall3(VkOp_SetVertexInputDuet, 0, h, (long long)(SIZE_T)&vargs);
-            }
-        }
     }
     return VK_SUCCESS;
 }
@@ -1095,10 +1269,10 @@ void vkCmdBindPipeline(VkCommandBuffer cb, DWORD pipelineBindPoint, VkPipeline p
 
 void vkCmdDraw(VkCommandBuffer cb, UINT32 vertexCount, UINT32 instanceCount, UINT32 firstVertex, UINT32 firstInstance)
 {
-    (void)instanceCount;
-    (void)firstInstance;
-    const long long packed = ((long long)vertexCount << 32) | (long long)firstVertex;
-    (void)vk_syscall3(VkOp_CmdDraw, 0, (long long)cb, packed);
+    if (instanceCount == 0u)
+        return;
+    (void)vk_syscall4(VkOp_CmdDrawInstanced, 0, (long long)cb, dv_pack32(vertexCount, firstVertex),
+                      dv_pack32(instanceCount, firstInstance));
 }
 
 void vkCmdDispatch(VkCommandBuffer cb, UINT32 groupCountX, UINT32 groupCountY, UINT32 groupCountZ)
@@ -1107,17 +1281,20 @@ void vkCmdDispatch(VkCommandBuffer cb, UINT32 groupCountX, UINT32 groupCountY, U
                       (long long)groupCountZ);
 }
 
-/* vkCmdBindVertexBuffers — bind a single buffer at firstBinding;
- * multi-binding callers go via the standard Vulkan API but only
- * the first binding+buffer gets through the v0 thunk. */
+/* vkCmdBindVertexBuffers — one call per binding; the kernel refuses a binding
+ * number it has no slot for. */
 void vkCmdBindVertexBuffers(VkCommandBuffer cb, UINT32 firstBinding, UINT32 bindingCount, const VkBuffer* pBuffers,
                             const UINT64* pOffsets)
 {
-    if (bindingCount == 0 || pBuffers == NULL)
+    if (pBuffers == NULL)
         return;
-    const UINT64 offset = (pOffsets != NULL) ? pOffsets[0] : 0u;
-    (void)vk_syscall5(VkOp_CmdBindVertexBuffer, 0, (long long)cb, (long long)firstBinding, (long long)pBuffers[0],
-                      (long long)offset);
+    /* No device has more than 32 bindings; the count is the program's number. */
+    for (UINT32 i = 0; i < bindingCount && i < 32u; ++i)
+    {
+        const UINT64 offset = (pOffsets != NULL) ? pOffsets[i] : 0u;
+        (void)vk_syscall5(VkOp_CmdBindVertexBuffer, 0, (long long)cb, (long long)(firstBinding + i),
+                          (long long)pBuffers[i], (long long)offset);
+    }
 }
 
 void vkCmdBindIndexBuffer(VkCommandBuffer cb, VkBuffer buffer, UINT64 offset, DWORD indexType)
@@ -1172,9 +1349,8 @@ void vkUpdateDescriptorSets(VkDevice device, UINT32 writeCount, const void* pWri
                 const UINT64 view = *(const UINT64*)(p_image + j * 24u + 8u);
                 if (view != 0)
                 {
-                    (void)vk_syscall5(VkOp_UpdateDescriptorSetSampled, 0, (long long)set,
-                                      ((long long)type << 32) | (long long)(binding + j), (long long)view,
-                                      (long long)sampler);
+                    (void)vk_syscall5(VkOp_UpdateDescriptorSetSampled, 0, (long long)set, dv_pack32(type, binding + j),
+                                      (long long)view, (long long)sampler);
                 }
                 else
                 {
@@ -2094,7 +2270,7 @@ VkResult vkCreateFramebuffer(VkDevice device, const void* pCreateInfo, const voi
     const UINT32 ht = *(const UINT32*)(ci + 52);
     if (att_cnt == 0u || atts == NULL)
         return VK_ERROR_INITIALIZATION_FAILED;
-    const long long packed_ext = ((long long)w << 32) | (long long)ht;
+    const long long packed_ext = dv_pack32(w, ht);
     const long long h =
         vk_syscall5(VkOp_CreateFramebuffer, 0, (long long)device, (long long)rp, (long long)atts[0], packed_ext);
     if (h == 0)
@@ -2439,34 +2615,26 @@ void vkCmdNextSubpass(VkCommandBuffer cb, UINT32 contents)
 void vkCmdDrawIndexed(VkCommandBuffer cb, UINT32 indexCount, UINT32 instanceCount, UINT32 firstIndex,
                       INT32 vertexOffset, UINT32 firstInstance)
 {
-    const long long r10 = ((long long)indexCount << 32) | (long long)firstIndex;
-    const long long r8 = ((long long)(UINT32)vertexOffset << 32) | (long long)instanceCount;
+    const long long r10 = dv_pack32(indexCount, firstIndex);
+    const long long r8 = dv_pack32((UINT32)vertexOffset, instanceCount);
     (void)vk_syscall5(VkOp_CmdDrawIndexed, 0, (long long)cb, r10, r8, (long long)firstInstance);
 }
 
 void vkCmdSetViewport(VkCommandBuffer cb, UINT32 firstViewport, UINT32 viewportCount, const void* pViewports)
 {
-    (void)firstViewport;
-    if (viewportCount == 0u || pViewports == NULL)
+    /* Draws use viewport 0. The six floats go to the kernel as they are. */
+    if (firstViewport != 0u || viewportCount == 0u || pViewports == NULL)
         return;
-    const float* vp = (const float*)pViewports;
-    const INT32 x = (INT32)vp[0];
-    const INT32 y = (INT32)vp[1];
-    const UINT32 w = (vp[2] > 0.f) ? (UINT32)vp[2] : 0u;
-    const UINT32 h = (vp[3] > 0.f) ? (UINT32)vp[3] : 0u;
-    const long long r8 = ((long long)(UINT32)x << 32) | (long long)(UINT32)y;
-    const long long r9 = ((long long)w << 32) | (long long)h;
-    (void)vk_syscall5(VkOp_CmdSetViewportScissor, 0, (long long)cb, 0LL, r8, r9);
+    (void)vk_syscall5(VkOp_CmdSetViewportScissor, 0, (long long)cb, 0LL, (long long)(SIZE_T)pViewports, 0LL);
 }
 
 void vkCmdSetScissor(VkCommandBuffer cb, UINT32 firstScissor, UINT32 scissorCount, const void* pScissors)
 {
-    (void)firstScissor;
-    if (scissorCount == 0u || pScissors == NULL)
+    if (firstScissor != 0u || scissorCount == 0u || pScissors == NULL)
         return;
     const UINT32* sc = (const UINT32*)pScissors;
-    const long long r8 = ((long long)sc[0] << 32) | (long long)sc[1];
-    const long long r9 = ((long long)sc[2] << 32) | (long long)sc[3];
+    const long long r8 = dv_pack32(sc[0], sc[1]);
+    const long long r9 = dv_pack32(sc[2], sc[3]);
     (void)vk_syscall5(VkOp_CmdSetViewportScissor, 0, (long long)cb, 1LL, r8, r9);
 }
 
@@ -2505,7 +2673,14 @@ void vkCmdCopyBufferToImage(VkCommandBuffer cb, VkBuffer srcBuffer, VkImage dstI
     const BYTE* regs = (const BYTE*)pRegions;
     for (UINT32 i = 0; i < regionCount; ++i)
     {
-        const BYTE* r = regs + i * 56u;
+        /* VkBufferImageCopy (56 bytes): bufferOffset@0, bufferRowLength@8,
+         * mipLevel@20, baseArrayLayer@24, layerCount@28, imageOffset@32 (x, y, z),
+         * imageExtent@44 (width, height, depth). */
+        const BYTE* r = regs + (SIZE_T)i * 56u;
+        /* An image has one level and one layer, and is flat. */
+        if (dv_rd32(r, 20) != 0u || dv_rd32(r, 24) != 0u || dv_rd32(r, 28) != 1u || dv_rd32(r, 40) != 0u ||
+            dv_rd32(r, 52) != 1u)
+            continue;
         struct
         {
             UINT64 src_buffer;
@@ -2513,12 +2688,20 @@ void vkCmdCopyBufferToImage(VkCommandBuffer cb, VkBuffer srcBuffer, VkImage dstI
             UINT64 src_offset;
             UINT32 width;
             UINT32 height;
+            UINT32 buffer_row_length;
+            INT32 x;
+            INT32 y;
+            UINT32 pad;
         } args;
         args.src_buffer = srcBuffer;
         args.dst_image = dstImage;
         args.src_offset = *(const UINT64*)(r + 0);
-        args.width = *(const UINT32*)(r + 44);
-        args.height = *(const UINT32*)(r + 48);
+        args.width = dv_rd32(r, 44);
+        args.height = dv_rd32(r, 48);
+        args.buffer_row_length = dv_rd32(r, 8);
+        args.x = (INT32)dv_rd32(r, 32);
+        args.y = (INT32)dv_rd32(r, 36);
+        args.pad = 0u;
         (void)vk_syscall3(VkOp_CmdCopyBufferToImage, 0, (long long)cb, (long long)(SIZE_T)&args);
     }
 }
@@ -2542,7 +2725,7 @@ void vkCmdPushConstants(VkCommandBuffer cb, VkPipelineLayout layout, DWORD stage
                         const void* pValues)
 {
     (void)stageFlags;
-    const long long r8 = ((long long)offset << 32) | (long long)size;
+    const long long r8 = dv_pack32(offset, size);
     (void)vk_syscall5(VkOp_CmdPushConstants, 0, (long long)cb, (long long)layout, r8, (long long)(SIZE_T)pValues);
 }
 

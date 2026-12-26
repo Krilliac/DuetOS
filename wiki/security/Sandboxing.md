@@ -50,7 +50,7 @@ messages and play audio, because those syscalls carry no capability.
 
 Denials log in one of two shapes. The central gate logs
 `SyscallDispatch: capability gate denied` with the syscall number and the
-pid; the shell command `caplog` shows the missing cap. Some handlers with
+pid; the shell command `caplog` (admin line) shows the missing cap. Some handlers with
 their own check, such as `SYS_WRITE`, print
 `[sys] denied syscall=<NAME> pid=<P> cap=<NAME>`; others, such as
 `SYS_FILE_WRITE`, only count the denial.
@@ -84,6 +84,60 @@ and halts the boot in a panic.
 
 Files: `kernel/fs/{ramfs,vfs}.{h,cpp}`. See
 [VFS](../filesystem/VFS.md).
+
+#### Path grants: what a launched app sees of the disk
+
+A program the user starts (Files, the Start menu, `peexec`) runs with
+`CapSetUserLaunch()` in the sandbox root, which shows it no disk. The
+launchers go through `kernel/proc/user_launch.{h,cpp}`, which opens two
+FAT32 folders to it (`kernel/proc/path_grants.h`, `Process::path_grants`):
+
+| Folder | Access |
+|--------|--------|
+| The folder the program was started from | read; for `/APPS` itself only its listing and the files directly in it, never the inside of another program's folder |
+| `/APPDATA/<32 hex>` on volume 0, made on first launch | read and write |
+
+- The hex name is SHA-256 over the account name and the program's path, so
+  another program or another account gets another folder. Without a signed-in
+  account (or for a program on another volume) there is no data folder. The
+  shell uses the account that owns the command line, never the desktop user
+  for a serial or remote line.
+- Never granted as an app folder: the volume root, `/APPDATA`, the desktop
+  apps' own stores (`NOTES`, `CALENDAR`, `BOOKMARK`, `TRASH`), system folders,
+  and shared piles such as `DOWNLOAD`, `/unzip`, `Documents` or a whole home folder. A
+  program started from there still gets its data folder.
+- `X:\Users\<any>\AppData\{Roaming,Local,LocalLow}\...`, the profile paths
+  the Win32 DLLs report, stand for the same folders inside the data folder.
+- Grants are set while the process is private and never change. A child in the
+  same namespace gets a copy of its parent's; nothing can add to a table.
+- A grant names a mount incarnation: after a remount it matches nothing.
+  The launcher passes the mount it found the program on, and when another
+  volume is in the slot by then, nothing is granted and no data folder is
+  made on it (the spawn refuses such a launch anyway).
+- FAT32 has no links, so a path below a granted folder cannot lead out of it.
+- The data folder ends with its account's turn at the desktop. A program that
+  was started survives a logout and its window is still there for the next
+  user. When a Local session opens for another account than the last Local one
+  (at the gate, or `su` / `login` in the desktop Terminal), `AuthLoginOn`
+  (`security/auth.cpp`) advances an epoch under the auth lock. Every grant table
+  recorded the epoch at launch, and from then on an older table opens, lists,
+  creates and changes nothing in a data folder, also not through a handle that
+  is already open for writing, and not when the first account comes back. One
+  write that was past the check at that moment may still finish. The same
+  account returning after a lock or a logout keeps its folders, and a `login` on
+  COM1 or drsh ends nobody's. The launchers (`DesktopUserLaunchInit`,
+  `ShellUserLaunchInit`) read the epoch before the account's name, so a sign-in
+  in between can only give a grant that is already over. The program is not
+  ended and gets ordinary errors, not sandbox denials, which would kill it. Host
+  tests: `test_app_path_grants` (`app_path_grants_sessions.h`),
+  `test_auth_gui_logout_gl` (`auth_desktop_account_cases.h`).
+
+A write grant replaces `kCapFsWrite` for create, rename, mkdir, unlink, write
+and truncate, and only inside the data folder: `VfsMapPathForProcess` reports
+every other target as read-only to such a process, and a file handle carries a
+mark (`kPathGrantWriteRow`) without which it cannot be written through.
+Programs started any other way (`SYS_SPAWN` from a trusted process, services,
+boot runners) have no grants and see what they saw before.
 
 ### 4. W^X enforcement at the map-page choke points
 
@@ -135,6 +189,34 @@ guard's prompt are not counted: that time is the user's. See
 
 ## What's Missing
 
+- **Programs outlive their user by up to 5 seconds**: that is their time to
+  close at a [user switch](Auth-and-Login.md#programs-at-a-user-switch). In it a
+  program has lost the data folder (above) but its window is still on the next
+  user's desktop, and it can read its own folder and a data file it had open.
+- **App data is private from other apps, not from users**: FAT32 has no
+  owners, so anyone at the desktop can open `/APPDATA` in Files. A program
+  replaced at the same path inherits the data folder of the old one.
+- **App data has no size limit by default**: a launched app can fill the
+  system volume through its data folder. Its creates, writes and truncates
+  are charged to the [disk quota](../filesystem/VFS.md#disk-quotas) of uid
+  65534, so an administrator can cap them (`quota on /disk/0`, `quota set
+  /disk/0 65534 ...`), but only all launched apps of all accounts together.
+- **Launched apps**: setting attributes or times, the Linux file syscalls'
+  writes, and `CreateProcess` on a program in the granted folder still fail
+  for an app that only holds grants (the Win32 spawn call resolves by the
+  root alone). So does saving to the temp path: `GetTempPathA/W` return
+  `X:\`, the volume root, which is never granted. The native `SYS_SPAWN`
+  does resolve through the grants: an ELF in a granted folder starts, with
+  the caller's caps and grants and never more.
+- **`linuxexec`** starts its ELF in the sandbox root with `kCapFsWrite` and
+  without grants, so the program reads none of the files beside it; grants
+  are only for processes without that cap (`ProcessSetPathGrantsBeforePublish`).
+- **Change notifications** on a granted folder never fire: the watch keeps
+  the path as the program spelled it (`/disk/0/...`) and events are recorded
+  relative to the volume.
+- **Removing a folder**: `DeleteFile` refuses one and `RemoveDirectoryA/W` are
+  stubs that fail, so an app can empty a folder in its data folder but not
+  remove it.
 - **Compositor isolation**: a sandbox process can post a window today.
   Co-process window-content read-back is gated by HWND ownership but
   not impossible-to-read by construction.

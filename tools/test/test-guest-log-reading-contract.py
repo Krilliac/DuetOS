@@ -7,14 +7,15 @@ CI lost a run that way: usb-msc-smoke.sh saw "[usb-msc] online" without the
 lba0-crc32 that was written 20 ms later and reported a failed disk read.
 
 Checked by behaviour, without QEMU: the real scripts run against a stand-in
-for tools/qemu/run.sh that stops in the middle of the line for longer than the
-script's polling interval, and the shared reader is fed a line cut at every
-byte.
+for tools/qemu/run.sh (for qemu-system-x86_64 where a script starts it itself)
+that stops in the middle of the line for longer than the script's polling
+interval, and the shared reader is fed a line cut at every byte.
 """
 
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -168,6 +169,104 @@ class ScriptsWaitForTheWholeLine(unittest.TestCase):
                 self.assertIn(text, output)
                 self.assertEqual(code, status, output)
                 self.assertNotIn("Traceback", output)
+
+
+# Stands in for qemu-system-x86_64 in idle-wakes-smoke.sh, which starts QEMU itself and reads the file of -serial.
+FAKE_QEMU = r"""#!/usr/bin/env python3
+import os, sys, time
+log = open(next(a for a in sys.argv if a.startswith("file:") and a.endswith(".log"))[5:], "ab", buffering=0)
+
+def say(text):
+    log.write(text.encode())
+
+exec(os.environ["FAKE_GUEST_SCRIPT"])
+"""
+IDLE_UP = "".join(line + "\n" for line in (
+    "[xhci] MSI-X bound", "[I] drivers/virtio/input : MSI-X bound", "[I] drivers/virtio/net : MSI-X bound",
+    "[I] drivers/virtio/console : MSI-X bound", "[e1000] online mac=52:54:00:12:34:56 mode=msix",
+    *(f'[I] sched : created task id=7 name="{name}"' for name in ("serial-input", "klog-drain", "tcp-timer"))))
+BEAT = '[I] kheartbeat : task_wakes_top   wakes="'
+QUIET = "virtio-console-rx=30 tcp-timer=5 serial-input=2 klog-drain=1"
+BUSY = "virtio-console-rx=30 serial-input=250 tcp-timer=5 klog-drain=1"
+
+
+def run_idle_wakes(guest: str) -> tuple[int, str]:
+    """Exit status and output of idle-wakes-smoke.sh with stand-ins for QEMU, GRUB and the firmware."""
+    with tempfile.TemporaryDirectory(prefix="guest-log-") as tmp:
+        tree = Path(tmp)
+        for folder in ("tools/test", "tools/qemu", "build/x86_64-debug/kernel", "tmp", "bin"):
+            (tree / folder).mkdir(parents=True)
+        for file in ("tools/test/idle-wakes-smoke.sh", "tools/test/guest-log.sh", "tools/qemu/make-gpt-image.py"):
+            shutil.copy(ROOT / file, tree / file)
+        for file in ("build/x86_64-debug/kernel/duetos-kernel.elf", "code.fd", "vars.fd"):
+            (tree / file).write_bytes(b"not booted")
+        for name, body in (("qemu-system-x86_64", FAKE_QEMU),
+                           ("grub-mkrescue", '#!/bin/bash\nwhile [ "$1" != -o ]; do shift; done\n: > "$2"\n')):
+            (tree / "bin" / name).write_text(body, encoding="utf-8", newline="\n")
+            (tree / "bin" / name).chmod(0o755)
+        done = subprocess.run(
+            ["bash", str(tree / "tools/test/idle-wakes-smoke.sh")],
+            env={**os.environ, "TMPDIR": str(tree / "tmp"), "PATH": f"{tree / 'bin'}{os.pathsep}{os.environ['PATH']}",
+                 "OVMF_CODE": str(tree / "code.fd"), "OVMF_VARS": str(tree / "vars.fd"), "FAKE_GUEST_SCRIPT": guest,
+                 "DUETOS_PRESET": "x86_64-debug", "DUETOS_TIMEOUT": "60", "LOG": str(tree / "serial.log")},
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=90, check=False)
+        return done.returncode, done.stdout.decode("utf-8", "replace")
+
+
+class IdleWakesJudgesWholeLines(unittest.TestCase):
+    """The smoke stops QEMU as soon as it has enough heartbeat lines: the last one must be whole."""
+
+    def test_against_a_guest_that_stops_inside_the_last_beat(self) -> None:
+        nine = f"say({IDLE_UP!r} + ({BEAT!r} + {QUIET!r} + '\"\\n') * 9)\n"
+        rest = "time.sleep(2.5); say({!r} + '\"\\n'); time.sleep(60)\n"
+        cases = {
+            # A healthy kernel: a cut line names one task, and the others were judged by its count.
+            "cut after the first task": (nine + f"say({BEAT!r} + 'virtio-console-rx=30 ')\n" + rest.format(QUIET[21:]), 0,
+                                         "idle-wakes: PASS (8 tasks checked)"),
+            # A task that spins in the last beat: a cut line without any task counted as a beat without wake-ups.
+            "cut before the first task": (nine + f"say({BEAT!r})\n" + rest.format(BUSY), 1,
+                                          "idle-wakes: FAIL serial-input: 250 wakes per 5 s (limit 15)"),
+            # The guest ends inside the line: that beat was not measured.
+            "the guest ends inside the line": (nine + f"say({BEAT!r})\n", 1,
+                                               "idle-wakes: FAIL -- only 9 heartbeat wake lines, need 10"),
+            "nothing is cut": (nine + f"say({BEAT!r} + {QUIET!r} + '\"\\n'); time.sleep(60)\n", 0,
+                               "idle-wakes: PASS (8 tasks checked)"),
+        }
+        with ThreadPoolExecutor(len(cases)) as pool:
+            got = {what: pool.submit(run_idle_wakes, guest) for what, (guest, _, _) in cases.items()}
+        for what, (_, status, text) in cases.items():
+            with self.subTest(what):
+                code, output = got[what].result()
+                self.assertIn(text, output)
+                self.assertEqual(code, status, output)
+                self.assertNotIn("Traceback", output)
+
+
+class SmokesSeeAPanic(unittest.TestCase):
+    """A dozen smokes looked for "PANIC|TRIPLE", which the kernel prints for
+    almost no panic: they passed, or blamed something else, after one."""
+
+    FIRST_LINES = (
+        "[panic-precis] mm/kheap: double free caller=0x1 cpu=0x0 hv=QEMU",
+        "[panic-precis] vec=0x000000000000000e rip=0xffffffff80100000",
+    )
+
+    def test_every_panic_search_matches_what_a_panic_prints(self) -> None:
+        searches = 0
+        for path in sorted((ROOT / "tools").rglob("*")):
+            if path.suffix not in (".sh", ".py") or path == Path(__file__).resolve():
+                continue
+            for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+                # The search as the script has it: the quoted text around it.
+                for pattern in re.findall(r"""['"]([^'"]*PANIC\|TRIPLE[^'"]*)['"]""", line):
+                    searches += 1
+                    with self.subTest(script=path.name, line=number):
+                        wanted = re.compile(pattern)
+                        # A dump always follows; its summary is as good a sign.
+                        dump = ("=== DUETOS CRASH DUMP BEGIN ===", "[panic-summary] subsystem=mm/kheap")
+                        found = all(map(wanted.search, self.FIRST_LINES)) or any(map(wanted.search, dump))
+                        self.assertTrue(found, pattern)
+        self.assertGreaterEqual(searches, 15)
 
 
 if __name__ == "__main__":

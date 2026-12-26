@@ -100,9 +100,11 @@ enum class DllLifecycleState : u8
     Unloading = 2,     // refcount reached zero; ring-3 DETACH executing before unmap
 };
 
-/// A loaded DLL image. Held by the per-process DLL table. Borrows
-/// ownership of the input file buffer — keep that alive for the
-/// lifetime of the image.
+/// A loaded DLL image. Held by the per-process DLL table. Borrows the input
+/// file buffer, which must stay for the lifetime of the image. For a
+/// side-by-side DLL the image also carries one reference on the copy in the
+/// file cache (loader/sxs_dll.h). DllUnload or ProcessReleaseDllImages drops
+/// it; other copies of the struct must not be used after that.
 struct DllImage
 {
     const u8* file; // borrowed source bytes
@@ -169,6 +171,8 @@ DllPlacement DllLoadAtFreeBase(const u8* file, u64 file_len, duetos::mm::Address
 /// Unmap all header and section user pages belonging to a previously loaded
 /// `DllImage` from `as` using `AddressSpaceUnmapUserPage`. Safe to call on
 /// `DllMain(FALSE)` rollback or `FreeLibrary` completion once no active refs remain.
+/// Ends the image, also when it returns false: its reference on a side-by-side
+/// file copy is dropped, so `img.file` must not be read afterwards. Call once.
 bool DllUnload(duetos::mm::AddressSpace* as, const DllImage& img);
 
 /// Sub-operations multiplexed over `SYS_DLL_LIFECYCLE = 233`.

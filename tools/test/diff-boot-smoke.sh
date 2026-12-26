@@ -134,6 +134,8 @@ ROWS=(
 #     test-serial-sentinel-line-atomicity-contract.py), and the prefix
 #     reduction stays as a belt-and-braces normalisation.
 CANON_TAGS='smoke|boot|panic|panic-summary|health|bringup-tail|string-selftest|hexdump-selftest|fs/vfs|hello-pe|hello-winapi|vcruntime140|strings|heap|advapi|perf-counter|heap-resize|calc|files|clock|block|ring3|linux-smoke|linux-elf'
+# Lines of user programs that count without a tag, by how they begin.
+CANON_TEXTS='Hello from ring 3!|DuetOS v0|Windows Kill|exit rc|pe spawn|queued task'
 
 # Repair serial interleave so a sentinel is judged on its own text, not on
 # where another CPU's output happened to land (flake family
@@ -144,13 +146,13 @@ CANON_TAGS='smoke|boot|panic|panic-summary|health|bringup-tail|string-selftest|h
 #        [block] registered name=[t=76281.421ms] [D] arch/timer : tick ...
 #        raid_st0 handle=0x4 gen=0x1 ...
 #      The klog line is split out and the sentinel is rejoined with the
-#      next line, unless that line starts a new stamp or sentinel (the
-#      fragment then stands alone, e.g. a `duet$ ` prompt).
+#      next line, unless that line starts a new stamp, sentinel or program
+#      line of CANON_TEXTS (the fragment then stands alone).
 #      A boot marker (`[boot] >>> Name`) is one write too, newline included,
 #      and gets the same treatment whatever stands in front of it:
 #        [guard] [boot] >>> SmokeProfileSleepAndExit
 #        ALLOW kind=pe ...
-#      So does a spawn line, which is one guarded write:
+#      So does a spawn line (ELF, Linux ELF or PE), which is one guarded write:
 #        [duet-pkg] writing [ring3] elf spawn name="/bin/netd_probe" ...
 #        /tmp/duet-pkg-selftest.toml.132.part
 #   2. A guarded sentinel can start while an unguarded writer is mid-line,
@@ -159,15 +161,22 @@ CANON_TAGS='smoke|boot|panic|panic-summary|health|bringup-tail|string-selftest|h
 #      The line is split before a sentinel tag that follows a non-blank
 #      character. Tags after a blank (`  [hexdump-selftest] ...`,
 #      `dbg : [smoke] ...`) and anything on a klog line are left alone.
+#   3. A shell prompt (`duet$ ` of the user shell, `$ ` of the kernel shell)
+#      has no newline, so whatever is written next stands behind it:
+#        duet$ Hello from ring 3!
+#      The prompt becomes a line of its own, and what follows is judged as
+#      the line it is, or as the rest of a sentinel that waits for one.
 # Nothing is dropped: fragments become their own lines and fall to the
 # line filter like any other non-sentinel text, so a sentinel that was
 # never printed (or printed differently) still diverges.
 untangle_serial() {
-    CANON_TAGS="${CANON_TAGS}" LC_ALL=C awk '
+    CANON_TAGS="${CANON_TAGS}" CANON_TEXTS="${CANON_TEXTS}" LC_ALL=C awk '
         BEGIN {
             tag = "\\[(" ENVIRON["CANON_TAGS"] ")\\]"
+            text = "(" ENVIRON["CANON_TEXTS"] ")"
             stamp = "\\[t[=~][0-9]+(\\.[0-9]+)?ms\\]"
-            whole = stamp "|\\[boot\\] (>>>|<<<) |\\[ring3\\] (linux )?elf spawn name="
+            whole = stamp "|\\[boot\\] (>>>|<<<) |\\[ring3\\] ((linux )?elf|pe) spawn name="
+            prompt = "^(duet)?\\$ "
             carry = ""
         }
         function emit(s) {
@@ -179,11 +188,18 @@ untangle_serial() {
             print s
         }
         {
-            if (carry != "" && ($0 ~ ("^" stamp) || $0 ~ ("^" tag))) {
+            line = $0
+            while (match(line, prompt)) {
+                print substr(line, 1, RLENGTH)
+                line = substr(line, RLENGTH + 1)
+            }
+            # Only prompts stood here. A real serial log ends its lines in CR LF.
+            if (line ~ /^\r?$/ && $0 !~ /^\r?$/) next
+            if (carry != "" && line ~ ("^(" stamp "|" tag "|" text ")")) {
                 emit(carry)
                 carry = ""
             }
-            buf = carry $0
+            buf = carry line
             carry = ""
             if (match(buf, whole) && RSTART > 1) {
                 carry = substr(buf, 1, RSTART - 1)
@@ -200,7 +216,7 @@ filter_canonical() {
     local src="$1"
     local dst="$2"
     untangle_serial < "${src}" \
-      | grep -aE "^\[(${CANON_TAGS})\]|boot : metrics|^Hello from ring 3!|^DuetOS v0|^Windows Kill|^exit rc|^pe spawn|^queued task|PANIC|DUETOS CRASH|triple fault|UNRESOLVED" \
+      | grep -aE "^\[(${CANON_TAGS})\]|boot : metrics|^(${CANON_TEXTS})|PANIC|DUETOS CRASH|triple fault|UNRESOLVED" \
       | grep -av '^\[boot\] DuetOS kernel reached long mode\.' \
       | sed -E \
           -e 's/0x[0-9a-fA-F]+/0xX/g' \

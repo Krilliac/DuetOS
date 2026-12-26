@@ -86,6 +86,7 @@ struct Controller
     bool starting = false;       // first controller command seen, mouse not yet live
     u32 strangers = 0;           // keyboard bytes from the command task while starting
     bool pins_were_live = false; // a PS/2 interrupt could fire when the start-up began
+    u32 unpinned = 0;            // controller commands of a restart from a task free to change CPU
     void (*at_mouse_test)() = nullptr;
 };
 Controller g_c;
@@ -94,6 +95,16 @@ std::atomic<bool> g_pin1_live{false};
 std::atomic<bool> g_pin12_live{false};
 std::atomic<bool> g_main_if{true};
 thread_local bool t_command_task = false;
+
+// The scheduler's view of the calling task: which CPUs it may run on. IRQ 1 is
+// routed to the CPU that runs the start-up, and the mouse start-up keeps it off
+// with a local Cli, so a restart must hold its task on that one CPU for the
+// whole dialogue (StayOnThisCpu) and let it go again afterwards.
+constexpr u32 kThisCpu = 2;
+constexpr u32 kAnyCpu = 0xF;
+thread_local u32 t_affinity = kAnyCpu;
+// The boot path runs before other CPUs take tasks; restarts do not.
+bool g_restarts_must_pin = false;
 duetos::arch::IrqHandler g_kbd_irq = nullptr;
 duetos::sched::TaskEntry g_command_entry = nullptr;
 std::atomic<bool> g_stop{false};
@@ -197,6 +208,8 @@ void Outb(u16 port, u8 value)
     std::lock_guard<std::recursive_mutex> hold(g_c.lock);
     if (port == 0x64)
     {
+        if (g_restarts_must_pin && t_affinity != (1u << kThisCpu))
+            ++g_c.unpinned;
         g_c.command = 0;
         switch (value)
         {
@@ -320,7 +333,7 @@ namespace duetos::cpu
 {
 u32 CurrentCpuIdOrBsp()
 {
-    return 0;
+    return kThisCpu;
 }
 } // namespace duetos::cpu
 
@@ -401,14 +414,16 @@ Task* CurrentTask()
 }
 u32 SchedGetAffinityMask(Task*)
 {
-    return 1;
+    return t_affinity;
 }
-bool SchedSetAffinityMask(Task*, u32)
+bool SchedSetAffinityMask(Task*, u32 mask)
 {
+    t_affinity = mask;
     return true;
 }
-bool SchedSetAffinity(Task*, u32)
+bool SchedSetAffinity(Task*, u32 cpu)
 {
+    t_affinity = 1u << cpu;
     return true;
 }
 void MutexLock(Mutex*)
@@ -530,6 +545,7 @@ void NewRun(void (*at_mouse_test)())
     g_c.status_reads = 0;
     g_c.strangers = 0;
     g_c.kbd_resets = 0;
+    g_c.unpinned = 0;
 }
 
 void Restart()
@@ -551,6 +567,10 @@ void BothDevicesWork(u32 resets)
     EXPECT_TRUE(g_pin1_live);
     EXPECT_TRUE(g_pin12_live);
     EXPECT_TRUE(g_c.status_reads < 100'000u);
+    // Every controller command of a restart came from a task held on the CPU
+    // that takes IRQ 1, and the task may move again now.
+    EXPECT_EQ(g_c.unpinned, 0u);
+    EXPECT_EQ(t_affinity, kAnyCpu);
 }
 
 void RestartWithCapsLockOn()
@@ -950,6 +970,7 @@ int main()
             Ps2KeyboardInit();
             Ps2MouseInit();
             BothDevicesWork(1);
+            g_restarts_must_pin = true;
         });
     Run("half-sent command", AHalfSentCommandDoesNotHoldTheRestart);
     Run("caps lock on", RestartWithCapsLockOn);

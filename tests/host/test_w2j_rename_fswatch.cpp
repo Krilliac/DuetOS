@@ -215,6 +215,20 @@ bool LinuxFdCommitRegularMetadataAcquired(Process*, u32, const LinuxFdAcquired*,
     return true;
 }
 void LogWith2Values(LogLevel, const char*, const char*, const char*, u64, const char*, u64, const char*, u32) {}
+// What the mass-overwrite guard was told (proc/authorization_context.h FsChange).
+struct FsChanges
+{
+    u64 overwritten = 0;
+    u64 fresh = 0;
+    u64 files = 0;
+};
+FsChanges g_changes;
+void RecordFsChange(Process*, FsChange kind, u64 amount)
+{
+    (kind == FsChange::ExistingFile ? g_changes.files
+     : kind == FsChange::NewData    ? g_changes.fresh
+                                    : g_changes.overwritten) += amount;
+}
 } // namespace duetos::core
 
 namespace duetos::mm
@@ -234,6 +248,10 @@ core::Result<PhysAddr> AllocateFrame()
     g_next_frame += kPageSize;
     g_frames[phys] = page;
     return PhysAddr{phys};
+}
+core::Result<PhysAddr> AllocateUserFrame()
+{
+    return AllocateFrame();
 }
 void FreeFrame(PhysAddr frame)
 {
@@ -534,6 +552,7 @@ bool Fat32LookupPath(const Volume* v, const char* path, DirEntry* out)
     out->attributes = it->second.dir ? 0x10 : 0x20;
     out->slot_pos = it->second.slot;
     out->slot_gen = 1;
+    out->size_bytes = static_cast<u32>(it->second.size);
     return true;
 }
 bool Fat32DeleteAtPath(const Volume* v, const char* path)
@@ -580,8 +599,12 @@ Fat32GuardedStatus Fat32RenameAtPathOverwriteIf(const Volume* v, const char* src
         return Fat32GuardedStatus::Vetoed;
     return Fat32RenameAtPathOverwrite(v, src_path, dst_path) ? Fat32GuardedStatus::Ok : Fat32GuardedStatus::Failed;
 }
-Fat32CheckedStatus Fat32TruncateChecked(const Volume*, const char*, u64, u64, u64, DirEntry*, DirEntry*)
+Fat32CheckedStatus Fat32TruncateChecked(const Volume* v, const char* path, u64, u64, u64 new_size, DirEntry* before,
+                                        DirEntry*)
 {
+    if (!Fat32LookupPath(v, path, before))
+        return Fat32CheckedStatus::Stale;
+    FatTree(v)[path].size = new_size;
     return Fat32CheckedStatus::Ok;
 }
 i64 Fat32TruncateAtSlot(const Volume*, u64, u64, u64)
@@ -1253,6 +1276,21 @@ void TestWatchVolumeScopingFat32()
     ExpectScoped(va, vb, "/y");
 }
 
+// unlink(2) of a FAT32 directory is EISDIR, empty or not, and removes nothing.
+void TestUnlinkFat32DirectoryIsEisdir()
+{
+    Reset();
+    g_fat[0]["d"] = FakeNode{true, 31, 0};
+    g_fat[0]["e"] = FakeNode{true, 32, 0};
+    g_fat[0]["d/x"] = FakeNode{false, 33, 0};
+    EXPECT_EQ(UnlinkCanonical(&g_proc, "/fa/d"), kEISDIR);
+    EXPECT_EQ(UnlinkCanonical(&g_proc, "/fa/e"), kEISDIR);
+    EXPECT_EQ(g_fat[0].size(), 3u);
+    EXPECT_EQ(g_events.size(), 0u);
+    EXPECT_EQ(UnlinkCanonical(&g_proc, "/fa/missing"), kENOENT);
+    EXPECT_EQ(UnlinkCanonical(&g_proc, "/fa/d/x"), 0);
+}
+
 void TestWatchVolumeScopingRamVol()
 {
     // A DuetFS volume mounted with a "/tmp" directory must not see RamVol's
@@ -1263,6 +1301,87 @@ void TestWatchVolumeScopingRamVol()
     PutRam("/tmp/x", "X");
     EXPECT_EQ(UnlinkCanonical(&g_proc, "/tmp/x"), 0);
     ExpectScoped(vram, vduet, "/tmp/x");
+}
+
+void ExpectChanges(const char* what, u64 overwritten, u64 fresh, u64 files)
+{
+    const core::FsChanges c = core::g_changes;
+    core::g_changes = {};
+    if (c.overwritten != overwritten || c.fresh != fresh || c.files != files)
+        std::printf("%s: overwritten %llu, new %llu, files %llu\n", what,
+                    static_cast<unsigned long long>(c.overwritten), static_cast<unsigned long long>(c.fresh),
+                    static_cast<unsigned long long>(c.files));
+    EXPECT_EQ(c.overwritten, overwritten);
+    EXPECT_EQ(c.fresh, fresh);
+    EXPECT_EQ(c.files, files);
+}
+
+// The mass-overwrite guard hears of every file whose old content is gone, and
+// of nothing else.
+void TestGuardCountsDestroyedFiles()
+{
+    const auto truncate = [](const char* path, u64 length) { return DoTruncate(reinterpret_cast<u64>(path), length); };
+    for (const char* root : {"/tmp/", "/da/", "/fa/"})
+    {
+        Reset();
+        core::g_changes = {};
+        const std::string a = std::string(root) + "a";
+        const std::string b = std::string(root) + "b";
+        const std::string c = std::string(root) + "c";
+        PutRam("/tmp/a", "0123456789");
+        PutRam("/tmp/b", "0123456789");
+        g_duet[1]["/a"] = FakeNode{false, 21, 10};
+        g_duet[1]["/b"] = FakeNode{false, 22, 10};
+        g_fat[0]["a"] = FakeNode{false, 31, 10};
+        g_fat[0]["b"] = FakeNode{false, 32, 10};
+
+        EXPECT_EQ(truncate(a.c_str(), 10), 0);
+        EXPECT_EQ(truncate(a.c_str(), 11), 0);
+        ExpectChanges("same length and longer", 0, 0, 0);
+        EXPECT_EQ(truncate(a.c_str(), 10), 0);
+        ExpectChanges("one byte shorter", 0, 0, 1);
+        EXPECT_EQ(truncate(a.c_str(), 0), 0);
+        ExpectChanges("to nothing", 0, 0, 1);
+
+        EXPECT_EQ(Rename(a.c_str(), b.c_str(), kRenameNoreplace), kEEXIST);
+        EXPECT_EQ(Rename(a.c_str(), c.c_str(), kRenameNoreplace), 0);
+        EXPECT_EQ(Rename(c.c_str(), a.c_str(), 0), 0);
+        ExpectChanges("rename to a free name", 0, 0, 0);
+        EXPECT_EQ(Rename(a.c_str(), b.c_str(), 0), 0);
+        ExpectChanges("rename over a file", 0, 0, 1);
+
+        EXPECT_EQ(UnlinkCanonical(&g_proc, b.c_str()), 0);
+        ExpectChanges("unlink", 0, 0, 1);
+        EXPECT_EQ(UnlinkCanonical(&g_proc, b.c_str()), kENOENT);
+        ExpectChanges("unlink of a missing name", 0, 0, 0);
+    }
+
+    // An exchange keeps both files.
+    PutRam("/tmp/a", "AAA");
+    PutRam("/tmp/b", "BBB");
+    EXPECT_EQ(Rename("/tmp/a", "/tmp/b", kRenameExchange), 0);
+    ExpectChanges("exchange", 0, 0, 0);
+
+    // ftruncate: every descriptor that may cut was counted when it was opened
+    // for writing (LinuxFdNoteOpenForGuard), or its file was empty then. One
+    // file must not count twice, or once per cut.
+    g_fd3 = core::Process::LinuxFd{};
+    g_fd3.state = 2;
+    g_fd3.vfs_backing = core::Process::kLinuxFdBackingRamVol;
+    g_fd3.vfs_object = fs::RamVolNodeIdOf("/tmp/a");
+    g_fd3.size = 3;
+    std::strncpy(g_fd3.path, "/tmp/a", sizeof(g_fd3.path) - 1);
+    g_fd3_status_flags = 2;
+    EXPECT_EQ(DoFtruncate(3, 3), 0);
+    ExpectChanges("ftruncate to the same length", 0, 0, 0);
+    EXPECT_EQ(DoFtruncate(3, 2), 0);
+    EXPECT_EQ(DoFtruncate(3, 1), 0);
+    ExpectChanges("ftruncate of a file counted at open", 0, 0, 0);
+    g_fd3.flags = core::Process::kLinuxFdFlagFreshFile;
+    EXPECT_EQ(DoFtruncate(3, 0), 0);
+    ExpectChanges("ftruncate of a new file", 0, 0, 0);
+    (void)fs::RamVolUnlink("/tmp/a");
+    (void)fs::RamVolUnlink("/tmp/b");
 }
 } // namespace
 
@@ -1285,8 +1404,10 @@ int main()
     TestWatchVolumeScopingDuetFs();
     TestWatchVolumeScopingFat32();
     TestWatchVolumeScopingRamVol();
+    TestUnlinkFat32DirectoryIsEisdir();
     TestMkdirStoresDuetFsMode();
     TestMkdirReadOnlyAndNotDirErrnos();
+    TestGuardCountsDestroyedFiles();
     // The sealed /tmp/s cannot be unlinked; release every frame still backing
     // a RamVol file so LeakSanitizer sees a clean exit.
     for (auto& kv : g_frames)

@@ -68,6 +68,7 @@ declare -A APPS=(
     [handle_smoke]="-lkernel32"
     [process_smoke]="-lkernel32"
     [module_smoke]="-lkernel32"
+    [dll_trim_smoke]="-lkernel32"
     [env_smoke]="-lkernel32"
     [debug_smoke]="-lkernel32"
     [codepage_smoke]="-lkernel32"
@@ -85,6 +86,8 @@ declare -A APPS=(
     [datetime_smoke]="-lkernel32"
     [locale_smoke]="-lkernel32"
     [gdi_smoke]="-lkernel32 -luser32 -lgdi32"
+    # Interactive check of the GUI basics; built, not in the boot battery.
+    [gui_basics]="-lkernel32 -luser32 -lgdi32 -lcomctl32"
     [surface_smoke]="-lkernel32 -luser32 -lgdi32"
     [msg_smoke]="-lkernel32 -luser32"
     [pipe_smoke]="-lkernel32"
@@ -130,13 +133,13 @@ declare -A APPS=(
     [mbcs_smoke]="-lkernel32 -lmsvcrt"
     [fpcontrol_smoke]="-lkernel32 -lmsvcrt"
     [locale2_smoke]="-lkernel32"
-    [gdiplus_smoke]="-lkernel32 -lgdiplus"
+    [gdiplus_smoke]="-lkernel32 -luser32 -lgdi32 -lgdiplus"
     [dde_smoke]="-lkernel32 -luser32"
     [stream_smoke]="-lkernel32"
     [setupapi_smoke]="-lkernel32 -lsetupapi"
     [asyn_smoke]="-lkernel32"
     [wndmsg_smoke]="-lkernel32 -luser32"
-    [dialog_smoke]="-lkernel32 -luser32"
+    [dialog_smoke]="-lkernel32 -luser32 -lcomctl32"
     [scrap_smoke]="-lkernel32 -luser32"
     [trace_smoke]="-lkernel32 -ladvapi32"
     [wmi_smoke]="-lkernel32 -lole32"
@@ -188,7 +191,7 @@ declare -A APPS=(
     [xaudio2_smoke]="-lkernel32 -lxaudio2_8"
     [dsound_smoke]="-lkernel32 -ldsound"
     [ddraw_smoke]="-lkernel32 -lddraw"
-    [d2d1_smoke]="-lkernel32 -ld2d1"
+    [d2d1_smoke]="-lkernel32 -luser32 -lgdi32 -ld2d1"
     [dwrite_smoke]="-lkernel32 -ldwrite"
     [dx_demo]="-lkernel32 -ld3d9 -ld3d11 -ld3d12 -ldxgi -ld2d1 -ldwrite -ldinput8 -lxinput1_4"
     [dx_demo_window]="-lkernel32 -luser32 -ld3d11"
@@ -203,7 +206,9 @@ declare -A APPS=(
     [stackguard_smoke]="-lkernel32 -Xlinker --stack -Xlinker 131072,4096"
     [console4_smoke]="-lkernel32"
     [guard_smoke]="-lkernel32 -lntdll"
+    [gl_thread_smoke]="-lkernel32 -lopengl32"
     [dpi_smoke]="-lkernel32"
+    [msi_smoke]="-lkernel32 -ladvapi32 -lmsi"
 )
 
 # The one source of a program; a row that does not match the sources is an error.
@@ -226,13 +231,20 @@ image_of() {
 }
 
 build_app() {
-    local app="$1" src out new
+    local app="$1" src out new gen fixture extra=()
     src="$(source_of "$app")"
     out="${OUT_DIR:-$SCRIPT_DIR}/$(image_of "$app")"
     new="${out%.exe}.new.exe"
     mkdir -p "${out%/*}"
+    # msi_smoke compiles its packages in, from the generator the host tests use too.
+    if [[ "$app" == "msi_smoke" ]]; then
+        gen="${SCRIPT_DIR%/userland/apps}/tools/build/make-msi-fixture.py"
+        fixture="${out%/*}/msi_fixture.h"
+        python3 -B "$gen" --header "$fixture"
+        extra=(-I"${out%/*}")
+    fi
     # shellcheck disable=SC2086  # a row holds several words
-    if ! "$CC" "${COMMON_FLAGS[@]}" -MMD -MF "$new.d" -MT "$out" -o "$new" "$src" ${APPS[$app]}; then
+    if ! "$CC" "${COMMON_FLAGS[@]}" -MMD -MF "$new.d" -MT "$out" "${extra[@]}" -o "$new" "$src" ${APPS[$app]}; then
         rm -f -- "$new" "$new.d"
         echo "error: smoke program $app failed to build" >&2
         return 1
@@ -240,6 +252,8 @@ build_app() {
     if [[ -n "$OUT_DIR" ]]; then
         # The compiler ran in the source folder: make its relative names absolute.
         sed -E "s#(^|[^\\]) +([^/ \\])#\\1 ${SCRIPT_DIR}/\\2#g" "$new.d" > "$out.d"
+        # The generated header is an output of this step; what it depends on is the generator.
+        if [[ -n "${fixture:-}" ]]; then sed -i "s#${fixture}#${gen}#g" "$out.d"; fi
     fi
     rm -f -- "$new.d"
     # Keep the old file, and its time, if nothing changed.

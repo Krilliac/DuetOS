@@ -229,6 +229,8 @@ fails activation (virtio-net MAC / status).
   Emits `[virtio-blk-selftest] PASS (irq-completion, N requests, read-write)`
   or `... read-only)`; `profile-boot-smoke.sh bringup` requires the read-write
   form on a build with boot self-tests, because `run.sh` attaches a marked disk.
+  Only the `[boot] DuetOS build flavor:` line says whether a build has them: a
+  run whose log has no whole one fails instead of dropping the requirement.
 
 Config-change interrupts are consumed when the queue MSI-X bind succeeds:
 MSI-X entry 1 routes to `VirtioBlkConfigIrqHandler`, which re-reads
@@ -401,7 +403,8 @@ every 2 ticks) wakes the worker when lines are queued.
 `tools/test/idle-wakes-smoke.sh` boots with all four devices and fails when a
 task wakes more than 15 times in a 5 s heartbeat (it was about 500). The
 console worker is allowed 40: it wakes about 20 times to mirror the lines the
-heartbeat itself logs.
+heartbeat itself logs. It reads the log through `tools/test/guest-log.sh`, so a
+heartbeat line that the guest is still writing is neither counted nor judged.
 `tests/host/test_irq_poll_gate.cpp` covers the policy and the lost-wake window.
 
 ### virtio-input — Keyboard + Pointer

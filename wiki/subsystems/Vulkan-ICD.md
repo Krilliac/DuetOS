@@ -24,9 +24,9 @@ GPU-touching code path.
 
 The v0 ICD is **CPU-side only**. Command buffers record opcodes into a
 per-buffer tape. `vkQueueSubmit` replays the tape on the CPU: clears,
-copies, `Draw` (SPIR-V shader rasterizer, with a fixed-function
-fallback), `DrawIndexed` (fixed-function rasterizer only) and
-`Dispatch` (SPIR-V compute) all produce real results. Nothing is
+copies, `Draw` and `DrawIndexed` (SPIR-V shader rasterizer; a
+pipeline without fixed state falls back to the fixed-function
+rasterizer) and `Dispatch` (SPIR-V compute) all produce real results. Nothing is
 submitted to GPU hardware.
 
 What that buys us today:
@@ -101,12 +101,13 @@ not become executable; `vkBeginCommandBuffer` and the resets clear the error.
 |--------|--------------------|
 | `vkCmdClearColorImage` | Writes the clear colour to the image's backing memory. If the image is scanout-backed, the framebuffer's damage rect is widened. |
 | `vkCmdBindPipeline`, `vkCmdBindDescriptorSets`, `vkCmdBindIndexBuffer` | Update tape-local "current state" only. |
-| `vkCmdBindVertexBuffers` | Recorded; the binding-0 buffer + offset feed the software triangle rasterizer at `vkCmdDraw` replay time. |
-| `vkCmdDraw` | Tries the SPIR-V shader rasterizer first (triangle list, pipeline with a parsed VS and FS). Otherwise the fixed-function rasterizer draws the DuetOS v0/v1 vertex format (see below); only that path bumps `vk_triangles_drawn`. |
-| `vkCmdDrawIndexed` | Fixed-function rasterizer only: fetches indices and draws the DuetOS v0/v1 vertex format. No shaders run. |
+| `vkCmdBindVertexBuffers` | Recorded per binding (0 to 3). The shader rasterizer reads each attribute from its binding; the fixed-function rasterizer reads binding 0. |
+| `vkCmdDraw`, `vkCmdDrawIndexed` | Try the SPIR-V shader rasterizer first (triangle list, strip or fan; pipeline with a parsed VS and FS; instances; for indexed draws UINT16 or UINT32 indices, vertex offset, primitive restart). A pipeline with fixed state (see "Pipeline fixed state") never falls back. Otherwise the fixed-function rasterizer draws the DuetOS v0/v1 vertex format (see below); only that path bumps `vk_triangles_drawn`. |
 | `vkCmdDispatch` | Runs the compute shader in the SPIR-V interpreter. |
-| `vkCmdCopyBuffer`, `vkCmdCopyImage`, `vkCmdCopyBufferToImage` | Real `memcpy` between mapped backing buffers. |
-| `vkCmdPipelineBarrier`, `vkCmdSetViewport` | No-op (state recorded, not enforced). |
+| `vkCmdCopyBuffer`, `vkCmdCopyImage` | Real `memcpy` between mapped backing buffers. |
+| `vkCmdCopyBufferToImage` | Copies rows (`bufferRowLength`) into the rectangle `imageOffset` + `imageExtent`. A region that leaves the image or the buffer copies nothing. One mip level, one layer. |
+| `vkCmdPipelineBarrier` | No-op (state recorded, not enforced). |
+| `vkCmdSetViewport` | Viewport 0 applies to draws of a pipeline with fixed state; other pipelines draw to the whole target. |
 | `vkCmdSetScissor` | Enforced by the rasterizer. |
 
 ### Freeing mapped device memory
@@ -228,7 +229,7 @@ rasterizer at submit time:
 | `vkCmdBeginRenderPass` / `BeginRendering` / `ClearColorImage` | sets `rt_image` |
 | `vkCmdBindVertexBuffers(binding=0)` | sets `vertex_buffer` + `vertex_offset` |
 | `vkCmdBindIndexBuffer` | sets `index_buffer` + `index_offset` + `index_type` |
-| `vkCmdSetScissor` | sets `scissor` + `has_scissor` (cleared by zero-extent rect) |
+| `vkCmdSetScissor` | sets `scissor` + `has_scissor` (cleared by zero-extent rect; a pipeline with fixed state then draws nothing) |
 | `vkCmdSetPrimitiveTopology` | sets `topology` |
 | `vkCmdSetVertexFormatDuet` *(extension)* | sets `vertex_format` (0 = v0, 1 = v1) |
 | `vkCmdSetDepthTestEnable` / `SetDepthWriteEnable` / `SetDepthCompareOp` | gates depth |
@@ -273,15 +274,13 @@ Out of scope — deferred:
 - Texture sampling in the fixed-function rasterizer. It has no
   per-pixel sampler fetch path. The SPIR-V shader path does sample
   (see below).
-- Shaders for indexed draws: `ShaderRasterizeDrawIndexed` returns
-  false, so `vkCmdDrawIndexed` always takes the fixed-function path.
 - Multi-binding vertex buffers — the fixed-function (DuetOS v0/v1
   vertex format) rasterizer reads only binding 0. The SPIR-V
   shader rasterizer honours per-attribute binding indices via
   `VkVertexInputAttributeDescription` when an explicit input
-  description is attached (`VkSetVertexInputDuet`), looking each
-  attribute up against the matching `RasterState::vb_per_binding`
-  slot.
+  description is attached (`VkSetPipelineStateDuet`, or in the kernel
+  `VkSetVertexInputDuet`), looking each attribute up against the
+  matching `RasterState::vb_per_binding` slot.
 - Multi-rect scissor — only the first scissor rect is recorded.
 
 ## WSI Path
@@ -424,6 +423,38 @@ units; one unit is about a pixel, a copied word or a shader step).
 - The fixed-function rasterizer cuts draw counts to the vertices and indices
   the bound buffers hold. A shader draw runs its full count, because a vertex
   shader need not read a buffer; only the budget limits it.
+- A shaded triangle costs `kReplayTriangleWork` (64) for its set-up, on top of
+  8 per vertex, so a strip of cached vertices is not nearly free.
+- A shader run costs `kReplayShaderRunWork` (32), its steps, and the bytes of
+  executor scratch it made clean again (one unit per 256 bytes).
+
+### What a shaded draw takes once, not per pixel (w-gl-vk, 2026-12)
+
+- **Executor scratch.** The SPIR-V executor needs a block per invocation
+  (per-id tables and a 16 KiB value heap; four of them for a fragment shader
+  with derivatives). A draw takes it once per shader
+  (`spirv::BeginRuns` / `EndRuns`, held with the shader's execution lock) and
+  between runs clears only the per-id tables and the part of the heap the last
+  run handed out (`RecycleExecContext`). Before, every vertex and every pixel
+  took the block from the kernel heap, cleared all of it and gave it back,
+  which the heap then poisoned again. A draw allocates its command tape, its
+  own scratch (`DrawScratch`) and one block per shader, whatever its size.
+  `DrawScratch` is not cleared as a whole: position and varyings of a vertex are
+  zeroed before the shader's outputs are read into them, because a shader may
+  declare less than is used later, and its colours reach memory the program maps.
+- **Images and samplers.** Inside a submit a draw looks each image and each
+  sampler up once under `g_vk_lock` and keeps the records in `DrawLookups`
+  (8 of each; more are looked up per use as before). This is safe because a
+  submit pins every memory object of its owner: a texture another thread
+  destroys meanwhile keeps its backing until the submit ends, and the draw
+  goes on sampling what it found. The next draw looks again.
+- Measured by `tests/host/test_vk_draw_arena.cpp` (ASan build): before, 57605
+  allocations for a 320x180 textured draw and 4136 lock acquisitions for
+  64x64 textured pixels; after, at most 6 allocations per draw and the same
+  few lock acquisitions at any size. It prints the time of the 320x180 draw
+  scaled to 1280x720.
+- GAP: compute dispatch (`ExecuteComputeWorkgroup`) still takes its block per
+  workgroup -- when a compute-heavy program shows up in a profile.
 
 ## Capability Gates
 
@@ -523,19 +554,26 @@ boot.
 
 **Shader-rasterizer hook** (`graphics_vk_shaderraster.cpp`):
 
-- When `vkCmdDraw` replays and a graphics pipeline with VS + FS is
-  bound, `ShaderRasterizeDraw` runs the SPIR-V VS once per vertex
-  to compute `gl_Position`, then for each pixel inside the
-  resulting triangle runs the FS to compute the colour.
+- When `vkCmdDraw` or `vkCmdDrawIndexed` replays and a graphics
+  pipeline with VS + FS is bound, `ShaderRasterizeDraw` /
+  `ShaderRasterizeDrawIndexed` run the SPIR-V VS to compute
+  `gl_Position`, then for each pixel inside the resulting triangle
+  run the FS to compute the colour. Shaded vertices are kept in a
+  32-entry cache per instance, so an indexed mesh runs the VS about
+  once per vertex. `gl_VertexIndex` and `gl_InstanceIndex` are set.
 - Vertex input layout: caller-supplied `VkVertexInputAttributeDescription`
-  via `VkSetVertexInputDuet` — each VS Input is fetched at the
-  declared (binding, offset) tuple with the right stride. Falls
-  back to a canonical 16-byte-per-Location layout when no
-  description is attached.
+  — each VS Input is fetched at the declared (binding, offset) tuple
+  with the binding's stride and input rate (per vertex or per
+  instance). Formats: the twelve `R32*` formats (copied as they are)
+  and `R8G8B8A8_UNORM` / `B8G8R8A8_UNORM`. An element that is not
+  wholly inside its buffer leaves the Input at its default. Without
+  a description (in-kernel callers) a canonical 16-byte-per-Location
+  layout applies.
 - Fragment output: Location 0 vec4 RGBA, clamped to [0,1] and
   packed BGRA8 for the framebuffer.
-- Topology: TriangleList only on the shader path; other
-  topologies fall back to the fixed-function rasterizer.
+- Topology: triangle list, strip and fan. Points and lines fall back
+  to the fixed-function rasterizer (and are refused at pipeline
+  creation for a pipeline with fixed state).
 - Painted-pixel cap (2,097,152 per draw) so a runaway fullscreen
   shader cannot brick the boot.
 
@@ -622,11 +660,64 @@ The shader hook is OPT-IN — it returns false (no paint) when:
 
 - No pipeline is bound, or
 - The pipeline doesn't carry interpretable VS + FS Programs, or
-- The topology is anything other than TriangleList.
+- The topology is a point or line topology.
 
 In all "false" cases the existing fixed-function v0/v1 rasterizer
 runs, so the existing demos / DirectX clears / boot self-test see
-no behavioural change.
+no behavioural change. A pipeline with fixed state is the exception:
+its vertices are never read as v0/v1 pixel records, so a draw that
+the shader path cannot do draws nothing.
+
+### Pipeline fixed state (w-gl-vk, 2026-12)
+
+`vkCreateGraphicsPipelines` in `vulkan-1.dll` translates the whole
+`VkGraphicsPipelineCreateInfo` into one block, `VkPipelineStateDuet`
+(`graphics.h`), and hands it to the kernel with `kVkOpSetPipelineState`
+(`VkSetPipelineStateDuet`). The block starts with its own byte size and
+only grows at the end; all members are 32 bits wide and floats travel
+as their bits, so the kernel does no float arithmetic on them.
+
+- **What it carries:** topology and primitive restart, cull mode and
+  front face, depth test / write / compare, stencil test and both
+  faces, blending of the one colour attachment and its write mask,
+  viewport and scissor (unless dynamic), rasterizer discard, and the
+  vertex input (up to 4 bindings and 8 attributes).
+- **Binding the pipeline sets all of it.** `ReplayBindPipeline` copies
+  the block under the ICD lock and replaces the replay's raster state;
+  the pipeline bound last decides.
+- **Vulkan conventions for its draws** (`RasterState::vulkan_rules`):
+  the viewport transform including a negative height, positions in
+  steps of 1/256 pixel, coverage at pixel centres with the top-left
+  rule (a pixel on a shared edge is drawn once), depth
+  `z * (maxDepth - minDepth) + minDepth` with clip space ending at
+  z = 0 and z = w, front face as `VkFrontFace` says, and a scissor
+  with no pixels draws nothing. In-kernel pipelines without the block
+  keep the older conventions (whole target, integer corners, edges
+  inclusive, z in [-1, 1]).
+- **Checked once:** `PipelineStateSupported` checks every number the
+  replay later uses. A viewport must be finite, at most 16384 wide and
+  high, within +-32768, with depths in [0, 1]; the same check runs
+  again for a dynamic viewport at each draw, which then draws nothing.
+- **Refused at creation** (`VK_ERROR_FEATURE_NOT_PRESENT`, the pipeline
+  handle is `VK_NULL_HANDLE`): point, line, adjacency and patch
+  topologies; restart in a triangle list; wire frame; depth clamp,
+  depth bias and depth bounds; more than one sample, alpha to coverage
+  and alpha to one; logic ops; constant blend factors; more than one
+  colour attachment; vertex formats other than those above; more than
+  4 bindings or 8 attributes; a dynamic stencil mask or reference with
+  the stencil test on; dynamic states above `STENCIL_REFERENCE`. The
+  DLL refuses what the block has no member for, the kernel what is out
+  of range.
+- GAP: a triangle with a vertex behind the eye (w <= 0) is dropped
+  whole instead of being cut at the near plane.
+
+`kVkOpSetPipelineState` took over op number 81 from the one-binding
+vertex-input op it replaces: the kernel and the two callers of
+`SYS_VK_CALL` (`vulkan-1.dll`, `dx_vk.h`) ship in one image, and the
+old block fails the size check. In the same way `kVkOpCmdCopyBufferToImage`
+(74) grew row length and offset at the end of its block, and the
+viewport half of `kVkOpCmdSetViewportScissor` (76) now takes a pointer
+to the six floats. No op number moved.
 
 ## Userland bridge (`vulkan-1.dll` + `SYS_VK_CALL`)
 
@@ -665,14 +756,14 @@ syscall whose `rdi` argument selects which `VkOp` to invoke.
 | `vkAllocateCommandBuffers` | `kVkOpAllocateCommandBuffer` (v0 single buffer per call) |
 | `vkBeginCommandBuffer` / `vkEndCommandBuffer` | `kVkOpBeginCommandBuffer` / `kVkOpEndCommandBuffer` |
 | `vkCmdClearColorImage` | `kVkOpCmdClearColorImage` (packs the float-4 color into the canonical 0xAARRGGBB word; userland-side `_fltused` handles the float compare) |
-| `vkQueueSubmit` | `kVkOpQueueSubmit` (v0 single command buffer per submit) |
+| `vkQueueSubmit` | `kVkOpQueueSubmitWithFence` (up to 16 command buffers per `VkSubmitInfo`; `VK_ERROR_DEVICE_LOST` when the work budget cut the commands short). `kVkOpQueueSubmit`, one command buffer, is what `dx_vk.h` sends |
 | `vkCreatePipelineLayout` / `vkDestroyPipelineLayout` | `kVkOpCreatePipelineLayout` / `kVkOpDestroyPipelineLayout` |
 | `vkCreateRenderPass` / `vkDestroyRenderPass` | `kVkOpCreateRenderPass` / `kVkOpDestroyRenderPass` |
-| `vkCreateGraphicsPipelines` | `kVkOpCreateGraphicsPipeline` (extracts VS / FS shader modules from `pStages` by hand) |
+| `vkCreateGraphicsPipelines` | `kVkOpCreateGraphicsPipeline` (VS / FS shader modules from `pStages`), then `kVkOpSetPipelineState` with the rest of the create info (see "Pipeline fixed state"); state that cannot be drawn fails the creation |
 | `vkCreateComputePipelines` | `kVkOpCreateComputePipeline` |
 | `vkDestroyPipeline` | `kVkOpDestroyPipeline` |
-| `vkCmdBindPipeline` / `vkCmdDraw` / `vkCmdDispatch` | `kVkOpCmdBindPipeline` / `kVkOpCmdDraw` / `kVkOpCmdDispatch` |
-| `vkCmdBindVertexBuffers` / `vkCmdBindIndexBuffer` | `kVkOpCmdBindVertexBuffer` / `kVkOpCmdBindIndexBuffer` (v0 single-binding form) |
+| `vkCmdBindPipeline` / `vkCmdDraw` / `vkCmdDispatch` | `kVkOpCmdBindPipeline` / `kVkOpCmdDrawInstanced` / `kVkOpCmdDispatch` (`kVkOpCmdDraw`, one instance, is what `dx_vk.h` sends) |
+| `vkCmdBindVertexBuffers` / `vkCmdBindIndexBuffer` | `kVkOpCmdBindVertexBuffer` (one call per binding) / `kVkOpCmdBindIndexBuffer` (UINT16 or UINT32) |
 | `vkUpdateDescriptorSets` | `kVkOpUpdateDescriptorSet` (walks `pDescriptorWrites`, issuing one syscall per write entry with `descriptorCount > 0` for its first element and extracting image/buffer/sampler handles). GAP: the ring-3 stub drops `pDescriptorCopies` because no `kVkOp` carries copies; the kernel `VkUpdateDescriptorSets` applies layout-checked `VkCopyDescriptorSet` entries (declared bindings + matching `VkDescriptorType`, range-checked, all-or-nothing per copy) for kernel callers and host tests only |
 | `vkCreateDescriptorSetLayout` / `vkDestroyDescriptorSetLayout` | `kVkOpCreateDescriptorSetLayout` / `kVkOpDestroyDescriptorSetLayout` (single binding-0 CombinedImageSampler in v0) |
 | `vkCreateDescriptorPool` / `vkDestroyDescriptorPool` | `kVkOpCreateDescriptorPool` / `kVkOpDestroyDescriptorPool` |
@@ -726,7 +817,16 @@ Two ops worth calling out: `kVkOpCreateImage` masks the
 scanout-backed flag from the userland path (a PE must not be able
 to mint an image whose clears paint the live framebuffer), and
 `kVkOpFreeCommandBuffer` (52) releases the cb slot
-`kVkOpAllocateCommandBuffer` took — destroy-pool alone does not.
+`kVkOpAllocateCommandBuffer` took while its pool lives on.
+
+**Command pools own their buffers.** Each command buffer records the pool
+it was allocated from. `vkResetCommandPool` puts the buffers of that pool
+back into the initial state and no others; `vkDestroyCommandPool` frees
+them and their tapes (the tapes outside the ICD lock, 16 per pass), so a
+program that makes a pool per frame does not use up the 256 slots all
+programs share. `vkQueueSubmit` fails when one of its buffers is not
+executable (never ended, reset, or refused at `vkEndCommandBuffer`):
+nothing of that submit runs and its fence is not signalled.
 
 ## Known Limits / GAPs
 
@@ -736,7 +836,7 @@ to mint an image whose clears paint the live framebuffer), and
   (TriangleList / TriangleStrip / TriangleFan; Gouraud-shaded with
   per-pixel src-over alpha; software Z-test when v1 vertex format
   is selected), AND the SPIR-V shader rasterizer when a pipeline
-  binds parseable VS + FS modules (TriangleList only).
+  binds parseable VS + FS modules (triangle list, strip and fan).
 - **SPIR-V texture sampling.** `OpImageSampleImplicitLod` /
   `OpImageSampleExplicitLod` fetch through the bound (set 0,
   binding 0) sampled-image descriptor via `SampleImageSf32`. The
@@ -806,7 +906,7 @@ to mint an image whose clears paint the live framebuffer), and
   pads the unused `rsi` trampoline slot with `0` and places arguments in
   `rdx`/`r10`/`r8`/`r9` matching `DoVkCall` in `kernel/syscall/syscall_vk.cpp`;
   [`tools/test/vulkan-vk-abi.py`](../../tools/test/vulkan-vk-abi.py) pins all
-  84 `VkOp` dispatch slots against the userland call sites in CI.
+  85 `VkOp` dispatch slots against the userland call sites in CI.
 - **Handle pools are global** with a fixed capacity. Each handle records
   its owner pid; process exit frees them (`VkReapByOwner`).
 - **Single queue family.** No async compute, no transfer queue

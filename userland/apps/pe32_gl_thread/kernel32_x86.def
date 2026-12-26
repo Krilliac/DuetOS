@@ -1,0 +1,16 @@
+; Import names for pe32_gl_thread.exe, see pe32_wait/kernel32_x86.def.
+LIBRARY KERNEL32.dll
+EXPORTS
+    CloseHandle@4
+    CreateEventW@16
+    CreateThread@24
+    ExitProcess@4
+    ExitThread@4
+    GetLastError@0
+    GetStdHandle@4
+    GetTickCount@0
+    SetEvent@4
+    SetLastError@4
+    Sleep@4
+    WaitForSingleObject@8
+    WriteConsoleA@20

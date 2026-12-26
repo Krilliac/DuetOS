@@ -184,6 +184,10 @@ core::Result<PhysAddr> AllocateFrame()
     g_live.push_back(p);
     return p;
 }
+core::Result<PhysAddr> AllocateUserFrame()
+{
+    return AllocateFrame();
+}
 
 void FreeFrame(PhysAddr frame)
 {

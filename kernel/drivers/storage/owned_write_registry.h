@@ -29,6 +29,7 @@ struct OwnedRegion
     u64 count;
     const char* tag;
     bool valid;
+    u64 serial; // order of registration; a reused slot gets a new one
 };
 
 enum class OwnedWriteVerdict : u8
@@ -42,6 +43,7 @@ struct OwnedWriteRegistry
 {
     OwnedRegion regions[kMaxOwnedRegions] = {};
     u64 region_count = 0;
+    u64 next_serial = 0;
     u8 mode = 0; // 0 = Off, 1 = Advisory, 2 = Deny (matches WriteGuardMode)
     util::SatU64 deny_count = 0;
 
@@ -77,12 +79,12 @@ struct OwnedWriteRegistry
 
         if (free_slot < region_count)
         {
-            regions[free_slot] = {handle, first_lba, count, (tag != nullptr) ? tag : "(untagged)", true};
+            regions[free_slot] = {handle, first_lba, count, (tag != nullptr) ? tag : "(untagged)", true, next_serial++};
             return true;
         }
         if (region_count >= kMaxOwnedRegions)
             return false;
-        regions[region_count] = {handle, first_lba, count, (tag != nullptr) ? tag : "(untagged)", true};
+        regions[region_count] = {handle, first_lba, count, (tag != nullptr) ? tag : "(untagged)", true, next_serial++};
         ++region_count;
         return true;
     }
@@ -143,15 +145,18 @@ struct OwnedWriteRegistry
         return OwnedWriteVerdict::AdvisoryUnowned;
     }
 
-    /// Drop regions `[to, region_count)` — append-only rollback for
-    /// self-tests without clobbering prior production registrations.
-    void Truncate(u64 to)
+    /// Drop the regions of `handle` (kOwnedWildcardHandle = of every handle)
+    /// registered since `next_serial` was `mark`. By serial, not by position:
+    /// `Add` may have put a new region into a freed slot in front of older ones.
+    void Rollback(u64 mark, u32 handle)
     {
-        if (to > region_count)
-            return;
-        for (u64 i = to; i < region_count; ++i)
-            regions[i].valid = false;
-        region_count = to;
+        for (u64 i = 0; i < region_count; ++i)
+        {
+            if (regions[i].serial >= mark && (handle == kOwnedWildcardHandle || regions[i].handle == handle))
+                regions[i].valid = false;
+        }
+        while (region_count != 0 && !regions[region_count - 1].valid)
+            --region_count;
     }
 };
 

@@ -11,6 +11,7 @@
 #include "arch/x86_64/cpu.h"
 #include "arch/x86_64/serial.h"
 #include "drivers/gpu/gpu_domain.h"
+#include "drivers/gpu/vga_palette.h"
 #include "drivers/video/framebuffer.h"
 #include "log/klog.h"
 #include "mm/paging.h"
@@ -151,21 +152,14 @@ void WriteReg(u32 index, u32 value)
     Out32(static_cast<u16>(g_svga.io_base + kValuePort), value);
 }
 
-// Make the adapter's VGA half show black whatever it decodes: all 256
-// palette entries to 0. The attribute controller's blank bit is no use here,
-// because QEMU does not always repaint for it.
+// Make the adapter's VGA half show black whatever it decodes (vga_palette.h).
 void BlackenVgaPalette()
 {
-    constexpr u16 kVgaDacWriteIndex = 0x3C8;
-    constexpr u16 kVgaDacData = 0x3C9;
 #if defined(DUETOS_HOST_TEST)
-    const auto out8 = Svga2HostOut8;
+    VgaPaletteAllBlack(Svga2HostOut8);
 #else
-    const auto out8 = ::duetos::arch::Outb;
+    VgaPaletteAllBlack(::duetos::arch::Outb);
 #endif
-    out8(kVgaDacWriteIndex, 0);
-    for (u32 i = 0; i < 256u * 3u; ++i)
-        out8(kVgaDacData, 0);
 }
 
 // ---- Command FIFO -----------------------------------------------------

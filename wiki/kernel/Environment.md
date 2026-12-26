@@ -68,7 +68,7 @@ void EnvironmentSelfTest();                       // [env-selftest] PASS; panics
 
 `EnvironmentMonitorStart()` spawns the `env-monitor` kernel thread (same shape as the reaper: a `SchedCreate`'d worker). Every `kEnvMonitorIntervalTicks` (200 ticks ≈ 2 s at the 100 Hz scheduler clock) it:
 
-1. `EnvironmentRecompose()` — re-reads every source (`PowerSnapshotRead` re-samples the thermal MSRs and re-polls ACPI), recomputes the policy, and atomically publishes the new snapshot under `g_env_lock`.
+1. `EnvironmentRecompose()` — runs after `PowerPolicyEvaluate()` has re-sampled the thermal MSRs and re-polled ACPI; re-reads every source, recomputes the policy, and atomically publishes the new snapshot under `g_env_lock`.
 2. If an observable field changed: one `KLOG_INFO` summary + `KLOG_DEBUG_V` detail (AC / temp / battery). **INFO, not WARN** — a power-source change is a legitimate normal event; a WARN would flood on every unplug (CLAUDE.md "log-level abuse").
 3. If the *policy* transitioned: additionally fire the `env.policy_change` probe (`ProbeId::kEnvPolicyChange`, `ArmedLog`, packed `prev<<8 | new`). A clean steady boot never changes policy, so the log stays quiet; a real AC→battery / thermal-throttle transition leaves a sentinel line and a GDB-breakable frame.
 
@@ -85,7 +85,7 @@ The reactive payoff of slice 2 is that **cached state is live, not frozen at boo
 
 The handler runs in **IRQ context** — no AML, no allocation: it read-/write-1-clears PM1 + GPE status, latches what fired into `SciPending`, and `WaitQueueWakeOne(&g_env_wq)`. The `env-monitor` task blocks on that WaitQueue (`WaitQueueBlockTimeout`, 2 s fallback); on wake it `AcpiSciTakePending()`, and on `power_button` it logs the raw `[env/sci]` sentinels and calls `core::KernelHalt()`, which flushes storage and then evaluates `\_S5` (legal in task context). AC/lid/thermal still come through `EnvironmentRecompose()`.
 
-EC `_Qxx` and GPE `_Lxx` / `_Exx` methods are evaluated by the env-monitor thread, which then re-arms the GPE (see [ACPI](ACPI.md#threading-and-locking)). The power button goes through `core::KernelHalt()`.
+EC `_Qxx` and GPE `_Lxx` / `_Exx` methods are evaluated by the env-monitor thread, which then re-arms the GPE (see [ACPI](ACPI.md#threading-and-locking)). The power button goes through `PowerButtonPressed` (`env/power_actions.cpp`) to `core::KernelHalt()`; a press that woke the machine is dropped there.
 
 ### Idle-path C-state reaction
 
@@ -107,7 +107,7 @@ stubs:
 
 | Rule | If (real sensed) | Then (real action) |
 |------|------------------|--------------------|
-| 1 MemPressure | free frames < 10 % (`mm::FreeFramesCount`/`TotalFrames`) | `KernelHeapDrainBins` + `FrameAllocatorDrainPools` |
+| 1 MemPressure | free frames < 10 %, of all RAM or of the first 1 GiB, whichever is scarcer | `mm::ReclaimToHighWatermark` ([memory reclaim](Memory-Management.md#memory-reclaim)) |
 | 2 ThermalPower | `thermal_throttle` rising edge | `FrameAllocatorDrainPools` + forced health scan |
 | 3 SecurityIntegrity | `RuntimeCheckerStatusRead().issues_found_total` rose | `SetGuardMode(Enforce)` + `PolicySet(Production)` |
 | 4 CpuSaturation | 1-min loadavg > online-CPU count (rising) | `RuntimeCheckerScan()` + `SchedRebalanceNow` |

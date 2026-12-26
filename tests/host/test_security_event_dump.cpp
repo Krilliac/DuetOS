@@ -6,6 +6,7 @@
 
 #include "arch/x86_64/serial.h"
 #include "security/auth.h"
+#include "security/cap_audit.h"
 #include "security/event_ring.h"
 #include "shell/shell_internal.h"
 #include "sync/spinlock.h"
@@ -90,6 +91,40 @@ u64 MonotonicNs()
 }
 } // namespace duetos::time
 
+// What the cap-denial ring holds for `caplog`.
+namespace duetos::security
+{
+std::vector<CapAuditDenialRecord> g_denials;
+u64 g_denial_copies = 0;
+u64 CapAuditCopyRecentDenials(CapAuditDenialRecord* out, u64 out_cap)
+{
+    ++g_denial_copies;
+    u64 n = 0;
+    for (; n < out_cap && n < g_denials.size(); ++n)
+        out[n] = g_denials[n];
+    return n;
+}
+u64 CapAuditCallCount()
+{
+    return 4242;
+}
+u64 CapAuditDenyCount()
+{
+    return g_denials.size();
+}
+u64 CapAuditDenialDropCount()
+{
+    return 0;
+}
+} // namespace duetos::security
+namespace duetos::core
+{
+const char* CapName(Cap)
+{
+    return "FsWrite";
+}
+} // namespace duetos::core
+
 // The `secevents` command itself, verbatim from shell_security.cpp.
 namespace duetos::core
 {
@@ -121,6 +156,11 @@ AuthChannel ShellLineChannel()
 {
     return g_line;
 }
+void WriteU64Dec(u64 v)
+{
+    g_console += std::to_string(v);
+}
+#include "sed_cmd_caplog.inc"
 #include "sed_cmd_secevents.inc"
 } // namespace duetos::core::shell::internal
 
@@ -325,11 +365,70 @@ void TestCommand()
     EventRingPublishKind(EventKind::CanaryTouch, 0, 0, 0, "a\x1b[2J\nb");
     EXPECT_TRUE(RunCommand({}).find("tag=\"a?[2J?b\"") != std::string::npos);
 }
+
+// `caplog` lists which process was refused which capability in which
+// syscall, for every process on the machine: an admin's view, like
+// `cap-audit` and `secevents`.
+std::string RunCaplog(std::vector<std::string> args)
+{
+    namespace shell = duetos::core::shell::internal;
+    args.insert(args.begin(), "caplog");
+    std::vector<char*> argv;
+    for (std::string& a : args)
+        argv.push_back(a.data());
+    shell::g_console.clear();
+    shell::g_exit = 0;
+    shell::CmdCaplog(static_cast<u32>(argv.size()), argv.data());
+    return shell::g_console;
+}
+
+void TestCaplogIsAnAdminCommand()
+{
+    namespace sec = duetos::security;
+    sec::g_denials.clear();
+    for (u64 i = 0; i < 300; ++i)
+    {
+        sec::CapAuditDenialRecord r{};
+        r.sequence = 9000 + i;
+        r.proc_id = 31337;
+        r.syscall_number = 77;
+        sec::g_denials.push_back(r);
+    }
+
+    // No admin session on this line: nothing of the ring, not even its
+    // counters, and the ring is not read. With every argument shape.
+    duetos::core::g_admin = false;
+    for (const std::vector<std::string>& args :
+         {std::vector<std::string>{}, {"1"}, {"256"}, {"18446744073709551615"}, {"x"}, {""}})
+    {
+        sec::g_denial_copies = 0;
+        const std::string out = RunCaplog(args);
+        EXPECT_TRUE(out.find("31337") == std::string::npos);
+        EXPECT_TRUE(out.find("9000") == std::string::npos);
+        EXPECT_TRUE(out.find("4242") == std::string::npos);
+        EXPECT_TRUE(out.find("FsWrite") == std::string::npos);
+        EXPECT_EQ(sec::g_denial_copies, 0u);
+    }
+
+    // An admin line gets the table: default 32 rows, at most 256.
+    duetos::core::g_admin = true;
+    EXPECT_EQ(CountOf(RunCaplog({}), "  31337  77  FsWrite\n"), std::size_t{32});
+    EXPECT_EQ(CountOf(RunCaplog({"1"}), "  31337  "), std::size_t{1});
+    EXPECT_EQ(CountOf(RunCaplog({"256"}), "  31337  "), std::size_t{256});
+    EXPECT_EQ(CountOf(RunCaplog({"257"}), "  31337  "), std::size_t{256});
+    EXPECT_EQ(CountOf(RunCaplog({"18446744073709551616"}), "  31337  "), std::size_t{256});
+    EXPECT_TRUE(RunCaplog({"0"}).find("NO DENIALS") != std::string::npos);
+    EXPECT_TRUE(RunCaplog({"7x"}).find("USAGE") != std::string::npos);
+    EXPECT_TRUE(RunCaplog({"4"}).find("calls=4242") != std::string::npos);
+    sec::g_denials.clear();
+    EXPECT_TRUE(RunCaplog({}).find("NO DENIALS") != std::string::npos);
+}
 } // namespace
 
 int main()
 {
     TestCommand();
+    TestCaplogIsAnAdminCommand();
     TestNoSerialOutputUnderTheLock();
     TestBatchedCopy(EventKind::AuthLoginFailure);
     TestPublishDuringTheDump();

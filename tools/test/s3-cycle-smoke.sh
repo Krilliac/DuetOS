@@ -48,7 +48,7 @@
 #
 # QUICK ANALYSIS
 #   grep -nE '\[suspend\]' "$S3_LOG"
-#   sed -n "/entering S3/,\$p" "$S3_LOG" | grep -nE 'PANIC|TRIPLE|FAIL'
+#   sed -n "/entering S3/,\$p" "$S3_LOG" | grep -nE '\[panic-precis|CPU EXCEPTION|DOUBLE FAULT|wild-kernel-rip|PANIC|TRIPLE|FAIL'
 
 set -uo pipefail
 
@@ -183,9 +183,9 @@ echo "[s3-smoke] guest produced $((LINES_LATER - LINES_AFTER_RESUME)) lines afte
 
 # --- 5. nothing broke on the way back ------------------------------
 POST="$(tail -n "+${LINES_AT_SUSPEND}" "${LOG}")"
-if grep -qE "PANIC|TRIPLE|kernel oops|task-kill" <<<"${POST}"; then
+if grep -qE "\[panic-precis|CPU EXCEPTION|DOUBLE FAULT|wild-kernel-rip|PANIC|TRIPLE|kernel oops|task-kill" <<<"${POST}"; then
     echo "[s3-smoke] FAIL: fault signature after the suspend point:" >&2
-    grep -nE "PANIC|TRIPLE|kernel oops|task-kill" <<<"${POST}" | head -5 >&2
+    grep -nE "\[panic-precis|CPU EXCEPTION|DOUBLE FAULT|wild-kernel-rip|PANIC|TRIPLE|kernel oops|task-kill" <<<"${POST}" | head -5 >&2
     exit 1
 fi
 

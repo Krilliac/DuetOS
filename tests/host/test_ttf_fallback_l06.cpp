@@ -287,13 +287,20 @@ void TestChain(const TtfFont& chrome, const TtfFont& bold, const TtfFont& latin,
 
     // Measure: the advance of the face that draws. Both Noto subsets are
     // 1000 units per em; kana are full width.
+    // The pen runs in 1/64 px and is rounded once, at the end of the string.
     const TtfHMetric o_metric = TtfGetHMetric(latin, TtfGlyphIndex(latin, 0xF3u)).value();
-    EXPECT_EQ(TtfMeasureString(chrome, o_acute, px), (static_cast<u32>(o_metric.advance_width) * px) / 1000u);
+    const u32 o_pen = (static_cast<u32>(o_metric.advance_width) * px * 64u + 500u) / 1000u;
+    EXPECT_EQ(TtfMeasureString(chrome, o_acute, px), (o_pen + 32u) / 64u);
     EXPECT_EQ(TtfMeasureString(chrome, kana, px), 2u * px);
-    // A mixed string is the sum of its parts.
-    EXPECT_EQ(TtfMeasureString(chrome, "Configuraci\xC3\xB3n", px), TtfMeasureString(chrome, "Configuraci", px) +
-                                                                        TtfMeasureString(chrome, o_acute, px) +
-                                                                        TtfMeasureString(chrome, "n", px));
+    // A mixed string is the sum of its parts (no kerning across two faces).
+    // Each part is rounded on its own, the whole string once, so the two
+    // may differ by one pixel and no more.
+    const u32 whole = TtfMeasureString(chrome, "Configuraci\xC3\xB3n", px);
+    const u32 parts = TtfMeasureString(chrome, "Configuraci", px) + TtfMeasureString(chrome, o_acute, px) +
+                      TtfMeasureString(chrome, "n", px);
+    EXPECT_TRUE(whole + 1u >= parts && whole <= parts + 1u);
+    // The fallback glyph is counted: leaving it out would lose its advance.
+    EXPECT_TRUE(whole > TtfMeasureString(chrome, "Configuracin", px) + 4u);
 }
 
 void TestCellDraw()

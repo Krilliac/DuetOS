@@ -69,13 +69,6 @@ static int StrEqLocal(const char* a, const char* b)
     return *a == '\0' && *b == '\0';
 }
 
-static void PrintHex32(const uint8_t d[DUETPKG_SHA256_BYTES])
-{
-    char out[DUETPKG_SHA256_HEX_LEN + 1u];
-    DuetPkgDigestToHex(d, out);
-    puts_str(out);
-}
-
 /* Build "<dest>.<task id>.part" into `out[0..DUETPKG_PATH_BUF_CAP)`. The
  * number is what getpid() returns here: the id of the calling task, not of
  * the process. It is unique among running tasks, so the leftover of a killed
@@ -198,15 +191,10 @@ static void PrintProgress(uint64_t bytes, const char* out_path)
         digits[--at] = (char)('0' + (mib % 10u));
         mib /= 10u;
     } while (mib != 0u);
-    puts_str("[duet-pkg] ");
-    puts_str(digits + at);
     if (out_path == NULL)
-    {
-        println(" MiB read");
-        return;
-    }
-    puts_str(" MiB written to ");
-    println(out_path);
+        print_fmt("[duet-pkg] %s MiB read\n", digits + at);
+    else
+        print_fmt("[duet-pkg] %s MiB written to %s\n", digits + at, out_path);
 }
 
 /* Hash `path` and, when `out_h` is a handle, write to it (the file `out_path`)
@@ -295,8 +283,7 @@ static PkgResult InstallFile(const char* src, const char* pin_hex, const char* d
     if (out_h == 0UL)
         return PKG_CREATE_ERROR;
     /* Said before the copy: a tool that is killed cannot name what it leaves. */
-    puts_str("[duet-pkg] writing ");
-    println(tmp);
+    print_fmt("[duet-pkg] writing %s\n", tmp);
 
     PkgResult rc = HashAndCopy(src, out_h, tmp, digest);
     if (duet_handle_close(out_h) != 0 && rc == PKG_OK)
@@ -313,31 +300,25 @@ static PkgResult InstallFile(const char* src, const char* pin_hex, const char* d
 /* Print why `verb` failed. Returns the exit code: 2 for a bad argument. */
 static int ReportFailure(const char* verb, PkgResult rc, const char* path, const uint8_t got[DUETPKG_SHA256_BYTES])
 {
-    puts_str("[duet-pkg] ");
-    puts_str(verb);
     if (rc == PKG_BAD_PIN)
     {
-        println(" error: invalid 64-hex sha256 pin");
+        print_fmt("[duet-pkg] %s error: invalid 64-hex sha256 pin\n", verb);
         return 2;
     }
     if (rc == PKG_MISMATCH)
     {
-        puts_str(" MISMATCH path=\"");
-        puts_str(path);
-        puts_str("\" got=");
-        PrintHex32(got);
-        println("");
+        char hex[DUETPKG_SHA256_HEX_LEN + 1u];
+        DuetPkgDigestToHex(got, hex);
+        print_fmt("[duet-pkg] %s MISMATCH path=\"%s\" got=%s\n", verb, path, hex);
         return 1;
     }
-    puts_str(rc == PKG_NO_MEMORY      ? " error: out of memory"
-             : rc == PKG_CREATE_ERROR ? " error: cannot create the temporary file beside the destination"
-             : rc == PKG_WRITE_ERROR  ? " error: cannot write the temporary file"
-             : rc == PKG_RENAME_ERROR ? " error: cannot replace the destination"
-             : rc == PKG_SRC_IS_TEMP  ? " error: the source has the name of the temporary file; rename it"
-                                      : " error: cannot read the source");
-    puts_str(" path=\"");
-    puts_str(path);
-    println("\"");
+    const char* why = rc == PKG_NO_MEMORY      ? "out of memory"
+                      : rc == PKG_CREATE_ERROR ? "cannot create the temporary file beside the destination"
+                      : rc == PKG_WRITE_ERROR  ? "cannot write the temporary file"
+                      : rc == PKG_RENAME_ERROR ? "cannot replace the destination"
+                      : rc == PKG_SRC_IS_TEMP  ? "the source has the name of the temporary file; rename it"
+                                               : "cannot read the source";
+    print_fmt("[duet-pkg] %s error: %s path=\"%s\"\n", verb, why, path);
     return 1;
 }
 
@@ -380,11 +361,9 @@ static int CmdHash(int argc, char** argv)
     const char* s = argv[2];
     uint8_t d[DUETPKG_SHA256_BYTES];
     DuetPkgSha256OneShot(s, StrLenLocal(s), d);
-    puts_str("[duet-pkg] sha256=\"");
-    PrintHex32(d);
-    puts_str("\" input=\"");
-    puts_str(s);
-    println("\"");
+    char hex[DUETPKG_SHA256_HEX_LEN + 1u];
+    DuetPkgDigestToHex(d, hex);
+    print_fmt("[duet-pkg] sha256=\"%s\" input=\"%s\"\n", hex, s);
     return 0;
 }
 
@@ -401,11 +380,9 @@ static int CmdVerify(int argc, char** argv)
     const PkgResult rc = VerifyFile(path, pin, got);
     if (rc != PKG_OK)
         return ReportFailure("verify", rc, path, got);
-    puts_str("[duet-pkg] verify OK path=\"");
-    puts_str(path);
-    puts_str("\" sha256=");
-    PrintHex32(got);
-    println("");
+    char hex[DUETPKG_SHA256_HEX_LEN + 1u];
+    DuetPkgDigestToHex(got, hex);
+    print_fmt("[duet-pkg] verify OK path=\"%s\" sha256=%s\n", path, hex);
     return 0;
 }
 
@@ -426,11 +403,9 @@ static int CmdInstall(int argc, char** argv)
         const int dest_failed = rc == PKG_CREATE_ERROR || rc == PKG_WRITE_ERROR || rc == PKG_RENAME_ERROR;
         return ReportFailure("install", rc, dest_failed ? dest : src, got);
     }
-    puts_str("[duet-pkg] installed dest=\"");
-    puts_str(dest);
-    puts_str("\" sha256=");
-    PrintHex32(got);
-    println("");
+    char hex[DUETPKG_SHA256_HEX_LEN + 1u];
+    DuetPkgDigestToHex(got, hex);
+    print_fmt("[duet-pkg] installed dest=\"%s\" sha256=%s\n", dest, hex);
     return 0;
 }
 
@@ -650,7 +625,6 @@ int main(int argc, char** argv)
         return CmdVerify(argc, argv);
     if (StrEqLocal(sub, "install"))
         return CmdInstall(argc, argv);
-    puts_str("[duet-pkg] unknown subcommand: ");
-    println(sub);
+    print_fmt("[duet-pkg] unknown subcommand: %s\n", sub);
     return CmdHelp();
 }

@@ -403,21 +403,21 @@ syscall table and are not checked against their handlers.
 | 74 | `SYS_GDI_LINE` | `rdi` = HWND (biased) rsi = x0; `rdx` = y0; `r10` = x1; `r8` = y1 (i32 client-local) r9  = COLORREF | — |
 | 75 | `SYS_GDI_ELLIPSE` | — | — |
 | 76 | `SYS_GDI_SET_PIXEL` | `rdi` = HWND; `rsi` = x; `rdx` = y; `r10` = COLORREF | — |
-| 77 | `SYS_WIN_GET_KEYSTATE` | `rdi` = virtual-key / character code (low 8 bits used) | — |
+| 77 | `SYS_WIN_GET_KEYSTATE` | `rdi` = virtual-key / character code (low 8 bits used) | bit 15 = down; 0 when refused |
 | 78 | `SYS_WIN_GET_CURSOR` | `rdi` = user pointer to a 2×i32 POINT (x | — |
 | 79 | `SYS_WIN_SET_CURSOR` | `rdi` = x; `rsi` = y (framebuffer coords | — |
 | 80 | `SYS_WIN_SET_CAPTURE` | `rdi` = HWND | — |
 | 81 | `SYS_WIN_RELEASE_CAPTURE` | — | — |
 | 82 | `SYS_WIN_GET_CAPTURE` | — | — |
-| 83 | `SYS_WIN_CLIP_SET_TEXT` | `rdi` = user pointer to NUL-terminated ASCII (nullable) | — |
-| 84 | `SYS_WIN_CLIP_GET_TEXT` | `rdi` = user buffer pointer; `rsi` = buffer capacity | — |
+| 83 | `SYS_WIN_CLIP_SET_TEXT` | `rdi` = user pointer to NUL-terminated UTF-8, at most 32 KiB with the NUL (null clears) | 1 stored; 0 refused, too long or unreadable |
+| 84 | `SYS_WIN_CLIP_GET_TEXT` | `rdi` = user buffer pointer (0: return the length only); `rsi` = buffer capacity | bytes copied without the NUL; 0 empty or refused |
 | 85 | `SYS_WIN_GET_LONG` | `rdi` = HWND (biased) rsi = slot index (0=WNDPROC | — |
 | 86 | `SYS_WIN_SET_LONG` | `rdi` = HWND; `rsi` = index; `rdx` = value | — |
 | 87 | `SYS_WIN_INVALIDATE` | `rdi` = HWND; `rsi` = bErase (ignored in v1 | — |
 | 88 | `SYS_WIN_VALIDATE` | `rdi` = HWND | — |
 | 89 | `SYS_WIN_GET_ACTIVE` | — | — |
 | 90 | `SYS_WIN_SET_ACTIVE` | `rdi` = HWND | — |
-| 91 | `SYS_WIN_GET_METRIC` | `rdi` = SM_* index (see user32 stub) | — |
+| 91 | `SYS_WIN_GET_METRIC` | `rdi` = SM_* index (see user32 stub); 0xD0E0 / 0xD0E1 = work area as `left \| top << 16` / `right \| bottom << 16` | — |
 | 92 | `SYS_WIN_ENUM` | `rdi` = user pointer to u64[cap] rsi = cap (#entries) rax = actua... | — |
 | 93 | `SYS_WIN_FIND` | `rdi` = user pointer to ASCII title (NUL-terminated) rax = biased... | — |
 | 94 | `SYS_WIN_SET_PARENT` | `rdi` = HWND (child; `rsi` = HWND (parent | — |

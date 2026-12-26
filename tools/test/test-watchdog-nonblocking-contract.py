@@ -45,6 +45,7 @@ FAT32_H = (ROOT / "kernel/fs/fat32.h").read_text(encoding="utf-8")
 FAT32_C = (ROOT / "kernel/fs/fat32.cpp").read_text(encoding="utf-8")
 INSTALLER_C = (ROOT / "kernel/fs/installer.cpp").read_text(encoding="utf-8")
 HUNG_TASK_C = (ROOT / "kernel/diag/hung_task.cpp").read_text(encoding="utf-8")
+BSOD_C = (ROOT / "kernel/diag/bsod.cpp").read_text(encoding="utf-8")
 
 COMMENT_RE = re.compile(r"//[^\n]*|/\*.*?\*/", re.DOTALL)
 
@@ -163,12 +164,18 @@ def validate_hung_task_watch(heartbeat_src: str, hung_task_src: str) -> None:
     if re.search(r"\bHungTaskTick\b", beat):
         raise AssertionError("HeartbeatMain must not call HungTaskTick: a stuck block read would silence it")
 
+    if re.search(r"\bWatchdogPet\b", beat):
+        raise AssertionError("HeartbeatMain must not reload the watchdog: a stuck block read would reset the machine")
+
     watch = clean_body(heartbeat_src, "[[noreturn]] void HungTaskWatchMain(")
     watch = watch[watch.index("{") :]
     calls = set(re.findall(r"\b([A-Za-z_]\w*)\s*\(", watch)) - {"for", "while", "if"}
     # An allow-list: any other call could reach a filesystem or block device.
-    if calls != {"SchedSleepTicks", "HungTaskTick"}:
-        raise AssertionError(f"HungTaskWatchMain must only sleep and call HungTaskTick, found {sorted(calls)}")
+    # WatchdogPet writes one register of the chipset watchdog.
+    if calls != {"SchedSleepTicks", "HungTaskTick", "WatchdogPet"}:
+        raise AssertionError(
+            f"HungTaskWatchMain must only sleep, call HungTaskTick and reload the watchdog, found {sorted(calls)}"
+        )
 
     start = clean_body(heartbeat_src, "void StartHeartbeatThread()")
     if not re.search(r'\bSchedCreate\s*\(\s*&HungTaskWatchMain\s*,[^;]*"khungtask"', start):
@@ -184,6 +191,21 @@ def validate_hung_task_watch(heartbeat_src: str, hung_task_src: str) -> None:
 class HungTaskWatchIsIndependent(unittest.TestCase):
     def test_detector_has_its_own_task_off_the_heartbeat(self) -> None:
         validate_hung_task_watch(HEARTBEAT, HUNG_TASK_C)
+
+
+class PanicScreenReturns(unittest.TestCase):
+    """BsodRender once ended in the wait for a key. Everything the panic path
+    does after it (exit code of a smoke run, panic_wait=gdb, the chipset
+    watchdog's countdown) was dead code on every machine with a screen:
+    `watchdog-smoke.sh panic` stayed at '[bsod] rendered' for good."""
+
+    def test_painting_the_screen_does_not_wait(self) -> None:
+        paint = clean_body(BSOD_C, "void BsodRender(")
+        self.assertIn("FramebufferPresent", paint)
+        self.assertNotRegex(paint, r"\bWaitForKey\w*\s*\(|\bfor\s*\(\s*;\s*;\s*\)|\bwhile\s*\(\s*(?:true|1)\s*\)")
+
+    def test_the_wait_for_a_key_is_a_step_of_its_own(self) -> None:
+        self.assertRegex(clean_body(BSOD_C, "void BsodWaitForKey()"), r"\bWaitForKeyAndReset\s*\(")
 
 
 class BestEffortApiExists(unittest.TestCase):

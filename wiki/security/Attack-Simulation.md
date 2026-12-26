@@ -49,7 +49,8 @@ The suite is opt-in. Build with `DUETOS_ATTACK_SIM=ON` (preset
 10. **NXE disable** (EFER.NXE) — hands the detector a value with NXE clear;
     the live register is not changed
 11. **`.text` patch** (write into `.text` segment)
-12. **Ransom-burst** — 1-second FS-write byte cap
+12. **Ransom-burst** — 1-second FS-write byte cap, in place and as
+    copy-then-delete (the copies alone must pass)
 13. **Ransom low-and-slow** — 5-minute FS-write byte cap
 14. **Canary-touch** — canary-path and suspicious-extension matchers
 15. **Persistence drop** — autostart-path matcher
@@ -105,7 +106,7 @@ and is killed after 100 denials.
 | **Blue** | Detection | 256-entry security event ring (33 EventKinds) |
 | **Yellow** | Builder | Capability-gated syscall surface |
 | **Purple** | Coverage | Scorecard wrapping AttackSimRun with event-ring snapshot brackets |
-| **Green** | Hardening | W^X / SMEP / SMAP / NX / KASLR (UEFI-loader path only) / FS write-rate guard; CFI planned |
+| **Green** | Hardening | W^X / SMEP / SMAP / NX / KASLR (UEFI-loader path only) / mass-overwrite guard; CFI planned |
 | **Orange** | Education | Boot self-tests + IR runbook |
 | **White** | Policy | Default / Lab / Production / Forensic profiles compose Guard / Persistence / Blockguard modes with `policy show / set / diff`. `show` and `set` read the modes in force, not a stored copy: `show` prints `(modified)` when a subsystem was switched on its own, and `set` puts it back. `Default` has no modes of its own and changes none |
 
@@ -171,12 +172,25 @@ Host-side drivers live under [`tools/security/`](../../tools/security/):
 `run_pentest_gui.py` boots the kernel with `pentest=gui` and scrapes the
 serial transcript, and `attack_from_gui.py` drives the GUI attack flow.
 
-## FS-Write Rate Guard + Canary Wall
+## Mass-Overwrite Guard + Canary Wall
 
 A v1 ransomware defence layered above `SYS_FILE_*`:
 
-- **Multi-window byte caps**: 1 s / 5 min / 1 h tiers; a process
-  exceeding any tier is killed with `KillReason::FsWriteRate*`.
+- **Mass-overwrite guard** (`RecordFsChange`, `kernel/proc/process.cpp`):
+  three windows per process, 16 MiB / 1 s, 256 MiB / 5 min and 2 GiB / 1 h.
+  A window trips when the bytes written over old content pass its cap, or
+  when all bytes written pass it and more than 8 existing files were
+  destroyed in the same window: deleted, replaced by a rename, cut, or
+  opened to be written in place. The process is killed with
+  `KillReason::FsWriteRateExceeded`. New files alone never trip it, at any
+  speed: a copy, an unpack or a download costs nobody any data. A file
+  counts as new when it was empty at open, whoever made it (`CreateFileW`
+  makes a file through one handle and gives the program a second one), or
+  when the handle cut it to nothing. An existing file counts once per handle,
+  however often that handle cuts and writes it: a Win32 handle at its first
+  write or cut, a Linux descriptor when it is opened for writing. Limits: up
+  to 8 files per window, and what the
+  [Roadmap](../reference/Roadmap.md) lists under the same name.
 - **Canary path / suspicious-extension wall**: creating, writing, renaming
   or deleting a sentinel name (`/canary/...`, `DUETOS_CANARY.DAT`,
   `DUETOS_HONEY`, `DO_NOT_DELETE.TXT`, the per-boot random names) or a file
@@ -197,8 +211,12 @@ A v1 ransomware defence layered above `SYS_FILE_*`:
   flag so a process can't reopen a canary by handle to bypass the
   path check.
 
-Wired into Win32 `SYS_FILE_{WRITE,CREATE}` and Linux
-`sys_write / copy_file_range / unlink / rename / openat-O_CREAT`.
+Wired into Win32 `SYS_FILE_{WRITE,CREATE,TRUNCATE,UNLINK,RENAME}` on
+FAT32, NTFS, DuetFS and RamVol, and Linux
+`write / copy_file_range / unlink / rename / truncate / open`. Host tests:
+`test_authorization_context` (the rule), `test_dp_file_route_security`,
+`test_w2j_rename_fswatch`, `test_linux_file_io_w3ubc` and
+`test_w3u_bd_ramvol_wiring` (the hooks).
 
 ## Related Pages
 

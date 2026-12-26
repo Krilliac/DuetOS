@@ -441,6 +441,7 @@ constexpr u64 kHdaRegDplbase = kHdaRegDplbaseOffset; // 0x70
 constexpr u64 kHdaRegDpubase = kHdaRegDpubaseOffset; // 0x74
 
 constexpr u32 kHdaGctlCrst = 1u << 0;
+constexpr u32 kHdaGctlUnsol = 1u << 8; // put unsolicited responses into the RIRB
 constexpr u8 kHdaCorbctlRun = 1u << 1;
 constexpr u8 kHdaRirbctlDmaen = 1u << 1;
 // RIRBCTL.RINTCTL: latch RIRBSTS.RINTFL after RINTCNT responses. Needed even
@@ -1024,6 +1025,14 @@ u32 IciDispatch(const AudioControllerInfo& a, u32 verb, bool* timed_out)
     }
 }
 
+// While GCTL.UNSOL is clear the controller drops jack and HDMI hot-plug
+// events. On only while the RIRB is running and read.
+void SetUnsolAccept(const AudioControllerInfo& a, bool accept)
+{
+    const u32 gctl = Mmio32(a, kHdaRegGctl);
+    Mmio32Write(a, kHdaRegGctl, accept ? (gctl | kHdaGctlUnsol) : (gctl & ~kHdaGctlUnsol));
+}
+
 // Shared verb dispatch. Primary path is CORB/RIRB DMA (what real
 // hardware prefers). If the CORB engine doesn't advance the RIRB
 // within the deadline (historically QEMU's intel-hda froze CORBRP at 1
@@ -1052,6 +1061,41 @@ u32 DispatchVerb(const AudioControllerInfo& a, u32 verb, bool* timed_out = nullp
     return resp;
 }
 
+// Consume every RIRB entry up to `wp`. Unsolicited responses (RIRB extended
+// bit 4) are queued for HdaDrainUnsolicited; the last solicited entry is the
+// response to the verb in flight (returns true and stores it). Then
+// acknowledge RIRBSTS.RINTFL/RIRBOIS: with RINTCNT=1 the controller stops
+// feeding the CORB until software clears RINTFL (this is why QEMU's intel-hda
+// appeared to "run the CORB engine once"). Verb lock held, g.dma mapped.
+bool ConsumeRirbLocked(const AudioControllerInfo& ctrl, u16 wp, u32* solicited)
+{
+    auto* rirb = reinterpret_cast<volatile u64*>(static_cast<u8*>(g.dma.virt) + kHdaRirbOffset);
+    mm::DmaSyncForCpu(g.dma, kHdaRirbOffset, kHdaRirbBytes);
+    bool have_solicited = false;
+    while (g.rirb_rp != wp)
+    {
+        g.rirb_rp = static_cast<u16>((static_cast<u32>(g.rirb_rp) + 1u) % kHdaRirbEntries);
+        const u64 entry = rirb[g.rirb_rp];
+        const u32 resp_ex = static_cast<u32>(entry >> 32);
+        if ((resp_ex & kHdaRirbExUnsolBit) != 0u)
+        {
+            const u32 next = (g.unsol_tail + 1u) % kHdaUnsolQueueCap;
+            if (next == g.unsol_head)
+                ++g.unsol_dropped;
+            else
+            {
+                g.unsol_queue[g.unsol_tail] = entry;
+                g.unsol_tail = next;
+            }
+            continue;
+        }
+        have_solicited = true;
+        *solicited = static_cast<u32>(entry & 0xFFFFFFFFu);
+    }
+    Mmio8Write(ctrl, kHdaRegRirbsts, static_cast<u8>(kHdaRirbstsRintfl | kHdaRirbstsRirbois));
+    return have_solicited;
+}
+
 // Caller holds g_verb_mutex (via DispatchVerb). `*timed_out` non-null.
 u32 DispatchVerbLocked(const AudioControllerInfo& a, u32 verb, bool* timed_out)
 {
@@ -1068,7 +1112,6 @@ u32 DispatchVerbLocked(const AudioControllerInfo& a, u32 verb, bool* timed_out)
         return IciDispatch(ctrl, verb, timed_out);
 
     auto* corb = static_cast<volatile u32*>(g.dma.virt) + (kHdaCorbOffset / sizeof(u32));
-    auto* rirb = reinterpret_cast<volatile u64*>(static_cast<u8*>(g.dma.virt) + kHdaRirbOffset);
 
     g.corb_wp = static_cast<u16>((static_cast<u32>(g.corb_wp) + 1u) % kHdaCorbEntries);
     corb[g.corb_wp] = verb;
@@ -1081,37 +1124,8 @@ u32 DispatchVerbLocked(const AudioControllerInfo& a, u32 verb, bool* timed_out)
         const u16 rirb_wp_now = static_cast<u16>(Mmio16(ctrl, kHdaRegRirbwp) & 0xFFu);
         if (rirb_wp_now != g.rirb_rp)
         {
-            // Consume every new RIRB entry. Unsolicited responses (RIRB
-            // extended bit 4) are queued for HdaDrainUnsolicited; the last
-            // solicited entry is this verb's response. Then acknowledge
-            // RIRBSTS.RINTFL/RIRBOIS: with RINTCNT=1 the controller stops
-            // feeding the CORB until software clears RINTFL (this is why
-            // QEMU's intel-hda appeared to "run the CORB engine once").
-            mm::DmaSyncForCpu(g.dma, kHdaRirbOffset, kHdaRirbBytes);
-            bool have_solicited = false;
             u32 solicited = 0u;
-            while (g.rirb_rp != rirb_wp_now)
-            {
-                g.rirb_rp = static_cast<u16>((static_cast<u32>(g.rirb_rp) + 1u) % kHdaRirbEntries);
-                const u64 entry = rirb[g.rirb_rp];
-                const u32 resp_ex = static_cast<u32>(entry >> 32);
-                if ((resp_ex & kHdaRirbExUnsolBit) != 0u)
-                {
-                    const u32 next = (g.unsol_tail + 1u) % kHdaUnsolQueueCap;
-                    if (next == g.unsol_head)
-                        ++g.unsol_dropped;
-                    else
-                    {
-                        g.unsol_queue[g.unsol_tail] = entry;
-                        g.unsol_tail = next;
-                    }
-                    continue;
-                }
-                have_solicited = true;
-                solicited = static_cast<u32>(entry & 0xFFFFFFFFu);
-            }
-            Mmio8Write(ctrl, kHdaRegRirbsts, static_cast<u8>(kHdaRirbstsRintfl | kHdaRirbstsRirbois));
-            if (have_solicited)
+            if (ConsumeRirbLocked(ctrl, rirb_wp_now, &solicited))
                 return solicited;
             // Only unsolicited responses so far. Keep waiting, but still look at
             // the deadline: a controller that never stops sending them must not
@@ -1122,6 +1136,7 @@ u32 DispatchVerbLocked(const AudioControllerInfo& a, u32 verb, bool* timed_out)
             // One-time, kept (gated) diagnostic — the CORB stall
             // fingerprint a future regression in this area needs.
             g.use_ici = true;
+            SetUnsolAccept(ctrl, false);
             KLOG_WARN_V("drivers/audio/hda", "CORB/RIRB stalled — switching to Immediate Command IF; verb", verb);
             KLOG_DEBUG_V("drivers/audio/hda", "  CORBWP", Mmio16(ctrl, kHdaRegCorbwp) & 0xFFu);
             KLOG_DEBUG_V("drivers/audio/hda", "  CORBRP", Mmio16(ctrl, kHdaRegCorbrp) & 0xFFu);
@@ -1563,7 +1578,7 @@ bool ResetController(const AudioControllerInfo& a)
     Mmio16Write(a, kHdaRegStatests, 0x7FFFu);
 
     // 2. Enter reset (CRST = 0) and hold it.
-    Mmio32Write(a, kHdaRegGctl, Mmio32(a, kHdaRegGctl) & ~kHdaGctlCrst);
+    Mmio32Write(a, kHdaRegGctl, Mmio32(a, kHdaRegGctl) & ~(kHdaGctlCrst | kHdaGctlUnsol));
     const bool entered = WaitReg32(a, kHdaRegGctl, kHdaGctlCrst, 0u, kResetTimeoutNs);
     SpinWaitNs(kResetHoldNs);
 
@@ -1845,6 +1860,8 @@ void TeardownMsi(const AudioControllerInfo& a)
 
     Mmio8Write(target, kHdaRegCorbctl, kHdaCorbctlRun);
     Mmio8Write(target, kHdaRegRirbctl, static_cast<u8>(kHdaRirbctlDmaen | kHdaRirbctlRintctl));
+    if (!g.use_ici)
+        SetUnsolAccept(target, true);
 
     // Enable the HDA DMA Position Buffer (DPLBASE/DPUBASE) inside the
     // coherent DMA32 scratch page so StreamPosition() can read live DPIB
@@ -2883,6 +2900,95 @@ namespace
     return RefreshHdmiPinEldInternal(hdmi_idx, /*notify_hotplug=*/true);
 }
 
+namespace
+{
+
+// Set by an analog jack's unsolicited response, taken by the PCM layer's jack
+// service (task context). Outside HdaState so Teardown never resets it with a
+// plain store.
+constinit u32 g_jack_event = 0u;
+
+void AtomicStoreJackEvent(u32 v)
+{
+#if defined(_MSC_VER) && !defined(__clang__)
+    *reinterpret_cast<volatile u32*>(&g_jack_event) = v;
+#else
+    __atomic_store_n(&g_jack_event, v, __ATOMIC_RELEASE);
+#endif
+}
+
+u32 AtomicTakeJackEvent()
+{
+#if defined(_MSC_VER) && !defined(__clang__)
+    const u32 v = *reinterpret_cast<volatile u32*>(&g_jack_event);
+    *reinterpret_cast<volatile u32*>(&g_jack_event) = 0u;
+    return v;
+#else
+    return __atomic_exchange_n(&g_jack_event, 0u, __ATOMIC_ACQ_REL);
+#endif
+}
+
+// An analog output pin whose plug state can change the choice of output.
+bool JackIsWatched(const HdaJackRecord& rec)
+{
+    const HdaDefaultDevice dev = rec.config.default_device;
+    return rec.codec_slot < 15u && !g.codec_is_hdmi[rec.codec_slot] &&
+           rec.config.port_connectivity != HdaPortConnectivity::NoPhysicalConn && !rec.config.jack_detect_override &&
+           (rec.pin_caps & kHdaPinCapPresenceDetect) != 0u &&
+           (dev == HdaDefaultDevice::HpOut || dev == HdaDefaultDevice::LineOut || dev == HdaDefaultDevice::Speaker);
+}
+
+// The tag is the pin's node id, as for HDMI pins. The event only says "look
+// again": plug state is always read back with GET_PIN_SENSE.
+bool LatchJackEvent(const HdaUnsolResponse& unsol)
+{
+    const u32 jack_count = JackInvCount();
+    for (u32 idx = 0u; idx < jack_count; ++idx)
+    {
+        HdaJackRecord rec{};
+        if (!JackInvRead(idx, &rec) || rec.codec_slot != unsol.codec_addr || !JackIsWatched(rec) ||
+            static_cast<u8>(rec.pin_node & kHdaUnsolTagMask) != unsol.tag)
+            continue;
+        AtomicStoreJackEvent(1u);
+        return true;
+    }
+    return false;
+}
+
+} // namespace
+
+u32 HdaEnableJackEvents(const AudioControllerInfo& a)
+{
+    if (!LoadBroughtUp())
+        return 0u;
+    const AudioControllerInfo& ctrl = ActiveCtrl(a);
+    u32 watched = 0u;
+    const u32 jack_count = JackInvCount();
+    for (u32 idx = 0u; idx < jack_count; ++idx)
+    {
+        HdaJackRecord rec{};
+        if (!JackInvRead(idx, &rec) || !JackIsWatched(rec))
+            continue;
+        (void)CodecSetUnsolEnable(ctrl, rec.codec_slot, rec.pin_node, true,
+                                  static_cast<u8>(rec.pin_node & kHdaUnsolTagMask));
+        ++watched;
+    }
+    return watched;
+}
+
+bool HdaTakeJackEvent()
+{
+    return AtomicTakeJackEvent() != 0u;
+}
+
+void SilenceOutputPin(const AudioControllerInfo& a, u8 codec, u8 pin_node)
+{
+    const AudioControllerInfo& ctrl = ActiveCtrl(a);
+    const u16 mute = HdaEncodeAmpGainMute(/*set_output=*/true, /*set_input=*/false, /*mute=*/true, 0x00u);
+    (void)CodecSetAmpGainMute(ctrl, codec, pin_node, mute);
+    (void)CodecSetPinWidgetControl(ctrl, codec, pin_node, 0u);
+}
+
 bool HdaHandleUnsolicitedResponse(u32 resp, u32 resp_ex)
 {
     const HdaUnsolResponse unsol = HdaDecodeRirbUnsol(resp, resp_ex);
@@ -2903,7 +3009,7 @@ bool HdaHandleUnsolicitedResponse(u32 resp, u32 resp_ex)
         }
     }
     if (matched_idx >= kHdaMaxHdmiPins)
-        return false;
+        return LatchJackEvent(unsol);
 
     if (!LoadLive() && g_verb_transport == nullptr)
     {
@@ -3454,6 +3560,16 @@ u32 HdaDrainUnsolicited()
         u64 entry = 0u;
         {
             VerbLockGuard guard;
+            if (g.unsol_head == g.unsol_tail && g_verb_transport == nullptr && LoadLive() && !g.use_ici &&
+                g.dma.virt != nullptr)
+            {
+                // Without verb traffic nobody reads the RIRB, so a jack
+                // event would sit there until the next verb.
+                const u16 wp = static_cast<u16>(Mmio16(g.controller, kHdaRegRirbwp) & 0xFFu);
+                u32 stale = 0u;
+                if (wp != g.rirb_rp)
+                    (void)ConsumeRirbLocked(g.controller, wp, &stale);
+            }
             if (g.unsol_head == g.unsol_tail)
                 break;
             entry = g.unsol_queue[g.unsol_head];

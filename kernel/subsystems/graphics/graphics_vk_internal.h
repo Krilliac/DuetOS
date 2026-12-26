@@ -470,6 +470,8 @@ struct CmdRecord
     u32 attachment_count;
     u32 rect_count;
     VkCommandBuffer secondary_cb;
+    u32 buffer_row_length;          // CopyBufferToImage
+    VkViewportBitsDuet viewport;    // SetViewport
     VkDescriptorSet descriptor_set; // set handle on the BindDescriptorSets op
     u32 descriptor_set_index;       // target descriptor set slot (first_set + i)
 };
@@ -495,6 +497,7 @@ struct CmdBufferRecord
     u32 op_count;
     u32 op_capacity;
     u64 generation; // bumped on alloc/free/reap so AppendOp unlock/relock detects slot reuse
+    u32 pool_slot;  // the command pool it came from: reset and freed with that pool
     CmdRecord* ops; // KMalloc-backed growable tape (kCmdTapeInitialCapacity .. kCmdTapeCapacity)
 };
 
@@ -522,6 +525,9 @@ struct PipelineRecord
     u32 vertex_attribute_count;
     VkVertexBindingDuet vertex_bindings[kMaxVertexBindings];
     VkVertexAttributeDuet vertex_attributes[kMaxVertexAttributes];
+    // Set by VkSetPipelineStateDuet, which checked every value.
+    bool has_fixed_state;
+    VkPipelineStateDuet fixed_state;
 };
 
 struct DescriptorSetLayoutRecord
@@ -958,8 +964,12 @@ void ReplayCommandBuffer(VkCommandBuffer cb);
 inline constexpr u64 kReplayWorkPerSubmit = DUETOS_VK_REPLAY_WORK_PER_SUBMIT;
 /// Units between two looks at the submitting task's kill flag.
 inline constexpr u64 kReplayWorkPerKillCheck = 65536;
-/// Fixed cost of assembling one primitive, and of setting up one shader run.
+/// Fixed cost of fetching one vertex (or assembling one fixed-function
+/// primitive), of setting up one shaded triangle (about 20 soft-float divisions
+/// and multiplications, and the locks of its depth and stencil surfaces), and of
+/// setting up one shader run.
 inline constexpr u64 kReplayPrimitiveWork = 8;
+inline constexpr u64 kReplayTriangleWork = 64;
 inline constexpr u64 kReplayShaderRunWork = 32;
 
 /// Work budget of one submit. Lives on the submitting task's stack and is only
@@ -1000,6 +1010,7 @@ struct RasterState
     VkIndexType index_type;
     bool has_index_buffer;
     bool has_scissor;
+    bool scissor_is_empty = false; // a set scissor of no pixels; see vulkan_rules
     VkRect2D scissor;
     u32 topology;      // Vulkan-spec VkPrimitiveTopology value (0..5 supported; 0/1/2 = point/line/line-strip;
                        // 3/4/5 = triangle list/strip/fan)
@@ -1008,7 +1019,10 @@ struct RasterState
     bool depth_test;   // SetDepthTestEnable
     bool depth_write;  // SetDepthWriteEnable
     u32 cull_mode;     // VkCullModeFlagBits: 0=None, 1=Front, 2=Back, 3=Both
-    u32 front_face;    // VkFrontFace: 0=CounterClockwise, 1=Clockwise
+    // Which triangles are front-facing: 0 = those whose vertices run clockwise
+    // on the screen (positive EdgeFn area, y down), 1 = the others. This is NOT
+    // VkFrontFace; FrontFaceFromVulkan() translates at the replay.
+    u32 front_face;
     u32 fb_w;
     u32 fb_h;
     VkPipeline bound_pipeline;            // pipeline handle bound at the last `BindPipeline` op (0 if none)
@@ -1030,9 +1044,110 @@ struct RasterState
     vk_depth::StencilOpState stencil_back{};
     bool blend_enable = false;
     vk_depth::ColorBlendState color_blend{};
+    // The bound pipeline has fixed state: viewport transform, coverage at pixel
+    // centres with the top-left rule, depth range [0, 1], and no fall-back to
+    // the fixed-function vertex records. Without it the shader path keeps its
+    // old conventions (whole target, z in [-1, 1]).
+    bool vulkan_rules = false;
+    bool raster_discard = false;
+    bool primitive_restart = false;
+    bool has_viewport = false;
+    VkViewportBitsDuet viewport{};
     // Budget of the submit being replayed; not owned, null outside a replay.
     ReplayWork* work = nullptr;
 };
+
+/// A viewport the rasterizer can map to pixels: finite numbers, 0 < width and
+/// 0 < |height| up to 16384, position within +-32768, depths in [0, 1].
+bool ViewportDrawable(const VkViewportBitsDuet& viewport);
+
+/// Fill `format` and `byte_size` for a VkFormat number. False for a vertex
+/// format that the shader rasterizer does not read.
+bool VertexFormatFromVulkan(u32 vk_format, VkVertexAttributeDuet* out);
+
+/// VkFrontFace (0 = counter-clockwise) in the terms of RasterState::front_face.
+inline u32 FrontFaceFromVulkan(u32 vk_front_face)
+{
+    return (vk_front_face == 0u) ? 1u : 0u;
+}
+
+/// True when a triangle of this signed EdgeFn area is dropped by cull_mode.
+inline bool TriangleCulled(i64 area2, const RasterState& st)
+{
+    if (st.cull_mode == 0u)
+        return false;
+    if (st.cull_mode == 3u)
+        return true;
+    const bool is_front = ((area2 > 0) == (st.front_face == 0u));
+    return (st.cull_mode == 1u) ? is_front : !is_front;
+}
+
+/// Cut an inclusive pixel box to the scissor. 64-bit, because a program may pass
+/// any offset and extent (an extent of 0x7FFFFFFF is a common "no limit").
+inline void ClipBoxToScissor(const RasterState& st, i32* min_x, i32* min_y, i32* max_x, i32* max_y)
+{
+    if (!st.has_scissor)
+        return;
+    const i64 sx0 = st.scissor.offset.x;
+    const i64 sy0 = st.scissor.offset.y;
+    const i64 sx1 = sx0 + st.scissor.extent.width - 1;
+    const i64 sy1 = sy0 + st.scissor.extent.height - 1;
+    if (sx0 > *min_x)
+        *min_x = static_cast<i32>(sx0);
+    if (sy0 > *min_y)
+        *min_y = static_cast<i32>(sy0);
+    // An i64 below the i32 range means an empty box: any max below 0 will do.
+    if (sx1 < *max_x)
+        *max_x = (sx1 < -1) ? -1 : static_cast<i32>(sx1);
+    if (sy1 < *max_y)
+        *max_y = (sy1 < -1) ? -1 : static_cast<i32>(sy1);
+}
+
+/// The bound index buffer, resolved once per draw. `base` points into memory the
+/// submit has pinned, as the vertex buffer's does; not owned.
+struct IndexSource
+{
+    const u8* base = nullptr;
+    u64 count = 0; // whole indices from the bound offset to the buffer's end
+    bool wide = false;
+};
+
+inline bool ResolveIndexBuffer(const RasterState& st, IndexSource& out)
+{
+    if (!st.has_index_buffer)
+        return false;
+    BufferRecord ib{};
+    if (!SnapshotBufferRecord(st.index_buffer, CurrentOwnerPid(), &ib) || ib.backing == nullptr)
+        return false;
+    if (st.index_offset > ib.size)
+        return false;
+    out.wide = (st.index_type == VkIndexType::Uint32);
+    out.base = static_cast<const u8*>(ib.backing) + st.index_offset;
+    out.count = (ib.size - st.index_offset) / (out.wide ? 4u : 2u);
+    return true;
+}
+
+/// Fetch one index, UINT16 zero-extended. False past the end of the buffer.
+inline bool FetchIndex(const IndexSource& src, u64 index_pos, u32& out)
+{
+    if (index_pos >= src.count)
+        return false;
+    const u8* p = src.base + index_pos * (src.wide ? 4u : 2u);
+    out = static_cast<u32>(p[0]) | (static_cast<u32>(p[1]) << 8);
+    if (src.wide)
+        out |= (static_cast<u32>(p[2]) << 16) | (static_cast<u32>(p[3]) << 24);
+    return true;
+}
+
+/// `count` elements from `first`, cut to the `available` ones a buffer holds: a
+/// primitive that needs a missing element is not drawn, so the rest is no work.
+/// The count is the program's number; without the cut a draw of 0xFFFFFFFF
+/// vertices would step through all of them.
+inline u32 ClampDrawCount(u32 first, u32 count, u64 available)
+{
+    const u64 rest = (available > first) ? available - first : 0u;
+    return (count < rest) ? count : static_cast<u32>(rest);
+}
 
 /// Look up the cached SPIR-V Program of a shader handle (returns
 /// nullptr if the shader hasn't been loaded, the handle is bad,
@@ -1048,6 +1163,8 @@ struct PipelineShaders
 };
 PipelineShaders PipelineShaderHandles(VkPipeline pipe);
 
+struct DrawLookups; // below, after SamplerAddressMode
+
 /// Look up the (width, height, depth) of an image referenced by
 /// a VkImage or VkImageView handle (the same kinds
 /// `SampleImageRgba8` accepts). Writes width to out_w, height to
@@ -1057,7 +1174,7 @@ PipelineShaders PipelineShaderHandles(VkPipeline pipe);
 /// executor's `OpImageQuerySize` / `OpImageQuerySizeLod`
 /// handlers so a shader that asks `textureSize(tex, 0)` gets
 /// the correct dimensions.
-bool QueryImageSize(u64 resource_handle, u32* out_w, u32* out_h, u32* out_d);
+bool QueryImageSize(u64 resource_handle, u32* out_w, u32* out_h, u32* out_d, DrawLookups* lookups = nullptr);
 
 /// Sampler addressing modes — passed to SampleImageRgba8 to
 /// control what happens at the [0, 1] UV boundary. Values match
@@ -1070,6 +1187,33 @@ enum class SamplerAddressMode : u8
     ClampToEdge = 2,    // texel at the edge is replicated for out-of-range UV
     ClampToBorder = 3,  // out-of-range UV returns the sampler's border colour;
                         // v0 always uses transparent black (0,0,0,0).
+};
+
+/// Image and sampler records as one draw found them. The draw looks each handle
+/// up once, under g_vk_lock, and then reads texels without the lock: a submit
+/// pins every memory object of its owner, so an image's backing outlives the
+/// draw even when another thread destroys the image meanwhile. A handle beyond
+/// the slots is looked up every time, as without the cache.
+struct DrawLookups
+{
+    static constexpr u32 kSlots = 8;
+    struct ImageSlot
+    {
+        u64 handle;
+        bool live;
+        ImageRecord rec;
+    };
+    struct SamplerSlot
+    {
+        u64 handle;
+        SamplerAddressMode mode_u;
+        SamplerAddressMode mode_v;
+        u8 filter;
+    };
+    u32 image_count;
+    u32 sampler_count;
+    ImageSlot images[kSlots];
+    SamplerSlot samplers[kSlots];
 };
 
 /// Sample a 2D RGBA8 texel from an image bound via descriptor.
@@ -1112,7 +1256,8 @@ u32 SampleImageRgba8(u64 resource_handle, u32 u_bits, u32 v_bits,
 /// handle writes opaque black `(0, 0, 0, 1)` and returns false.
 bool SampleImageSf32(u64 resource_handle, u32 u_bits, u32 v_bits, u32 out_rgba_sf32[4],
                      SamplerAddressMode mode_u = SamplerAddressMode::ClampToEdge,
-                     SamplerAddressMode mode_v = SamplerAddressMode::ClampToEdge, u8 filter = 1u);
+                     SamplerAddressMode mode_v = SamplerAddressMode::ClampToEdge, u8 filter = 1u,
+                     DrawLookups* lookups = nullptr);
 
 /// Look up the address-mode-U recorded by VkCreateSampler against
 /// a VkSampler handle. Returns `ClampToEdge` for handle == 0 o
@@ -1156,7 +1301,7 @@ void WriteTexelBgra8(u64 resource_handle, u32 x, u32 y, u32 argb);
 /// (0, 0, 0, 1) per the Vulkan spec for sampler-less reads.
 /// Backing-format-dispatched: reads bytes_per_texel from the bound
 /// image's `format` field and unpacks accordingly.
-void FetchTexel(u64 resource_handle, u32 x, u32 y, u32 out_components[4]);
+void FetchTexel(u64 resource_handle, u32 x, u32 y, u32 out_components[4], DrawLookups* lookups = nullptr);
 
 /// Format-aware unfiltered texel store. Reads four Sf32 bit
 /// patterns from `in[4]` — (R, G, B, A) clamped to [0, 1] fo
@@ -1164,7 +1309,7 @@ void FetchTexel(u64 resource_handle, u32 x, u32 y, u32 out_components[4]);
 /// drop the write silently per the Vulkan spec. Backing-format-
 /// dispatched: packs into the bytes_per_texel layout the image's
 /// `format` declares.
-void WriteTexel(u64 resource_handle, u32 x, u32 y, const u32 in_components[4]);
+void WriteTexel(u64 resource_handle, u32 x, u32 y, const u32 in_components[4], DrawLookups* lookups = nullptr);
 
 /// Binary-semaphore signal / consume / poll. Used by VkQueueSubmit
 /// (signal after CB replay) and VkAcquireNextImageKHR /
@@ -1182,8 +1327,13 @@ bool SemaphoreIsSignalled(VkSemaphore sem);
 /// false if the pipeline doesn't carry interpretable SPIR-V
 /// programs OR the input layout doesn't match the supported v1
 /// shape — caller falls back to RasterizeDuetDraw.
-bool ShaderRasterizeDraw(const RasterState& st, u32 first_vertex, u32 vertex_count);
-bool ShaderRasterizeDrawIndexed(const RasterState& st, u32 first_index, u32 index_count, i32 vertex_offset);
+/// Topologies: triangle list, strip and fan.
+bool ShaderRasterizeDraw(const RasterState& st, u32 first_vertex, u32 vertex_count, u32 instance_count = 1,
+                         u32 first_instance = 0);
+/// The same with vertices named by the bound index buffer. The count is cut to
+/// the indices the buffer holds.
+bool ShaderRasterizeDrawIndexed(const RasterState& st, u32 first_index, u32 index_count, i32 vertex_offset,
+                                u32 instance_count = 1, u32 first_instance = 0);
 
 /// Dispatch a compute shader. Looks up the bound compute
 /// pipeline's CS Program, reads its OpExecutionMode LocalSize

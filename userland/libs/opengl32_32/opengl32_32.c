@@ -27,6 +27,8 @@ int _fltused = 0;
 typedef unsigned char GLboolean;
 typedef unsigned char GLubyte;
 typedef unsigned short GLushort;
+typedef signed char GLbyte;
+typedef short GLshort;
 typedef unsigned int GLenum;
 typedef unsigned int GLbitfield;
 typedef unsigned int GLuint;
@@ -47,6 +49,16 @@ typedef unsigned int DWORD;
 #define GL32_MAT_STACK 16
 #define GL32_IMM_MAX 256
 #define GL32_MAX_TEX 64
+#define GL32_MAX_CONTEXTS 4
+
+#ifndef DUETOS_OPENGL32_32_HOST_SHIM
+static void* gl32_heap_alloc(unsigned bytes);
+static void gl32_heap_free(void* p);
+#endif
+#define DUET_GL_ALLOC(bytes) gl32_heap_alloc((unsigned)(bytes))
+#define DUET_GL_FREE(ptr) gl32_heap_free(ptr)
+#define DUET_GL_CALL __stdcall
+#include "../common/duet_gl_lists.h"
 
 typedef struct
 {
@@ -68,9 +80,20 @@ typedef struct
     GLenum wrap_t;
 } Gl32Tex;
 
+/* The objects that contexts can share (wglShareLists), guarded by the lock of
+ * duet_gl_thread.h: held exclusively to make, replace and delete, shared to
+ * draw. */
+typedef struct
+{
+    int contexts; /* that use this group */
+    GLuint next_tex;
+    Gl32Tex textures[GL32_MAX_TEX];
+    DuetGlListTable lists;
+} Gl32Share;
+
 typedef struct _GL32Context
 {
-    int in_use;
+    DuetGlOwner owner; /* first: wglCreateContext clears all that follows */
     HDC hdc;
     GLclampf clear_r, clear_g, clear_b, clear_a;
     GLclampf clear_depth;
@@ -81,7 +104,6 @@ typedef struct _GL32Context
     GLsizei sc_w, sc_h;
     GLenum matrix_mode;
     GLenum last_error;
-    GLuint next_tex;
     GLuint bound_tex;
     int texture_2d;
     GLenum tex_env_mode;
@@ -107,8 +129,7 @@ typedef struct _GL32Context
     int pack_align; /* GL_PACK_ALIGNMENT / GL_UNPACK_ALIGNMENT: 1, 2, 4 or 8 */
     int unpack_align;
 
-    /* Heap-allocated 2D texture table (GL32_MAX_TEX entries) */
-    Gl32Tex* textures;
+    Gl32Share* share; /* heap-allocated, never null in a live context */
 
     /* Matrix stacks (column-major OpenGL 4x4) */
     float mv_stack[GL32_MAT_STACK][16];
@@ -123,6 +144,10 @@ typedef struct _GL32Context
     GLenum begin_mode;
     Gl32Vert* imm_verts; /* heap-allocated GL32_IMM_MAX entries */
     int imm_count;
+    int imm_pieces;     /* full buffers of this glBegin shape drawn already */
+    Gl32Vert imm_first; /* its first vertex: a line loop ends there */
+
+    DuetGlListState lists; /* the display list being made, and the list base */
 
     /* Client-side vertex arrays */
     int va_pos_en, va_col_en, va_uv_en, va_norm_en;
@@ -140,8 +165,41 @@ typedef struct _GL32Context
     GLsizei va_uv_stride;
 } GL32Context;
 
-static GL32Context g_gl_ctx[4];
-static GL32Context* g_cur_ctx = (GL32Context*)0;
+static GL32Context g_gl_ctx[GL32_MAX_CONTEXTS];
+
+/* The context a handle names, or null: a handle is a program's to pass. */
+static GL32Context* gl32_ctx_from_hglrc(HGLRC h)
+{
+    for (int i = 0; i < GL32_MAX_CONTEXTS; ++i)
+    {
+        if (h == (HGLRC)&g_gl_ctx[i])
+            return DuetGlCtxLive(&g_gl_ctx[i].owner) ? &g_gl_ctx[i] : (GL32Context*)0;
+    }
+    return (GL32Context*)0;
+}
+
+/* The calling thread's current context, or null. The thread's slot can hold what
+ * another thread, or an earlier one in the same block, left there: it counts only
+ * for the context that names this thread as its owner. */
+static GL32Context* gl32_current(void)
+{
+    GL32Context* c = gl32_ctx_from_hglrc((HGLRC)*DuetGlSlot());
+    return (c && DuetGlCtxOwned(&c->owner)) ? c : (GL32Context*)0;
+}
+
+/* Put a call into the display list being made, if any. 1: that was all. */
+static int DuetGlRecordCall(uint32_t op, const uint32_t* args, uint32_t n)
+{
+    GL32Context* c = gl32_current();
+    return c && DuetGlListRecord(&c->lists, op, args, n);
+}
+
+/* From duet_gl11.h, at the end of this file. */
+typedef GL32Context DuetGlCtx;
+static int DuetGlRecordDraw(DuetGlCtx* ctx, GLenum mode, GLint first, GLsizei count, GLenum type, const void* indices);
+static int DuetGlRecordTexels(DuetGlCtx* ctx, uint32_t op, const uint32_t (*head)[6], GLsizei w, GLsizei h,
+                              const DuetGlLayout* layout, const void* pixels);
+static int DuetGlGetListValue(DuetGlCtx* ctx, GLenum pname, GLint* params);
 
 #ifndef DUETOS_OPENGL32_32_HOST_SHIM
 static void* gl32_heap_alloc(unsigned bytes)
@@ -282,44 +340,37 @@ static void gl32_ensure_fb(GL32Context* c, GLsizei w, GLsizei h)
         h = 1024;
     if (c->backbuf && c->depthbuf && c->fb_w == w && c->fb_h == h)
         return;
-    if (c->backbuf)
-    {
-        gl32_heap_free(c->backbuf);
-        c->backbuf = (DWORD*)0;
-    }
-    if (c->depthbuf)
-    {
-        gl32_heap_free(c->depthbuf);
-        c->depthbuf = (float*)0;
-    }
+    /* Another thread may be presenting the old one: take it away first. */
+    DWORD* color = c->backbuf;
+    float* depth = c->depthbuf;
+    DuetGlLock();
+    c->backbuf = (DWORD*)0;
+    c->depthbuf = (float*)0;
+    c->fb_w = 0;
+    c->fb_h = 0;
+    DuetGlUnlock();
+    gl32_heap_free(color);
+    gl32_heap_free(depth);
     unsigned count = (unsigned)w * (unsigned)h;
-    c->backbuf = (DWORD*)gl32_heap_alloc(count * 4u);
-    c->depthbuf = (float*)gl32_heap_alloc(count * 4u);
-    if (c->backbuf && c->depthbuf)
+    color = (DWORD*)gl32_heap_alloc(count * 4u);
+    depth = (float*)gl32_heap_alloc(count * 4u);
+    if (!color || !depth)
     {
-        c->fb_w = w;
-        c->fb_h = h;
-        for (unsigned i = 0u; i < count; ++i)
-        {
-            c->backbuf[i] = 0xFF000000u;
-            c->depthbuf[i] = 1.0f;
-        }
+        gl32_heap_free(color);
+        gl32_heap_free(depth);
+        return;
     }
-    else
+    for (unsigned i = 0u; i < count; ++i)
     {
-        if (c->backbuf)
-        {
-            gl32_heap_free(c->backbuf);
-            c->backbuf = (DWORD*)0;
-        }
-        if (c->depthbuf)
-        {
-            gl32_heap_free(c->depthbuf);
-            c->depthbuf = (float*)0;
-        }
-        c->fb_w = 0;
-        c->fb_h = 0;
+        color[i] = 0xFF000000u;
+        depth[i] = 1.0f;
     }
+    DuetGlLock();
+    c->backbuf = color;
+    c->depthbuf = depth;
+    c->fb_w = w;
+    c->fb_h = h;
+    DuetGlUnlock();
 }
 
 static DWORD gl32_pack_rgba(GLclampf r, GLclampf g, GLclampf b, GLclampf a)
@@ -331,21 +382,22 @@ static DWORD gl32_pack_rgba(GLclampf r, GLclampf g, GLclampf b, GLclampf a)
     return ((DWORD)ia << 24) | ((DWORD)ir << 16) | ((DWORD)ig << 8) | (DWORD)ib;
 }
 
+/* With the lock held, exclusively to create. */
 static Gl32Tex* gl32_find_tex(GL32Context* c, GLuint id, int create)
 {
-    if (!c || !c->textures || id == 0u)
+    if (!c || id == 0u)
         return (Gl32Tex*)0;
     int free_idx = -1;
     for (int i = 0; i < GL32_MAX_TEX; ++i)
     {
-        if (c->textures[i].in_use && c->textures[i].id == id)
-            return &c->textures[i];
-        if (!c->textures[i].in_use && free_idx < 0)
+        if (c->share->textures[i].in_use && c->share->textures[i].id == id)
+            return &c->share->textures[i];
+        if (!c->share->textures[i].in_use && free_idx < 0)
             free_idx = i;
     }
     if (!create || free_idx < 0)
         return (Gl32Tex*)0;
-    Gl32Tex* t = &c->textures[free_idx];
+    Gl32Tex* t = &c->share->textures[free_idx];
     gl32_memzero(t, (unsigned)sizeof(*t));
     t->id = id;
     t->in_use = 1;
@@ -517,6 +569,70 @@ static void gl32_xform_vert(const GL32Context* c, const Gl32Vert* in, Gl32Vert* 
     out->v = in->v;
 }
 
+/* A fragment that passed the scissor and the depth test: texture, alpha test,
+ * depth write, blending, colour. `idx` counts pixels from the top left. */
+static void gl32_shade(GL32Context* c, const Gl32Tex* tex, unsigned idx, float z, float rr, float gg, float bb,
+                       float aa, float u, float v)
+{
+    if (tex && tex->bgra)
+    {
+        float tc[4];
+        gl32_sample_tex(tex, u, v, tc);
+        if (c->tex_env_mode == 0x1E01u /* GL_REPLACE */)
+        {
+            rr = tc[0];
+            gg = tc[1];
+            bb = tc[2];
+            aa = tc[3];
+        }
+        else if (c->tex_env_mode == 0x2101u /* GL_DECAL */)
+        {
+            rr = rr * (1.0f - tc[3]) + tc[0] * tc[3];
+            gg = gg * (1.0f - tc[3]) + tc[1] * tc[3];
+            bb = bb * (1.0f - tc[3]) + tc[2] * tc[3];
+        }
+        else
+        {
+            /* GL_MODULATE */
+            rr *= tc[0];
+            gg *= tc[1];
+            bb *= tc[2];
+            aa *= tc[3];
+        }
+    }
+
+    if (c->alpha_test && !gl32_compare_func(c->alpha_func, aa, c->alpha_ref))
+        return;
+
+    if (c->depth_test && c->depthbuf && c->depth_mask)
+        c->depthbuf[idx] = z;
+
+    if (c->blend_enable)
+    {
+        const float inv255 = 1.0f / 255.0f;
+        DWORD dst = c->backbuf[idx];
+        float da = (float)((dst >> 24) & 0xFFu) * inv255;
+        float dr = (float)((dst >> 16) & 0xFFu) * inv255;
+        float dg = (float)((dst >> 8) & 0xFFu) * inv255;
+        float db = (float)(dst & 0xFFu) * inv255;
+        rr =
+            rr * gl32_blend_factor(c->blend_src, rr, aa, dr, da) + dr * gl32_blend_factor(c->blend_dst, rr, aa, dr, da);
+        gg =
+            gg * gl32_blend_factor(c->blend_src, gg, aa, dg, da) + dg * gl32_blend_factor(c->blend_dst, gg, aa, dg, da);
+        bb =
+            bb * gl32_blend_factor(c->blend_src, bb, aa, db, da) + db * gl32_blend_factor(c->blend_dst, bb, aa, db, da);
+        aa =
+            aa * gl32_blend_factor(c->blend_src, aa, aa, da, da) + da * gl32_blend_factor(c->blend_dst, aa, aa, da, da);
+    }
+    c->backbuf[idx] = gl32_pack_rgba(rr, gg, bb, aa);
+}
+
+static int gl32_depth_ok(const GL32Context* c, unsigned idx, float z)
+{
+    return !c->depth_test || !c->depthbuf ||
+           (z >= 0.0f && z <= 1.0f && gl32_compare_func(c->depth_func, z, c->depthbuf[idx]));
+}
+
 static void gl32_raster_tri_clipped(GL32Context* c, const Gl32Vert* a, const Gl32Vert* b, const Gl32Vert* d)
 {
     if (!c || !c->backbuf || !c->color_mask)
@@ -646,11 +762,8 @@ static void gl32_raster_tri_clipped(GL32Context* c, const Gl32Vert* a, const Gl3
 
             unsigned idx = (unsigned)y * (unsigned)c->fb_w + (unsigned)x;
             float z = w0 * z0 + w1 * z1 + w2 * z2;
-            if (c->depth_test && c->depthbuf)
-            {
-                if (z < 0.0f || z > 1.0f || !gl32_compare_func(c->depth_func, z, c->depthbuf[idx]))
-                    continue;
-            }
+            if (!gl32_depth_ok(c, idx, z))
+                continue;
 
             float pw0 = w0 * ia;
             float pw1 = w1 * ib;
@@ -663,59 +776,9 @@ static void gl32_raster_tri_clipped(GL32Context* c, const Gl32Vert* a, const Gl3
             float bb = (pw0 * a->b + pw1 * b->b + pw2 * d->b) * inv_pw;
             float aa = (pw0 * a->a + pw1 * b->a + pw2 * d->a) * inv_pw;
 
-            if (tex && tex->bgra)
-            {
-                float u = (pw0 * a->u + pw1 * b->u + pw2 * d->u) * inv_pw;
-                float v = (pw0 * a->v + pw1 * b->v + pw2 * d->v) * inv_pw;
-                float tc[4];
-                gl32_sample_tex(tex, u, v, tc);
-                if (c->tex_env_mode == 0x1E01u /* GL_REPLACE */)
-                {
-                    rr = tc[0];
-                    gg = tc[1];
-                    bb = tc[2];
-                    aa = tc[3];
-                }
-                else if (c->tex_env_mode == 0x2101u /* GL_DECAL */)
-                {
-                    rr = rr * (1.0f - tc[3]) + tc[0] * tc[3];
-                    gg = gg * (1.0f - tc[3]) + tc[1] * tc[3];
-                    bb = bb * (1.0f - tc[3]) + tc[2] * tc[3];
-                }
-                else
-                {
-                    /* GL_MODULATE */
-                    rr *= tc[0];
-                    gg *= tc[1];
-                    bb *= tc[2];
-                    aa *= tc[3];
-                }
-            }
-
-            if (c->alpha_test && !gl32_compare_func(c->alpha_func, aa, c->alpha_ref))
-                continue;
-
-            if (c->depth_test && c->depthbuf && c->depth_mask)
-                c->depthbuf[idx] = z;
-
-            if (c->blend_enable)
-            {
-                const float inv255 = 1.0f / 255.0f;
-                DWORD dst = c->backbuf[idx];
-                float da = (float)((dst >> 24) & 0xFFu) * inv255;
-                float dr = (float)((dst >> 16) & 0xFFu) * inv255;
-                float dg = (float)((dst >> 8) & 0xFFu) * inv255;
-                float db = (float)(dst & 0xFFu) * inv255;
-                rr = rr * gl32_blend_factor(c->blend_src, rr, aa, dr, da) +
-                     dr * gl32_blend_factor(c->blend_dst, rr, aa, dr, da);
-                gg = gg * gl32_blend_factor(c->blend_src, gg, aa, dg, da) +
-                     dg * gl32_blend_factor(c->blend_dst, gg, aa, dg, da);
-                bb = bb * gl32_blend_factor(c->blend_src, bb, aa, db, da) +
-                     db * gl32_blend_factor(c->blend_dst, bb, aa, db, da);
-                aa = aa * gl32_blend_factor(c->blend_src, aa, aa, da, da) +
-                     da * gl32_blend_factor(c->blend_dst, aa, aa, da, da);
-            }
-            c->backbuf[idx] = gl32_pack_rgba(rr, gg, bb, aa);
+            float u = (pw0 * a->u + pw1 * b->u + pw2 * d->u) * inv_pw;
+            float v = (pw0 * a->v + pw1 * b->v + pw2 * d->v) * inv_pw;
+            gl32_shade(c, tex, idx, z, rr, gg, bb, aa, u, v);
         }
     }
 }
@@ -764,17 +827,130 @@ static void gl32_raster_tri(GL32Context* c, const Gl32Vert* a, const Gl32Vert* b
         gl32_raster_tri_clipped(c, &out_v[0], &out_v[i], &out_v[i + 1]);
 }
 
+/* --- Lines and points: one pixel wide --- */
+
+/* The pixel that holds window coordinate `v`: pixel p covers [p, p + 1). The
+ * coordinate is snapped to 1/256 pixel first, so that a position a program put
+ * on a pixel border does not fall below it by the rounding of the transform. */
+static int gl32_pixel_of(float v)
+{
+    return (int)gl32_floorf(v + 1.0f / 512.0f);
+}
+
+/* Draw the point `v`, whose x and y are window coordinates counted from the
+ * bottom left and whose z is a depth. */
+static void gl32_raster_point(GL32Context* c, const Gl32Tex* tex, const Gl32Vert* v)
+{
+    const int x = gl32_pixel_of(v->x);
+    const int y = 2 * c->vp_y + c->vp_h - 1 - gl32_pixel_of(v->y); /* row from the top, as triangles count it */
+    if (x < 0 || x >= c->fb_w || y < 0 || y >= c->fb_h)
+        return;
+    if (c->scissor_test)
+    {
+        const int up = c->fb_h - 1 - y;
+        if (x < c->sc_x || x - c->sc_x >= c->sc_w || up < c->sc_y || up - c->sc_y >= c->sc_h)
+            return;
+    }
+    const unsigned idx = (unsigned)y * (unsigned)c->fb_w + (unsigned)x;
+    if (gl32_depth_ok(c, idx, v->z))
+        gl32_shade(c, tex, idx, v->z, v->r, v->g, v->b, v->a, v->u, v->v);
+}
+
+static void gl32_lerp_vert(const Gl32Vert* a, const Gl32Vert* b, float t, Gl32Vert* out)
+{
+    out->x = a->x + (b->x - a->x) * t;
+    out->y = a->y + (b->y - a->y) * t;
+    out->z = a->z + (b->z - a->z) * t;
+    out->w = a->w + (b->w - a->w) * t;
+    out->r = a->r + (b->r - a->r) * t;
+    out->g = a->g + (b->g - a->g) * t;
+    out->b = a->b + (b->b - a->b) * t;
+    out->a = a->a + (b->a - a->a) * t;
+    out->u = a->u + (b->u - a->u) * t;
+    out->v = a->v + (b->v - a->v) * t;
+}
+
+/* Clip space to window coordinates; 0 when the result is no usable position. */
+static int gl32_to_window(const GL32Context* c, const Gl32Vert* in, Gl32Vert* out)
+{
+    const float iw = 1.0f / in->w;
+    *out = *in;
+    out->x = (float)c->vp_x + (in->x * iw * 0.5f + 0.5f) * (float)c->vp_w;
+    out->y = (float)c->vp_y + (in->y * iw * 0.5f + 0.5f) * (float)c->vp_h;
+    out->z = c->depth_near + (in->z * iw * 0.5f + 0.5f) * (c->depth_far - c->depth_near);
+    return out->x >= -16384.0f && out->x <= 16384.0f && out->y >= -16384.0f && out->y <= 16384.0f;
+}
+
+static void gl32_raster_line(GL32Context* c, const Gl32Tex* tex, const Gl32Vert* v0, const Gl32Vert* v1)
+{
+    const float near_w = 0.001f;
+    Gl32Vert a = *v0;
+    Gl32Vert b = *v1;
+    if (!(a.w >= near_w) && !(b.w >= near_w))
+        return;
+    if (!(a.w >= near_w))
+        gl32_lerp_vert(v0, v1, (near_w - v0->w) / (v1->w - v0->w), &a);
+    else if (!(b.w >= near_w))
+        gl32_lerp_vert(v0, v1, (near_w - v0->w) / (v1->w - v0->w), &b);
+    a.w = a.w < near_w ? near_w : a.w;
+    b.w = b.w < near_w ? near_w : b.w;
+    if (!gl32_to_window(c, &a, &a) || !gl32_to_window(c, &b, &b))
+        return;
+    int dx = gl32_pixel_of(b.x) - gl32_pixel_of(a.x);
+    int dy = gl32_pixel_of(b.y) - gl32_pixel_of(a.y);
+    dx = dx < 0 ? -dx : dx;
+    dy = dy < 0 ? -dy : dy;
+    const int steps = dx > dy ? dx : dy;
+    for (int i = 0; i <= steps; ++i)
+    {
+        Gl32Vert at;
+        gl32_lerp_vert(&a, &b, steps ? (float)i / (float)steps : 0.0f, &at);
+        gl32_raster_point(c, tex, &at);
+    }
+}
+
 /* --- WGL --- */
+
+/* Leave a share group; the last context frees the objects in it. */
+static void gl32_share_drop(Gl32Share* sh)
+{
+    if (!sh)
+        return;
+    DuetGlLock();
+    const int left = --sh->contexts;
+    DuetGlUnlock();
+    if (left > 0)
+        return;
+    for (int i = 0; i < GL32_MAX_TEX; ++i)
+        gl32_heap_free(sh->textures[i].bgra);
+    DuetGlTableFree(&sh->lists);
+    gl32_heap_free(sh);
+}
+
+/* Free what a context holds, and its place in the table. Nobody finds it any
+ * more, or nobody has found it yet. */
+static void gl32_free_context(GL32Context* c)
+{
+    gl32_share_drop(c->share);
+    gl32_heap_free(c->backbuf);
+    gl32_heap_free(c->depthbuf);
+    gl32_heap_free(c->imm_verts);
+    DuetGlListDiscard(&c->lists);
+    c->share = (Gl32Share*)0;
+    c->backbuf = (DWORD*)0;
+    c->depthbuf = (float*)0;
+    c->imm_verts = (Gl32Vert*)0;
+    DuetGlCtxAbandon(&c->owner);
+}
 
 __declspec(dllexport) HGLRC __stdcall wglCreateContext(HDC hdc)
 {
-    for (int i = 0; i < 4; ++i)
+    for (int i = 0; i < GL32_MAX_CONTEXTS; ++i)
     {
-        if (!g_gl_ctx[i].in_use)
+        if (DuetGlCtxReserve(&g_gl_ctx[i].owner))
         {
             GL32Context* c = &g_gl_ctx[i];
-            gl32_memzero(c, (unsigned)sizeof(*c));
-            c->in_use = 1;
+            gl32_memzero(&c->owner + 1, (unsigned)(sizeof(*c) - sizeof(c->owner)));
             c->hdc = hdc;
             c->clear_a = 1.0f;
             c->clear_depth = 1.0f;
@@ -782,8 +958,7 @@ __declspec(dllexport) HGLRC __stdcall wglCreateContext(HDC hdc)
             c->vp_h = 600;
             c->sc_w = 800;
             c->sc_h = 600;
-            c->matrix_mode = 0x1700u; /* GL_MODELVIEW */
-            c->next_tex = 1u;
+            c->matrix_mode = 0x1700u;  /* GL_MODELVIEW */
             c->tex_env_mode = 0x2100u; /* GL_MODULATE */
             c->depth_mask = 1;
             c->depth_func = 0x0201u; /* GL_LESS */
@@ -804,99 +979,139 @@ __declspec(dllexport) HGLRC __stdcall wglCreateContext(HDC hdc)
             c->cur_b = 1.0f;
             c->cur_a = 1.0f;
             c->imm_verts = (Gl32Vert*)gl32_heap_alloc((unsigned)sizeof(Gl32Vert) * GL32_IMM_MAX);
-            c->textures = (Gl32Tex*)gl32_heap_alloc((unsigned)sizeof(Gl32Tex) * GL32_MAX_TEX);
-            if (c->textures)
-                gl32_memzero(c->textures, (unsigned)sizeof(Gl32Tex) * GL32_MAX_TEX);
+            c->share = (Gl32Share*)gl32_heap_alloc((unsigned)sizeof(Gl32Share));
+            if (c->share)
+            {
+                gl32_memzero(c->share, (unsigned)sizeof(Gl32Share));
+                c->share->contexts = 1;
+                c->share->next_tex = 1u;
+            }
+            if (!c->imm_verts || !c->share || !DuetGlCtxPublish(&c->owner))
+            {
+                gl32_free_context(c);
+                return (HGLRC)0;
+            }
             return (HGLRC)c;
         }
     }
     return (HGLRC)0;
 }
 
+/* The current context of another thread cannot be deleted: that thread may be
+ * drawing into it right now. */
 __declspec(dllexport) BOOL __stdcall wglDeleteContext(HGLRC hglrc)
 {
-    GL32Context* c = (GL32Context*)hglrc;
+    GL32Context* c = gl32_ctx_from_hglrc(hglrc);
     if (!c)
+    {
+        DuetGlSetLastError(DUET_GL_ERROR_INVALID_HANDLE);
         return 0;
-    if (g_cur_ctx == c)
-        g_cur_ctx = (GL32Context*)0;
-    if (c->textures)
-    {
-        for (int i = 0; i < GL32_MAX_TEX; ++i)
-        {
-            if (c->textures[i].bgra)
-                gl32_heap_free(c->textures[i].bgra);
-        }
-        gl32_heap_free(c->textures);
-        c->textures = (Gl32Tex*)0;
     }
-    if (c->backbuf)
-    {
-        gl32_heap_free(c->backbuf);
-        c->backbuf = (DWORD*)0;
-    }
-    if (c->depthbuf)
-    {
-        gl32_heap_free(c->depthbuf);
-        c->depthbuf = (float*)0;
-    }
-    if (c->imm_verts)
-    {
-        gl32_heap_free(c->imm_verts);
-        c->imm_verts = (Gl32Vert*)0;
-    }
-    c->in_use = 0;
+    if (gl32_current() == c)
+        *DuetGlSlot() = (void*)0;
+    else if (!DuetGlCtxTake(&c->owner))
+        return 0;
+    DuetGlCtxWithdraw(&c->owner);
+    gl32_free_context(c);
     return 1;
 }
 
+/* On failure the thread keeps the context it had. */
 __declspec(dllexport) BOOL __stdcall wglMakeCurrent(HDC hdc, HGLRC hglrc)
 {
-    if (hglrc == (HGLRC)0)
+    GL32Context* old = gl32_current();
+    GL32Context* c = (GL32Context*)0;
+    if (hglrc)
     {
-        g_cur_ctx = (GL32Context*)0;
-        return 1;
+        c = gl32_ctx_from_hglrc(hglrc);
+        if (!c)
+        {
+            DuetGlSetLastError(DUET_GL_ERROR_INVALID_HANDLE);
+            return 0;
+        }
+        if (c != old && !DuetGlCtxTake(&c->owner))
+            return 0;
     }
-    GL32Context* c = (GL32Context*)hglrc;
-    c->hdc = hdc;
-    g_cur_ctx = c;
+    *DuetGlSlot() = hglrc;
+    if (old && old != c)
+        DuetGlCtxGive(&old->owner);
+    if (c)
+    {
+        DuetGlLock();
+        c->hdc = hdc;
+        DuetGlUnlock();
+    }
     return 1;
 }
 
 __declspec(dllexport) HGLRC __stdcall wglGetCurrentContext(void)
 {
-    return (HGLRC)g_cur_ctx;
+    return (HGLRC)gl32_current();
 }
 
 __declspec(dllexport) HDC __stdcall wglGetCurrentDC(void)
 {
-    return g_cur_ctx ? g_cur_ctx->hdc : (HDC)0;
+    const GL32Context* c = gl32_current();
+    return c ? c->hdc : (HDC)0;
 }
 
+static int gl32_share_has_objects(const Gl32Share* sh)
+{
+    for (int i = 0; i < GL32_MAX_TEX; ++i)
+    {
+        if (sh->textures[i].in_use)
+            return 1;
+    }
+    return sh->lists.count != 0u;
+}
+
+/* From here on h2 uses the objects of h1. As on Windows h2 must not have any of
+ * its own yet, nor share already. */
 __declspec(dllexport) BOOL __stdcall wglShareLists(HGLRC h1, HGLRC h2)
 {
-    (void)h1;
-    (void)h2;
-    return 1;
+    GL32Context* from = gl32_ctx_from_hglrc(h1);
+    GL32Context* to = gl32_ctx_from_hglrc(h2);
+    if (!from || !to)
+    {
+        DuetGlSetLastError(DUET_GL_ERROR_INVALID_HANDLE);
+        return 0;
+    }
+    Gl32Share* unused = (Gl32Share*)0;
+    int ok = 1;
+    DuetGlLock();
+    if (!DuetGlCtxLive(&from->owner) || !DuetGlCtxLive(&to->owner))
+        ok = 0;
+    else if (from->share != to->share)
+    {
+        ok = to->share->contexts == 1 && !gl32_share_has_objects(to->share);
+        if (ok)
+        {
+            unused = to->share;
+            to->share = from->share;
+            ++to->share->contexts;
+        }
+    }
+    DuetGlUnlock();
+    if (!ok)
+        DuetGlSetLastError(DUET_GL_ERROR_BUSY);
+    gl32_share_drop(unused);
+    return ok;
 }
 
 __declspec(dllexport) BOOL __stdcall wglSwapBuffers(HDC hdc)
 {
-    GL32Context* c = g_cur_ctx;
-    if (!c)
+    GL32Context* c = gl32_current();
+    /* The window may be drawn by a context that another thread has: the lock
+     * keeps that context and its frame buffer from going away. */
+    DuetGlLockShared();
+    for (int i = 0; i < GL32_MAX_CONTEXTS && !c; ++i)
     {
-        for (int i = 0; i < 4; ++i)
-        {
-            if (g_gl_ctx[i].in_use && g_gl_ctx[i].hdc == hdc)
-            {
-                c = &g_gl_ctx[i];
-                break;
-            }
-        }
+        if (DuetGlCtxLive(&g_gl_ctx[i].owner) && g_gl_ctx[i].hdc == hdc)
+            c = &g_gl_ctx[i];
     }
-    if (!c || !c->backbuf || c->fb_w <= 0 || c->fb_h <= 0)
-        return 1;
-    HDC target_dc = hdc ? hdc : c->hdc;
-    (void)gl32_bitblt(target_dc, c->fb_w, c->fb_h, c->backbuf);
+    if (c && c->backbuf && c->fb_w > 0 && c->fb_h > 0)
+        (void)gl32_bitblt(hdc ? hdc : c->hdc, c->fb_w, c->fb_h, c->backbuf);
+    DuetGlUnlockShared();
     return 1;
 }
 
@@ -924,9 +1139,20 @@ static BOOL __stdcall wglSwapIntervalEXT_impl(int interval)
 
 static HGLRC __stdcall wglCreateContextAttribsARB_impl(HDC hdc, HGLRC share, const int* attribs)
 {
-    (void)share;
     (void)attribs;
-    return wglCreateContext(hdc);
+    /* Before the new context, which can take the place of a deleted one. */
+    if (share && !gl32_ctx_from_hglrc(share))
+    {
+        DuetGlSetLastError(DUET_GL_ERROR_INVALID_HANDLE);
+        return (HGLRC)0;
+    }
+    HGLRC rc = wglCreateContext(hdc);
+    if (rc && share && !wglShareLists(share, rc))
+    {
+        (void)wglDeleteContext(rc);
+        return (HGLRC)0;
+    }
+    return rc;
 }
 
 static void __stdcall gl32_ext_nop(void) {}
@@ -951,105 +1177,210 @@ __declspec(dllexport) void* __stdcall wglGetProcAddress(const char* name)
 
 __declspec(dllexport) void __stdcall glClearColor(GLclampf r, GLclampf g, GLclampf b, GLclampf a)
 {
-    if (!g_cur_ctx)
+    DUET_GL_RECORD(DUET_GL_OP_CLEAR_COLOR, DuetGlWordOf(r), DuetGlWordOf(g), DuetGlWordOf(b), DuetGlWordOf(a));
+    if (!gl32_current())
         return;
-    g_cur_ctx->clear_r = r;
-    g_cur_ctx->clear_g = g;
-    g_cur_ctx->clear_b = b;
-    g_cur_ctx->clear_a = a;
+    gl32_current()->clear_r = r;
+    gl32_current()->clear_g = g;
+    gl32_current()->clear_b = b;
+    gl32_current()->clear_a = a;
 }
 
 __declspec(dllexport) void __stdcall glClear(GLbitfield mask)
 {
-    if (!g_cur_ctx)
+    DUET_GL_RECORD(DUET_GL_OP_CLEAR, mask);
+    if (!gl32_current())
         return;
-    gl32_ensure_fb(g_cur_ctx, g_cur_ctx->vp_w, g_cur_ctx->vp_h);
-    unsigned count = (unsigned)g_cur_ctx->fb_w * (unsigned)g_cur_ctx->fb_h;
-    if ((mask & 0x4000u /* GL_COLOR_BUFFER_BIT */) != 0u && g_cur_ctx->backbuf)
+    gl32_ensure_fb(gl32_current(), gl32_current()->vp_w, gl32_current()->vp_h);
+    unsigned count = (unsigned)gl32_current()->fb_w * (unsigned)gl32_current()->fb_h;
+    if ((mask & 0x4000u /* GL_COLOR_BUFFER_BIT */) != 0u && gl32_current()->backbuf)
     {
-        DWORD px = gl32_pack_rgba(g_cur_ctx->clear_r, g_cur_ctx->clear_g, g_cur_ctx->clear_b, g_cur_ctx->clear_a);
+        DWORD px = gl32_pack_rgba(gl32_current()->clear_r, gl32_current()->clear_g, gl32_current()->clear_b,
+                                  gl32_current()->clear_a);
         for (unsigned i = 0u; i < count; ++i)
-            g_cur_ctx->backbuf[i] = px;
+            gl32_current()->backbuf[i] = px;
     }
-    if ((mask & 0x0100u /* GL_DEPTH_BUFFER_BIT */) != 0u && g_cur_ctx->depthbuf)
+    if ((mask & 0x0100u /* GL_DEPTH_BUFFER_BIT */) != 0u && gl32_current()->depthbuf)
     {
-        float dz = g_cur_ctx->clear_depth;
+        float dz = gl32_current()->clear_depth;
         for (unsigned i = 0u; i < count; ++i)
-            g_cur_ctx->depthbuf[i] = dz;
+            gl32_current()->depthbuf[i] = dz;
     }
 }
 
 __declspec(dllexport) void __stdcall glViewport(GLint x, GLint y, GLsizei w, GLsizei h)
 {
-    if (!g_cur_ctx)
+    DUET_GL_RECORD(DUET_GL_OP_VIEWPORT, (uint32_t)x, (uint32_t)y, (uint32_t)w, (uint32_t)h);
+    if (!gl32_current())
         return;
-    g_cur_ctx->vp_x = x;
-    g_cur_ctx->vp_y = y;
-    g_cur_ctx->vp_w = w;
-    g_cur_ctx->vp_h = h;
+    gl32_current()->vp_x = x;
+    gl32_current()->vp_y = y;
+    gl32_current()->vp_w = w;
+    gl32_current()->vp_h = h;
 }
 
 __declspec(dllexport) void __stdcall glScissor(GLint x, GLint y, GLsizei w, GLsizei h)
 {
-    if (!g_cur_ctx)
+    DUET_GL_RECORD(DUET_GL_OP_SCISSOR, (uint32_t)x, (uint32_t)y, (uint32_t)w, (uint32_t)h);
+    if (!gl32_current())
         return;
-    g_cur_ctx->sc_x = x;
-    g_cur_ctx->sc_y = y;
-    g_cur_ctx->sc_w = w;
-    g_cur_ctx->sc_h = h;
+    gl32_current()->sc_x = x;
+    gl32_current()->sc_y = y;
+    gl32_current()->sc_w = w;
+    gl32_current()->sc_h = h;
 }
 
 __declspec(dllexport) void __stdcall glEnable(GLenum cap)
 {
-    if (!g_cur_ctx)
+    DUET_GL_RECORD(DUET_GL_OP_ENABLE, cap);
+    if (!gl32_current())
         return;
     if (cap == 0x0B71u /* GL_DEPTH_TEST */)
-        g_cur_ctx->depth_test = 1;
+        gl32_current()->depth_test = 1;
     else if (cap == 0x0B44u /* GL_CULL_FACE */)
-        g_cur_ctx->cull_face = 1;
+        gl32_current()->cull_face = 1;
     else if (cap == 0x0DE1u /* GL_TEXTURE_2D */)
-        g_cur_ctx->texture_2d = 1;
+        gl32_current()->texture_2d = 1;
     else if (cap == 0x0BE2u /* GL_BLEND */)
-        g_cur_ctx->blend_enable = 1;
+        gl32_current()->blend_enable = 1;
     else if (cap == 0x0BC0u /* GL_ALPHA_TEST */)
-        g_cur_ctx->alpha_test = 1;
+        gl32_current()->alpha_test = 1;
     else if (cap == 0x0C11u /* GL_SCISSOR_TEST */)
-        g_cur_ctx->scissor_test = 1;
+        gl32_current()->scissor_test = 1;
 }
 
 __declspec(dllexport) void __stdcall glDisable(GLenum cap)
 {
-    if (!g_cur_ctx)
+    DUET_GL_RECORD(DUET_GL_OP_DISABLE, cap);
+    if (!gl32_current())
         return;
     if (cap == 0x0B71u)
-        g_cur_ctx->depth_test = 0;
+        gl32_current()->depth_test = 0;
     else if (cap == 0x0B44u)
-        g_cur_ctx->cull_face = 0;
+        gl32_current()->cull_face = 0;
     else if (cap == 0x0DE1u)
-        g_cur_ctx->texture_2d = 0;
+        gl32_current()->texture_2d = 0;
     else if (cap == 0x0BE2u)
-        g_cur_ctx->blend_enable = 0;
+        gl32_current()->blend_enable = 0;
     else if (cap == 0x0BC0u)
-        g_cur_ctx->alpha_test = 0;
+        gl32_current()->alpha_test = 0;
     else if (cap == 0x0C11u)
-        g_cur_ctx->scissor_test = 0;
+        gl32_current()->scissor_test = 0;
+}
+
+__declspec(dllexport) GLboolean __stdcall glIsEnabled(GLenum cap)
+{
+    const GL32Context* c = gl32_current();
+    if (!c)
+        return 0;
+    switch (cap)
+    {
+    case 0x0B71u: /* GL_DEPTH_TEST */
+        return (GLboolean)c->depth_test;
+    case 0x0B44u: /* GL_CULL_FACE */
+        return (GLboolean)c->cull_face;
+    case 0x0DE1u: /* GL_TEXTURE_2D */
+        return (GLboolean)c->texture_2d;
+    case 0x0BE2u: /* GL_BLEND */
+        return (GLboolean)c->blend_enable;
+    case 0x0BC0u: /* GL_ALPHA_TEST */
+        return (GLboolean)c->alpha_test;
+    case 0x0C11u: /* GL_SCISSOR_TEST */
+        return (GLboolean)c->scissor_test;
+    case 0x8074u: /* GL_VERTEX_ARRAY */
+        return (GLboolean)c->va_pos_en;
+    case 0x8075u: /* GL_NORMAL_ARRAY */
+        return (GLboolean)c->va_norm_en;
+    case 0x8076u: /* GL_COLOR_ARRAY */
+        return (GLboolean)c->va_col_en;
+    case 0x8078u: /* GL_TEXTURE_COORD_ARRAY */
+        return (GLboolean)c->va_uv_en;
+    default:
+        return 0;
+    }
+}
+
+__declspec(dllexport) void __stdcall glClearDepth(GLclampd depth)
+{
+    DUET_GL_RECORD(DUET_GL_OP_CLEAR_DEPTH, DuetGlWordOf((float)depth));
+    if (gl32_current())
+        gl32_current()->clear_depth = gl32_clamp01((float)depth);
+}
+
+// STUB: no stencil buffer
+__declspec(dllexport) void __stdcall glClearStencil(GLint s)
+{
+    DUET_GL_RECORD(DUET_GL_OP_CLEAR_STENCIL, (uint32_t)s);
+    (void)s;
+}
+
+// STUB: no stencil buffer
+__declspec(dllexport) void __stdcall glStencilFunc(GLenum func, GLint ref, GLuint mask)
+{
+    DUET_GL_RECORD(DUET_GL_OP_STENCIL_FUNC, func, (uint32_t)ref, mask);
+    (void)func;
+    (void)ref;
+    (void)mask;
+}
+
+// STUB: no stencil buffer
+__declspec(dllexport) void __stdcall glStencilOp(GLenum fail, GLenum zfail, GLenum zpass)
+{
+    DUET_GL_RECORD(DUET_GL_OP_STENCIL_OP, fail, zfail, zpass);
+    (void)fail;
+    (void)zfail;
+    (void)zpass;
+}
+
+// STUB: no stencil buffer
+__declspec(dllexport) void __stdcall glStencilMask(GLuint mask)
+{
+    DUET_GL_RECORD(DUET_GL_OP_STENCIL_MASK, mask);
+    (void)mask;
 }
 
 __declspec(dllexport) void __stdcall glBegin(GLenum mode)
 {
-    if (!g_cur_ctx)
+    DUET_GL_RECORD(DUET_GL_OP_BEGIN, mode);
+    if (!gl32_current())
         return;
-    g_cur_ctx->in_begin = 1;
-    g_cur_ctx->begin_mode = mode;
-    g_cur_ctx->imm_count = 0;
+    gl32_current()->in_begin = 1;
+    gl32_current()->begin_mode = mode;
+    gl32_current()->imm_count = 0;
+    gl32_current()->imm_pieces = 0;
 }
 
 static void gl32_draw_prim_verts(GL32Context* c, GLenum mode, const Gl32Vert* verts, int count)
 {
-    if (!c || !verts || count < 3)
+    if (!c || !verts || count <= 0)
         return;
     gl32_ensure_fb(c, c->vp_w, c->vp_h);
-    if (mode == 0x0004u /* GL_TRIANGLES */)
+    if (!c->backbuf || !c->color_mask)
+        return;
+    DuetGlLockShared();
+    const Gl32Tex* tex = (c->texture_2d && c->bound_tex) ? gl32_find_tex(c, c->bound_tex, 0) : (const Gl32Tex*)0;
+    if (mode == 0x0000u /* GL_POINTS */)
+    {
+        for (int i = 0; i < count; ++i)
+        {
+            Gl32Vert w;
+            if (verts[i].w >= 0.001f && gl32_to_window(c, &verts[i], &w))
+                gl32_raster_point(c, tex, &w);
+        }
+    }
+    else if (mode == 0x0001u /* GL_LINES */)
+    {
+        for (int i = 0; i + 1 < count; i += 2)
+            gl32_raster_line(c, tex, &verts[i], &verts[i + 1]);
+    }
+    else if (mode == 0x0002u /* GL_LINE_LOOP */ || mode == 0x0003u /* GL_LINE_STRIP */)
+    {
+        for (int i = 0; i + 1 < count; ++i)
+            gl32_raster_line(c, tex, &verts[i], &verts[i + 1]);
+        if (mode == 0x0002u && count >= 2)
+            gl32_raster_line(c, tex, &verts[count - 1], &verts[0]);
+    }
+    else if (mode == 0x0004u /* GL_TRIANGLES */)
     {
         for (int i = 0; i + 2 < count; i += 3)
             gl32_raster_tri(c, &verts[i], &verts[i + 1], &verts[i + 2]);
@@ -1077,77 +1408,122 @@ static void gl32_draw_prim_verts(GL32Context* c, GLenum mode, const Gl32Vert* ve
             gl32_raster_tri(c, &verts[i], &verts[i + 2], &verts[i + 3]);
         }
     }
+    else if (mode == 0x0008u /* GL_QUAD_STRIP */)
+    {
+        for (int i = 0; i + 3 < count; i += 2)
+        {
+            gl32_raster_tri(c, &verts[i], &verts[i + 1], &verts[i + 3]);
+            gl32_raster_tri(c, &verts[i], &verts[i + 3], &verts[i + 2]);
+        }
+    }
+    DuetGlUnlockShared();
+}
+
+/* A primitive may have any number of vertices; imm_verts holds GL32_IMM_MAX. A
+ * full buffer is drawn as one piece and the vertices a strip or fan goes on
+ * with are moved to its front. Lists get pieces of a whole number of lines,
+ * triangles and quads; the others even ones, so that every piece of a strip starts on an
+ * even vertex and keeps its winding. */
+static int gl32_piece_size(GLenum mode)
+{
+    if (mode == 0x0000u /* GL_POINTS */ || mode == 0x0001u /* GL_LINES */ || mode == 0x0004u /* GL_TRIANGLES */ ||
+        mode == 0x0007u /* GL_QUADS */)
+        return GL32_IMM_MAX - GL32_IMM_MAX % 12;
+    return GL32_IMM_MAX & ~1;
+}
+
+/* Draws the `n` vertices of a full buffer and returns how many of them the next
+ * piece starts with. */
+static int gl32_draw_piece(GL32Context* c, GLenum mode, int n)
+{
+    Gl32Vert* v = c->imm_verts;
+    /* A loop is a strip until its last vertex is known. */
+    gl32_draw_prim_verts(c, mode == 0x0002u /* GL_LINE_LOOP */ ? 0x0003u : mode, v, n);
+    if (mode == 0x0002u || mode == 0x0003u /* GL_LINE_STRIP */)
+    {
+        v[0] = v[n - 1];
+        return 1;
+    }
+    if (mode == 0x0005u /* GL_TRIANGLE_STRIP */ || mode == 0x0008u /* GL_QUAD_STRIP */)
+    {
+        v[0] = v[n - 2];
+        v[1] = v[n - 1];
+        return 2;
+    }
+    if (mode == 0x0006u /* GL_TRIANGLE_FAN */ || mode == 0x0009u /* GL_POLYGON */)
+    {
+        v[1] = v[n - 1]; /* v[0] stays the centre */
+        return 2;
+    }
+    return 0;
+}
+
+/* The last piece. `first` is the first vertex of the whole primitive: a line
+ * loop that was drawn in `pieces` pieces returns to it here. */
+static void gl32_draw_last_piece(GL32Context* c, GLenum mode, int n, int pieces, const Gl32Vert* first)
+{
+    if (mode == 0x0002u /* GL_LINE_LOOP */ && pieces > 0 && n > 0)
+    {
+        const Gl32Vert closing[2] = {c->imm_verts[n - 1], *first};
+        gl32_draw_prim_verts(c, 0x0003u /* GL_LINE_STRIP */, c->imm_verts, n);
+        gl32_draw_prim_verts(c, 0x0001u /* GL_LINES */, closing, 2);
+        return;
+    }
+    gl32_draw_prim_verts(c, mode, c->imm_verts, n);
 }
 
 __declspec(dllexport) void __stdcall glEnd(void)
 {
-    if (!g_cur_ctx || !g_cur_ctx->in_begin)
+    DUET_GL_RECORD0(DUET_GL_OP_END);
+    GL32Context* c = gl32_current();
+    if (!c || !c->in_begin)
         return;
-    g_cur_ctx->in_begin = 0;
-    if (g_cur_ctx->imm_verts && g_cur_ctx->imm_count >= 3)
-        gl32_draw_prim_verts(g_cur_ctx, g_cur_ctx->begin_mode, g_cur_ctx->imm_verts, g_cur_ctx->imm_count);
-    g_cur_ctx->imm_count = 0;
+    c->in_begin = 0;
+    gl32_draw_last_piece(c, c->begin_mode, c->imm_count, c->imm_pieces, &c->imm_first);
+    c->imm_count = 0;
 }
 
-__declspec(dllexport) void __stdcall glVertex3f(GLfloat x, GLfloat y, GLfloat z)
+__declspec(dllexport) void __stdcall glVertex4f(GLfloat x, GLfloat y, GLfloat z, GLfloat w)
 {
-    if (!g_cur_ctx || !g_cur_ctx->in_begin || !g_cur_ctx->imm_verts)
+    DUET_GL_RECORD(DUET_GL_OP_VERTEX4F, DuetGlWordOf(x), DuetGlWordOf(y), DuetGlWordOf(z), DuetGlWordOf(w));
+    GL32Context* c = gl32_current();
+    if (!c || !c->in_begin)
         return;
-    if (g_cur_ctx->imm_count >= GL32_IMM_MAX)
-        return;
-    Gl32Vert raw = {x,
-                    y,
-                    z,
-                    1.0f,
-                    g_cur_ctx->cur_r,
-                    g_cur_ctx->cur_g,
-                    g_cur_ctx->cur_b,
-                    g_cur_ctx->cur_a,
-                    g_cur_ctx->cur_u,
-                    g_cur_ctx->cur_v};
-    gl32_xform_vert(g_cur_ctx, &raw, &g_cur_ctx->imm_verts[g_cur_ctx->imm_count++]);
-}
-
-__declspec(dllexport) void __stdcall glVertex2f(GLfloat x, GLfloat y)
-{
-    glVertex3f(x, y, 0.0f);
-}
-
-__declspec(dllexport) void __stdcall glColor3f(GLfloat r, GLfloat g, GLfloat b)
-{
-    if (!g_cur_ctx)
-        return;
-    g_cur_ctx->cur_r = r;
-    g_cur_ctx->cur_g = g;
-    g_cur_ctx->cur_b = b;
-    g_cur_ctx->cur_a = 1.0f;
+    if (c->imm_count >= gl32_piece_size(c->begin_mode))
+    {
+        c->imm_count = gl32_draw_piece(c, c->begin_mode, c->imm_count);
+        ++c->imm_pieces;
+    }
+    const int is_first = c->imm_count == 0 && c->imm_pieces == 0;
+    const Gl32Vert raw = {x, y, z, w, c->cur_r, c->cur_g, c->cur_b, c->cur_a, c->cur_u, c->cur_v};
+    Gl32Vert* v = &c->imm_verts[c->imm_count++];
+    gl32_xform_vert(c, &raw, v);
+    if (is_first)
+        c->imm_first = *v;
 }
 
 __declspec(dllexport) void __stdcall glColor4f(GLfloat r, GLfloat g, GLfloat b, GLfloat a)
 {
-    if (!g_cur_ctx)
+    DUET_GL_RECORD(DUET_GL_OP_COLOR4F, DuetGlWordOf(r), DuetGlWordOf(g), DuetGlWordOf(b), DuetGlWordOf(a));
+    if (!gl32_current())
         return;
-    g_cur_ctx->cur_r = r;
-    g_cur_ctx->cur_g = g;
-    g_cur_ctx->cur_b = b;
-    g_cur_ctx->cur_a = a;
-}
-
-__declspec(dllexport) void __stdcall glColor4fv(const GLfloat* v)
-{
-    if (v)
-        glColor4f(v[0], v[1], v[2], v[3]);
+    gl32_current()->cur_r = r;
+    gl32_current()->cur_g = g;
+    gl32_current()->cur_b = b;
+    gl32_current()->cur_a = a;
 }
 
 __declspec(dllexport) void __stdcall glTexCoord2f(GLfloat s, GLfloat t)
 {
-    if (!g_cur_ctx)
+    DUET_GL_RECORD(DUET_GL_OP_TEXCOORD2F, DuetGlWordOf(s), DuetGlWordOf(t));
+    if (!gl32_current())
         return;
-    g_cur_ctx->cur_u = s;
-    g_cur_ctx->cur_v = t;
+    gl32_current()->cur_u = s;
+    gl32_current()->cur_v = t;
 }
 
-static void gl32_fetch_va(const GL32Context* c, GLuint idx, Gl32Vert* out)
+/* Element `idx` of the enabled client arrays, not transformed. */
+static Gl32Vert gl32_fetch_va(const GL32Context* c, GLuint idx)
 {
     Gl32Vert raw = {0.0f, 0.0f, 0.0f, 1.0f, c->cur_r, c->cur_g, c->cur_b, c->cur_a, c->cur_u, c->cur_v};
     if (c->va_pos_en && c->va_pos_ptr && c->va_pos_type == 0x1406u /* GL_FLOAT */)
@@ -1194,64 +1570,7 @@ static void gl32_fetch_va(const GL32Context* c, GLuint idx, Gl32Vert* out)
         if (c->va_uv_size >= 2)
             raw.v = uv[1];
     }
-    gl32_xform_vert(c, &raw, out);
-}
-
-__declspec(dllexport) void __stdcall glDrawArrays(GLenum mode, GLint first, GLsizei count)
-{
-    if (!g_cur_ctx || !g_cur_ctx->va_pos_en || !g_cur_ctx->va_pos_ptr || count < 3)
-        return;
-    gl32_ensure_fb(g_cur_ctx, g_cur_ctx->vp_w, g_cur_ctx->vp_h);
-    if (mode == 0x0004u /* GL_TRIANGLES */)
-    {
-        for (GLsizei i = 0; i + 2 < count; i += 3)
-        {
-            Gl32Vert v0, v1, v2;
-            gl32_fetch_va(g_cur_ctx, (GLuint)(first + i), &v0);
-            gl32_fetch_va(g_cur_ctx, (GLuint)(first + i + 1), &v1);
-            gl32_fetch_va(g_cur_ctx, (GLuint)(first + i + 2), &v2);
-            gl32_raster_tri(g_cur_ctx, &v0, &v1, &v2);
-        }
-    }
-    else if (mode == 0x0005u /* GL_TRIANGLE_STRIP */)
-    {
-        for (GLsizei i = 0; i + 2 < count; ++i)
-        {
-            Gl32Vert v0, v1, v2;
-            gl32_fetch_va(g_cur_ctx, (GLuint)(first + i), &v0);
-            gl32_fetch_va(g_cur_ctx, (GLuint)(first + i + 1), &v1);
-            gl32_fetch_va(g_cur_ctx, (GLuint)(first + i + 2), &v2);
-            if (i & 1)
-                gl32_raster_tri(g_cur_ctx, &v0, &v2, &v1);
-            else
-                gl32_raster_tri(g_cur_ctx, &v0, &v1, &v2);
-        }
-    }
-    else if (mode == 0x0006u /* GL_TRIANGLE_FAN */ || mode == 0x0009u /* GL_POLYGON */)
-    {
-        Gl32Vert v0;
-        gl32_fetch_va(g_cur_ctx, (GLuint)first, &v0);
-        for (GLsizei i = 1; i + 1 < count; ++i)
-        {
-            Gl32Vert v1, v2;
-            gl32_fetch_va(g_cur_ctx, (GLuint)(first + i), &v1);
-            gl32_fetch_va(g_cur_ctx, (GLuint)(first + i + 1), &v2);
-            gl32_raster_tri(g_cur_ctx, &v0, &v1, &v2);
-        }
-    }
-    else if (mode == 0x0007u /* GL_QUADS */)
-    {
-        for (GLsizei i = 0; i + 3 < count; i += 4)
-        {
-            Gl32Vert v0, v1, v2, v3;
-            gl32_fetch_va(g_cur_ctx, (GLuint)(first + i), &v0);
-            gl32_fetch_va(g_cur_ctx, (GLuint)(first + i + 1), &v1);
-            gl32_fetch_va(g_cur_ctx, (GLuint)(first + i + 2), &v2);
-            gl32_fetch_va(g_cur_ctx, (GLuint)(first + i + 3), &v3);
-            gl32_raster_tri(g_cur_ctx, &v0, &v1, &v2);
-            gl32_raster_tri(g_cur_ctx, &v0, &v2, &v3);
-        }
-    }
+    return raw;
 }
 
 static GLuint gl32_read_idx(GLenum type, const void* indices, GLsizei i)
@@ -1263,61 +1582,44 @@ static GLuint gl32_read_idx(GLenum type, const void* indices, GLsizei i)
     return ((const GLubyte*)indices)[i];
 }
 
+/* Both array draws: `indices` is null for glDrawArrays, whose vertices are
+ * first, first + 1, ... */
+static void gl32_draw_vertex_arrays(GLenum mode, GLint first, GLsizei count, GLenum type, const void* indices)
+{
+    GL32Context* c = gl32_current();
+    if (!c || !c->va_pos_en || !c->va_pos_ptr || count <= 0)
+        return;
+    if (DuetGlRecordDraw(c, mode, first, count, type, indices))
+        return;
+    const int piece = gl32_piece_size(mode);
+    Gl32Vert first_vert = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    int n = 0;
+    int pieces = 0;
+    for (GLsizei i = 0; i < count; ++i)
+    {
+        if (n >= piece)
+        {
+            n = gl32_draw_piece(c, mode, n);
+            ++pieces;
+        }
+        const Gl32Vert raw = gl32_fetch_va(c, indices ? gl32_read_idx(type, indices, i) : (GLuint)first + (GLuint)i);
+        gl32_xform_vert(c, &raw, &c->imm_verts[n]);
+        if (i == 0)
+            first_vert = c->imm_verts[0];
+        ++n;
+    }
+    gl32_draw_last_piece(c, mode, n, pieces, &first_vert);
+}
+
+__declspec(dllexport) void __stdcall glDrawArrays(GLenum mode, GLint first, GLsizei count)
+{
+    gl32_draw_vertex_arrays(mode, first, count, 0u, (const void*)0);
+}
+
 __declspec(dllexport) void __stdcall glDrawElements(GLenum mode, GLsizei count, GLenum type, const void* indices)
 {
-    if (!g_cur_ctx || !g_cur_ctx->va_pos_en || !g_cur_ctx->va_pos_ptr || !indices || count < 3)
-        return;
-    gl32_ensure_fb(g_cur_ctx, g_cur_ctx->vp_w, g_cur_ctx->vp_h);
-    if (mode == 0x0004u)
-    {
-        for (GLsizei i = 0; i + 2 < count; i += 3)
-        {
-            Gl32Vert v0, v1, v2;
-            gl32_fetch_va(g_cur_ctx, gl32_read_idx(type, indices, i), &v0);
-            gl32_fetch_va(g_cur_ctx, gl32_read_idx(type, indices, i + 1), &v1);
-            gl32_fetch_va(g_cur_ctx, gl32_read_idx(type, indices, i + 2), &v2);
-            gl32_raster_tri(g_cur_ctx, &v0, &v1, &v2);
-        }
-    }
-    else if (mode == 0x0005u)
-    {
-        for (GLsizei i = 0; i + 2 < count; ++i)
-        {
-            Gl32Vert v0, v1, v2;
-            gl32_fetch_va(g_cur_ctx, gl32_read_idx(type, indices, i), &v0);
-            gl32_fetch_va(g_cur_ctx, gl32_read_idx(type, indices, i + 1), &v1);
-            gl32_fetch_va(g_cur_ctx, gl32_read_idx(type, indices, i + 2), &v2);
-            if (i & 1)
-                gl32_raster_tri(g_cur_ctx, &v0, &v2, &v1);
-            else
-                gl32_raster_tri(g_cur_ctx, &v0, &v1, &v2);
-        }
-    }
-    else if (mode == 0x0006u || mode == 0x0009u)
-    {
-        Gl32Vert v0;
-        gl32_fetch_va(g_cur_ctx, gl32_read_idx(type, indices, 0), &v0);
-        for (GLsizei i = 1; i + 1 < count; ++i)
-        {
-            Gl32Vert v1, v2;
-            gl32_fetch_va(g_cur_ctx, gl32_read_idx(type, indices, i), &v1);
-            gl32_fetch_va(g_cur_ctx, gl32_read_idx(type, indices, i + 1), &v2);
-            gl32_raster_tri(g_cur_ctx, &v0, &v1, &v2);
-        }
-    }
-    else if (mode == 0x0007u)
-    {
-        for (GLsizei i = 0; i + 3 < count; i += 4)
-        {
-            Gl32Vert v0, v1, v2, v3;
-            gl32_fetch_va(g_cur_ctx, gl32_read_idx(type, indices, i), &v0);
-            gl32_fetch_va(g_cur_ctx, gl32_read_idx(type, indices, i + 1), &v1);
-            gl32_fetch_va(g_cur_ctx, gl32_read_idx(type, indices, i + 2), &v2);
-            gl32_fetch_va(g_cur_ctx, gl32_read_idx(type, indices, i + 3), &v3);
-            gl32_raster_tri(g_cur_ctx, &v0, &v1, &v2);
-            gl32_raster_tri(g_cur_ctx, &v0, &v2, &v3);
-        }
-    }
+    if (indices)
+        gl32_draw_vertex_arrays(mode, 0, count, type, indices);
 }
 
 /* --- 2D Textures --- */
@@ -1328,7 +1630,7 @@ static int gl32_pixel_layout(GLenum format, GLenum type, DuetGlLayout* out)
 {
     const GLenum err = DuetGlPixelLayout(format, type, out);
     if (err != DUET_GL_NO_ERROR)
-        g_cur_ctx->last_error = err;
+        gl32_current()->last_error = err;
     return err == DUET_GL_NO_ERROR;
 }
 
@@ -1340,7 +1642,7 @@ static int gl32_upload_layout(GLenum format, GLenum type, DuetGlLayout* out)
         return 0;
     if (out->chan[0] != DUET_GL_CH_DEPTH)
         return 1;
-    g_cur_ctx->last_error = DUET_GL_INVALID_OPERATION;
+    gl32_current()->last_error = DUET_GL_INVALID_OPERATION;
     return 0;
 }
 
@@ -1354,7 +1656,7 @@ static unsigned gl32_row_stride(GLsizei width, const DuetGlLayout* layout, int a
 static void gl32_upload_rows(Gl32Tex* t, GLint xoff, GLint yoff, GLsizei w, GLsizei h, const DuetGlLayout* layout,
                              const void* pixels)
 {
-    const unsigned row_bytes = gl32_row_stride(w, layout, g_cur_ctx->unpack_align);
+    const unsigned row_bytes = gl32_row_stride(w, layout, gl32_current()->unpack_align);
     for (GLsizei y = 0; y < h; ++y)
     {
         const unsigned char* src = (const unsigned char*)pixels + (unsigned)y * row_bytes;
@@ -1375,42 +1677,53 @@ __declspec(dllexport) void __stdcall glGenTextures(GLsizei n, GLuint* textures)
 {
     if (!textures || n <= 0)
         return;
-    GLuint next = g_cur_ctx ? g_cur_ctx->next_tex : 1u;
+    GL32Context* c = gl32_current();
+    if (!c)
+        return;
+    DuetGlLock();
     for (GLsizei i = 0; i < n; ++i)
-        textures[i] = next++;
-    if (g_cur_ctx)
-        g_cur_ctx->next_tex = next;
+    {
+        /* Skip the names a program chose itself. */
+        while (c->share->next_tex == 0u || gl32_find_tex(c, c->share->next_tex, 0))
+            ++c->share->next_tex;
+        textures[i] = c->share->next_tex++;
+    }
+    DuetGlUnlock();
 }
 
 __declspec(dllexport) void __stdcall glBindTexture(GLenum target, GLuint tex)
 {
+    DUET_GL_RECORD(DUET_GL_OP_BIND_TEXTURE, target, tex);
     (void)target;
-    if (!g_cur_ctx)
+    if (!gl32_current())
         return;
-    g_cur_ctx->bound_tex = tex;
-    if (tex != 0u)
-        (void)gl32_find_tex(g_cur_ctx, tex, 1);
+    gl32_current()->bound_tex = tex;
+    DuetGlLock();
+    (void)gl32_find_tex(gl32_current(), tex, 1);
+    DuetGlUnlock();
 }
 
 __declspec(dllexport) void __stdcall glDeleteTextures(GLsizei n, const GLuint* textures)
 {
-    if (!g_cur_ctx || !g_cur_ctx->textures || !textures || n <= 0)
+    if (!gl32_current() || !textures || n <= 0)
         return;
+    DuetGlLock();
     for (GLsizei i = 0; i < n; ++i)
     {
         GLuint id = textures[i];
         if (id == 0u)
             continue;
-        Gl32Tex* t = gl32_find_tex(g_cur_ctx, id, 0);
+        Gl32Tex* t = gl32_find_tex(gl32_current(), id, 0);
         if (t)
         {
             if (t->bgra)
                 gl32_heap_free(t->bgra);
             gl32_memzero(t, (unsigned)sizeof(*t));
         }
-        if (g_cur_ctx->bound_tex == id)
-            g_cur_ctx->bound_tex = 0u;
+        if (gl32_current()->bound_tex == id)
+            gl32_current()->bound_tex = 0u;
     }
+    DuetGlUnlock();
 }
 
 __declspec(dllexport) void __stdcall glTexImage2D(GLenum target, GLint level, GLint internalformat, GLsizei w,
@@ -1420,39 +1733,55 @@ __declspec(dllexport) void __stdcall glTexImage2D(GLenum target, GLint level, GL
     (void)target;
     (void)internalformat;
     (void)border;
-    if (!g_cur_ctx || level != 0 || w <= 0 || h <= 0 || w > 1024 || h > 1024)
-        return;
-    if (g_cur_ctx->bound_tex == 0u)
+    if (!gl32_current() || level != 0 || w <= 0 || h <= 0 || w > 1024 || h > 1024)
         return;
     /* Without data the pair describes nothing we store, so any is accepted. */
     DuetGlLayout layout;
     if (pixels && !gl32_upload_layout(format, type, &layout))
         return;
-    Gl32Tex* t = gl32_find_tex(g_cur_ctx, g_cur_ctx->bound_tex, 1);
-    if (!t)
+    const uint32_t head[6] = {target,      (uint32_t)level, (uint32_t)internalformat,
+                              (uint32_t)w, (uint32_t)h,     (uint32_t)border};
+    if (DuetGlRecordTexels(gl32_current(), DUET_GL_OP_TEX_IMAGE, &head, w, h, pixels ? &layout : (DuetGlLayout*)0,
+                           pixels))
         return;
-    if (t->bgra)
-    {
-        gl32_heap_free(t->bgra);
-        t->bgra = (DWORD*)0;
-    }
+    if (gl32_current()->bound_tex == 0u)
+        return;
+    /* The new image is made first and swapped in under the lock: another thread
+     * may be drawing with the old one. */
+    Gl32Tex image;
+    gl32_memzero(&image, (unsigned)sizeof(image));
     unsigned count = (unsigned)w * (unsigned)h;
-    t->bgra = (DWORD*)gl32_heap_alloc(count * 4u);
-    if (!t->bgra)
+    image.w = w;
+    image.h = h;
+    image.bgra = (DWORD*)gl32_heap_alloc(count * 4u);
+    if (!image.bgra)
     {
-        t->w = 0;
-        t->h = 0;
+        gl32_current()->last_error = 0x0505u; /* GL_OUT_OF_MEMORY */
         return;
     }
-    t->w = w;
-    t->h = h;
-    if (!pixels)
+    if (pixels)
+    {
+        gl32_upload_rows(&image, 0, 0, w, h, &layout, pixels);
+    }
+    else
     {
         for (unsigned i = 0u; i < count; ++i)
-            t->bgra[i] = 0xFFFFFFFFu;
-        return;
+            image.bgra[i] = 0xFFFFFFFFu;
     }
-    gl32_upload_rows(t, 0, 0, w, h, &layout, pixels);
+    DWORD* old = image.bgra; /* freed as is when the texture table is full */
+    DuetGlLock();
+    Gl32Tex* t = gl32_find_tex(gl32_current(), gl32_current()->bound_tex, 1);
+    if (t)
+    {
+        old = t->bgra;
+        t->bgra = image.bgra;
+        t->w = w;
+        t->h = h;
+    }
+    DuetGlUnlock();
+    if (!t)
+        gl32_current()->last_error = 0x0505u; /* GL_OUT_OF_MEMORY */
+    gl32_heap_free(old);
 }
 
 __declspec(dllexport) void __stdcall glTexSubImage2D(GLenum target, GLint level, GLint xoffset, GLint yoffset,
@@ -1460,52 +1789,74 @@ __declspec(dllexport) void __stdcall glTexSubImage2D(GLenum target, GLint level,
                                                      const void* pixels)
 {
     (void)target;
-    if (!g_cur_ctx || level != 0 || !pixels || width <= 0 || height <= 0 || xoffset < 0 || yoffset < 0)
-        return;
-    Gl32Tex* t = gl32_find_tex(g_cur_ctx, g_cur_ctx->bound_tex, 0);
-    if (!t || !t->bgra)
+    if (!gl32_current() || level != 0 || !pixels || width <= 0 || height <= 0 || xoffset < 0 || yoffset < 0)
         return;
     DuetGlLayout layout;
     if (!gl32_upload_layout(format, type, &layout))
         return;
-    gl32_upload_rows(t, xoffset, yoffset, width, height, &layout, pixels);
-}
-
-__declspec(dllexport) void __stdcall glCopyTexImage2D(GLenum target, GLint level, GLenum internalformat, GLint x,
-                                                      GLint y, GLsizei width, GLsizei height, GLint border)
-{
-    (void)target;
-    (void)level;
-    (void)internalformat;
-    (void)x;
-    (void)y;
-    (void)width;
-    (void)height;
-    (void)border;
+    if (width > 1024 || height > 1024) /* GL_MAX_TEXTURE_SIZE: larger than any texture */
+    {
+        gl32_current()->last_error = 0x0501u; /* GL_INVALID_VALUE */
+        return;
+    }
+    const uint32_t head[6] = {target,          (uint32_t)level, (uint32_t)xoffset, (uint32_t)yoffset,
+                              (uint32_t)width, (uint32_t)height};
+    if (DuetGlRecordTexels(gl32_current(), DUET_GL_OP_TEX_SUB_IMAGE, &head, width, height, &layout, pixels))
+        return;
+    DuetGlLock();
+    Gl32Tex* t = gl32_find_tex(gl32_current(), gl32_current()->bound_tex, 0);
+    if (t && t->bgra)
+        gl32_upload_rows(t, xoffset, yoffset, width, height, &layout, pixels);
+    DuetGlUnlock();
 }
 
 __declspec(dllexport) void __stdcall glCopyTexSubImage2D(GLenum target, GLint level, GLint xoffset, GLint yoffset,
                                                          GLint x, GLint y, GLsizei width, GLsizei height)
 {
-    (void)target;
-    (void)level;
-    (void)xoffset;
-    (void)yoffset;
-    (void)x;
-    (void)y;
-    (void)width;
-    (void)height;
+    DUET_GL_RECORD(DUET_GL_OP_COPY_TEX_SUB_IMAGE, target, (uint32_t)level, (uint32_t)xoffset, (uint32_t)yoffset,
+                   (uint32_t)x, (uint32_t)y, (uint32_t)width, (uint32_t)height);
+    GL32Context* c = gl32_current();
+    if (!c || target != 0x0DE1u /* GL_TEXTURE_2D */ || level != 0 || !c->backbuf || width <= 0 || height <= 0)
+        return;
+    DuetGlLock();
+    Gl32Tex* t = gl32_find_tex(c, c->bound_tex, 0);
+    if (!t || !t->bgra)
+        c->last_error = 0x0502u; /* GL_INVALID_OPERATION */
+    else if (xoffset < 0 || yoffset < 0 || width > t->w - xoffset || height > t->h - yoffset)
+        c->last_error = 0x0501u; /* GL_INVALID_VALUE */
+    else
+    {
+        for (GLsizei row = 0; row < height; ++row)
+        {
+            const long long up = (long long)y + row;
+            if (up < 0 || up >= c->fb_h)
+                continue;
+            const DWORD* src = c->backbuf + (unsigned)(c->fb_h - 1 - (int)up) * (unsigned)c->fb_w;
+            DWORD* dst = t->bgra + (unsigned)(yoffset + row) * (unsigned)t->w + (unsigned)xoffset;
+            for (GLsizei col = 0; col < width; ++col)
+            {
+                const long long fx = (long long)x + col;
+                if (fx >= 0 && fx < c->fb_w)
+                    dst[col] = src[fx];
+            }
+        }
+    }
+    DuetGlUnlock();
 }
 
 __declspec(dllexport) void __stdcall glTexParameteri(GLenum target, GLenum pname, GLint param)
 {
+    DUET_GL_RECORD(DUET_GL_OP_TEX_PARAMETERI, target, pname, (uint32_t)param);
     (void)target;
-    if (!g_cur_ctx || g_cur_ctx->bound_tex == 0u)
+    if (!gl32_current() || gl32_current()->bound_tex == 0u)
         return;
-    Gl32Tex* t = gl32_find_tex(g_cur_ctx, g_cur_ctx->bound_tex, 1);
+    DuetGlLock();
+    Gl32Tex* t = gl32_find_tex(gl32_current(), gl32_current()->bound_tex, 1);
     if (!t)
-        return;
-    if (pname == 0x2801u /* GL_TEXTURE_MIN_FILTER */)
+    {
+        /* The table is full: there is nothing to set. */
+    }
+    else if (pname == 0x2801u /* GL_TEXTURE_MIN_FILTER */)
         t->min_filter = (GLenum)param;
     else if (pname == 0x2800u /* GL_TEXTURE_MAG_FILTER */)
         t->mag_filter = (GLenum)param;
@@ -1513,6 +1864,35 @@ __declspec(dllexport) void __stdcall glTexParameteri(GLenum target, GLenum pname
         t->wrap_s = (GLenum)param;
     else if (pname == 0x2803u /* GL_TEXTURE_WRAP_T */)
         t->wrap_t = (GLenum)param;
+    DuetGlUnlock();
+}
+
+__declspec(dllexport) void __stdcall glTexParameterf(GLenum target, GLenum pname, GLfloat param)
+{
+    glTexParameteri(target, pname, (GLint)param);
+}
+
+__declspec(dllexport) void __stdcall glTexParameterfv(GLenum target, GLenum pname, const GLfloat* params)
+{
+    if (params)
+        glTexParameteri(target, pname, (GLint)params[0]);
+}
+
+__declspec(dllexport) void __stdcall glTexParameteriv(GLenum target, GLenum pname, const GLint* params)
+{
+    if (params)
+        glTexParameteri(target, pname, params[0]);
+}
+
+__declspec(dllexport) GLboolean __stdcall glIsTexture(GLuint texture)
+{
+    GL32Context* c = gl32_current();
+    if (!c)
+        return 0;
+    DuetGlLockShared();
+    const int found = gl32_find_tex(c, texture, 0) != (Gl32Tex*)0;
+    DuetGlUnlockShared();
+    return (GLboolean)found;
 }
 
 __declspec(dllexport) const GLubyte* __stdcall glGetString(GLenum name)
@@ -1536,30 +1916,30 @@ __declspec(dllexport) const GLubyte* __stdcall glGetString(GLenum name)
 
 __declspec(dllexport) GLenum __stdcall glGetError(void)
 {
-    if (!g_cur_ctx)
+    if (!gl32_current())
         return 0u;
-    GLenum e = g_cur_ctx->last_error;
-    g_cur_ctx->last_error = 0u;
+    GLenum e = gl32_current()->last_error;
+    gl32_current()->last_error = 0u;
     return e;
 }
 
 __declspec(dllexport) void __stdcall glGetIntegerv(GLenum pname, GLint* params)
 {
-    if (!params)
+    if (!params || DuetGlGetListValue(gl32_current(), pname, params))
         return;
     switch (pname)
     {
-    case 0x0BA2u:
-        params[0] = g_cur_ctx ? g_cur_ctx->vp_x : 0;
-        params[1] = g_cur_ctx ? g_cur_ctx->vp_y : 0;
-        params[2] = g_cur_ctx ? g_cur_ctx->vp_w : 800;
-        params[3] = g_cur_ctx ? g_cur_ctx->vp_h : 600;
+    case 0x0BA2u: /* GL_VIEWPORT */
+        params[0] = gl32_current() ? gl32_current()->vp_x : 0;
+        params[1] = gl32_current() ? gl32_current()->vp_y : 0;
+        params[2] = gl32_current() ? gl32_current()->vp_w : 800;
+        params[3] = gl32_current() ? gl32_current()->vp_h : 600;
         break;
     case 0x0D05u: /* GL_PACK_ALIGNMENT */
-        *params = g_cur_ctx ? g_cur_ctx->pack_align : 4;
+        *params = gl32_current() ? gl32_current()->pack_align : 4;
         break;
     case 0x0CF5u: /* GL_UNPACK_ALIGNMENT */
-        *params = g_cur_ctx ? g_cur_ctx->unpack_align : 4;
+        *params = gl32_current() ? gl32_current()->unpack_align : 4;
         break;
     case 0x0D33u:
         *params = 1024;
@@ -1585,32 +1965,69 @@ __declspec(dllexport) void __stdcall glGetIntegerv(GLenum pname, GLint* params)
     }
 }
 
+/* How many values glGet* returns for `pname`. */
+static int gl32_get_count(GLenum pname)
+{
+    switch (pname)
+    {
+    case 0x0BA6u: /* GL_MODELVIEW_MATRIX */
+    case 0x0BA7u: /* GL_PROJECTION_MATRIX */
+        return 16;
+    case 0x0BA2u: /* GL_VIEWPORT */
+    case 0x0C22u: /* GL_COLOR_CLEAR_VALUE */
+    case 0x0B00u: /* GL_CURRENT_COLOR */
+        return 4;
+    default:
+        return 1;
+    }
+}
+
 __declspec(dllexport) void __stdcall glGetFloatv(GLenum pname, GLfloat* params)
 {
     if (!params)
         return;
-    if (pname == 0x0BA6u && g_cur_ctx)
+    const GL32Context* c = gl32_current();
+    const float* from = (const float*)0;
+    float color[4];
+    if (c && (pname == 0x0C22u || pname == 0x0B00u))
     {
-        const float* m = g_cur_ctx->mv_stack[g_cur_ctx->mv_top];
-        for (int i = 0; i < 16; ++i)
-            params[i] = m[i];
-        return;
+        color[0] = pname == 0x0C22u ? c->clear_r : c->cur_r;
+        color[1] = pname == 0x0C22u ? c->clear_g : c->cur_g;
+        color[2] = pname == 0x0C22u ? c->clear_b : c->cur_b;
+        color[3] = pname == 0x0C22u ? c->clear_a : c->cur_a;
+        from = color;
     }
-    if (pname == 0x0BA7u && g_cur_ctx)
-    {
-        const float* m = g_cur_ctx->proj_stack[g_cur_ctx->proj_top];
-        for (int i = 0; i < 16; ++i)
-            params[i] = m[i];
+    else if (c && pname == 0x0BA6u)
+        from = c->mv_stack[c->mv_top];
+    else if (c && pname == 0x0BA7u)
+        from = c->proj_stack[c->proj_top];
+    GLint iv[4] = {0, 0, 0, 0};
+    if (!from)
+        glGetIntegerv(pname, iv);
+    for (int i = 0; i < gl32_get_count(pname); ++i)
+        params[i] = from ? from[i] : (i < 4 ? (GLfloat)iv[i] : 0.0f);
+}
+
+__declspec(dllexport) void __stdcall glGetDoublev(GLenum pname, GLdouble* params)
+{
+    if (!params)
         return;
-    }
-    *params = 0.0f;
+    GLfloat fv[16];
+    gl32_memzero(fv, (unsigned)sizeof(fv));
+    glGetFloatv(pname, fv);
+    for (int i = 0; i < gl32_get_count(pname); ++i)
+        params[i] = (GLdouble)fv[i];
 }
 
 __declspec(dllexport) void __stdcall glGetBooleanv(GLenum pname, GLboolean* params)
 {
-    (void)pname;
-    if (params)
-        *params = 0;
+    GLfloat fv[16];
+    if (!params)
+        return;
+    gl32_memzero(fv, (unsigned)sizeof(fv));
+    glGetFloatv(pname, fv);
+    for (int i = 0; i < gl32_get_count(pname); ++i)
+        params[i] = (GLboolean)(fv[i] != 0.0f);
 }
 
 __declspec(dllexport) void __stdcall glFlush(void) {}
@@ -1618,65 +2035,79 @@ __declspec(dllexport) void __stdcall glFinish(void) {}
 
 __declspec(dllexport) void __stdcall glMatrixMode(GLenum mode)
 {
-    if (g_cur_ctx)
-        g_cur_ctx->matrix_mode = mode;
-}
-
-__declspec(dllexport) void __stdcall glLoadIdentity(void)
-{
-    if (!g_cur_ctx)
-        return;
-    gl32_mat_ident(gl32_cur_mat(g_cur_ctx));
+    DUET_GL_RECORD(DUET_GL_OP_MATRIX_MODE, mode);
+    if (gl32_current())
+        gl32_current()->matrix_mode = mode;
 }
 
 __declspec(dllexport) void __stdcall glLoadMatrixf(const GLfloat* m)
 {
-    if (!g_cur_ctx || !m)
+    if (!gl32_current() || !m || DuetGlRecordCall(DUET_GL_OP_LOAD_MATRIXF, (const uint32_t*)m, 16u))
         return;
-    float* dst = gl32_cur_mat(g_cur_ctx);
+    float* dst = gl32_cur_mat(gl32_current());
     for (int i = 0; i < 16; ++i)
         dst[i] = m[i];
 }
 
+__declspec(dllexport) void __stdcall glLoadIdentity(void)
+{
+    float m[16];
+    gl32_mat_ident(m);
+    glLoadMatrixf(m);
+}
+
+/* The transforms below end here, so this one call is what a list records. */
+__declspec(dllexport) void __stdcall glMultMatrixf(const GLfloat* m)
+{
+    if (!gl32_current() || !m || DuetGlRecordCall(DUET_GL_OP_MULT_MATRIXF, (const uint32_t*)m, 16u))
+        return;
+    float* dst = gl32_cur_mat(gl32_current());
+    gl32_mat_mul(dst, dst, m);
+}
+
 __declspec(dllexport) void __stdcall glPushMatrix(void)
 {
-    if (!g_cur_ctx)
+    DUET_GL_RECORD0(DUET_GL_OP_PUSH_MATRIX);
+    if (!gl32_current())
         return;
-    if (g_cur_ctx->matrix_mode == 0x1701u)
+    if (gl32_current()->matrix_mode == 0x1701u)
     {
-        if (g_cur_ctx->proj_top + 1 < GL32_MAT_STACK)
+        if (gl32_current()->proj_top + 1 < GL32_MAT_STACK)
         {
             for (int i = 0; i < 16; ++i)
-                g_cur_ctx->proj_stack[g_cur_ctx->proj_top + 1][i] = g_cur_ctx->proj_stack[g_cur_ctx->proj_top][i];
-            ++g_cur_ctx->proj_top;
+                gl32_current()->proj_stack[gl32_current()->proj_top + 1][i] =
+                    gl32_current()->proj_stack[gl32_current()->proj_top][i];
+            ++gl32_current()->proj_top;
         }
     }
-    else if (g_cur_ctx->mv_top + 1 < GL32_MAT_STACK)
+    else if (gl32_current()->mv_top + 1 < GL32_MAT_STACK)
     {
         for (int i = 0; i < 16; ++i)
-            g_cur_ctx->mv_stack[g_cur_ctx->mv_top + 1][i] = g_cur_ctx->mv_stack[g_cur_ctx->mv_top][i];
-        ++g_cur_ctx->mv_top;
+            gl32_current()->mv_stack[gl32_current()->mv_top + 1][i] =
+                gl32_current()->mv_stack[gl32_current()->mv_top][i];
+        ++gl32_current()->mv_top;
     }
 }
 
 __declspec(dllexport) void __stdcall glPopMatrix(void)
 {
-    if (!g_cur_ctx)
+    DUET_GL_RECORD0(DUET_GL_OP_POP_MATRIX);
+    if (!gl32_current())
         return;
-    if (g_cur_ctx->matrix_mode == 0x1701u)
+    if (gl32_current()->matrix_mode == 0x1701u)
     {
-        if (g_cur_ctx->proj_top > 0)
-            --g_cur_ctx->proj_top;
+        if (gl32_current()->proj_top > 0)
+            --gl32_current()->proj_top;
     }
-    else if (g_cur_ctx->mv_top > 0)
+    else if (gl32_current()->mv_top > 0)
     {
-        --g_cur_ctx->mv_top;
+        --gl32_current()->mv_top;
     }
 }
 
 __declspec(dllexport) void __stdcall glOrtho(GLdouble l, GLdouble r, GLdouble b, GLdouble t, GLdouble n, GLdouble f)
 {
-    if (!g_cur_ctx || r == l || t == b || f == n)
+    if (!gl32_current() || r == l || t == b || f == n)
         return;
     float m[16];
     gl32_mat_ident(m);
@@ -1686,13 +2117,12 @@ __declspec(dllexport) void __stdcall glOrtho(GLdouble l, GLdouble r, GLdouble b,
     m[12] = (float)(-(r + l) / (r - l));
     m[13] = (float)(-(t + b) / (t - b));
     m[14] = (float)(-(f + n) / (f - n));
-    float* dst = gl32_cur_mat(g_cur_ctx);
-    gl32_mat_mul(dst, dst, m);
+    glMultMatrixf(m);
 }
 
 __declspec(dllexport) void __stdcall glFrustum(GLdouble l, GLdouble r, GLdouble b, GLdouble t, GLdouble n, GLdouble f)
 {
-    if (!g_cur_ctx || r == l || t == b || f == n || n <= 0.0)
+    if (!gl32_current() || r == l || t == b || f == n || n <= 0.0)
         return;
     float m[16];
     for (int i = 0; i < 16; ++i)
@@ -1704,39 +2134,36 @@ __declspec(dllexport) void __stdcall glFrustum(GLdouble l, GLdouble r, GLdouble 
     m[10] = (float)(-(f + n) / (f - n));
     m[11] = -1.0f;
     m[14] = (float)(-2.0 * f * n / (f - n));
-    float* dst = gl32_cur_mat(g_cur_ctx);
-    gl32_mat_mul(dst, dst, m);
+    glMultMatrixf(m);
 }
 
 __declspec(dllexport) void __stdcall glTranslatef(GLfloat x, GLfloat y, GLfloat z)
 {
-    if (!g_cur_ctx)
+    if (!gl32_current())
         return;
     float m[16];
     gl32_mat_ident(m);
     m[12] = x;
     m[13] = y;
     m[14] = z;
-    float* dst = gl32_cur_mat(g_cur_ctx);
-    gl32_mat_mul(dst, dst, m);
+    glMultMatrixf(m);
 }
 
 __declspec(dllexport) void __stdcall glScalef(GLfloat x, GLfloat y, GLfloat z)
 {
-    if (!g_cur_ctx)
+    if (!gl32_current())
         return;
     float m[16];
     gl32_mat_ident(m);
     m[0] = x;
     m[5] = y;
     m[10] = z;
-    float* dst = gl32_cur_mat(g_cur_ctx);
-    gl32_mat_mul(dst, dst, m);
+    glMultMatrixf(m);
 }
 
 __declspec(dllexport) void __stdcall glRotatef(GLfloat angle, GLfloat x, GLfloat y, GLfloat z)
 {
-    if (!g_cur_ctx)
+    if (!gl32_current())
         return;
     float len2 = x * x + y * y + z * z;
     if (len2 <= 1e-12f)
@@ -1760,54 +2187,60 @@ __declspec(dllexport) void __stdcall glRotatef(GLfloat angle, GLfloat x, GLfloat
     m[8] = x * z * t + y * s;
     m[9] = y * z * t - x * s;
     m[10] = z * z * t + c;
-    float* dst = gl32_cur_mat(g_cur_ctx);
-    gl32_mat_mul(dst, dst, m);
+    glMultMatrixf(m);
 }
 
 __declspec(dllexport) void __stdcall glBlendFunc(GLenum s, GLenum d)
 {
-    if (!g_cur_ctx)
+    DUET_GL_RECORD(DUET_GL_OP_BLEND_FUNC, s, d);
+    if (!gl32_current())
         return;
-    g_cur_ctx->blend_src = s;
-    g_cur_ctx->blend_dst = d;
+    gl32_current()->blend_src = s;
+    gl32_current()->blend_dst = d;
 }
 
 __declspec(dllexport) void __stdcall glDepthFunc(GLenum f)
 {
-    if (g_cur_ctx)
-        g_cur_ctx->depth_func = f;
+    DUET_GL_RECORD(DUET_GL_OP_DEPTH_FUNC, f);
+    if (gl32_current())
+        gl32_current()->depth_func = f;
 }
 
 __declspec(dllexport) void __stdcall glDepthMask(GLboolean flag)
 {
-    if (g_cur_ctx)
-        g_cur_ctx->depth_mask = flag ? 1 : 0;
+    DUET_GL_RECORD(DUET_GL_OP_DEPTH_MASK, flag);
+    if (gl32_current())
+        gl32_current()->depth_mask = flag ? 1 : 0;
 }
 
 __declspec(dllexport) void __stdcall glDepthRange(GLclampd near_val, GLclampd far_val)
 {
-    if (!g_cur_ctx)
+    DUET_GL_RECORD(DUET_GL_OP_DEPTH_RANGE, DuetGlWordOf((float)near_val), DuetGlWordOf((float)far_val));
+    if (!gl32_current())
         return;
-    g_cur_ctx->depth_near = gl32_clamp01((float)near_val);
-    g_cur_ctx->depth_far = gl32_clamp01((float)far_val);
+    gl32_current()->depth_near = gl32_clamp01((float)near_val);
+    gl32_current()->depth_far = gl32_clamp01((float)far_val);
 }
 
 __declspec(dllexport) void __stdcall glColorMask(GLboolean r, GLboolean g, GLboolean b, GLboolean a)
 {
-    if (g_cur_ctx)
-        g_cur_ctx->color_mask = (r || g || b || a) ? 1 : 0;
+    DUET_GL_RECORD(DUET_GL_OP_COLOR_MASK, r, g, b, a);
+    if (gl32_current())
+        gl32_current()->color_mask = (r || g || b || a) ? 1 : 0;
 }
 
 __declspec(dllexport) void __stdcall glCullFace(GLenum mode)
 {
-    if (g_cur_ctx)
-        g_cur_ctx->cull_mode = mode;
+    DUET_GL_RECORD(DUET_GL_OP_CULL_FACE, mode);
+    if (gl32_current())
+        gl32_current()->cull_mode = mode;
 }
 
 __declspec(dllexport) void __stdcall glFrontFace(GLenum mode)
 {
-    if (g_cur_ctx)
-        g_cur_ctx->front_face = mode;
+    DUET_GL_RECORD(DUET_GL_OP_FRONT_FACE, mode);
+    if (gl32_current())
+        gl32_current()->front_face = mode;
 }
 
 /* GAP: GL_*_ROW_LENGTH and GL_*_SKIP_* are accepted and ignored -- revisit with
@@ -1815,20 +2248,20 @@ __declspec(dllexport) void __stdcall glFrontFace(GLenum mode)
 __declspec(dllexport) void __stdcall glPixelStorei(GLenum pname, GLint param)
 {
     const int pack = pname == 0x0D05u /* GL_PACK_ALIGNMENT */;
-    if (!g_cur_ctx || (!pack && pname != 0x0CF5u /* GL_UNPACK_ALIGNMENT */))
+    if (!gl32_current() || (!pack && pname != 0x0CF5u /* GL_UNPACK_ALIGNMENT */))
         return;
     if (param != 1 && param != 2 && param != 4 && param != 8)
-        g_cur_ctx->last_error = 0x0501u; /* GL_INVALID_VALUE */
+        gl32_current()->last_error = 0x0501u; /* GL_INVALID_VALUE */
     else if (pack)
-        g_cur_ctx->pack_align = param;
+        gl32_current()->pack_align = param;
     else
-        g_cur_ctx->unpack_align = param;
+        gl32_current()->unpack_align = param;
 }
 
 __declspec(dllexport) void __stdcall glReadPixels(GLint x, GLint y, GLsizei w, GLsizei h, GLenum format, GLenum type,
                                                   void* data)
 {
-    const GL32Context* c = g_cur_ctx;
+    const GL32Context* c = gl32_current();
     if (!c || !data || w <= 0 || h <= 0)
         return;
     DuetGlLayout layout;
@@ -1860,32 +2293,32 @@ __declspec(dllexport) void __stdcall glReadPixels(GLint x, GLint y, GLsizei w, G
 
 __declspec(dllexport) void __stdcall glVertexPointer(GLint size, GLenum type, GLsizei stride, const void* ptr)
 {
-    if (!g_cur_ctx)
+    if (!gl32_current())
         return;
-    g_cur_ctx->va_pos_size = size;
-    g_cur_ctx->va_pos_type = type;
-    g_cur_ctx->va_pos_stride = stride;
-    g_cur_ctx->va_pos_ptr = ptr;
+    gl32_current()->va_pos_size = size;
+    gl32_current()->va_pos_type = type;
+    gl32_current()->va_pos_stride = stride;
+    gl32_current()->va_pos_ptr = ptr;
 }
 
 __declspec(dllexport) void __stdcall glColorPointer(GLint size, GLenum type, GLsizei stride, const void* ptr)
 {
-    if (!g_cur_ctx)
+    if (!gl32_current())
         return;
-    g_cur_ctx->va_col_size = size;
-    g_cur_ctx->va_col_type = type;
-    g_cur_ctx->va_col_stride = stride;
-    g_cur_ctx->va_col_ptr = ptr;
+    gl32_current()->va_col_size = size;
+    gl32_current()->va_col_type = type;
+    gl32_current()->va_col_stride = stride;
+    gl32_current()->va_col_ptr = ptr;
 }
 
 __declspec(dllexport) void __stdcall glTexCoordPointer(GLint size, GLenum type, GLsizei stride, const void* ptr)
 {
-    if (!g_cur_ctx)
+    if (!gl32_current())
         return;
-    g_cur_ctx->va_uv_size = size;
-    g_cur_ctx->va_uv_type = type;
-    g_cur_ctx->va_uv_stride = stride;
-    g_cur_ctx->va_uv_ptr = ptr;
+    gl32_current()->va_uv_size = size;
+    gl32_current()->va_uv_type = type;
+    gl32_current()->va_uv_stride = stride;
+    gl32_current()->va_uv_ptr = ptr;
 }
 
 __declspec(dllexport) void __stdcall glNormalPointer(GLenum type, GLsizei stride, const void* ptr)
@@ -1897,155 +2330,152 @@ __declspec(dllexport) void __stdcall glNormalPointer(GLenum type, GLsizei stride
 
 __declspec(dllexport) void __stdcall glEnableClientState(GLenum cap)
 {
-    if (!g_cur_ctx)
+    if (!gl32_current())
         return;
     if (cap == 0x8074u)
-        g_cur_ctx->va_pos_en = 1;
+        gl32_current()->va_pos_en = 1;
     else if (cap == 0x8076u)
-        g_cur_ctx->va_col_en = 1;
+        gl32_current()->va_col_en = 1;
     else if (cap == 0x8078u)
-        g_cur_ctx->va_uv_en = 1;
+        gl32_current()->va_uv_en = 1;
     else if (cap == 0x8075u)
-        g_cur_ctx->va_norm_en = 1;
+        gl32_current()->va_norm_en = 1;
 }
 
 __declspec(dllexport) void __stdcall glDisableClientState(GLenum cap)
 {
-    if (!g_cur_ctx)
+    if (!gl32_current())
         return;
     if (cap == 0x8074u)
-        g_cur_ctx->va_pos_en = 0;
+        gl32_current()->va_pos_en = 0;
     else if (cap == 0x8076u)
-        g_cur_ctx->va_col_en = 0;
+        gl32_current()->va_col_en = 0;
     else if (cap == 0x8078u)
-        g_cur_ctx->va_uv_en = 0;
+        gl32_current()->va_uv_en = 0;
     else if (cap == 0x8075u)
-        g_cur_ctx->va_norm_en = 0;
+        gl32_current()->va_norm_en = 0;
 }
 
 __declspec(dllexport) void __stdcall glAlphaFunc(GLenum func, GLclampf ref)
 {
-    if (!g_cur_ctx)
+    DUET_GL_RECORD(DUET_GL_OP_ALPHA_FUNC, func, DuetGlWordOf(ref));
+    if (!gl32_current())
         return;
-    g_cur_ctx->alpha_func = func;
-    g_cur_ctx->alpha_ref = ref;
+    gl32_current()->alpha_func = func;
+    gl32_current()->alpha_ref = ref;
 }
 
-__declspec(dllexport) void __stdcall glClipPlane(GLenum plane, const GLdouble* equation)
+__declspec(dllexport) void __stdcall glTexEnvi(GLenum target, GLenum pname, GLint param)
 {
-    (void)plane;
-    (void)equation;
+    DUET_GL_RECORD(DUET_GL_OP_TEX_ENVI, target, pname, (uint32_t)param);
+    if (gl32_current() && target == 0x2300u /* GL_TEXTURE_ENV */ && pname == 0x2200u /* GL_TEXTURE_ENV_MODE */)
+        gl32_current()->tex_env_mode = (GLenum)param;
 }
-__declspec(dllexport) void __stdcall glColorMaterial(GLenum face, GLenum mode)
-{
-    (void)face;
-    (void)mode;
-}
-__declspec(dllexport) void __stdcall glFogf(GLenum pname, GLfloat param)
-{
-    (void)pname;
-    (void)param;
-}
-__declspec(dllexport) void __stdcall glFogfv(GLenum pname, const GLfloat* params)
-{
-    (void)pname;
-    (void)params;
-}
-__declspec(dllexport) void __stdcall glFogi(GLenum pname, GLint param)
-{
-    (void)pname;
-    (void)param;
-}
-__declspec(dllexport) void __stdcall glHint(GLenum target, GLenum mode)
-{
-    (void)target;
-    (void)mode;
-}
-__declspec(dllexport) void __stdcall glLightModelfv(GLenum pname, const GLfloat* params)
-{
-    (void)pname;
-    (void)params;
-}
-__declspec(dllexport) void __stdcall glLightModeli(GLenum pname, GLint param)
-{
-    (void)pname;
-    (void)param;
-}
-__declspec(dllexport) void __stdcall glLightf(GLenum light, GLenum pname, GLfloat param)
-{
-    (void)light;
-    (void)pname;
-    (void)param;
-}
-__declspec(dllexport) void __stdcall glLightfv(GLenum light, GLenum pname, const GLfloat* params)
-{
-    (void)light;
-    (void)pname;
-    (void)params;
-}
-__declspec(dllexport) void __stdcall glLineWidth(GLfloat width)
-{
-    (void)width;
-}
-__declspec(dllexport) void __stdcall glPointSize(GLfloat size)
-{
-    (void)size;
-}
-__declspec(dllexport) void __stdcall glMaterialf(GLenum face, GLenum pname, GLfloat param)
-{
-    (void)face;
-    (void)pname;
-    (void)param;
-}
-__declspec(dllexport) void __stdcall glMaterialfv(GLenum face, GLenum pname, const GLfloat* params)
-{
-    (void)face;
-    (void)pname;
-    (void)params;
-}
-__declspec(dllexport) void __stdcall glPolygonMode(GLenum face, GLenum mode)
-{
-    (void)face;
-    (void)mode;
-}
-__declspec(dllexport) void __stdcall glPolygonOffset(GLfloat factor, GLfloat units)
-{
-    (void)factor;
-    (void)units;
-}
+
 __declspec(dllexport) void __stdcall glTexEnvf(GLenum target, GLenum pname, GLfloat param)
 {
-    (void)target;
-    if (g_cur_ctx && pname == 0x2200u /* GL_TEXTURE_ENV_MODE */)
-        g_cur_ctx->tex_env_mode = (GLenum)param;
+    glTexEnvi(target, pname, (GLint)param);
 }
 __declspec(dllexport) void __stdcall glTexEnvfv(GLenum target, GLenum pname, const GLfloat* params)
 {
-    (void)target;
-    (void)pname;
-    (void)params;
+    if (params)
+        glTexEnvi(target, pname, (GLint)params[0]);
 }
-__declspec(dllexport) void __stdcall glTexEnvi(GLenum target, GLenum pname, GLint param)
-{
-    (void)target;
-    if (g_cur_ctx && pname == 0x2200u /* GL_TEXTURE_ENV_MODE */)
-        g_cur_ctx->tex_env_mode = (GLenum)param;
-}
+
 __declspec(dllexport) void __stdcall glTexEnviv(GLenum target, GLenum pname, const GLint* params)
 {
-    (void)target;
-    if (g_cur_ctx && pname == 0x2200u && params)
-        g_cur_ctx->tex_env_mode = (GLenum)params[0];
+    if (params)
+        glTexEnvi(target, pname, params[0]);
 }
-__declspec(dllexport) void __stdcall glTexGenfv(GLenum coord, GLenum pname, const GLfloat* params)
+
+/* --- WGL calls for layer planes and fonts --- */
+
+__declspec(dllexport) HGLRC __stdcall wglCreateLayerContext(HDC hdc, int plane)
 {
-    (void)coord;
-    (void)pname;
-    (void)params;
+    return plane == 0 ? wglCreateContext(hdc) : (HGLRC)0; /* there is the main plane only */
 }
-__declspec(dllexport) void __stdcall glTexGeni(GLenum coord, GLenum pname, GLint param)
+
+// STUB: nothing is copied
+__declspec(dllexport) BOOL __stdcall wglCopyContext(HGLRC from, HGLRC to, unsigned int mask)
 {
-    (void)coord;
-    (void)pname;
-    (void)param;
+    (void)from;
+    (void)to;
+    (void)mask;
+    return 0;
 }
+
+// STUB: no glyph lists are made
+__declspec(dllexport) BOOL __stdcall wglUseFontBitmapsA(HDC hdc, DWORD first, DWORD count, DWORD list_base)
+{
+    (void)hdc;
+    (void)first;
+    (void)count;
+    (void)list_base;
+    return 0;
+}
+
+// STUB: no glyph lists are made
+__declspec(dllexport) BOOL __stdcall wglUseFontBitmapsW(HDC hdc, DWORD first, DWORD count, DWORD list_base)
+{
+    return wglUseFontBitmapsA(hdc, first, count, list_base);
+}
+
+/* --- The rest of OpenGL 1.1, shared with the 64-bit DLL --- */
+
+static DuetGlCtx* DuetGlCurrent(void)
+{
+    return gl32_current();
+}
+
+static void DuetGlError(DuetGlCtx* ctx, GLenum code)
+{
+    ctx->last_error = code;
+}
+
+static int DuetGlInBegin(const DuetGlCtx* ctx)
+{
+    return ctx->in_begin;
+}
+
+static DuetGlListState* DuetGlLists(DuetGlCtx* ctx)
+{
+    return &ctx->lists;
+}
+
+static DuetGlListTable* DuetGlTable(DuetGlCtx* ctx)
+{
+    return &ctx->share->lists;
+}
+
+static int* DuetGlUnpackAlign(DuetGlCtx* ctx)
+{
+    return &ctx->unpack_align;
+}
+
+static int DuetGlBoundTexture(DuetGlCtx* ctx, DuetGlTextureView* view)
+{
+    const Gl32Tex* t = gl32_find_tex(ctx, ctx->bound_tex, 0);
+    if (!t)
+        return 0;
+    view->width = t->w;
+    view->height = t->h;
+    view->texels = t->bgra;
+    view->min_filter = t->min_filter;
+    view->mag_filter = t->mag_filter;
+    view->wrap_s = t->wrap_s;
+    view->wrap_t = t->wrap_t;
+    return 1;
+}
+
+static void DuetGlEmitElement(DuetGlCtx* ctx, GLint i)
+{
+    const Gl32Vert v = gl32_fetch_va(ctx, (GLuint)i);
+    if (ctx->va_uv_en)
+        glTexCoord2f(v.u, v.v);
+    if (ctx->va_col_en)
+        glColor4f(v.r, v.g, v.b, v.a);
+    if (ctx->va_pos_en)
+        glVertex4f(v.x, v.y, v.z, v.w);
+}
+
+#include "../common/duet_gl11.h"

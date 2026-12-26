@@ -50,7 +50,10 @@ walker:
 
 The root-dir walk iterates every leaf-extent block, decoding
 `ext4_dir_entry_2` records. Names match against the path component
-linearly.
+linearly. The probe prints the names and the volume label through
+`arch::SerialWriteUntrusted`: ext4 allows any byte but NUL and `/` in a
+name, and the boot log must not take lines or terminal escapes from a
+disk. The stored names keep their bytes.
 
 ## Inode Reading & Directory Lookup
 
@@ -85,6 +88,10 @@ roll back, instead of being zero-filled as if it were a hole.
 - **Scoped write gate.** Foreign ext4 volumes and volumes carrying
   `HAS_JOURNAL`, `INCOMPAT_64BIT`, unsupported `RO_COMPAT` flags, or dirty
   `s_state` stay strictly read-only per `wiki/security/Hardware-Safety.md`.
+  So does a volume whose group layout a writer could not walk in bounded
+  time: `ValidateExt4GroupGeometry` (`ext4_bounds.h`) requires
+  `blocks_per_group` between 256 and `8 * block_size`, `inodes_per_group`
+  at most `8 * block_size`, and a block count the device holds.
   Writable DuetOS-owned volumes support up to 4 inline depth-0 extents per
   inode (`eh_max = 4`).
 - **No journal replay.** A power-cycled ext4 partition with an unclean

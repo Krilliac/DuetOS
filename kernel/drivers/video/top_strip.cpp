@@ -3,6 +3,7 @@
 #include "arch/x86_64/rtc.h"
 #include "drivers/video/blend_math.h"
 #include "drivers/video/chrome_text.h"
+#include "drivers/video/contrast.h"
 #include "drivers/video/framebuffer.h"
 #include "drivers/video/shadow.h"
 #include "drivers/video/shell_stats_text.h"
@@ -535,7 +536,8 @@ void TopStripRedraw()
         FramebufferDrawRoundRect(lay.abi_badge.x, lay.abi_badge.y, lay.abi_badge.w, lay.abi_badge.h, 4u, abi_rgb);
         const u32 bw = ChromeTextMeasure(ChromeTextRole::Caption, badge);
         const u32 bx = lay.abi_badge.x + ((lay.abi_badge.w > bw) ? (lay.abi_badge.w - bw) / 2u : 2u);
-        ChromeTextDraw(ChromeTextRole::Caption, bx, lay.abi_badge.y + 2u, badge, abi_rgb, badge_bg);
+        ChromeTextDraw(ChromeTextRole::Caption, bx, lay.abi_badge.y + 2u, badge, ReadableTint(abi_rgb, badge_bg),
+                       badge_bg);
     }
 
     // --- Left: Global Menu Triggers (`File`, `Edit`, `View`, `Window`, `Help`) ---
@@ -610,7 +612,7 @@ void TopStripRedraw()
         const u32 tw = ChromeTextMeasure(ChromeTextRole::Caption, t_lbl);
         const u32 tx = lay.tiling_pill.x + ((lay.tiling_pill.w > tw) ? (lay.tiling_pill.w - tw) / 2u : 2u);
         ChromeTextDraw(ChromeTextRole::Caption, tx, text_y, t_lbl,
-                       is_bsp ? (light ? text_primary : tile_rgb) : text_primary, t_bg,
+                       is_bsp ? (light ? text_primary : ReadableTint(tile_rgb, t_bg)) : text_primary, t_bg,
                        is_bsp ? ChromeTextWeight::Bold : ChromeTextWeight::Regular);
     }
 
@@ -619,7 +621,7 @@ void TopStripRedraw()
     {
         const TopStripTelemetry tel = ReadEffectiveTelemetry();
 
-        // "CPU 7%", as the dock pill and the Kernel gadget write it; the
+        // "CPU 7%", as the dock pill writes it; the
         // value is capped at 99 above, so it always fits the chip.
         char cpu_buf[12] = {'C', 'P', 'U', ' '};
         (void)FormatPercent(cpu_buf + 4, sizeof(cpu_buf) - 4u, tel.cpu_pct);
@@ -643,7 +645,8 @@ void TopStripRedraw()
                                      4u, v_rgb);
             const u32 vw = ChromeTextMeasure(ChromeTextRole::Caption, "VT-d");
             const u32 vx = lay.telemetry_vtd.x + ((lay.telemetry_vtd.w > vw) ? (lay.telemetry_vtd.w - vw) / 2u : 2u);
-            ChromeTextDraw(ChromeTextRole::Caption, vx, lay.telemetry_vtd.y + 2u, "VT-d", v_rgb, v_bg);
+            ChromeTextDraw(ChromeTextRole::Caption, vx, lay.telemetry_vtd.y + 2u, "VT-d", ReadableTint(v_rgb, v_bg),
+                           v_bg);
         }
 
         // WG0 chip.
@@ -657,7 +660,8 @@ void TopStripRedraw()
                                      4u, w_rgb);
             const u32 ww = ChromeTextMeasure(ChromeTextRole::Caption, "WG0");
             const u32 wx = lay.telemetry_wg0.x + ((lay.telemetry_wg0.w > ww) ? (lay.telemetry_wg0.w - ww) / 2u : 2u);
-            ChromeTextDraw(ChromeTextRole::Caption, wx, lay.telemetry_wg0.y + 2u, "WG0", w_rgb, w_bg);
+            ChromeTextDraw(ChromeTextRole::Caption, wx, lay.telemetry_wg0.y + 2u, "WG0", ReadableTint(w_rgb, w_bg),
+                           w_bg);
         }
     }
 

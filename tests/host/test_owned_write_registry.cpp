@@ -118,15 +118,15 @@ int main()
         EXPECT_EQ(reg.CheckWrite(kDisk, 2048 + 8190, 4), OwnedWriteVerdict::DeniedUnowned);
     }
 
-    // ---- Wildcard handle + Truncate rollback.
+    // ---- Wildcard handle + rollback.
     {
         OwnedWriteRegistry reg{};
         EXPECT_TRUE(reg.Add(kDisk, 10, 20, "prod"));
-        const u64 snap = reg.region_count;
+        const u64 snap = reg.next_serial;
         EXPECT_TRUE(reg.Add(kOwnedWildcardHandle, 0, 1000, "any"));
         EXPECT_TRUE(reg.IsOwned(kOtherDisk, 500, 10));
-        reg.Truncate(snap);
-        EXPECT_EQ(reg.region_count, snap);
+        reg.Rollback(snap, kOwnedWildcardHandle);
+        EXPECT_EQ(reg.region_count, 1ull);
         EXPECT_FALSE(reg.IsOwned(kOtherDisk, 500, 10));
         EXPECT_TRUE(reg.IsOwned(kDisk, 10, 20));
     }
@@ -166,7 +166,7 @@ int main()
         constexpr u32 kCrashPart = 13u;
 
         EXPECT_TRUE(reg.Add(kPreExisting, 0, 2048, "boot-ram"));
-        const u64 snap = reg.region_count;
+        const u64 snap = reg.next_serial;
 
         // Speculative installer registrations (whole disk + 3 partitions).
         EXPECT_TRUE(reg.Add(kTargetDisk, 0, 204800, "installer-target"));
@@ -177,18 +177,36 @@ int main()
         EXPECT_EQ(reg.CheckWrite(kEspPart, 0, 1), OwnedWriteVerdict::Allowed);
 
         // Simulated Install() failure: roll back to snapshot.
-        reg.Truncate(snap);
-        EXPECT_EQ(reg.region_count, snap);
+        reg.Rollback(snap, kOwnedWildcardHandle);
+        EXPECT_EQ(reg.region_count, 1ull);
         // Pre-existing region remains intact; all speculative regions are denied.
         EXPECT_EQ(reg.CheckWrite(kPreExisting, 0, 1), OwnedWriteVerdict::Allowed);
         EXPECT_EQ(reg.CheckWrite(kTargetDisk, 0, 1), OwnedWriteVerdict::DeniedUnowned);
         EXPECT_EQ(reg.CheckWrite(kEspPart, 0, 1), OwnedWriteVerdict::DeniedUnowned);
         EXPECT_EQ(reg.CheckWrite(kSysPart, 0, 1), OwnedWriteVerdict::DeniedUnowned);
         EXPECT_EQ(reg.CheckWrite(kCrashPart, 0, 1), OwnedWriteVerdict::DeniedUnowned);
-        // Rollback with snap > current count is a safe no-op.
-        reg.Truncate(snap + 99u);
-        EXPECT_EQ(reg.region_count, snap);
+        // Nothing registered since the mark: a no-op.
+        reg.Rollback(reg.next_serial, kOwnedWildcardHandle);
+        EXPECT_EQ(reg.region_count, 1ull);
         EXPECT_TRUE(reg.IsOwned(kPreExisting, 0, 2048));
+    }
+
+    // ---- A region in a reused slot is rolled back; one of another device, one
+    // that is older, and one that covered the new region already all stay.
+    {
+        OwnedWriteRegistry reg{};
+        EXPECT_TRUE(reg.Add(kPart, 0, 16, "unplugged"));
+        EXPECT_TRUE(reg.Add(kDisk, 100, 50, "older"));
+        EXPECT_EQ(reg.InvalidateHandle(kPart), 1ull);
+        const u64 snap = reg.next_serial;
+        EXPECT_TRUE(reg.Add(kDisk, 0, 1000, "installer-target")); // takes slot 0
+        EXPECT_TRUE(reg.Add(kOtherDisk, 0, 16, "plugged in meanwhile"));
+        EXPECT_TRUE(reg.Add(kDisk, 110, 10, "covered"));
+        EXPECT_EQ(reg.region_count, 3ull);
+        reg.Rollback(snap, kDisk);
+        EXPECT_FALSE(reg.IsOwned(kDisk, 0, 1));
+        EXPECT_TRUE(reg.IsOwned(kDisk, 100, 50));
+        EXPECT_TRUE(reg.IsOwned(kOtherDisk, 0, 16));
     }
 
     return duetos_host_test::finish_main("owned_write_registry");

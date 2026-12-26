@@ -1274,6 +1274,8 @@ struct SchedTaskInfo
     // process's address space, snapshotted at enumerate time.
     // 0 for kernel-only tasks (no user AS). Multiply by 4 for KiB.
     u32 mapped_pages;
+    // Process::desktop_turn of the owner, 0 for kernel-only tasks.
+    u64 desktop_turn;
 };
 
 /// Enumerate every task in the registry, the currently-running one

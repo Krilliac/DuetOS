@@ -480,10 +480,17 @@ void TestMalformedUtf8AndBoundsSafety()
         }
     }
 
-    // Huge brace quantifier & deep non-capturing group nesting fail bounded with Overflow.
+    // A huge count of one character is one instruction; of a group it fails
+    // bounded with Overflow, like deep non-capturing group nesting.
     {
+        Arena arena0(s_progBuf, sizeof(s_progBuf));
+        auto prOne = ReCompile(arena0, "a{99999999999999}", 17, "u", 1);
+        EXPECT_TRUE(prOne.has_value());
+        if (prOne.has_value())
+            EXPECT_FALSE(ReExec(arena0, prOne.value(), "aaaa", 4, 0, 10000).matched);
+
         Arena arena1(s_progBuf, sizeof(s_progBuf));
-        auto prHuge = ReCompile(arena1, "a{99999999999999}", 17, "u", 1);
+        auto prHuge = ReCompile(arena1, "(?:ab){99999999999999}", 22, "u", 1);
         EXPECT_FALSE(prHuge.has_value());
         if (!prHuge.has_value())
             EXPECT_EQ(prHuge.error(), ErrorCode::Overflow);

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "acpi/ec.h"
+#include "drivers/power/power_events.h"
 #include "util/types.h"
 
 /*
@@ -288,6 +289,10 @@ bool AcpiReadAcOnline(bool* online);
 /// Evaluate the lid switch's `_LID`. `*open` <- (result != 0).
 bool AcpiReadLid(bool* open);
 
+/// Which laptop power device the namespace path of a Notify() names, from its
+/// `_HID` (then `_CID`). Evaluates AML: process context only.
+drivers::power::PowerEventKind AcpiPowerClassifyDevice(const char* dev_path);
+
 /// Query read-only FADT power capabilities (`LOW_POWER_S0_IDLE_CAPABLE` / S0ix,
 /// fixed power/sleep button readiness) and AML `_LID`/`_TMP`/`_BST`/`_PSR`
 /// presence. Never writes to hardware or firmware registers.
@@ -540,8 +545,8 @@ inline AcpiPowerActionKind AcpiPowerRouteEcEvent(const EcQueryEvent& ev, AcpiPow
 }
 
 /// Install the ACPI power-policy subscriber on `AcpiEcEventRouter()`. When
-/// `callbacks == nullptr`, uses read-only kernel ACPI battery/AC/lid/thermal
-/// refresh callbacks.
+/// `callbacks == nullptr`, events are only counted. The kernel's callbacks are
+/// in kernel/env/power_actions.cpp.
 bool AcpiPowerInstallEcRouting(const AcpiPowerRouteCallbacks* callbacks = nullptr);
 bool AcpiPowerUninstallEcRouting();
 AcpiPowerEventRoutingStats AcpiPowerGetRoutingStats();

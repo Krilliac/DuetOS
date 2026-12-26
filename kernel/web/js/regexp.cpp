@@ -1263,7 +1263,7 @@ bool ParseBraceCount(ReCompiler& c, u32& lo, u32& hi)
     while (IsDigit(c.Peek()))
     {
         const u32 d = static_cast<u32>(c.Adv() - '0');
-        if (a <= kReMaxProgram)
+        if (a <= kReMaxInput)
             a = a * 10u + d;
     }
     u32 b = a;
@@ -1286,7 +1286,7 @@ bool ParseBraceCount(ReCompiler& c, u32& lo, u32& hi)
             while (IsDigit(c.Peek()))
             {
                 const u32 d = static_cast<u32>(c.Adv() - '0');
-                if (b <= kReMaxProgram)
+                if (b <= kReMaxInput)
                     b = b * 10u + d;
             }
         }
@@ -1318,29 +1318,6 @@ Frag CopyFrag(ReCompiler& c, const Frag& atom)
     return Frag{code, atom.len};
 }
 
-// Wrap `atom` in `?` semantics: Split(body, end) ; body=atom.
-//   greedy: Split.x = body (index 1), Split.y = end (index 1+len)
-//   lazy:   swapped.
-Frag QuantOptional(ReCompiler& c, const Frag& atom, bool lazy)
-{
-    if (!c.ok || !c.Charge(1))
-        return Frag{nullptr, 0};
-    u32 total = 1 + atom.len;
-    ReInst* code = c.NewCode(total);
-    if (!code)
-        return Frag{nullptr, 0};
-    code[0].op = ReOp::Split;
-    code[0].x = lazy ? total : 1;
-    code[0].y = lazy ? 1 : total;
-    for (u32 i = 0; i < atom.len; ++i)
-    {
-        ReInst s = atom.code[i];
-        RebaseInst(s, 1u);
-        code[1 + i] = s;
-    }
-    return Frag{code, total};
-}
-
 // Single-instruction consuming atoms (Char/CodePoint/Any/Class) always advance
 // at least one byte and contain no captures, so they never need zero-width loop
 // guards or capture-reset instructions.
@@ -1350,6 +1327,25 @@ bool IsTrivialNonEmptyAtom(const Frag& atom)
         return false;
     const ReOp op = atom.code[0].op;
     return op == ReOp::Char || op == ReOp::CodePoint || op == ReOp::Any || op == ReOp::Class;
+}
+
+// `atom` repeated lo..hi times as one instruction pair, Repeat ; atom. The VM
+// scans it in a loop and keeps a single backtrack frame for it, so the number
+// of rounds is not limited by the backtrack stack.
+// PRECONDITION: IsTrivialNonEmptyAtom(atom).
+Frag QuantRepeat(ReCompiler& c, const Frag& atom, u32 lo, u32 hi, bool lazy)
+{
+    if (!c.ok || !c.Charge(1))
+        return Frag{nullptr, 0};
+    ReInst* code = c.NewCode(2);
+    if (!code)
+        return Frag{nullptr, 0};
+    code[0].op = ReOp::Repeat;
+    code[0].x = lo;
+    code[0].y = hi;
+    code[0].n = lazy ? 1u : 0u;
+    code[1] = atom.code[0];
+    return Frag{code, 2};
 }
 
 // Compute the lowest loop-guard slot strictly above any loop slot already used
@@ -1397,13 +1393,68 @@ bool FindFragCaptureRange(const Frag& atom, u32& firstSlot, u32& endSlot)
     return true;
 }
 
-// Wrap `atom` in `*` semantics:
-//   Trivial non-empty atom:  L0: Split(body, end) ; body ; Jmp L0.
-//   General/nullable atom:   L0: Split(body, end) ; LoopMark ; body ; LoopCheck ; Jmp L0.
+// Does every match of `atom` take at least one character? Only the plain case
+// is recognised, a fragment that begins with a character: false means unknown.
+bool StartsWithCharacter(const Frag& atom)
+{
+    for (u32 i = 0; i < atom.len; ++i)
+    {
+        const ReInst& s = atom.code[i];
+        if (s.op == ReOp::Save)
+            continue;
+        return s.op == ReOp::Char || s.op == ReOp::CodePoint || s.op == ReOp::Any || s.op == ReOp::Class ||
+               (s.op == ReOp::Repeat && s.x > 0);
+    }
+    return false;
+}
+
+// Wrap `atom` in `?` semantics:
+//   Split(body, end) ; body.
+//   If the body may match nothing: Split(body, end) ; LoopMark ; body ; LoopCheck.
+// An optional round that takes no character does not count (ECMA-262
+// RepeatMatcher step 2.b); LoopMark also clears the captures inside.
+Frag QuantOptional(ReCompiler& c, const Frag& atom, bool lazy)
+{
+    const u32 loopSlot = NextFreeLoopSlot(atom);
+    u32 firstCap = 0;
+    u32 endCap = 0;
+    const bool hasCaps = FindFragCaptureRange(atom, firstCap, endCap);
+    const bool useGuard = loopSlot < kReMaxLoopSlots && (hasCaps || !StartsWithCharacter(atom));
+    const u32 bodyOff = useGuard ? 2u : 1u;
+    const u32 total = bodyOff + atom.len + (useGuard ? 1u : 0u);
+    if (!c.ok || !c.Charge(total - atom.len))
+        return Frag{nullptr, 0};
+    ReInst* code = c.NewCode(total);
+    if (!code)
+        return Frag{nullptr, 0};
+    code[0].op = ReOp::Split;
+    code[0].x = lazy ? total : 1u;
+    code[0].y = lazy ? 1u : total;
+    for (u32 i = 0; i < atom.len; ++i)
+    {
+        ReInst s = atom.code[i];
+        RebaseInst(s, bodyOff);
+        code[bodyOff + i] = s;
+    }
+    if (useGuard)
+    {
+        code[1].op = ReOp::LoopMark;
+        code[1].n = loopSlot;
+        code[1].x = firstCap;
+        code[1].y = endCap;
+        code[total - 1u].op = ReOp::LoopCheck;
+        code[total - 1u].n = loopSlot;
+    }
+    return Frag{code, total};
+}
+
+// Wrap `atom` in `*` semantics (a single-character atom is a QuantRepeat):
+//   L0: Split(body, end) ; LoopMark ; body ; LoopCheck ; Jmp L0.
+//   Out of guard slots:  L0: Split(body, end) ; body ; Jmp L0.
 Frag QuantStar(ReCompiler& c, const Frag& atom, bool lazy)
 {
     const u32 loopSlot = NextFreeLoopSlot(atom);
-    const bool useGuard = !IsTrivialNonEmptyAtom(atom) && (loopSlot < kReMaxLoopSlots);
+    const bool useGuard = loopSlot < kReMaxLoopSlots;
     if (!useGuard)
     {
         if (!c.ok || !c.Charge(2))
@@ -1457,13 +1508,13 @@ Frag QuantStar(ReCompiler& c, const Frag& atom, bool lazy)
     return Frag{code, total};
 }
 
-// Wrap `atom` in `+` semantics:
-//   Trivial non-empty atom:  body ; Split(body, end).
-//   General/nullable atom:   LoopClear ; [ClearCaps] ; body ; LoopStep ; Split(1, end).
+// Wrap `atom` in `+` semantics (a single-character atom is a QuantRepeat):
+//   LoopClear ; [ClearCaps] ; body ; LoopStep ; Split(1, end).
+//   Out of guard slots:  body ; Split(body, end).
 Frag QuantPlus(ReCompiler& c, const Frag& atom, bool lazy)
 {
     const u32 loopSlot = NextFreeLoopSlot(atom);
-    const bool useGuard = !IsTrivialNonEmptyAtom(atom) && (loopSlot < kReMaxLoopSlots);
+    const bool useGuard = loopSlot < kReMaxLoopSlots;
     if (!useGuard)
     {
         if (!c.ok || !c.Charge(1))
@@ -1519,8 +1570,15 @@ Frag QuantPlus(ReCompiler& c, const Frag& atom, bool lazy)
 // {n,m} is realised by concatenating mandatory copies and Split-guarded
 // optional copies — all at COMPILE time, bounded by the instruction
 // budget, so a huge `{0,1000000}` fails to compile rather than exploding.
+// A single-character atom needs no copies: it is one QuantRepeat.
 Frag ApplyQuantifier(ReCompiler& c, const Frag& atom, u32 lo, u32 hi, bool lazy)
 {
+    if (IsTrivialNonEmptyAtom(atom) && hi != 0)
+    {
+        // No text has more than kReMaxInput characters, where ParseBraceCount
+        // stops counting: a larger maximum is none, a larger minimum never met.
+        return QuantRepeat(c, atom, lo, hi > kReMaxInput ? kReNoCap : hi, lazy);
+    }
     if (lo == 0 && hi == 1)
         return QuantOptional(c, atom, lazy);
     if (lo == 0 && hi == kReNoCap)
@@ -1541,23 +1599,41 @@ Frag ApplyQuantifier(ReCompiler& c, const Frag& atom, u32 lo, u32 hi, bool lazy)
         return Frag{nullptr, 0};
     }
 
-    // Build the mandatory prefix: lo sequential copies.
+    // The mandatory rounds in one row; each after the first starts with fresh
+    // captures. (Joining them one by one would take memory quadratic in lo.)
     Frag acc{nullptr, 0};
     bool haveAcc = false;
-    for (u32 k = 0; k < lo; ++k)
+    if (lo > 0)
     {
-        Frag copy = (k == 0) ? atom : CopyFrag(c, atom);
-        if (!c.ok)
+        u32 firstCap = 0;
+        u32 endCap = 0;
+        const u32 clears = FindFragCaptureRange(atom, firstCap, endCap) ? 1u : 0u;
+        const u32 stride = atom.len + clears;
+        if (!c.Charge((lo - 1u) * stride))
             return Frag{nullptr, 0};
-        if (!haveAcc)
+        const u32 rowLen = atom.len + (lo - 1u) * stride;
+        ReInst* row = c.NewCode(rowLen);
+        if (!row)
+            return Frag{nullptr, 0};
+        u32 at = 0;
+        for (u32 k = 0; k < lo; ++k)
         {
-            acc = copy;
-            haveAcc = true;
+            if (k > 0 && clears != 0)
+            {
+                row[at].op = ReOp::ClearCaps;
+                row[at].x = firstCap;
+                row[at].y = endCap;
+                ++at;
+            }
+            for (u32 i = 0; i < atom.len; ++i)
+            {
+                row[at + i] = atom.code[i];
+                RebaseInst(row[at + i], at);
+            }
+            at += atom.len;
         }
-        else
-            acc = FragConcat(c, acc, copy);
-        if (!c.ok)
-            return Frag{nullptr, 0};
+        acc = Frag{row, rowLen};
+        haveAcc = true;
     }
 
     if (hi == kReNoCap)
@@ -1571,27 +1647,34 @@ Frag ApplyQuantifier(ReCompiler& c, const Frag& atom, u32 lo, u32 hi, bool lazy)
         return FragConcat(c, acc, star);
     }
 
-    // {n,m}: append (hi - lo) optional copies. Each optional is a
-    // Split-guarded body; we chain them so an early skip bails the rest.
-    u32 optional = hi - lo;
-    for (u32 k = 0; k < optional; ++k)
+    // {n,m}: append (hi - lo) optional copies in one row. Leaving at any of
+    // them leaves the whole row, as in x(?:x(?:x)?)?: a copy that could still
+    // run after a skipped one would give a lazy repeat its rounds in the wrong
+    // order and let a failing greedy one try each split many times over.
+    const u32 optional = hi - lo;
+    if (optional > 0)
     {
-        Frag opt = QuantOptional(c, CopyFrag(c, atom), lazy);
-        if (!c.ok)
+        const Frag one = QuantOptional(c, atom, lazy);
+        if (!c.ok || !c.Charge((optional - 1u) * one.len + (lo > 0 ? atom.len : 0u)))
             return Frag{nullptr, 0};
-        // Nesting matters for correct skip-the-tail behaviour: wrap so
-        // each subsequent optional sits INSIDE the previous one's body.
-        // Concatenation already yields that because an optional that is
-        // skipped jumps past only ITS body; the following optional is the
-        // next fragment, also skippable. Sequential concat is correct for
-        // {n,m} greedy/lazy here.
-        if (!haveAcc)
+        const u32 rowLen = optional * one.len;
+        ReInst* row = c.NewCode(rowLen);
+        if (!row)
+            return Frag{nullptr, 0};
+        for (u32 k = 0; k < optional; ++k)
         {
-            acc = opt;
-            haveAcc = true;
+            const u32 base = k * one.len;
+            for (u32 i = 0; i < one.len; ++i)
+            {
+                row[base + i] = one.code[i];
+                RebaseInst(row[base + i], base);
+            }
+            // The first instruction is the Split between a round and the end.
+            (lazy ? row[base].x : row[base].y) = rowLen;
         }
-        else
-            acc = FragConcat(c, acc, opt);
+        const Frag tail{row, rowLen};
+        acc = haveAcc ? FragConcat(c, acc, tail) : tail;
+        haveAcc = true;
         if (!c.ok)
             return Frag{nullptr, 0};
     }
@@ -1958,6 +2041,7 @@ Result<ReProgram*> ReCompile(Arena& arena, const char* pattern, u32 patLen, cons
     {
         if (body.code[i].op == ReOp::Backref)
         {
+            prog->hasBackrefs = true;
             if (body.code[i].n == 0 || body.code[i].n >= c.nextGroup)
             {
                 if (unicode)
@@ -1986,6 +2070,7 @@ Result<ReProgram*> ReCompile(Arena& arena, const char* pattern, u32 patLen, cons
     prog->uniRangeCount = c.uniRangeCount;
     prog->groupCount = c.nextGroup; // includes group 0
     prog->hasAssertions = c.hasAssertions;
+    prog->loopSlots = NextFreeLoopSlot(body);
     prog->global = g;
     prog->ignoreCase = ic;
     prog->multiline = ml;

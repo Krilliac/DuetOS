@@ -23,6 +23,7 @@
 
 #include "drivers/gpu/bochs_vbe.h"
 #include "drivers/gpu/modeset_bochs.h"
+#include "drivers/gpu/vga_palette.h"
 
 #include <algorithm>
 #include <vector>

@@ -64,7 +64,7 @@ boot_timeout = int(os.environ.get("USBNET_BOOT_TIMEOUT", "240"))
 bind_timeout = int(os.environ.get("USBNET_BIND_TIMEOUT", "45"))
 USB_MAC = "52:54:00:12:34:77"
 E1000_MAC = bytes.fromhex("525400123456")
-BAD = re.compile(r"PANIC|TRIPLE|kernel oops|KASSERT")
+BAD = re.compile(r"\[panic-precis|CPU EXCEPTION|DOUBLE FAULT|wild-kernel-rip|PANIC|TRIPLE|kernel oops|KASSERT")
 
 
 class Fail(Exception):

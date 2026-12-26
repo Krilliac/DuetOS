@@ -140,9 +140,12 @@ consulted only by self-tests, so a rule changed nothing.
   the host rule on that record, never on `Process::name` (the display
   label): the side-by-side branch sets `SxsSource::host_image` to it,
   so `SxsLoadNamed` (through `SxsExploitGuardAdmits`) checks every DLL
-  it maps, transitive imports included; the ramfs `/lib` branch passes
-  its bytes to `GuardAdmitDllImage` and fails with last error 577
-  (`ERROR_INVALID_IMAGE_HASH`) on refusal. Spawn time and run time
+  it maps, transitive imports included; the built-in branch
+  (`StageBuiltinDll`, which maps a row of the kernel's own DLL table)
+  passes the bytes to `GuardAdmitDllImage` and fails with last error 577
+  (`ERROR_INVALID_IMAGE_HASH`) on refusal. Each built-in DLL mapped for
+  the imports of a loaded DLL goes through the same check, and one
+  refusal fails the whole load. Spawn time and run time
   therefore resolve the same rule, and an unidentified host fails
   closed at run time exactly as it did at spawn.
   `tools/test/test-runtime-dll-load-contract.py` pins those call
@@ -420,8 +423,13 @@ same loud logging.
 | `fw-allow=<spec>[,...]` boot token | whoever sets the cmdline | seed at `FwInit` |
 
 Promoting a denial deliberately produces the *narrowest* rule that
-unblocks it — exactly the host that was blocked, exactly that port.
-Widening is a separate, deliberate act.
+unblocks it — exactly the host that was blocked, exactly that port,
+exactly that protocol. A logged packet that was neither ICMP, TCP nor UDP
+(its line shows protocol `any`) cannot be promoted: the only rule that would
+cover it is `any`, which also covers TCP and UDP from that host, so
+`firewall except <seq>` refuses and the operator has to write
+`firewall except add in:any:...` knowingly. IPv6 denials are not promoted
+either. Widening is a separate, deliberate act.
 
 ### Spec grammar
 

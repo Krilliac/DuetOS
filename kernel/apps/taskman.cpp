@@ -14,6 +14,7 @@
 #include "drivers/video/app_widgets/app_text.h"
 #include "drivers/video/app_widgets/app_toolbar.h"
 #include "drivers/video/app_widgets/widget_group.h"
+#include "drivers/video/contrast.h"
 #include "drivers/video/dialog.h"
 #include "drivers/video/framebuffer.h"
 #include "drivers/video/notify.h"
@@ -1529,7 +1530,7 @@ void DrawHeader(duetos::u32 cx, duetos::u32 cy, duetos::u32 cw, duetos::u32 fg, 
     // Uppercase headings in muted ink; the active sort column takes the
     // accent. The design spends no other colour on the header row.
     const duetos::u32 head_fg = p.aurora ? p.ink_3 : fg;
-    const duetos::u32 head_hl = p.aurora ? p.accent : hl;
+    const duetos::u32 head_hl = p.aurora ? duetos::drivers::video::ReadableTint(p.accent, head_bg) : hl;
 
     Col cols[kMaxCols];
     const duetos::u32 ncols = BuildCols(cx, cw, p.aurora, cols);
@@ -1697,7 +1698,7 @@ void DrawRows(duetos::u32 cx, duetos::u32 cy, duetos::u32 cw, duetos::u32 ch, du
             row_bg = selected ? p.sel : ((v & 1u) ? p.wash : p.body);
             row_fg = p.ink;
             num_fg = p.ink_2;
-            state_fg = r.is_running ? p.accent : p.ink_3;
+            state_fg = r.is_running ? duetos::drivers::video::ReadableTint(p.accent, row_bg) : p.ink_3;
         }
         // Cell paint walks the SAME table the header and the
         // header-click hit-test walk. A column can no longer move for
@@ -1943,7 +1944,7 @@ void DrawPerfRail(duetos::u32 x, duetos::u32 y, duetos::u32 w, duetos::u32 h,
             num[n++] = '%';
             num[n] = '\0';
             AppTextCellRight(ChromeTextRole::Caption, x + w - 8, x, row_y, kPerfTileH - 6, num,
-                             accent ? p.accent : p.ink_2, p.recess);
+                             accent ? duetos::drivers::video::ReadableTint(p.accent, p.recess) : p.ink_2, p.recess);
         }
         row_y += kPerfTileH;
     };

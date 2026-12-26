@@ -5,6 +5,7 @@
 #include "host_test_helper.h"
 
 #include "drivers/video/app_widgets/app_label.h"
+#include "drivers/video/chrome_text_layout.h"
 
 namespace
 {
@@ -47,6 +48,28 @@ void ChromeTextDraw(ChromeTextRole /*role*/, u32 x, u32 y, const char* /*text*/,
     g_draw_x = x;
     g_draw_y = y;
     g_draw_weight = weight;
+}
+
+// The label draws through the clipped entry point; where it puts the text
+// is what this test looks at.
+void ChromeTextDrawClippedTo(ChromeTextRole /*role*/, u32 x, u32 y, const char* /*text*/, u32 /*fg*/, u32 /*bg*/,
+                             ChromeTextWeight weight, const ChromeTextClip& /*clip*/)
+{
+    g_draw_x = x;
+    g_draw_y = y;
+    g_draw_weight = weight;
+}
+
+// Bitmap path: the label centres the 8x8 cell itself (the TrueType
+// placement is covered by test_ui_metrics.cpp with the real font).
+bool ChromeTextUsesTtf()
+{
+    return false;
+}
+
+u32 ChromeTextCenterY(ChromeTextRole /*role*/, u32 box_y, u32 /*box_h*/)
+{
+    return box_y;
 }
 
 } // namespace duetos::drivers::video

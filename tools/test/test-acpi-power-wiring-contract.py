@@ -40,6 +40,7 @@ def code_only(rel: str) -> str:
 
 BOOT_TASKS = code_only("kernel/core/boot_tasks.cpp")
 ENVIRONMENT = code_only("kernel/env/environment.cpp")
+POWER_ACTIONS = code_only("kernel/env/power_actions.cpp")
 ACPI_SCI = code_only("kernel/acpi/acpi_sci.cpp")
 
 
@@ -51,7 +52,25 @@ class AcpiPowerWiringContract(unittest.TestCase):
         self.assertGreaterEqual(len(re.findall(r"\bSleepFromUi\s*\(\s*\)\s*;", BOOT_TASKS)), 3)
 
     def test_ec_power_routing_installed_in_env_monitor(self) -> None:
-        self.assertRegex(ENVIRONMENT, r"\bAcpiPowerInstallEcRouting\s*\(")
+        self.assertRegex(ENVIRONMENT, r"\bPowerActionsInstall\s*\(\s*\)\s*;")
+        self.assertRegex(ENVIRONMENT, r"\bPowerActionsRun\s*\(")
+        # Real callbacks: a null argument would only count the events.
+        self.assertRegex(POWER_ACTIONS, r"\bAcpiPowerInstallEcRouting\s*\(\s*&")
+        self.assertRegex(POWER_ACTIONS, r"\bAcpiNotifyAddHandler\s*\(")
+
+    def test_both_power_buttons_share_one_way_out(self) -> None:
+        # The fixed button and the PNP0C0C one: one function, which ends in the
+        # kernel's only power-off path and skips the press that woke the machine.
+        self.assertIsNone(re.search(r"\bKernel(Halt|Reboot)\s*\(", ENVIRONMENT))
+        self.assertRegex(ENVIRONMENT, r"\bPowerButtonPressed\s*\(")
+        self.assertEqual(len(re.findall(r"\bKernel(?:Halt|Reboot)\s*\(", POWER_ACTIONS)), 1)
+        body = POWER_ACTIONS[POWER_ACTIONS.index("void PowerButtonPressed(") :]
+        body = body[: body.index("\n}")]
+        self.assertLess(body.index("PowerButtonIsRequest("), body.index("KernelHalt("))
+        # Every env-monitor pass notes a wake first, with or without a press.
+        run = POWER_ACTIONS[POWER_ACTIONS.index("void PowerActionsRun(") :]
+        run = run[: run.index("\n}")]
+        self.assertLess(run.index("NoteWakePass("), run.index("PowerButtonPressed("))
 
     def test_iommu_status_reads_enable_outcome(self) -> None:
         self.assertNotRegex(BOOT_TASKS, r"\bIommuEnableEffective\s*\(")

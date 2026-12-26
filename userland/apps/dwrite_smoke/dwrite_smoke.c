@@ -66,7 +66,7 @@ void __cdecl mainCRTStartup(void)
 
         /* slot 64 = HitTestPoint. Probe four points across the text:
          *   (0, 0)        → first column, leading
-         *   (cell_w*1.5)  → column 1, trailing half
+         *   (cell_w*1.8)  → 'e', trailing half (H is 10.1 px wide, e 7.8)
          *   (large x)     → past the end, isInside=FALSE
          *   (negative y)  → above text, isInside=FALSE                */
         typedef long (*PFN_HTP)(void*, float, float, int*, int*, void*);
@@ -81,9 +81,9 @@ void __cdecl mainCRTStartup(void)
 
         trailing = 99;
         inside = 99;
-        hr2 = ((PFN_HTP)layout_vt[64])(layout, cell_w * 1.5f, 5.0f, &trailing, &inside, htm);
+        hr2 = ((PFN_HTP)layout_vt[64])(layout, cell_w * 1.8f, 5.0f, &trailing, &inside, htm);
         const UINT pos1 = *(const UINT*)(htm + 0);
-        SmokeOut("[dwrite_smoke] Layout::HitTestPoint(1.5*cw,5) = ");
+        SmokeOut("[dwrite_smoke] Layout::HitTestPoint(1.8*cw,5) = ");
         SmokeExpect((hr2 == 0 && pos1 == 1u && trailing == 1 && inside == 1), "PASS\r\n", "FAIL\r\n");
 
         trailing = 99;

@@ -103,7 +103,7 @@ struct KMutexAbandonSelfTestContext
     // Keep a live kernel Task owning both KMutexes long enough for the
     // coordinator to prove process-null public cancellation is rejected and
     // drop the last external reference to orphan_mutex. Exit deliberately omits
-    // KMutexRelease: the reaper must abandon both, destroy orphan_mutex safely
+    // KMutexRelease: the exit path must abandon both, destroy orphan_mutex safely
     // without UAF, and hand the primary FIFO mutex to the waiter as Abandoned.
     while (!__atomic_load_n(&context->release_owner, __ATOMIC_ACQUIRE))
     {

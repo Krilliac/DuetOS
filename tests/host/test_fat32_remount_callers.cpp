@@ -7,12 +7,17 @@
 // (spawn.cpp), VfsLsDir and FindFat32Mount (shell_filesystem.cpp). The FAT32
 // driver is a fake with one slot whose contents follow g_mount.
 
+#if __has_include("apps/desktop_launch.h")
+#include "apps/desktop_launch.h"
+#endif
 #include "apps/files_path.h"
+#include "apps/user_scope.h"
 #include "arch/x86_64/serial.h"
 #include "drivers/storage/block.h"
 #include "drivers/video/console.h"
 #include "drivers/video/notify.h"
 #include "fs/duetfs.h"
+#include "fs/duetfs_dir_page.h"
 #include "fs/fat32.h"
 #include "fs/ramfs.h"
 #include "fs/tmpfs.h"
@@ -21,8 +26,11 @@
 #include "loader/pe_loader.h"
 #include "log/klog.h"
 #include "mm/kheap.h"
+#include "proc/launch_timing.h"
 #include "proc/process.h"
 #include "proc/spawn.h"
+#include "proc/user_launch.h"
+#include "security/auth.h"
 
 #include <cstdlib>
 #include <cstring>
@@ -39,6 +47,9 @@ i32 g_exit = 0; // what the shell command reported
 std::string g_console;
 std::string g_started; // first byte of the image a process was started from
 u64 g_started_mount = 0;
+u64 g_grants_for_mount = 0;       // the mount Files asked the launch grants for
+bool g_switch_after_name = false; // another account signs in once Files has read the name
+bool g_started_current = false;   // the started program's grants were current at the spawn
 } // namespace
 
 namespace duetos::arch
@@ -54,6 +65,10 @@ namespace duetos::mm
 void* KMalloc(u64 bytes)
 {
     return std::malloc(bytes);
+}
+void* KMallocReclaim(u64 bytes) // mm/reclaim.cpp: no cache to give memory back here
+{
+    return KMalloc(bytes);
 }
 void KFree(void* p)
 {
@@ -166,16 +181,41 @@ namespace duetos::core
 {
 void Log(LogLevel, const char*, const char*, const char*, u32) {}
 void LogAWithValue(LogLevel, LogArea, const char*, const char*, u64, const char*, u32) {}
-u64 SpawnElfFile(const char*, const u8* bytes, u64, CapSet, const fs::RamfsNode*, u64, u64)
+u64 SpawnElfFile(const char*, const u8* bytes, u64, CapSet, const fs::RamfsNode*, u64, u64, CapSet,
+                 SpawnPrepareCallback, void* context)
 {
+    g_started_current = PathGrantsCurrent(static_cast<UserLaunchContext*>(context)->grants);
     g_started = static_cast<char>(bytes[0]);
     return 11;
 }
+// What the grants are is test_app_path_grants.cpp's subject; here only which
+// mount Files asks them for.
+void UserLaunchContextInit(UserLaunchContext* context, UserLaunchImage, const char*, u32, const char*,
+                           u64 mount_incarnation)
+{
+    *context = UserLaunchContext{};
+    context->grants.epoch = PathGrantEpochNow();
+    g_grants_for_mount = mount_incarnation;
+}
+bool UserLaunchPrepareChild(Process*, void*)
+{
+    return true;
+}
 namespace
 {
-u64 SpawnPeCommon(const char*, const u8* pe_bytes, u64, const PeByteSource*, CapSet, const fs::RamfsNode*, u64, u64,
-                  CapSet, u32, const char*, u64 origin_incarnation, SpawnPrepareCallback, void*, const char*, u64*)
+u64 TestClockNs()
 {
+    return 0;
+}
+LaunchTiming StartLaunchTiming()
+{
+    return LaunchTiming(&TestClockNs);
+}
+u64 SpawnPeCommon(const char*, const u8* pe_bytes, u64, const PeByteSource*, CapSet, const fs::RamfsNode*, u64, u64,
+                  CapSet, u32, const char*, u64 origin_incarnation, SpawnPrepareCallback, void* context, const char*,
+                  u64*, LaunchTiming&)
+{
+    g_started_current = PathGrantsCurrent(static_cast<UserLaunchContext*>(context)->grants);
     g_started = static_cast<char>(pe_bytes[0]);
     g_started_mount = origin_incarnation;
     return 12;
@@ -215,6 +255,17 @@ bool ShellStopRequested()
 #include "frc_find_fat32_mount.inc"
 } // namespace shell::internal
 } // namespace duetos::core
+
+namespace duetos::apps::user_scope
+{
+bool DesktopSessionUser(char* out, u32 cap)
+{
+    std::strncpy(out, "alice", cap);
+    if (g_switch_after_name)
+        core::PathGrantEpochAdvance(); // `su bob` in the Terminal, which holds no compositor lock
+    return true;
+}
+} // namespace duetos::apps::user_scope
 
 namespace duetos::apps::files
 {
@@ -260,12 +311,18 @@ void LaunchFromFiles()
         fs::fat32::DirEntry e = Listed(std::strcmp(name, "APP.ELF") == 0 ? "APP.EXE" : name);
         std::strcpy(e.name, name);
         g_started.clear();
+        g_grants_for_mount = 0;
         EXPECT_TRUE(MaybeLaunchFat32Entry(e));
         EXPECT_STREQ(g_started.c_str(), "A");
+        EXPECT_EQ(g_grants_for_mount, 5u);
         g_started.clear();
         g_mount = 6;
+        g_grants_for_mount = 0;
         EXPECT_TRUE(MaybeLaunchFat32Entry(e));
         EXPECT_STREQ(g_started.c_str(), "");
+        // Never for the volume that took the slot: the launch helper makes
+        // nothing for a mount other than the one it is given.
+        EXPECT_TRUE(g_grants_for_mount == 0u || g_grants_for_mount == 5u);
     }
     // Replaced between the lookup inside the spawn and its read.
     g_mount = 5;
@@ -275,6 +332,27 @@ void LaunchFromFiles()
     EXPECT_TRUE(MaybeLaunchFat32Entry(e));
     EXPECT_STREQ(g_started.c_str(), "");
     EXPECT_EQ(g_mount, 6u);
+}
+
+// A sign-in between reading the name and working out the grants: the program
+// has the folder of the account before, so its grants must not be current.
+void LaunchDuringAccountChange()
+{
+    g_mount = 5;
+    for (const char* name : {"APP.EXE", "HUGE.EXE", "APP.ELF"})
+    {
+        fs::fat32::DirEntry e = Listed(std::strcmp(name, "APP.ELF") == 0 ? "APP.EXE" : name);
+        std::strcpy(e.name, name);
+        for (const bool change : {false, true})
+        {
+            g_switch_after_name = change;
+            g_started.clear();
+            EXPECT_TRUE(apps::files::MaybeLaunchFat32Entry(e));
+            EXPECT_STREQ(g_started.c_str(), "A");
+            EXPECT_EQ(g_started_current, !change);
+        }
+    }
+    g_switch_after_name = false;
 }
 
 const char* Ls(const fs::VfsNode& n)
@@ -336,6 +414,7 @@ int main()
 {
     fs::fat32::g_volume.root_cluster = 2;
     LaunchFromFiles();
+    LaunchDuringAccountChange();
     ListInShell();
     return ::duetos_host_test::finish_main("fat32_remount_callers");
 }

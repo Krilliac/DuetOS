@@ -19,7 +19,9 @@
 #include "host_test_helper.h"
 
 #include "arch/x86_64/traps.h"
+#include "drivers/tty/devpts.h"
 #include "fs/file_route.h"
+#include "fs/win32_fat32_holds.h"
 #include "fs/win32_file_access.h"
 #include "ipc/pipe_pool.h"
 #include "proc/process.h"
@@ -27,6 +29,8 @@
 
 #include <atomic>
 #include <chrono>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <functional>
 #include <mutex>
@@ -123,9 +127,53 @@ u64 RecordSandboxDenial(Cap)
 {
     return 0;
 }
+[[noreturn]] void Panic(const char*, const char* message)
+{
+    std::fprintf(stderr, "kernel panic: %s\n", message);
+    std::abort();
+}
 #include "wps_encode_handle.inc"
 #include "wps_decode_handle.inc"
+#include "wps_reserve_handle.inc"
+#include "wps_publish_handle.inc"
+#include "wps_abort_handle.inc"
+#include "wps_detach_handle.inc"
 } // namespace duetos::core
+
+// A FAT32 row holds its file while it is open (fs/win32_fat32_holds.h).
+namespace
+{
+int g_fat32_holds = 0;
+bool g_fat32_holds_full = false;
+int g_devpts_refs = 0;
+} // namespace
+namespace duetos::fs
+{
+bool Win32Fat32HoldAcquire(u64, u64, u32)
+{
+    if (g_fat32_holds_full)
+        return false;
+    ++g_fat32_holds;
+    return true;
+}
+void Win32Fat32HoldRelease(u64, u64, u32)
+{
+    --g_fat32_holds;
+}
+} // namespace duetos::fs
+namespace duetos::drivers::tty
+{
+bool DevPtsNativeDup(DevPtsHandle)
+{
+    ++g_devpts_refs;
+    return true;
+}
+bool DevPtsNativeClose(DevPtsHandle)
+{
+    --g_devpts_refs;
+    return true;
+}
+} // namespace duetos::drivers::tty
 
 namespace duetos::fs::routing
 {
@@ -149,6 +197,7 @@ u64 HandleSize(const core::Process::Win32FileHandle&)
     return 0;
 }
 #include "wps_seek_position.inc"
+#include "wps_devpts_handle_of.inc"
 
 } // namespace
 
@@ -177,6 +226,7 @@ static u64 WriteForProcessImpl(core::Process* proc, u64 handle, const void* src,
 #include "wps_read_to_user_at.inc"
 #include "wps_write_syscall.inc"
 #include "wps_write_at.inc"
+#include "wps_duplicate.inc"
 
 } // namespace duetos::fs::routing
 
@@ -673,8 +723,133 @@ void TestClosedWhileQueued()
 
 } // namespace
 
+// ---- a handle duplicated into its own process (kWin32ExtFileDuplicate: DuplicateForChild(proc, h, proc)) ----------
+
+u32 LiveRows(const core::Process& p)
+{
+    u32 n = 0;
+    for (const core::Process::Win32FileHandle& row : p.win32_handles)
+        n += IsLiveFileKind(row.kind) ? 1u : 0u;
+    return n;
+}
+
+u64 PutRow(core::Process& p, u32 slot, const core::Process::Win32FileHandle& content)
+{
+    core::Process::Win32FileHandle& row = p.win32_handles[slot];
+    const u64 generation = row.generation + 1;
+    row = content;
+    row.generation = generation;
+    return core::EncodeWin32FileHandle({slot, 0, generation});
+}
+
+void TestDuplicateIntoTheSameProcess()
+{
+    using core::Process;
+    Process& p = g_child; // the process whose row locks the test models
+    p = Process{};
+    g_fat32_holds = 0;
+
+    // A FAT32 file: the copy is a row of its own with its own hold and cursor.
+    Process::Win32FileHandle file{};
+    file.kind = Process::FsBackingKind::Fat32;
+    file.cursor = 77;
+    file.granted_access = fs::kWin32FileNeedRead;
+    file.named_pipe_registry_slot = 5;
+    file.named_pipe_registry_gen = 9;
+    const u64 source = PutRow(p, 2, file);
+    const u64 copy = DuplicateForChild(&p, source, &p);
+    EXPECT_TRUE(copy != 0 && copy != source);
+    Process::Win32FileHandleIdentity where{};
+    const bool decoded = core::DecodeWin32FileHandle(copy, &where);
+    EXPECT_TRUE(decoded);
+    if (!decoded)
+        return;
+    EXPECT_TRUE(where.slot != 2);
+    EXPECT_EQ(LiveRows(p), 2u);
+    EXPECT_EQ(g_fat32_holds, 1); // the copy's; PutRow took none for the source
+    const Process::Win32FileHandle& copied = p.win32_handles[where.slot];
+    EXPECT_TRUE(copied.kind == Process::FsBackingKind::Fat32);
+    EXPECT_EQ(copied.cursor, 77u);
+    EXPECT_EQ(copied.granted_access, fs::kWin32FileNeedRead);
+    EXPECT_EQ(copied.named_pipe_registry_slot, -1); // never a second owner of a pipe name
+    p.win32_handles[2].cursor = 5;
+    EXPECT_EQ(copied.cursor, 77u);
+
+    // The source is closed: the copy is still a live handle, the source is not.
+    Process::Win32FileHandle gone{};
+    EXPECT_TRUE(core::ProcessDetachWin32FileHandle(&p, source, &gone));
+    EXPECT_EQ(g_fat32_holds, 0); // the detach gave back the hold the copy had taken for the pair
+    {
+        HandleOperation still(&p, copy);
+        EXPECT_TRUE(still.IsValid());
+        HandleOperation stale(&p, source);
+        EXPECT_FALSE(stale.IsValid());
+    }
+    EXPECT_EQ(DuplicateForChild(&p, source, &p), 0u); // a closed handle has nothing to copy
+    EXPECT_EQ(LiveRows(p), 1u);
+
+    // The FAT32 hold registry is full: refused, and the reserved row is free again.
+    g_fat32_holds_full = true;
+    EXPECT_EQ(DuplicateForChild(&p, copy, &p), 0u);
+    g_fat32_holds_full = false;
+    EXPECT_EQ(LiveRows(p), 1u);
+    for (const Process::Win32FileHandle& row : p.win32_handles)
+        EXPECT_TRUE(row.kind != Process::FsBackingKind::Reserved);
+
+    // A pipe end: the copy owns a reference of its own, so the pipe outlives the source row.
+    PipePoolHostReset();
+    const i32 idx = PipeAlloc(); // one reader, one writer
+    EXPECT_TRUE(idx >= 0);
+    if (idx < 0)
+        return;
+    Process::Win32FileHandle end{};
+    end.kind = Process::FsBackingKind::Pipe;
+    end.pipe_pool_idx = static_cast<u32>(idx);
+    end.pipe_is_write_end = true;
+    end.granted_access = fs::kWin32FileNeedWrite;
+    end.named_pipe_registry_slot = -1;
+    const u64 pipe_source = PutRow(p, 4, end);
+    const u64 pipe_copy = DuplicateForChild(&p, pipe_source, &p);
+    EXPECT_TRUE(pipe_copy != 0 && pipe_copy != pipe_source);
+    EXPECT_TRUE(core::ProcessDetachWin32FileHandle(&p, pipe_source, &gone));
+    PipeReleaseWrite(static_cast<u32>(idx)); // what closing the source does
+    EXPECT_FALSE(PipeWritersGone(static_cast<u32>(idx)));
+    EXPECT_TRUE(core::ProcessDetachWin32FileHandle(&p, pipe_copy, &gone));
+    PipeReleaseWrite(static_cast<u32>(idx));
+    EXPECT_TRUE(PipeWritersGone(static_cast<u32>(idx)));
+
+    // The table has one free row, then none: the last copy works, the next is
+    // refused and leaves no reference behind.
+    p = Process{};
+    g_fat32_holds = 0;
+    u64 last = 0;
+    for (u32 slot = 0; slot + 1 < Process::kWin32HandleCap; ++slot)
+        last = PutRow(p, slot, file);
+    const u64 into_last = DuplicateForChild(&p, last, &p);
+    EXPECT_TRUE(into_last != 0);
+    EXPECT_EQ(LiveRows(p), Process::kWin32HandleCap);
+    EXPECT_EQ(g_fat32_holds, 1);
+    EXPECT_EQ(DuplicateForChild(&p, last, &p), 0u);
+    EXPECT_EQ(DuplicateForChild(&p, into_last, &p), 0u);
+    EXPECT_EQ(g_fat32_holds, 1);
+    EXPECT_EQ(LiveRows(p), Process::kWin32HandleCap);
+
+    // Not handles: 0, a row that is only reserved, a wrong generation.
+    p = Process{};
+    EXPECT_EQ(DuplicateForChild(&p, 0, &p), 0u);
+    Process::Win32FileHandle reserved{};
+    reserved.kind = Process::FsBackingKind::Reserved;
+    EXPECT_EQ(DuplicateForChild(&p, PutRow(p, 1, reserved), &p), 0u);
+    const u64 old_handle = PutRow(p, 3, file);
+    (void)PutRow(p, 3, file); // the row was reused
+    EXPECT_EQ(DuplicateForChild(&p, old_handle, &p), 0u);
+    EXPECT_EQ(LiveRows(p), 1u);
+    p = Process{};
+}
+
 int main()
 {
+    TestDuplicateIntoTheSameProcess();
     for (u32 route = 0; route < kRoutes; ++route)
     {
         TestQueuedWriteEndsWithTheSession(static_cast<Route>(route));

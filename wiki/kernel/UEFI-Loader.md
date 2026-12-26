@@ -75,7 +75,7 @@ mkdir -p /tmp/duetos-esp/EFI/BOOT
 cp build/x86_64-release/boot/uefi/BOOTX64.EFI /tmp/duetos-esp/EFI/BOOT/
 # the loader reads the kernel from the ESP root (build the kernel first)
 cp build/x86_64-release/kernel/duetos-kernel.elf /tmp/duetos-esp/
-qemu-system-x86_64 \
+qemu-system-x86_64 -m 2G \
   -bios /usr/share/OVMF/OVMF_CODE.fd \
   -drive format=raw,file=fat:rw:/tmp/duetos-esp \
   -nographic -serial mon:stdio -no-reboot

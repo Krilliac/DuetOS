@@ -100,12 +100,15 @@ MANUAL: dict[str, str] = {
     "gen-wycheproof-header.py": "vector generator, output committed",
     "gen-x509-ext-vectors.py": "vector generator, output committed",
     "x509-embedded-extensions.py": "inventory helper used by gen-x509-ext-vectors.py",
+    "tpm-standin.py": "called by tools/test/tpm-shutdown-smoke.sh standin",
+    "gen-power-ssdt.py": "called by tools/test/acpi-battery-smoke.sh",
     "hda-wav-analyze.py": "called by tools/test/qemu-hda-audible-smoke.sh",
     "live-os-ux-and-security-suite.py": "live QEMU E2E runner, driven by its contract test",
     "run-contract-tests.py": "wholesale runner rejected in Design-Decisions (B1 entry)",
     "stdin-focus-once.py": "manual QEMU keyboard-focus proof",
     "top-page-verdict.py": "called by tools/test/top-page-syscall-smoke.sh (build.yml tool-smokes); pinned by test-top-page-verdict-contract.py (build.yml)",
     "vmm-live-breakpoints.py": "needs Windows (WHP), gdb and a kernel image; the decisions are proved by tests/host/test_vmm_breakpoints.cpp",
+    "msi-lookup-mutants.py": "manual mutation check of msi.dll's lookups (about 50 compiles); run after changing them or their tests",
 }
 
 # Jobs that must gate both rolling publication jobs.

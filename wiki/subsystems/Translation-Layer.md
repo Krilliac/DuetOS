@@ -90,8 +90,8 @@ The NT calls routed today:
 | `NtGetTickCount` | monotonic time in ms |
 | `NtQuerySystemTime` | native wall clock |
 | `NtSetInformationThread` | native |
-| `NtQueryDefaultLocale` / `NtSetDefaultLocale` | native |
-| `NtQueryDefaultUILanguage` / `NtSetDefaultUILanguage` | native |
+| `NtQueryDefaultLocale` / `NtSetDefaultLocale` | native; the setter needs `kCapFsWrite` (one value for the whole system), else `STATUS_ACCESS_DENIED` |
+| `NtQueryDefaultUILanguage` / `NtSetDefaultUILanguage` | native; setter gated the same way |
 | `NtFlushInstructionCache` | success (x86 caches are coherent) |
 | `NtAlertThread` / `NtTestAlert` | native |
 | `NtTerminateThread` | Linux exit |

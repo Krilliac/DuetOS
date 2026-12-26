@@ -46,13 +46,17 @@ void __cdecl mainCRTStartup(void)
         }
     }
 
-    /* GetFileVersionInfoSizeW for a known module. v0 has no real
-     * version resources; expect 0 / FAIL today. */
+    /* hello.exe has no version resource, and the other file does not exist:
+     * no size for either, and the last error tells them apart. */
     {
         DWORD handle = 0;
+        SetLastError(0);
         DWORD sz = GetFileVersionInfoSizeW(L"\\bin\\hello.exe", &handle);
-        SmokeOut("[version_smoke] GetFileVersionInfoSizeW = ");
-        SmokeExpect(sz > 0, "PASS\r\n", "FAIL (no resource)\r\n");
+        SmokeCheck("[version_smoke] file without a version = ",
+                   sz == 0 && GetLastError() == ERROR_RESOURCE_TYPE_NOT_FOUND, "PASS\r\n", "FAIL\r\n");
+        sz = GetFileVersionInfoSizeW(L"\\bin\\no-such-file.exe", &handle);
+        SmokeCheck("[version_smoke] missing file = ", sz == 0 && GetLastError() == ERROR_FILE_NOT_FOUND, "PASS\r\n",
+                   "FAIL\r\n");
     }
 
     /* VerifyVersionInfoW with VER_MAJORVERSION. */
@@ -63,8 +67,7 @@ void __cdecl mainCRTStartup(void)
         DWORDLONG mask = 0;
         VER_SET_CONDITION(mask, VER_MAJORVERSION, VER_GREATER_EQUAL);
         BOOL ok = VerifyVersionInfoW(&info, VER_MAJORVERSION, mask);
-        SmokeOut("[version_smoke] VerifyVersionInfo(maj>=6) = ");
-        SmokeExpect(ok, "PASS\r\n", "FAIL\r\n");
+        SmokeCheck("[version_smoke] VerifyVersionInfo(maj>=6) = ", ok, "PASS\r\n", "FAIL\r\n");
     }
 
     SmokeOut("[version_smoke] done\r\n");

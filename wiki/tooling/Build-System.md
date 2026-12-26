@@ -397,7 +397,7 @@ CI is wired in `.github/workflows/`:
   `publish-rolling` job is the **sole automatic publisher entered by a
   qualifying push to `main`** (documentation-only pushes are path-ignored).
   Publication waits for format, Rust, debug, release, aarch64, the build-flavor
-  matrix, fuzz, QEMU smoke, hosted tests,
+  matrix, fuzz, QEMU smoke, the gfx clean-frame smoke, hosted tests,
   the CI guard jobs (`ci-guards`, `rust-host-tests`, `msvc-configure`,
   `pkg-host-tests`),
   and the pre-publish lifetime-download snapshot before replacing
@@ -418,14 +418,35 @@ CI is wired in `.github/workflows/`:
   (run on Node1, `x86_64-release`: identical sha256 for all three, 2026-12-19;
   it pins `SOURCE_DATE_EPOCH` because the build time in the image otherwise
   differs per build). The action takes `enabled` and `ccache` inputs; a job that
-  uses it must apt-install ccache or pass `ccache: 'false'`. Pinned by
+  uses it must install ccache or pass `ccache: 'false'`. Pinned by
   `tools/test/test-ci-build-cache-contract.py`.
+- Packages: every apt step calls `tools/build/ci-apt-install.sh PACKAGE...`. It
+  installs without recommendations, leaves alone what the runner image already
+  has (when that is all, it does not even fetch the package lists), and tries
+  four times when a mirror fails. Jobs had been killed at their time limit
+  because the mirror delivered 80 to 160 kB/s. A job names what it needs of the
+  recommended packages: `ovmf`, `libclang-rt-18-dev` for sanitizers and
+  libFuzzer, `ipxe-qemu` next to `qemu-system-arm` (only the x86 package
+  depends on the network card ROMs, and QEMU stops without them), and
+  `gcc-mingw-w64-<arch>-win32` (the package without the suffix adds a second
+  compiler that is never the default). `release.yml` calls the script before
+  it checks out `source_ref`, which may name a commit from before the script.
+  Download per job, before
+  and after: kernel builds 234 to 135 MB, flavor matrix, domain-fault and
+  installer 280 to 157 MB, tool smokes 49 to 24 MB, QEMU smokes 53 to 36 MB,
+  aarch64 60 to 30 MB. Pinned by `tools/test/test-ci-apt-install-contract.py`,
+  which fails on a step that runs apt itself. The `host-tests` job names
+  `python3-yaml` and `llvm-18` too: contract tests in that suite need them.
+  Before dropping a QEMU package, run `tools/test/qemu-without-packages.sh
+  PACKAGE...` as root: it hides the package's files in a mount namespace and
+  starts QEMU with every device, display and firmware the smokes use.
 - `diff-boot-smoke` (differential boot matrix) is a blocking gate (owner
   decision 16). QEMU rows A-C must pass and produce the same canonical sentinel
   set; `filter_canonical` in `tools/test/diff-boot-smoke.sh` normalises the
   values that legitimately differ between configs (phase timing and units,
   heap/frame metrics, the canary entropy source, the legacy-only long-mode
-  line, COM1 lines torn by another CPU). The Bochs row D is advisory inside the
+  line, COM1 lines torn by another CPU, a line that stands behind a shell
+  prompt). The Bochs row D is advisory inside the
   script: its failure, skip or divergence never changes the exit code (rc 0 pass,
   1 a QEMU row failed, 2 divergence, 3 skip, which CI treats as a failure). A
   step summary lists each row's rc. `DUETOS_DIFF_PROFILE_SCRIPT` and
@@ -467,7 +488,7 @@ CI is wired in `.github/workflows/`:
   with g++ and runs its ctest suite (at least 9 tests registered). The job
   fails on any skipped test not named in `ALLOWED_SKIPS` (empty), on any ctest
   `DISABLED` property, and on fewer than 9 registered tests; the apt step
-  installs `python3` and `tar` so no exit-77 skip is expected.
+  names `python3` and `tar` so no exit-77 skip is expected.
 - The `fuzz` job also runs `tools/test/fuzz-rust-wifi80211.sh`: it builds the
   four `duetos_wifi80211` cargo-fuzz targets from a scratch copy (the repo-root
   `build-std` pin cannot be cleared by a nested cargo config), replays the
@@ -478,7 +499,7 @@ CI is wired in `.github/workflows/`:
   binary first) against the debug artifact, with QEMU, OVMF, GRUB-EFI, parted, mtools and
   musl installed. Each leg runs with `TMPDIR` under the runner temp dir and
   `DUETOS_KEEP_WORK=1` and uploads its serial logs and the pictures of a failure as `tool-smoke-logs-<n>`. The `installer-uefi-smoke` job
-  builds its own `DUETOS_INSTALLER_KERNEL_EMBED=ON` kernel and runs
+  builds the published `x86_64-release` kernel (it embeds the kernel to install) and runs
   `installer-uefi-boot-smoke.sh`. A skip (exit 2) fails either job; the tool-smokes run step sets `DUETOS_SMOKE_STRICT=1` so `env-powerbtn-smoke.sh` exits 2 on SKIP. Neither
   gates `publish-rolling`.
 - `release.yml` is the intentional promotion path. It runs only for `v*` tag
@@ -514,7 +535,7 @@ See [Architecture Overview > CI topology](../getting-started/Architecture-Overvi
 
 | CMake option | Default | What it does |
 |--------------|---------|--------------|
-| `DUETOS_INSTALLER_KERNEL_EMBED` | `OFF` | Embed the stage-1 `duetos-kernel.elf` bytes into stage 2 via `.incbin` so the disk-installer's `install <handle> INSTALL` writes a real `/system/boot/duetos-kernel.elf` onto the freshly-formatted system partition. **Cost**: roughly doubles the kernel binary size and grows the ISO by the embedded stage-1 ELF payload. **Placement**: `kernel/arch/x86_64/linker.ld` floats `.kernel_elf_blob` at `max(32 MiB, post-.bss)` inside `boot.S`'s 1 GiB higher-half direct map and reserves `[_kernel_blob_start_phys, _kernel_blob_end_phys)` separately from `_kernel_start_phys.._kernel_end_phys` (see [Memory Management](../kernel/Memory-Management.md#memory-zones-and-zonedma-on-x86_64) for measured kernel sizes). CI job `installer-uefi-smoke` boots this configuration, installs from it and boots the installed disk under OVMF.<br>Build with: `cmake -DDUETOS_INSTALLER_KERNEL_EMBED=ON --preset x86_64-debug`. |
+| `DUETOS_INSTALLER_KERNEL_EMBED` | `OFF`; `ON` in every `x86_64-release*` preset | Embed the stage-1 `duetos-kernel.elf` bytes into stage 2 via `.incbin` so the disk-installer's `install` writes a real `/system/boot/duetos-kernel.elf` onto the freshly-formatted system partition. **Cost**: roughly doubles the kernel binary size and grows the ISO by the embedded stage-1 ELF payload. **Placement**: `kernel/arch/x86_64/linker.ld` floats `.kernel_elf_blob` at `max(32 MiB, post-.bss)` inside `boot.S`'s 1 GiB higher-half direct map and reserves `[_kernel_blob_start_phys, _kernel_blob_end_phys)` separately from `_kernel_start_phys.._kernel_end_phys` (see [Memory Management](../kernel/Memory-Management.md#memory-zones-and-zonedma-on-x86_64) for measured kernel sizes). **Measured** (x86_64-release-lab, 2026-12-21): the ISO grows from 36.4 MB to 60.9 MB. CI job `installer-uefi-smoke` boots this configuration, installs from it and boots the installed disk under OVMF.<br>Build with: `cmake -DDUETOS_INSTALLER_KERNEL_EMBED=ON --preset x86_64-debug`. |
 
 ## Build Optimisations
 

@@ -13,6 +13,8 @@
 // handler's ring push, the window focus and the calling task's id.
 #include "host_test_helper.h"
 
+#include "log/klog.h"
+
 #include "drivers/input/held_keys.h"
 #include "drivers/input/ps2_modifiers.h"
 #include "drivers/input/ps2kbd.h"
@@ -46,6 +48,18 @@ void SpinLockRelease(SpinLock&, IrqFlags) {}
 namespace duetos::core
 {
 void InputActivityStamp() {}
+} // namespace duetos::core
+
+namespace
+{
+duetos::u32 g_warnings = 0;
+}
+namespace duetos::core
+{
+void Log(LogLevel level, const char*, const char*, const char*, u32)
+{
+    g_warnings += level == LogLevel::Warn ? 1u : 0u;
+}
 } // namespace duetos::core
 
 namespace duetos::sched
@@ -138,8 +152,19 @@ namespace
 } // namespace
 #include "sli_inject_event.inc"
 #include "sli_read_event.inc"
+namespace
+{
+u64 g_ahead_dropped = 0;
+} // namespace
 #include "sli_look_ahead.inc"
 #include "sli_unread_event.inc"
+namespace
+{
+u64 g_irqs_seen = 0;
+u64 g_bytes_buffered = 0;
+u64 g_bytes_dropped = 0;
+} // namespace
+#include "sli_stats.inc"
 } // namespace duetos::drivers::input
 
 namespace duetos::drivers::video
@@ -396,6 +421,32 @@ void TestCtrlCBehindManyKeys()
     EXPECT_TRUE(stopped);
 }
 
+// Keys typed during a long command wait in the look-ahead. What it has no
+// room for is lost, a release included, and `kbdstats` must say so.
+void TestLookAheadCountsWhatItDrops()
+{
+    Reset();
+    const u64 before = Ps2KeyboardStats().bytes_dropped;
+    for (u32 round = 0; round < 10; ++round)
+    {
+        for (u32 i = 0; i < 20; ++i)
+            KeyboardInjectEvent(Key('a', 0));
+        EXPECT_FALSE(Poll());
+    }
+    // 200 presses; the look-ahead holds 127 beside the place kept for Ctrl+Alt+Del.
+    EXPECT_EQ(Ps2KeyboardStats().bytes_dropped - before, 73u);
+    EXPECT_EQ(g_warnings, 1u); // said once, not 73 times
+    EndLine();
+    EXPECT_EQ(ReaderGets().size(), 127u);
+    // With room again nothing more is counted.
+    BeginLine();
+    KeyboardInjectEvent(Key('b', 0));
+    EXPECT_FALSE(Poll());
+    EXPECT_EQ(Ps2KeyboardStats().bytes_dropped - before, 73u);
+    EndLine();
+    EXPECT_TRUE(ReaderGets() == "b");
+}
+
 // Ctrl+Alt+Del goes to the secure screen, which the reader runs: it ends the
 // command, is read exactly once, and never as a Delete key.
 void TestSecureAttentionEndsTheCommandAndIsKept()
@@ -579,6 +630,15 @@ void TestOnePressEndsOneLine()
 }
 } // namespace
 
+// Ctrl+C asks the chain's stop hook first (shell_depth.cpp): one task here.
+namespace duetos::core::shell::internal
+{
+duetos::u64 ShellChainKey()
+{
+    return 1;
+}
+} // namespace duetos::core::shell::internal
+
 int main()
 {
     g_test_lower[kKeyA] = 'a';
@@ -590,6 +650,7 @@ int main()
     EXPECT_TRUE(core::ShellInterruptRegisterReader(&core::KbdReaderInterruptPoll));
     TestCtrlCStopsACommandOnTheReader();
     TestCtrlCBehindManyKeys();
+    TestLookAheadCountsWhatItDrops();
     TestSecureAttentionAPromptGaveBack();
     TestCtrlCAfterAKeyboardReset();
     TestSecureAttentionEndsTheCommandAndIsKept();

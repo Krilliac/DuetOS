@@ -99,7 +99,8 @@ destination from the IPv4 header and drops a segment for any other address
 (another host, broadcast, multicast, or an interface that has no address yet)
 without a reply. The ingress firewall judges a packet by that same address, so
 a rule for our address covers everything TCP accepts. IPv6 makes the same check
-in `Ipv6WireDstAllowedOnInterface`.
+in `Ipv6WireDstAllowedOnInterface`, which knows the interface's IPv6 addresses
+only: the IPv4-mapped form of our IPv4 address is not accepted from the wire.
 
 ### Handshake acknowledgements
 

@@ -22,7 +22,9 @@ crypto, etc. The smokes share three properties:
   [`userland/apps/smoke_common.h`](../../userland/apps/smoke_common.h), which
   counts failures. `SmokeFinish("ring3-<name>")` then prints exactly one
   `[ring3-<name>] PASS` or `[ring3-<name>] FAIL` line (a single console
-  write) and exits 0 or 1. A smoke can no longer print PASS above a failed
+  write) and exits 0 or 1. A smoke whose checks cannot run on this boot calls
+  `SmokeSkip("ring3-<name>", reason)`: `[ring3-<name>] SKIP reason`, counted
+  as skipped, never as passed. A smoke can no longer print PASS above a failed
   step; `tools/test/test-smoke-verdict-contract.py` enforces this.
 - **Gating.** The PE-compat battery aggregator
   (`kPeCompatBattery` in `kernel/proc/ring3_smoke.cpp`) consumes that line
@@ -160,6 +162,7 @@ the closest existing smoke before adding a new one.
 |-------|----------------|
 | `thread2_smoke`, `thread3_smoke`, `thread_stress` | `CreateThread`, `WaitForSingleObject`, thread-exit, stress |
 | `wait_smoke` (PE64), `pe32_wait` (PE32) | `WaitForMultipleObjects(Ex)`: wait-any / wait-all, consumption, abandoned mutex, close during the wait, APC alert, and that an INFINITE wait uses no CPU. Shared checks in `wait_smoke/wait_tests.h` |
+| `gl_thread_smoke` (PE64), `pe32_gl_thread` (PE32) | OpenGL contexts and threads, in the `ring3` profile: a thread ends with a context current and others take it in turn, a context in use elsewhere is refused, and a thread that draws and one that makes display lists wait for each other. Shared checks in `gl_thread_smoke/gl_thread_tests.h` |
 | `tls_smoke` | TLS slot allocation + thread-local fetch |
 | `fiber_smoke` | `CreateFiber`, `SwitchToFiber` |
 | `critsec_smoke` | `EnterCriticalSection`, `LeaveCriticalSection` |
@@ -177,6 +180,7 @@ the closest existing smoke before adding a new one.
 | `process_smoke`, `proc2_smoke`, `proc3_smoke` | `CreateProcess`, `OpenProcess`, `GetExitCodeProcess`; `proc3_smoke` also runs in the `pe-hello` profile: wait, exit code, resume and terminate through the handles of `CreateProcess`, and that a PE32 child (`pe32_exit`) that leaves a `waveOut` stream open still ends |
 | `debug_smoke`, `debug2_smoke` | `DebugActiveProcess`, `WaitForDebugEvent`, debug event loop |
 | `psapi_smoke` | `EnumProcessModules`, `GetModuleFileNameEx` (GAP: built by `build-smokes.sh` but never spawned from `kernel/`, so no gate runs it; its exit code is unchecked) |
+| `gui_basics` | First `WM_PAINT`, `FillRect` / `BitBlt`, accelerators, clipboard, `TaskDialog`, popup menu, monitor rectangles (GAP: interactive, so no gate runs it; open it from Files, its exit code reports the counted checks when the window is closed) |
 | `dbghelp_smoke` | `MiniDumpWriteDump`, `SymGetLineFromAddr` |
 | `profile_smoke` | sample-based profiler hooks |
 | `trace_smoke` | ETW-style trace surface |
@@ -201,9 +205,9 @@ the closest existing smoke before adding a new one.
 | `disp_smoke`, `multimon_smoke` | `EnumDisplayDevices`, monitor enumeration |
 | `key_smoke` | keyboard event injection |
 | `atom_smoke` | global atom table |
-| `clipboard_smoke` | `OpenClipboard(NULL)`, `EmptyClipboard`, then `IsClipboardFormatAvailable(CF_TEXT)` is false and `CountClipboardFormats` is 0, `CloseClipboard` |
+| `clipboard_smoke` | `OpenClipboard(NULL)`, `EmptyClipboard`, no format left, then a `CF_UNICODETEXT` round trip, the synthesized `CF_TEXT`, two formats, `CloseClipboard`. Waits up to 60 s for the sign-in (the kernel refuses the clipboard behind the login gate), then reports SKIP |
 | `scrap_smoke` | cursor round-trip, `BlockInput(FALSE)` |
-| `accel_smoke` | `CreateAcceleratorTableW`, `CopyAcceleratorTableW` (count only: the user32 export is a stub), `DestroyAcceleratorTable`; `accel_test` covers translation |
+| `accel_smoke` | `CreateAcceleratorTableW`, `CopyAcceleratorTableW` (count and entries), `DestroyAcceleratorTable`; `accel_test` covers translation |
 | `dde_smoke` | DDE messaging (legacy) |
 | `shell_smoke` | `ShellExecute`, `SHGetSpecialFolderPath` |
 | `dwm_smoke` | `DwmGetWindowAttribute`, composition stubs |
@@ -213,7 +217,7 @@ the closest existing smoke before adding a new one.
 
 | Smoke | What it checks |
 |-------|----------------|
-| `d2d1_smoke` | Direct2D factory + render target |
+| `d2d1_smoke` | Direct2D factory + render target; draws on a 640x480 window and reads the pixels back |
 | `d3d9_smoke` | D3D9 device + clear + present |
 | `d3d11_smoke` | D3D11 device + immediate context + clear + present |
 | `d3d12_smoke` | D3D12 device + command queue + present |
@@ -245,7 +249,7 @@ the closest existing smoke before adding a new one.
 | Smoke | What it checks |
 |-------|----------------|
 | `registry_smoke`, `reg2_smoke`, `reg3_smoke`, `reg_fopen_test` | `RegOpenKeyEx`, `RegQueryValueEx`, `RegSetValueEx` |
-| `token_smoke` | `OpenProcessToken`, `GetTokenInformation` |
+| `token_smoke` | `OpenProcessToken`, `GetTokenInformation`; file access stays with SeBackup / SeRestore off, on again, and after disable-all |
 | `security_smoke` | SID / ACL surface |
 | `crypto_smoke` | `CryptAcquireContext`, `CryptGenRandom` |
 | `rng_smoke` | `BCryptGenRandom` |
@@ -253,7 +257,7 @@ the closest existing smoke before adding a new one.
 | `eventlog_smoke` | `ReportEvent` |
 | `wmi_smoke` | WMI query surface |
 | `setupapi_smoke` | device installation surface |
-| `version_smoke` | `GetFileVersionInfo` |
+| `version_smoke` | `GetVersion`, `VerifyVersionInfo`, the errors of `GetFileVersionInfoSize` |
 | `xml_smoke` | XML lite |
 | `winerr_smoke` | `GetLastError`, `FormatMessage` |
 
@@ -301,6 +305,8 @@ hand or from a lane; they are not part of `ctest-boot-smoke.sh`.
 | `tools/test/gpu-restart-stress-smoke.sh` | cmdline `gpu-restart-stress=1`: 16 `drivers/gpu` domain restarts while one task flushes under `CompositorLock` and another switches mode and DPMS. Expects `[gpu-domain-selftest] PASS (... DPMS replayed ...)` and `[gpu-restart-stress] PASS ... scanout=virtio`; fails on `controlq poisoned`, a panic, or a FAIL / SKIP line. |
 | `tools/test/virtio-gpu-multihead-smoke.sh` | `-device virtio-vga,max_outputs=2`: expects `[display] heads=2 connected=1 primary=virtio-0`. A headless QEMU enables one output, so the second head's connect / mirror path is host-tested only. |
 | `tools/test/svga2-smoke.sh` | `-vga vmware` with `gpu-restart-stress=1`: the VMware SVGA II driver comes up and the host reads its command FIFO (`first-update=done`), a mode switch goes through it, and `[gpu-restart-stress] PASS ... scanout=svga2`. |
+| `tools/test/high-memory-smoke.sh` | cmdline `high-memory-probe=<MiB>` on 512 MiB, 1, 4, 4 with `kpti=on`, and 8 GiB: the desktop comes up, the RAM total is within 5 % of `-m`, and the probe commits, reads back and returns up to 1.5 GiB of user pages. |
+| `tools/test/reclaim-smoke.sh` | cmdline `reclaim-probe=1` on 512 MiB: with 24 MiB of page cache, one unused 2 MiB DLL copy, `kreclaim` paused and at most 32 KiB free, a PE program still starts. The probe fails if more was free (`free-before-launch`), if the launch freed nothing (`freed-by-launch`), or if the DLL copy of an ended program still counts as used (`unused-dll-bytes`). It does not test the thread. |
 
 ## Adding a New Smoke
 
@@ -353,6 +359,16 @@ A standalone fixture that is not built by `build-smokes.sh` (for example
 `tools/build/build-<name>.sh`, a `duetos_embed_blob(...)` call and a spawn in
 `kernel/proc/ring3_smoke.cpp`, and must itself print its verdict only on a
 counted all-pass path.
+
+`tools/build/build-sxs-fixture.sh` builds two pairs that are staged on the disk
+image instead of embedded: `SXSTEST.EXE` + `SXSLIB.DLL` (load-time import) and
+`SXSHOST.EXE` + `SXSPLUG.DLL` (`LoadLibrary` of a plugin that needs a built-in
+DLL the launch left out). Their rows are `ring3-sxs` and `ring3-sxs-plugin`.
+`run.sh` also stages copies of the plugin in `SXSMANY`, which `SXSHOST.EXE`
+loads and frees in turn: one more than the kernel's file cache has slots
+(the script reads `kCacheSlots` from `kernel/loader/sxs_dll.cpp`).
+Both DLLs import the built-in `oleaut32`, and a decoy `OLEAUT32.DLL` lies in the
+same folder: the rows fail when it is bound.
 
 A new boot profile (not a new smoke) is a different change: add the
 `SmokeProfile` value and its token to `kernel/test/smoke_profile.cpp`

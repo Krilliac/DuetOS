@@ -265,6 +265,14 @@ can be read without `kCapFsRead`. The other file and directory calls
 `MKDIR`, `SYS_DIR_*`) are rows in `cap_table.def`, checked by
 `SyscallGate`.
 
+A path grant (`Process::path_grants`) makes the folders a launcher opened
+visible to a sandboxed app. Reading there still needs `kCapFsRead`. A write
+grant replaces `kCapFsWrite`, and only for create, rename, mkdir, unlink,
+write and truncate inside its folder; attributes, file times and the Linux
+write calls still need the capability. `VfsMapPathForProcess` and
+`VfsResolveForProcess` apply it, so every route that maps a process path
+honours it. See [Sandboxing](../security/Sandboxing.md#path-grants-what-a-launched-app-sees-of-the-disk).
+
 The gates are in the **syscall layer**, not in `kernel/fs/`'s backends:
 the Linux ABI checks `kCapFsWrite` in
 `kernel/subsystems/linux/syscall_io.cpp`, `syscall_fs_mut.cpp`, and
@@ -350,9 +358,13 @@ their own, and a process has one of two:
 | 0 | Programs on the trusted root: system services and what they start |
 | 65534 | Programs on the sandbox root: what a user starts from Files, the menus or the Terminal, whichever account is signed in |
 
-The sandbox root shows no mounted volume, so **today only a limit on uid 0 has
-an effect**: a sandboxed program cannot reach `/disk/0` or `/tmp` to use up a
-quota there. A limit on any other uid never applies. Kernel tasks (the
+The sandbox root shows no mounted volume. A sandboxed program reaches a disk
+only through a [path grant](../security/Sandboxing.md#path-grants-what-a-launched-app-sees-of-the-disk):
+what it creates, writes or truncates in its data folder (`/APPDATA/<id>` on
+volume 0) is charged to uid 65534. So **a limit has an effect on uid 0 and,
+on the volume that holds `/APPDATA`, on uid 65534**, where it caps the data
+folders of all launched programs of all accounts together. A limit on any
+other uid never applies. Kernel tasks (the
 desktop's own apps, including Notes, Files and the Terminal's own commands, and
 the log and settings writers) are never charged or refused.
 
@@ -381,6 +393,10 @@ the log and settings writers) are never charged or refused.
   5 minutes, with one warning per failure streak; any save that works (an
   admin's `quota set`, say) ends the slow-down. With no quota configured the
   `quota-flush` task blocks. Without a system volume the settings last one boot.
+  A read error while the file is looked up or read at boot is not "no quota
+  set": it is logged, no limits apply for that boot, and the file is not
+  written over (`quota set` answers that it was not saved) until a lookup
+  shows that there is none. Restart to load it.
 - Mount and unmount reports carry `MountEntry::mount_seq`, so a remount that
   overtakes the unmount before it keeps its quota, also when it arrives in the
   middle of an older mount's report.

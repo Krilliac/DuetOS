@@ -228,20 +228,20 @@ void TestStatsText()
     EXPECT_TRUE(std::strcmp(buf, "42") == 0);
 
     (void)FormatUptime(buf, sizeof(buf), 0u);
-    EXPECT_TRUE(std::strcmp(buf, "0s") == 0);
+    EXPECT_TRUE(std::strcmp(buf, "0 s") == 0);
     (void)FormatUptime(buf, sizeof(buf), 42u);
-    EXPECT_TRUE(std::strcmp(buf, "42s") == 0);
+    EXPECT_TRUE(std::strcmp(buf, "42 s") == 0);
     // After the first minute the seconds go: the idle desktop repaints
     // about once a second and a skipping seconds digit reads as stutter.
     (void)FormatUptime(buf, sizeof(buf), 7u * 60u + 5u);
-    EXPECT_TRUE(std::strcmp(buf, "7m") == 0);
+    EXPECT_TRUE(std::strcmp(buf, "7 min") == 0);
     (void)FormatUptime(buf, sizeof(buf), 3u * 3600u + 12u * 60u + 59u);
-    EXPECT_TRUE(std::strcmp(buf, "3h 12m") == 0);
+    EXPECT_TRUE(std::strcmp(buf, "3 h 12 min") == 0);
     (void)FormatUptime(buf, sizeof(buf), 3600u);
-    EXPECT_TRUE(std::strcmp(buf, "1h 00m") == 0);
+    EXPECT_TRUE(std::strcmp(buf, "1 h 0 min") == 0);
     (void)FormatUptime(buf, sizeof(buf), 2u * 86400u + 4u * 3600u + 100u);
-    EXPECT_TRUE(std::strcmp(buf, "2d 04h") == 0);
-    EXPECT_EQ(FormatUptime(buf, 4u, 3u * 3600u + 12u * 60u), 3u); // "3h " fits; terminated
+    EXPECT_TRUE(std::strcmp(buf, "2 d 4 h") == 0);
+    EXPECT_EQ(FormatUptime(buf, 4u, 3u * 3600u + 12u * 60u), 3u); // "3 h" fits; terminated
     EXPECT_EQ(buf[3], '\0');
     EXPECT_EQ(FormatUptime(nullptr, 8u, 5u), 0u);
 }

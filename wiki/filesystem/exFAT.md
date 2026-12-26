@@ -249,7 +249,9 @@ Host tests: `test_dp_file_route_security` (`exfat_open_and_read`),
 - **Foreign read-only interop & on-disk Up-case Table collation landed (Wave 11).**
   `ExfatMountForeignReadOnly` / `VfsMountForeignExfatReadOnly` mount non-DuetOS
   exFAT volumes strictly read-only (`read_only = true`, zero `BlockOwnedRegionAdd`,
-  all mutating APIs fail closed). The Rust + kernel parser decodes uncompressed
+  all mutating APIs fail closed). Mounts of one device share its volume;
+  `ExfatReleaseForeignVolume` drops one claim and the last forgets the volume,
+  as for [FAT32](FAT32.md). The Rust + kernel parser decodes uncompressed
   and `0xFFFF` run-length compressed Up-case Tables (entry type `0x82`) with
   32-bit checksum verification for non-ASCII BMP case-insensitive lookup and
   name hashing, falling back cleanly to ASCII folding when absent or corrupt

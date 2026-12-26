@@ -109,8 +109,8 @@ will list every imported `(dll, func)` pair.
 ### `SyscallDispatch: capability gate denied`, or a file write fails with no log line
 
 The process lacks a capability. The line from the central gate gives the
-syscall number and the pid; `caplog` in the kernel shell shows the missing
-cap. For a file write that is `kCapFsWrite`: creating a file goes through
+syscall number and the pid; `caplog` in the kernel shell (admin line) shows
+the missing cap. For a file write that is `kCapFsWrite`: creating a file goes through
 the central gate, but `SYS_FILE_WRITE` checks the cap itself, returns -1
 and prints nothing. Either grant durable
 authority (for trusted binaries), obtain a bounded broker lease, or

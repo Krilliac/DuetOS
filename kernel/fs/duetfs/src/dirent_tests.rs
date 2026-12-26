@@ -1398,3 +1398,80 @@ fn duplicate_check_is_exact_when_crc32_collides() {
     plain[119] = plain[50].clone();
     assert!(matches!(count_dups(&plain).0, Ok(2)));
 }
+
+/// Device that counts block reads.
+struct CountingDev {
+    inner: VecBlockDev,
+    reads: alloc::rc::Rc<core::cell::Cell<usize>>,
+}
+
+impl BlockDevice for CountingDev {
+    fn block_count(&self) -> u32 {
+        self.inner.block_count()
+    }
+
+    fn is_read_only(&self) -> bool {
+        self.inner.is_read_only()
+    }
+
+    fn read_block(&self, lba: u32, dst: &mut [u8]) -> BlockResult<()> {
+        self.reads.set(self.reads.get() + 1);
+        self.inner.read_block(lba, dst)
+    }
+
+    fn write_block(&mut self, lba: u32, src: &[u8]) -> BlockResult<()> {
+        self.inner.write_block(lba, src)
+    }
+}
+
+/// One listing call reads the directory once and each node-table block a few
+/// times at most, however many entries share a node and in whatever order the
+/// nodes come. It must not cost one read per entry.
+#[test]
+fn readdir_reads_directory_blocks_not_one_node_block_per_entry() {
+    let reads = alloc::rc::Rc::new(core::cell::Cell::new(0usize));
+    let mut dev = CountingDev {
+        inner: VecBlockDev::new(512),
+        reads: reads.clone(),
+    };
+    crate::mkfs::format(&mut dev).expect("mkfs");
+    let mut fs = Fs::open(&mut dev).expect("open");
+    let dir_id = fs.create_dir(ROOT_NODE_ID, b"many").expect("mkdir");
+    // Files spread over the whole node table, linked in turn, so that
+    // neighbouring entries never share a node-table block.
+    let files: Vec<u32> = (0..48)
+        .map(|i| {
+            let name = format!("file{i}");
+            fs.create_file(ROOT_NODE_ID, name.as_bytes()).expect("create")
+        })
+        .collect();
+    const ENTRIES: usize = 1100;
+    for i in 0..ENTRIES {
+        let name = format!("link_{i:05}");
+        fs.link(files[(i * 17) % files.len()], dir_id, name.as_bytes())
+            .expect("link");
+    }
+    let dir_node = fs.read_node(dir_id).expect("read dir");
+    let dir_blocks = fs.node_total_blocks(&dir_node).expect("dir blocks") as usize;
+    assert_eq!(dir_blocks, ENTRIES.div_ceil(DIRENT_SLOTS_PER_BLOCK));
+
+    for page in [1usize, 16, 1024] {
+        reads.set(0);
+        let mut got = 0usize;
+        fs.readdir(dir_id, 0, page, |_| got += 1).expect("readdir");
+        assert_eq!(got, page.min(ENTRIES));
+        let used = reads.get();
+        assert!(
+            used <= 4 * dir_blocks + 2 * NODE_COUNT as usize,
+            "{used} block reads for a page of {page} from {dir_blocks} directory blocks"
+        );
+    }
+
+    // The listing itself is unchanged.
+    let listed = collect_readdir_names(&fs, dir_id, 1024);
+    assert_eq!(listed.len(), ENTRIES);
+    for (i, (name, id)) in listed.iter().enumerate() {
+        assert_eq!(name, &format!("link_{i:05}"));
+        assert_eq!(*id, files[(i * 17) % files.len()]);
+    }
+}

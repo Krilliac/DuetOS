@@ -12,156 +12,72 @@ typedef unsigned int DWORD;
 typedef unsigned int UINT;
 typedef int BOOL;
 
-typedef struct _VS_FIXEDFILEINFO32
-{
-    DWORD dwSignature;
-    DWORD dwStrucVersion;
-    DWORD dwFileVersionMS;
-    DWORD dwFileVersionLS;
-    DWORD dwProductVersionMS;
-    DWORD dwProductVersionLS;
-    DWORD dwFileFlagsMask;
-    DWORD dwFileFlags;
-    DWORD dwFileOS;
-    DWORD dwFileType;
-    DWORD dwFileSubtype;
-    DWORD dwFileDateMS;
-    DWORD dwFileDateLS;
-} VS_FIXEDFILEINFO32;
+#ifndef DUETOS_VERSION_HOST_TEST
+#define DUET_FILE_SYSCALL(nr, a1, a2, a3, a4)                                                                          \
+    ((long long)duet_syscall4((nr), (unsigned)(a1), (unsigned)(a2), (unsigned)(a3), (unsigned)(a4)))
+#else
+#define DUET_FILE_SYSCALL(nr, a1, a2, a3, a4)                                                                          \
+    ver_syscall((nr), (long long)(a1), (long long)(a2), (long long)(a3), (long long)(a4))
+#endif
+#include "../common/duet_version_file.h"
 
-__declspec(dllexport) DWORD __stdcall GetFileVersionInfoSizeA(const char* lptstrFilename, DWORD* lpdwHandle)
+/* The flags of the Ex forms choose between a file's own resource and its
+ * language file (.mui); there are none here, so they change nothing. */
+
+__declspec(dllexport) DWORD __stdcall GetFileVersionInfoSizeA(const char* file, DWORD* handle)
 {
-    (void)lptstrFilename;
-    if (lpdwHandle != (DWORD*)0)
-        *lpdwHandle = 0u;
-    return (DWORD)sizeof(VS_FIXEDFILEINFO32);
+    return duet_ver_size(duet_file_open_a(file), handle);
 }
 
-__declspec(dllexport) DWORD __stdcall GetFileVersionInfoSizeW(const WCHAR* lptstrFilename, DWORD* lpdwHandle)
+__declspec(dllexport) DWORD __stdcall GetFileVersionInfoSizeW(const WCHAR* file, DWORD* handle)
 {
-    (void)lptstrFilename;
-    if (lpdwHandle != (DWORD*)0)
-        *lpdwHandle = 0u;
-    return (DWORD)sizeof(VS_FIXEDFILEINFO32);
+    return duet_ver_size(duet_file_open_w(file), handle);
 }
 
-__declspec(dllexport) DWORD __stdcall GetFileVersionInfoSizeExA(DWORD dwFlags, const char* lpwstrFilename,
-                                                                DWORD* lpdwHandle)
+__declspec(dllexport) DWORD __stdcall GetFileVersionInfoSizeExA(DWORD flags, const char* file, DWORD* handle)
 {
-    (void)dwFlags;
-    return GetFileVersionInfoSizeA(lpwstrFilename, lpdwHandle);
+    (void)flags;
+    return GetFileVersionInfoSizeA(file, handle);
 }
 
-__declspec(dllexport) DWORD __stdcall GetFileVersionInfoSizeExW(DWORD dwFlags, const WCHAR* lpwstrFilename,
-                                                                DWORD* lpdwHandle)
+__declspec(dllexport) DWORD __stdcall GetFileVersionInfoSizeExW(DWORD flags, const WCHAR* file, DWORD* handle)
 {
-    (void)dwFlags;
-    return GetFileVersionInfoSizeW(lpwstrFilename, lpdwHandle);
+    (void)flags;
+    return GetFileVersionInfoSizeW(file, handle);
 }
 
-static void fill_fixed_info(VS_FIXEDFILEINFO32* fi)
+__declspec(dllexport) BOOL __stdcall GetFileVersionInfoA(const char* file, DWORD handle, DWORD len, void* data)
 {
-    fi->dwSignature = 0xFEEF04BDu;
-    fi->dwStrucVersion = 0x00010000u;
-    fi->dwFileVersionMS = 0x000A0000u; /* 10.0 */
-    fi->dwFileVersionLS = 0x4A650000u; /* 19045.0 */
-    fi->dwProductVersionMS = 0x000A0000u;
-    fi->dwProductVersionLS = 0x4A650000u;
-    fi->dwFileFlagsMask = 0x3Fu;
-    fi->dwFileFlags = 0u;
-    fi->dwFileOS = 0x00040004u; /* VOS_NT_WINDOWS32 */
-    fi->dwFileType = 1u;        /* VFT_APP */
-    fi->dwFileSubtype = 0u;
-    fi->dwFileDateMS = 0u;
-    fi->dwFileDateLS = 0u;
+    (void)handle;
+    return duet_ver_fill(duet_file_open_a(file), data, len);
 }
 
-__declspec(dllexport) BOOL __stdcall GetFileVersionInfoA(const char* lptstrFilename, DWORD dwHandle, DWORD dwLen,
-                                                         void* lpData)
+__declspec(dllexport) BOOL __stdcall GetFileVersionInfoW(const WCHAR* file, DWORD handle, DWORD len, void* data)
 {
-    (void)lptstrFilename;
-    (void)dwHandle;
-    if (lpData == (void*)0 || dwLen < sizeof(VS_FIXEDFILEINFO32))
-        return 0;
-    fill_fixed_info((VS_FIXEDFILEINFO32*)lpData);
-    return 1;
+    (void)handle;
+    return duet_ver_fill(duet_file_open_w(file), data, len);
 }
 
-__declspec(dllexport) BOOL __stdcall GetFileVersionInfoW(const WCHAR* lptstrFilename, DWORD dwHandle, DWORD dwLen,
-                                                         void* lpData)
+__declspec(dllexport) BOOL __stdcall GetFileVersionInfoExA(DWORD flags, const char* file, DWORD handle, DWORD len,
+                                                           void* data)
 {
-    (void)lptstrFilename;
-    (void)dwHandle;
-    if (lpData == (void*)0 || dwLen < sizeof(VS_FIXEDFILEINFO32))
-        return 0;
-    fill_fixed_info((VS_FIXEDFILEINFO32*)lpData);
-    return 1;
+    (void)flags;
+    return GetFileVersionInfoA(file, handle, len, data);
 }
 
-__declspec(dllexport) BOOL __stdcall GetFileVersionInfoExA(DWORD dwFlags, const char* lpwstrFilename, DWORD dwHandle,
-                                                           DWORD dwLen, void* lpData)
+__declspec(dllexport) BOOL __stdcall GetFileVersionInfoExW(DWORD flags, const WCHAR* file, DWORD handle, DWORD len,
+                                                           void* data)
 {
-    (void)dwFlags;
-    return GetFileVersionInfoA(lpwstrFilename, dwHandle, dwLen, lpData);
+    (void)flags;
+    return GetFileVersionInfoW(file, handle, len, data);
 }
 
-__declspec(dllexport) BOOL __stdcall GetFileVersionInfoExW(DWORD dwFlags, const WCHAR* lpwstrFilename, DWORD dwHandle,
-                                                           DWORD dwLen, void* lpData)
+__declspec(dllexport) BOOL __stdcall VerQueryValueA(const void* block, const char* sub, void** ptr, UINT* len)
 {
-    (void)dwFlags;
-    return GetFileVersionInfoW(lpwstrFilename, dwHandle, dwLen, lpData);
+    return duet_ver_query_checked(block, sub, 0, ptr, len);
 }
 
-__declspec(dllexport) BOOL __stdcall VerQueryValueA(const void* pBlock, const char* lpSubBlock, void** lplpBuffer,
-                                                    UINT* puLen)
+__declspec(dllexport) BOOL __stdcall VerQueryValueW(const void* block, const WCHAR* sub, void** ptr, UINT* len)
 {
-    if (pBlock == (const void*)0 || lpSubBlock == (const char*)0 || lplpBuffer == (void**)0)
-        return 0;
-    if (lpSubBlock[0] == '\\' && lpSubBlock[1] == '\0')
-    {
-        *lplpBuffer = (void*)pBlock;
-        if (puLen != (UINT*)0)
-            *puLen = (UINT)sizeof(VS_FIXEDFILEINFO32);
-        return 1;
-    }
-    static DWORD kTranslation = 0x04B00409u; /* US English, Unicode */
-    static const char kDuetStr[] = "DuetOS";
-    if (lpSubBlock[0] == '\\' && (lpSubBlock[1] == 'V' || lpSubBlock[1] == 'v'))
-    {
-        *lplpBuffer = (void*)&kTranslation;
-        if (puLen != (UINT*)0)
-            *puLen = sizeof(kTranslation);
-        return 1;
-    }
-    *lplpBuffer = (void*)kDuetStr;
-    if (puLen != (UINT*)0)
-        *puLen = sizeof(kDuetStr);
-    return 1;
-}
-
-__declspec(dllexport) BOOL __stdcall VerQueryValueW(const void* pBlock, const WCHAR* lpSubBlock, void** lplpBuffer,
-                                                    UINT* puLen)
-{
-    if (pBlock == (const void*)0 || lpSubBlock == (const WCHAR*)0 || lplpBuffer == (void**)0)
-        return 0;
-    if (lpSubBlock[0] == '\\' && lpSubBlock[1] == 0)
-    {
-        *lplpBuffer = (void*)pBlock;
-        if (puLen != (UINT*)0)
-            *puLen = (UINT)sizeof(VS_FIXEDFILEINFO32);
-        return 1;
-    }
-    static DWORD kTranslation = 0x04B00409u;
-    static const WCHAR kDuetStrW[] = {'D', 'u', 'e', 't', 'O', 'S', 0};
-    if (lpSubBlock[0] == '\\' && (lpSubBlock[1] == 'V' || lpSubBlock[1] == 'v'))
-    {
-        *lplpBuffer = (void*)&kTranslation;
-        if (puLen != (UINT*)0)
-            *puLen = sizeof(kTranslation);
-        return 1;
-    }
-    *lplpBuffer = (void*)kDuetStrW;
-    if (puLen != (UINT*)0)
-        *puLen = (UINT)(sizeof(kDuetStrW) / sizeof(WCHAR));
-    return 1;
+    return duet_ver_query_checked(block, sub, 1, ptr, len);
 }

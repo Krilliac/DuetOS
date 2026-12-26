@@ -15,7 +15,7 @@
 #include "syscall/inferred_gap.h"
 #include "log/klog.h"
 #include "mm/frame_allocator.h"
-#include "mm/kheap.h"
+#include "mm/reclaim.h"
 #include "sched/loadavg.h"
 #include "sched/sched.h"
 #include "security/guard.h"
@@ -227,8 +227,7 @@ void AutonomicApply(const AutoActionSet& set, u64 now)
         switch (a)
         {
         case AutoAction::MemReclaim:
-            mm::KernelHeapDrainBins();
-            mm::FrameAllocatorDrainPools();
+            (void)mm::ReclaimToHighWatermark();
             break;
         case AutoAction::FootprintTrim:
             mm::FrameAllocatorDrainPools();
@@ -350,6 +349,15 @@ AutoInputs SenseInputs()
     AutoInputs in = {};
     in.free_frames = mm::FreeFramesCount();
     in.total_frames = mm::TotalFrames();
+    // The kernel itself lives in the first 1 GiB: report the scarcer of the
+    // two, or a full low memory would hide behind gigabytes of free RAM.
+    const u64 low_free = mm::LowFreeFramesCount();
+    const u64 low_total = mm::LowTotalFrames();
+    if (low_free * in.total_frames < in.free_frames * low_total)
+    {
+        in.free_frames = low_free;
+        in.total_frames = low_total;
+    }
     in.thermal_throttle = e.thermal_throttle;
     in.health_issues_total = core::RuntimeCheckerStatusRead().issues_found_total;
     in.loadavg_1min_q11 = l1;

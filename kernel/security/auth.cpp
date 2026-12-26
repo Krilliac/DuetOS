@@ -14,6 +14,8 @@
 #endif
 #include "log/klog.h"
 #include "mm/kheap.h"
+#include "proc/desktop_turn.h"
+#include "proc/path_grants.h"
 #include "security/event_ring.h"
 #include "security/password_hash.h"
 #include "security/rbac.h"
@@ -111,6 +113,14 @@ constinit u64 g_session_generation = 0;
 constinit AuthSessionChangeHook g_session_change_hook = nullptr;
 constinit bool g_session_change_pending = false;
 
+// Desktop-end hook (AuthSetDesktopEndHook) and its pending mark, as above.
+constinit AuthDesktopEndHook g_desktop_end_hook = nullptr;
+constinit bool g_desktop_end_pending = false;
+
+// The account that last opened a session at the local console; empty until one
+// did. It outlives the session. Guarded by g_auth_lock.
+constinit char g_last_local_name[kAuthNameMax] = {};
+
 // AuthLineMayPower inputs besides the session. Both guarded by g_auth_lock.
 constinit bool g_autologin_desktop = false;
 constinit bool g_power_admin_only = false;
@@ -124,25 +134,47 @@ void SessionChangedLocked()
     g_autologin_desktop = false;
 }
 
-// Deliver a pending session change. Call with g_auth_lock NOT held, after
-// every scope that may have run SessionChangedLocked / EndSessionLocked.
+// Caller holds g_auth_lock. The desktop goes from the account that had it to
+// nobody or to another one: the programs of turn `turn` are to be ended
+// (proc/desktop_turn.h). No-op when that turn is over already. As above, the
+// caller's public entry point then calls NotifySessionChange().
+void DesktopTurnOverLocked(u64 turn)
+{
+    if (DesktopTurnEnd(turn))
+    {
+        g_desktop_end_pending = true;
+    }
+}
+
+// Deliver a pending session change and a pending end of a turn at the desktop.
+// Call with g_auth_lock NOT held, after every scope that may have run
+// SessionChangedLocked / EndSessionLocked / DesktopTurnOverLocked.
 void NotifySessionChange()
 {
     AuthSessionChangeHook hook = nullptr;
+    AuthDesktopEndHook desktop_hook = nullptr;
     u64 generation = 0;
     {
         duetos::sync::SpinLockGuard guard(g_auth_lock);
-        if (!g_session_change_pending)
+        if (g_session_change_pending)
         {
-            return;
+            g_session_change_pending = false;
+            hook = g_session_change_hook;
+            generation = g_session_generation;
         }
-        g_session_change_pending = false;
-        hook = g_session_change_hook;
-        generation = g_session_generation;
+        if (g_desktop_end_pending)
+        {
+            g_desktop_end_pending = false;
+            desktop_hook = g_desktop_end_hook;
+        }
     }
     if (hook != nullptr)
     {
         hook(generation);
+    }
+    if (desktop_hook != nullptr)
+    {
+        desktop_hook();
     }
 }
 
@@ -368,6 +400,22 @@ bool EndSessionLocked()
     g_session.role = AuthRole::Guest;
     SessionChangedLocked();
     return true;
+}
+
+// Caller holds g_auth_lock and has just opened a Local session for `name`.
+// Programs of another account are to be ended (proc/desktop_turn.h); until they
+// are gone they cannot use that account's data folders (proc/path_grants.h).
+// Both moved before the lock is dropped, so a launcher that reads them and then
+// the name never gives the account before a current grant or a current turn.
+void LocalAccountOpenedLocked(const char* name)
+{
+    if (name[0] == '\0' || StrEqual(g_last_local_name, name))
+    {
+        return;
+    }
+    StrCopy(g_last_local_name, name, kAuthNameMax);
+    PathGrantEpochAdvance();
+    DesktopTurnOverLocked(DesktopTurnNow());
 }
 
 u32 BoundedStrLenU32(const char* s)
@@ -1900,6 +1948,10 @@ bool AuthLoginOn(const char* username, const char* password, AuthChannel channel
             g_session.channel = channel; // the COM1 login gate marks Serial afterwards
             StrCopy(g_session.name, a->name, kAuthNameMax);
             SessionChangedLocked();
+            if (channel == AuthChannel::Local)
+            {
+                LocalAccountOpenedLocked(a->name);
+            }
             ok = true;
         }
     }
@@ -2099,6 +2151,12 @@ bool AuthDeleteUser(const char* username)
         if (was_session_user)
         {
             (void)EndSessionLocked();
+        }
+        // Its programs at the desktop as well, also when a COM1 or drsh login
+        // has replaced the session since.
+        if (StrEqual(g_last_local_name, a->name))
+        {
+            DesktopTurnOverLocked(DesktopTurnNow());
         }
         StrCopy(name_copy, a->name, kAuthNameMax);
         role = a->role;
@@ -2995,6 +3053,8 @@ bool ImportPlainPayload(const u8* plain, u32 record_size)
         }
         SecureZero(&g_session, sizeof(Session));
         SessionChangedLocked();
+        // The account whose programs are on the desktop may not exist any more.
+        DesktopTurnOverLocked(DesktopTurnNow());
     }
     NotifySessionChange();
     return true;
@@ -3006,6 +3066,21 @@ void AuthSetSessionChangeHook(AuthSessionChangeHook hook)
 {
     duetos::sync::SpinLockGuard guard(g_auth_lock);
     g_session_change_hook = hook;
+}
+
+void AuthSetDesktopEndHook(AuthDesktopEndHook hook)
+{
+    duetos::sync::SpinLockGuard guard(g_auth_lock);
+    g_desktop_end_hook = hook;
+}
+
+void AuthEndDesktopTurn(u64 turn)
+{
+    {
+        duetos::sync::SpinLockGuard guard(g_auth_lock);
+        DesktopTurnOverLocked(turn);
+    }
+    NotifySessionChange();
 }
 
 void AuthSetSessionWipeHook(AuthSessionWipeHook hook)

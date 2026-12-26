@@ -47,7 +47,7 @@ RGBA canvas, then blits to the window.
 | HTML | `html.cpp`, `entities.cpp`, `dom.{h,cpp}` | Tokeniser + tree builder, void elements, comments, named/numeric entities, `<p>`/`<li>` recovery, raw-text elements (`script`/`style`/`title`/`textarea`) that close only on `</tag` followed by whitespace, `/` or `>` (so `</scripture>` inside a script stays text). Fragment parse (`ParseHtmlFragment`) backs `innerHTML`. |
 | CSS | `css*.cpp` (`parse`, `apply`, `values`, `ua`) | Selector parse, specificity cascade (incl. **`!important` cascade tier**), inheritance, the UA sheet, `display:none`, the common box/text/colour properties (incl. **1/2/3/4-value `margin`/`padding` shorthands**, **`#rgba`/`#rrggbbaa` hex colours**, **`em`/`rem` length units**, **Flexbox properties** — `display:flex`/`inline-flex`, `flex-direction`, `flex-wrap`, `flex-flow`, `justify-content`, `align-items`, `align-self`, `flex-grow`/`flex-shrink`/`flex-basis`, `flex` shorthand, `gap`/`row-gap`/`column-gap` — and **`min-width`/`max-width`/`min-height`/`max-height`**). **Multi-class compound selectors** (`li.item.active`), **structural pseudo-classes** — `:first-child`/`:last-child`/`:nth-child(an+b\|even\|odd)`/`:empty`, the **of-type family** (`:first-of-type`/`:last-of-type`/`:nth-of-type`/`:only-of-type`), the **from-end variants** (`:nth-last-child`/`:nth-last-of-type`), and `:only-child` — **attribute selectors** (`[attr]`, `[attr=]`, `~=`/`^=`/`$=`/`*=`), the **`>`/`+`/`~` combinators**, and **`:not(...)` + `:has(...)` with simple, compound, or complex selector arguments**. |
 | DOM bindings | `js_dom.cpp` | `document`/element host objects: `getElementById`, `getElementsByTagName`/`ClassName`, **`querySelector`/`querySelectorAll`/`matches`/`closest` backed by the full CSS selector engine** (combinators, multi-class, attribute, structural/relational pseudos, and comma selector lists), `classList` (`add`/`remove`/`contains`/`toggle`/`replace`/`item`/`length`), a **live event model** (`addEventListener`/`removeEventListener`/`dispatchEvent`/`click()` with capture + target + bubble phases over an unbounded event path (one interpreter step per node visited); a throwing listener no longer stops the walk or drops `preventDefault()`, the first error is re-raised afterwards; `stopPropagation` lets the same node finish while `stopImmediatePropagation` does not; engine-builtin and bound functions work as listeners and timer callbacks; `capture`/`once`/`passive` options with **`passive: true` `preventDefault()` suppression**, `stopPropagation`/`preventDefault`, `currentTarget`/`bubbles`/`key`/`keyCode`, and `JsDomContextDispatchEvent`/`Key`), tree navigation & mutation (`children`, `firstElementChild`, `lastElementChild`, `nextElementSibling`, `previousElementSibling`, `parentElement`, `lastChild`, `previousSibling`, `insertBefore`, `replaceChild`, `remove`, `cloneNode` (also of a fragment), `contains`), `<template>.content` (inert fragment, read by `innerHTML`, cloned deep), in-place `textContent`/`setAttribute` buffer reuse, and `innerHTML` get **and set**. |
-| JavaScript | `js/*` | Two-pass lexer (see **Script size**) → Pratt parser → tree-walking interp. Closures, `arguments`, `?.`, `??`, `**`, the bitwise / shift operators and every assignment form incl. `&&=` `\|\|=` `??=`, `for`/`while`, recursion, objects/arrays, **`++`/`--` (prefix + postfix)**, **`try`/`catch`/`finally`/`throw`**, **prototype chain** (`Object.prototype`), **template literals**, object-to-primitive coercion, `JSON.parse`/`stringify`, **a bounded RegExp engine** (`regexp*.cpp` — bytecode + explicit backtrack stack, step-budget-bounded), `new` (native constructors and user functions), **`Promise`** (`then`/`catch`/`finally`, `resolve`/`reject`/`all`/`race`, `queueMicrotask`; microtask checkpoints after every timer callback, script and event dispatch; a tab-context reset drops still-queued jobs, see `JsDomContextPendingMicrotasks`; no async/await or `fetch` yet). Built-ins: `Array` (`isArray`, `map`/`filter`/`forEach`/`find`/`findIndex`/`some`/`every`/`reduce`/`slice`/`concat`/`reverse`/`shift`/`unshift`/`splice`/`includes`/`indexOf`/`join`/…), `String` (incl. function-replacer `replace`/`replaceAll`, regex capture-splicing `split`, UTF-8 NBSP `trim`/`trimStart`/`trimEnd`, `startsWith`/`endsWith`/`includes`/`repeat`/`padStart`/`padEnd`/`substring`/`lastIndexOf`/`fromCharCode`), `Number` (`isInteger`/`isSafeInteger`/`isFinite`/`isNaN`, the safe-integer constants, `toFixed`, `toString(radix)` with fractional digits), `Boolean`, `Math` (incl. `PI` `E` `trunc` `sign` `hypot` `log2` `log10` `cbrt`), `console.log`/`info`/`warn`/`error`/`debug` (one page console), `encodeURI(Component)`/`decodeURI(Component)` with `URIError`, **`Date`** (`new Date(ms\|isoStr\|y,m,...)`, `Date.now`, `Date.parse`, `Date.UTC`, UTC getters + setters, `toISOString`), `Object.keys`/`values`/`entries`/`assign`/`hasOwnProperty` (strict insertion order across multi-chunk objects), `parseInt(radix)`/`parseFloat`/`isNaN`/`isFinite`. |
+| JavaScript | `js/*` | Two-pass lexer (see **Script size**) → Pratt parser → tree-walking interp. Closures, `arguments`, `?.`, `??`, `**`, the bitwise / shift operators and every assignment form incl. `&&=` `\|\|=` `??=`, `for`/`while`, recursion, objects/arrays, **`++`/`--` (prefix + postfix)**, **`try`/`catch`/`finally`/`throw`**, **prototype chain** (`Object.prototype`), **template literals**, object-to-primitive coercion, `JSON.parse`/`stringify`, **a bounded RegExp engine** (`regexp*.cpp` — bytecode + explicit backtrack stack, step-budget-bounded), `new` (native constructors and user functions), **`Promise`** (`then`/`catch`/`finally`, `resolve`/`reject`/`all`/`race`, `queueMicrotask`; microtask checkpoints after every timer callback, script and event dispatch; a tab-context reset drops still-queued jobs, see `JsDomContextPendingMicrotasks`; no `fetch` yet), **`Map` / `Set` / `WeakMap` / `WeakSet`** (see **Map and Set**). Built-ins: `Array` (`isArray`, `map`/`filter`/`forEach`/`find`/`findIndex`/`some`/`every`/`reduce`/`reduceRight`/`slice`/`concat`/`reverse`/`shift`/`unshift`/`splice`/`fill`/`copyWithin`/`includes`/`indexOf`/`lastIndexOf`/`join`/…), `String` (incl. function-replacer `replace`/`replaceAll`, regex capture-splicing `split`, UTF-8 NBSP `trim`/`trimStart`/`trimEnd`, `startsWith`/`endsWith`/`includes`/`repeat`/`padStart`/`padEnd`/`substring`/`lastIndexOf`/`fromCharCode`), `Number` (`isInteger`/`isSafeInteger`/`isFinite`/`isNaN`, the safe-integer constants, `toFixed`, `toString(radix)` with fractional digits), `Boolean`, `Math` (incl. `PI` `E` `trunc` `sign` `hypot` `log2` `log10` `cbrt`), `console.log`/`info`/`warn`/`error`/`debug` (one page console), `encodeURI(Component)`/`decodeURI(Component)` with `URIError`, **`Date`** (`new Date(ms\|isoStr\|y,m,...)`, `Date.now`, `Date.parse`, `Date.UTC`, UTC getters + setters, `toISOString`), `Object.keys`/`values`/`entries`/`assign`/`hasOwnProperty` (strict insertion order across multi-chunk objects), `parseInt(radix)`/`parseFloat`/`isNaN`/`isFinite`. |
 | Layout | `layout*.cpp` (`layout`, `layout_inline`, `layout_flex`), `display_list.h` | Block formatting (vertical stacking, margin/border/padding box, width/height + min/max clamping), inline formatting (line boxes, word wrap, text-align), **CSS Flexbox** (`display:flex`/`inline-flex`, all 4 directions, `nowrap`/`wrap`/`wrap-reverse`, all 6 `justify-content` modes, `align-items`/`align-self`, integer fixed-point `flex-grow`/`flex-shrink`/`flex-basis` with CSS §9.7 min/max freeze loop, `gap`/`row-gap`/`column-gap`, nested flex containers, anonymous text flex items), `<img>` boxes, **anonymous-block wrapping**, the **block-in-inline split**, and **vertical margin collapsing** (adjacent-sibling + parent-child + empty-block). |
 | Paint | `paint.cpp` | Fills, glyph runs, borders, image blits, clip rects, scroll offset → framebuffer. |
 | Images | `png.cpp`, `jpeg.cpp` | PNG: greyscale/palette/truecolour ±alpha, bit depths **1/2/4/8/16**, **Adam7 interlacing**, tRNS (full 16-bit compare at depth 16), **APNG**. JPEG: baseline + progressive, 4:2:0 / 4:2:2 / greyscale. Both reject corrupt/truncated input. |
@@ -83,7 +83,8 @@ stack slot, starting at every depth, and fails when a run passes the end. It
 uses the debug kernel's `-O2 -fstack-protector-all`, but the host compiler's
 frames differ from the kernel's, so its spare bytes are no kernel figure.
 `tools/debug/native-recursion-report.py` lists the call cycles without a check
-and the measured frame sizes of a build.
+and the measured frame sizes of a build. Functions that share a name (one per
+source, in an anonymous namespace) are listed apart, each with its file.
 
 The step budget also pays for work on text whose size the script chose, one
 step per 64 characters (`Interp::ChargeBulk`; what is left over counts towards
@@ -447,18 +448,33 @@ painted blank (those tabs get 512 KiB render arenas, the likely cause).
 ## Known limits (greppable `// GAP:`)
 
 - **JS:** `Array`/`String`/`Number` methods dispatch through a
-  special-cased path: there is no `Array.prototype` or `String.prototype`
-  object, so `Array.prototype.slice.call(x)` fails while `[].slice.call(x)`
-  works. `new String(x)` / `new Number(x)` / `new Boolean(x)` give the
+  special-cased path. `Array.prototype` is an object (see **Array methods**);
+  there is still no `String.prototype` or `Number.prototype`. `new String(x)` / `new Number(x)` / `new Boolean(x)` give the
   primitive. `arguments` is not linked to the parameters, and writing past its
   end raises its `length`. Reading
   `undefined` always gives the value undefined, even where a parameter has
-  that name. `(a?.b)()` calls with `this` undefined. No generators, `async`
-  functions or `#private` names. `toFixed` rounds half-away and carries only
-  binary32 precision. `**` and `Math.pow` are exact for whole numbers with an
-  exponent under 64 and a result up to 2^53; outside that a negative base gives
-  `NaN` (`(-2)**62`, `(-2.5)**2`) and `0**-1` gives 0. `Math.pow` does not
-  convert string arguments. `TypeError` / `RangeError` raised by the engine are
+  that name. `(a?.b)()` calls with `this` undefined. No `#private` names.
+  **Generators and async functions** (`function*`, `yield`, `yield*`,
+  `async` functions, arrows and methods, `await`) run as coroutines
+  (`kernel/web/js/coroutine.h`): a body that stops has its frames moved off
+  the shared frame stack and moved back when it goes on. Missing: async
+  generators, `for await` and top-level `await` (such a script is refused as
+  a whole); generator functions have no `prototype`; a generator's parameter
+  defaults are evaluated by its first `next()`, not by the call. At most 32
+  bodies can be running inside each other (16 when each is resumed by a
+  script's own `next()` call), then a `RangeError`. A loop inside such a body
+  that suspends keeps what each pass allocates until the page goes (about
+  0.6 KiB for each block with its own `let` / `const`, DP-13). A stop is
+  charged for what it moves, and no class can extend a generator or an async
+  function. **Numbers are IEEE-754 binary64** in integer
+  code (`kernel/util/soft_double.h`; see the Design-Decisions entry "Page
+  scripts compute binary64 in integer code"): arithmetic, `%`, `Math.sqrt`,
+  literals and string-to-number conversion round correctly, a number prints as
+  its shortest round-trip text, and `toFixed` / `toPrecision` /
+  `toExponential` / `toString(radix)` print exact digits. `Math.exp`, `log`,
+  `log2`, `log10`, `pow`, `cbrt`, `sin`, `cos`, `tan` are within 0.501 units in
+  the last place. `Math.asin` / `acos` / `atan` / `atan2` and the hyperbolic
+  functions are missing. `TypeError` / `RangeError` raised by the engine are
   catchable, while the step-budget `Timeout` / stack-guard `Overflow`
   propagate **through** `try`/`catch` by design.
   The **RegExp** engine is a bounded subset supporting `g`, `i`, `m`,
@@ -478,13 +494,20 @@ painted blank (those tabs get 512 KiB render arenas, the likely cause).
   (`tests/host/test_web_js_wave12.cpp`), and Wave 22 further extended JS
   type conversion/parser/interpreter semantics and CSS block/flex/grid/table
   layout fidelity (`kernel/web/js/{convert,interp,parser}.cpp`,
-  `kernel/web/layout.cpp`, `tests/host/test_web_js_layout_wave22.cpp`). A backtrack/input-overflow safety valve
-  (up to 16 MiB) may miss a match rather than hang.
-  `Math` transcendentals carry soft-float (not double) precision;
-  `Math.random` draws kernel entropy. **`Date`** operates in UTC (supports
-  ISO-8601 / RFC-3339 date-string parsing via `new Date("...")` and
-  `Date.parse`, `Date.UTC`, and UTC getters/setters, without local-timezone
-  tables).
+  `kernel/web/layout.cpp`, `tests/host/test_web_js_layout_wave22.cpp`). Its limits
+  are in **RegExp limits**.
+  `Math.random` draws 53 bits of kernel entropy. **`Date`** has one time zone
+  (UTC) and one locale (en-US): `getTimezoneOffset()` is 0 and the
+  `toLocale*String` functions ignore their arguments
+  (`kernel/web/js/date_text.h`). `new Date(date)` copies the time value, and
+  text that is no date gives an invalid Date (`getTime()` is `NaN`, the text
+  forms are `Invalid Date`, `toJSON()` is `null`, `toISOString()` throws).
+  `Date.parse` reads ISO 8601 / RFC 3339, the output of `toString` and
+  `toUTCString`, month-name forms in any order (`March 7, 2025`,
+  `7 Mar 2025 10:00 PM +0100`) and `3/7/2025`; other legacy forms that
+  browsers guess at give `NaN`. Signed years have six digits
+  (`-000001-01-01T00:00:00Z`). `Date()` without `new` is the current time as
+  text, except when a builtin calls it (`[1].map(Date)`).
 - **The step budget covers work inside a call (DP-16).** One evaluated node is
   one step; loops in the engine add 1 step per 64 items
   (`Interp::ChargeBulk`, remainder carried). `ArenaWorkGuard` at the
@@ -495,7 +518,12 @@ painted blank (those tabs get 512 KiB render arenas, the likely cause).
   above. A property lookup (get, set, `in`, `hasOwnProperty`,
   `delete`, define) is charged by a `PropMeter` for the slots it saw along the
   whole prototype chain once they pass 256, and for the key bytes it compared
-  or copied from 64 on; variable names are charged for their bytes too.
+  or copied from 64 on; variable names count the same way, over every scope up
+  to the one that has the name. Work beside the code that runs counts as well:
+  what a `yield` or `await` moves (`CoSuspend`), statements that a call scans
+  for `var`s and never reaches, long literals, bound, rest and `apply`
+  arguments, class members, per-pass copies of `let` bindings, and a string
+  handed back through many calls.
   `instanceof`, `isPrototypeOf` and the `__proto__` cycle check count one item
   per link. `JSON.parse` stops when the budget runs out inside one call. DOM
   id/tag/class/`textContent` walks charge one step per visited node like
@@ -504,8 +532,8 @@ painted blank (those tabs get 512 KiB render arenas, the likely cause).
   the listener table use the bulk rate. A full miss on a
   4096-node page costs 4096 of the 5,000,000 steps, so a script gets about
   1,200 of them. Host test `tests/host/test_web_js_dom_caps.cpp`.
-  **GAP:** variable lookup in a scope with hundreds of names is still one step,
-  and an id/tag/class walk does not count the attributes of the nodes it visits.
+  **GAP:** an id/tag/class walk does not count the attributes of the nodes it
+  visits.
 - **Layout:** CSS Flexbox (`layout_flex.cpp`) implements `display:flex`/`inline-flex`,
   `flex-direction`, `flex-wrap`, `justify-content`, `align-items`/`align-self`
   (including `baseline`), `align-content`, `order`, `margin: auto`,
@@ -552,6 +580,31 @@ painted blank (those tabs get 512 KiB render arenas, the likely cause).
   (`mousedown`/`mouseup`/`click`) and keyboard events route through the
   retained `JsDomContext`, and `passive: true` listeners enforce
   `preventDefault()` suppression.
+- **Keys:** when the page has the keyboard and a `keydown` listener,
+  `RouteBrowserKey` (`kernel/apps/browser/key_route.h`) answers `Page`: the
+  listener runs first (at `<body>`, bubbling to `document`), and the browser's
+  own action for the key follows unless it called `preventDefault()`. The page
+  never gets what is typed in the address bar, the Assistant, a list or the
+  start page, nor keys pressed while a page loads or the privileged-page dialog
+  is open, and it cannot take the reserved keys: Ctrl+T/W/L/R/B/H/J, Ctrl+Tab,
+  Ctrl+A/C/X/V, Alt chords and F5. Events carry `key`, `code`, `keyCode`,
+  `which` and the four modifier flags (`page_key.h`, US layout). Missing:
+  `keyup` and `keypress`, function keys other than F5 (the desktop does not
+  pass them on), `repeat`, and a target other than `<body>`.
+- **Element properties** (`kernel/web/js_dom_props.cpp`): one table maps the
+  properties that mirror an attribute (`href`, `src`, `alt`, `title`, `hidden`,
+  `disabled`, `type`, `tabIndex`, `colSpan`, ...) to it, for the elements that
+  have them; `a.href` and `img.src` read as absolute addresses. `el.onclick = f`
+  and `onclick="..."` are one listener slot per node and type: replacing keeps
+  the place in the order, `null` removes it, `return false` cancels the event,
+  and an attribute is compiled when the first event of its type passes. Also
+  `nodeType`, `nodeName`, `nodeValue`, `data`, `ownerDocument`, `append`,
+  `prepend`, `replaceChildren`, `before`, `after`, `replaceWith`,
+  `insertAdjacentHTML` / `Element` / `Text` and `createDocumentFragment`. The
+  built-in style sheet hides `[hidden]`. Missing: `value` and `checked` of form
+  controls, URL parts (`a.host`), enumerated attributes other than `type`, and
+  the element and document scopes of an attribute handler; an address over 255
+  bytes reads as it was written.
 - **DOM bindings (type safety and limits):** every host object carries a
   `JsHostKind` tag set through `ObjSetHost` (DOM node, classList, event,
   privileged binding), and every DOM native reads `this` and node arguments
@@ -664,12 +717,19 @@ only when the arena can prove no pointer into it survives:
   assignment, `Object.setPrototypeOf`, `unshift`, `Object.defineProperty` on a
   non-configurable slot, the lazy `Function.props`). A store into an object
   born inside the scope is free, so the typical pure helper is released.
-- **Host state.** A host callback or host property hook (DOM natives, timers,
-  listeners, and every `kNativeCallback` function) can retain `JsValue`s in C++
-  state, so those entry points call `Arena::Poison()` and the scope and all
-  enclosing scopes are kept. Ordinary `Function.prototype.bind` results and
-  builtin iterator `next()` are `kNativeCallback` too, so using them inside a
-  call also keeps that call's scope (correct, but conservative).
+- **Host state.** A host callback or host property hook can retain `JsValue`s
+  in C++ state. The interpreter calls `Arena::Poison()` before each one (the
+  scope and all enclosing scopes are kept) unless the callback has promised to
+  tell the arena itself: `JsFunction::hostNotes` for a callback,
+  `HostKindNotes(kind)` in `object.h` for the hooks of a host object kind. The
+  DOM binding makes that promise (`Method()` in `js_dom.cpp`; the node, event,
+  classList, style, dataset and computed-style objects): its hooks copy what
+  they keep into the DOM arena, and the four places that do keep a JS pointer
+  say so where they store it (the wrapper map, the listener table, the timer
+  table, the pinned ancestor scratch). `Function.prototype.bind` results and
+  builtin iterator `next()` keep nothing either. Promise resolving functions,
+  the privileged binding and RegExp property writes still poison. A new host
+  kind or callback starts as "keeps something".
 - **Pinned allocations.** The frame / argument stack chunks and the cached RegExp
   scratch call `Arena::Pin()`; a release never rewinds below the pin watermark.
   A pin can be taken in the middle of a call (first RegExp, frame stack past
@@ -701,6 +761,30 @@ out, return) closes its scope kept, never released. Pinned by
 Promise builtins baseline). The write barrier already skips
 in-place non-pointer overwrites (`NoteStore` in `object.cpp`).
 
+**Turns.** A timer callback or a host event dispatch (`JsDomContextRunTimers`,
+`JsDomContextDispatchEvent` / `DispatchKey`) runs with its microtask checkpoint
+as one turn, `Arena::TurnBegin` / `TurnEnd` (`HostTurn` in `js_dom.cpp`): a
+scope around everything the callback does, so a clock that writes
+`textContent` once a second, or a menu clicked all day, uses no lasting script
+memory. Before this every tick and every click, heard or not, left its
+allocations in the tab's 256 KiB arena, and after some hundreds of them every
+later callback failed with OutOfMemory. A queued promise job keeps the scopes
+inside the turn but not the turn (`Arena::RetainForTurn`); a turn that ends
+with jobs still queued is kept. A dispatch for which no listener of that type
+is registered allocates no event object at all. Pinned by
+`tests/host/test_web_js_timers.cpp` (5,000 ticks and clicks of each kind) and
+`test_web_js_page_events.cpp` (10,000 key presses and clicks, with async and
+generator listeners too), both built with `DUETOS_JS_ARENA_POISON_RELEASE`.
+
+GAP: there is still no collector. A callback that stores a new string, object
+or closure in an older variable or property keeps the memory of its whole
+turn, also when the value is replaced on the next tick (`last = e.type` in a
+listener, `setTimeout(function () {...})` with a fresh closure from inside a
+callback, an `await` that is still waiting when the turn ends, the first
+wrapper made for a node). Numbers and booleans are free.
+Such a page still runs out of script memory, only later -- revisit with a
+collector or a second space for values that outlive their turn.
+
 GAP: `super(...)` frames and straight-line top-level temporaries still
 accumulate until the eval ends; a loop body that stores a pointer-valued
 temporary into an outer binding keeps that iteration's scope; a
@@ -708,6 +792,166 @@ function that stores a pointer into any older object keeps its whole scope; a
 string returned in a loop is re-allocated once per call (the previous value is
 not reclaimed without a collector). A new direct writer of a JS container that
 bypasses the `object.cpp` primitives must call `Arena::NoteMutation` itself.
+
+## RegExp limits
+
+A page pattern runs against page text, so `ReExecBudgeted`
+(`js/regexp_exec.cpp`) has hard bounds. What a script sees at each:
+
+| Bound | At the bound |
+|-------|--------------|
+| Room for saved positions, `kReStackWords` (78 KB: about 3,900 for a pattern without groups, about 400 at the limits), and nested lookarounds (32) | catchable `RangeError` |
+| Script memory for the matcher's stacks (about 80 KB, once per page) | `OutOfMemory` (not catchable) |
+| Steps per call (500,000) | catchable `RangeError` |
+| Pattern size (2,048 instructions, 15 groups) | catchable `RangeError` |
+| The script's own step budget | `Timeout` (not catchable) |
+
+Since 2026-12-24 a repeated **single character** (`a+`, `.*`, `[^>]*`, `\w{2,}`,
+greedy or lazy, also with `u` and inside a lookbehind) is one `Repeat`
+instruction: the VM scans in a loop and keeps one saved position however often
+it repeats. It used to need one per round, and at 512 the search dropped that
+start and went on with a later one: `/^\w+$/` was false for 600 letters, and
+`s.replace(/<[^>]*>/g, '')` left a tag of more than 512 characters in, without
+an error. A search that runs out of saved positions now ends there, because an
+earlier start could still have matched.
+
+An optional round of a group that matches nothing does not count, and every
+round starts with fresh captures (`/([ab]*)?c/` on `c` leaves group 1
+undefined). Leaving a `{n,m}` repeat at one optional round leaves all later
+ones too, so `/(a|a*.{2,}?){1,3}?c/` tries its rounds in the order of the
+standard.
+
+A repeated **group** saves a position only where it has another way to go on:
+`LookAhead` (`js/regexp_exec.cpp`) drops a branch that fails on its first
+character, and what lies below a branch that would end the match. So
+`/"(?:[^"\\]|\\.)*"/`, `/^(?:\w+\s*)+$/` and `/(?:ab)+/` take texts of tens of
+thousands of characters. A pattern that begins with a run of one character does
+not try again from inside a run that led nowhere, so `/\s+$/` is linear.
+
+Since 2026-12-24 a search that reaches the step cap throws the same
+`RangeError`. It used to answer "no match", and
+`/a*b|<script>/.test('a'.repeat(1000) + '<script>')` was false: a page's own
+filter let through what it had not looked at. GAP: V8 answers such a search
+after a long time, here the script gets the error -- revisit with a linear-time
+matcher for patterns without backreferences.
+
+Pinned by `tests/host/test_web_grid_regexp_wave25.cpp`
+(`TestJsRegExpLongRepeat`) and `test_web_js_es6.cpp`
+(`TestRegExpWithoutMemory`).
+
+## Array methods
+
+Arrays resolve their methods by name in `GetMemberImpl` (`js/builtins.cpp`),
+not through a prototype link. Since 2026-12-24:
+
+- **`Array.prototype` is an object**, built when a script first reads it
+  (`ArrayPrototype`; it would otherwise cost every tab several KiB). It holds
+  the same function values an array hands out, so
+  `Array.prototype.slice.call(x)` works, and what a page adds to it (a
+  polyfill) is found on every array.
+- **Array-likes.** The methods that only read their receiver (`slice`, `join`,
+  `indexOf`, `lastIndexOf`, `includes`, `map`, `filter`, `forEach`,
+  `find*`, `some`, `every`, `reduce*`, `at`, `flat*`) also take any object
+  with a `length`: `CallNative` reads it into a fresh array first
+  (`ArrayLikeToArray`, one step per element, RangeError from
+  `kMaxArrayIndex`). `concat` takes such an object as one element, as the
+  language says. The methods that change their receiver still demand a
+  real array (SEC-101, below).
+- **Callbacks.** `forEach` / `map` / `filter` / `some` / `every` / `find*` /
+  `flatMap` pass their second argument as `this`. They and `reduce` /
+  `reduceRight` read the length once, so `a.forEach(x => a.push(x))` ends,
+  and skip an element a callback removed (`find` / `findIndex` see it as
+  undefined, as `findLast` / `findLastIndex` do).
+- `lastIndexOf`, `fill`, `reduceRight` and `copyWithin` exist.
+
+GAP: a builtin method that a page replaces on `Array.prototype` still wins on
+arrays; arrays do not link to the object through `[[Prototype]]`;
+so `[].map === Array.prototype.map` and `Object.create(Array.prototype)
+instanceof Array` are false, as is `Array.isArray(Array.prototype)`. With an array-like receiver a
+callback's third argument is the copy, and a string receiver is refused.
+`map` over an array that a callback shortened gives a shorter result instead
+of one with holes.
+
+Pinned by `tests/host/test_web_js_es6.cpp` (`TestArrayPrototype`).
+
+## Map and Set
+
+`Map`, `Set`, `WeakMap` and `WeakSet` (`kernel/web/js/collections.cpp`,
+ECMA-262 24.1 to 24.4) share one insertion-ordered hash table in the JS
+arena: an entry array plus an open-addressed index of entry numbers, keys
+compared with SameValueZero (`NaN` finds `NaN`, `-0` is stored as `+0`, an
+integer and a float that compare equal are one key, strings hash by UTF-16
+unit). Methods: `get` / `set` / `add` / `has` / `delete` / `clear` / `size` /
+`forEach` / `keys` / `values` / `entries` / `[Symbol.iterator]`, and the
+constructors take any iterable. The instances are host objects tagged
+`JsHostKind::Collection`; every method checks that tag and the collection
+kind, so `Map.prototype.get.call({})` and `Set.prototype.add.call(new Map())`
+throw a TypeError.
+
+- **Prototypes are built on first use** (`CollectionPrototype`): the methods
+  of all four would otherwise take about 8 KiB of every tab's 256 KiB.
+- **Bounds.** Every probe and every entry stepped over is charged to the step
+  budget, string keys by their bytes and a table rebuild by its entries, so
+  colliding keys cost the page its own budget. `clear()` works in place, and a
+  full table drops its deleted entries in place when they are a quarter of it;
+  else it doubles (at most `kMaxCollectionEntries`). A page can empty a map, or
+  add and delete, on every timer tick for as long as it is open.
+- **Changes during iteration.** Every entry has an insertion number that rises
+  along the table. An iterator or a `forEach` whose entries moved looks for the
+  first number after the last it visited, so it visits entries added meanwhile,
+  skips deleted ones, and continues after `clear()`.
+- **Subclasses.** `class X extends Map` (`Set`, `Promise`) works: `super()`
+  hands its entries to the instance. The four and `Promise` throw without `new`.
+- **Arena scopes (DP-13).** A store of a pointer-bearing key or value notes the
+  storage, growth notes the collection, so entries outlive the call that
+  stored them; a collection that stays local to a call is released with it.
+
+GAP: the storage a growing table leaves behind is not freed (no collector).
+GAP: `WeakMap` / `WeakSet` hold their keys strongly.
+GAP: `new Map(iterable)` does not call a patched `Map.prototype.set`;
+`Object.prototype.toString.call(map)` says `[object Object]`.
+
+Pinned by `tests/host/test_web_js_es6.cpp` (`TestCollections`) and, with
+released memory poisoned, `tests/host/test_web_js_arena_loop_scope.cpp`
+(`TestCollectionsKeep`).
+
+## Building a string with `+=`
+
+`html += row` in a loop used to copy the whole text for every row and leave
+the old copy behind (no collector), so 200 rows of 100 bytes needed about
+2 MB and ended in OutOfMemory near row 60. A `name += expr` **statement** on a
+string variable now appends behind the text it already has
+(`EnvAppendString` in `object.cpp`, `JsOwnedStr` in `object.h`):
+
+- The string such a statement stores is referenced by the variable's slot and
+  by nothing else. `JsString::owned` marks it. Every way of copying a value out
+  of a variable clears the mark (`EnvGet`, `EnvCloneOwn`, `EnvCopyValues`, and
+  `EvalStmt` for the statement's own value), and from then on it is an ordinary
+  immutable string: the next `+=` makes a new one.
+- While the mark is set the next append writes in place. A buffer that is too
+  small is replaced by one of twice the new length, so n appends copy O(final
+  length) bytes; the first buffer is exact, so one `s += x` costs what it did.
+  In-place appends store no pointer, so the loop iteration or call around them
+  is released as usual.
+- The statement reads the variable before it runs its right-hand side, and a
+  call there can append to the same variable. The length at the read is kept
+  in the frame: if the text has grown since, the front part is copied out and
+  counts, as the language says (`s += f()`).
+- Every string stays NUL-terminated at its length. Sharing one buffer between
+  a shorter and a longer string was ruled out for that reason
+  ([Design Decisions](../reference/Design-Decisions.md)).
+
+Not covered: a right-hand side that is an object (its conversion can run
+script), an append that would fuse a surrogate pair, `const`, and any target
+that is not a plain variable name.
+
+GAP: `obj.html += row` and `arr[i] += row` still copy the whole text each
+time -- revisit by giving property slots the same ownership rule.
+
+Pinned by `tests/host/test_web_js_dom_caps.cpp` (`TestStringAppend`: 20,000
+bytes in a tab arena, and every way of taking a second reference first) and
+`tests/host/test_web_js_scoped_arena.cpp` (`TestAppendInPlace`, with released
+memory poisoned).
 
 ## Script size
 
@@ -763,7 +1007,9 @@ first-class values, so a script can detach one and call it on a wrong-tag
 receiver (`var f = [].push; f(1)`, or stashing `"x".charCodeAt` on a
 plain object). `CallNative` (`js/builtins.cpp`) validates the receiver
 tag up front — String methods require a `String` receiver, Array methods
-an `isArray` object — returning a `BadState` type-error instead of
+an `isArray` object (the ones that only read it also take an array-like
+object, copied into a fresh array first; see **Array methods**) — returning a
+`BadState` type-error instead of
 blind-casting `recv.as.str`/`recv.as.obj` into a kernel null-deref or
 wild-pointer read. Regression cases: `js/selftest.cpp` snippets 27–29.
 (Security audit SEC-101, CWE-843/476, 2026-06-17.)

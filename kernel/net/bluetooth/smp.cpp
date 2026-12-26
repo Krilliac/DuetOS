@@ -460,6 +460,11 @@ bool SmpSession::StartPairing()
     encrypting_with_bond_ = false;
     user_approved_ = false;
     bond_ = {};
+    // The session outlives one pairing (a peer may ask for an upgrade on the
+    // same link), so the keys of the previous one must not count for this one.
+    got_dist_ = 0u;
+    got_enc_info_ = false;
+    got_id_info_ = false;
 
     SmpPairingParams p{};
     p.io_capability = policy_.io_capability;

@@ -101,6 +101,14 @@ constinit u32 g_volume_count = 0;
 constinit u64 g_next_mount_incarnation = 0;
 #endif
 
+// Who still needs the volume in a slot, under Fat32MountGuard: the number of
+// Fat32MountForeignReadOnly calls not yet undone by Fat32ReleaseForeignVolume,
+// and kProbeClaim once Fat32Probe handed the volume out (a probed volume stays
+// until it is forgotten by handle). Set when the slot is taken; meaningless
+// while it is free.
+constexpr u32 kProbeClaim = 0x80000000u;
+constinit u32 g_volume_claims[kMaxVolumes] = {};
+
 // Per-volume cache of one FAT window (ReadFatWindow). Protected for writes by that
 // volume's mutex; invalidated in O(1) via an atomic generation counter so
 // mount/format/shutdown paths can drop stale entries without taking the
@@ -875,7 +883,7 @@ void LogEntry(const DirEntry& e)
     using arch::SerialWrite;
     using arch::SerialWriteHex;
     SerialWrite("[fs/fat32]   - ");
-    SerialWrite(e.name);
+    arch::SerialWriteUntrusted(e.name);
     SerialWrite("  attr=");
     SerialWriteHex(static_cast<u64>(e.attributes));
     ::duetos::core::SerialWriteFatAttr(static_cast<u64>(e.attributes));
@@ -1073,6 +1081,7 @@ bool ProbeImpl(u32 block_handle, u32* out_index, bool run_selection, bool requir
                 {
                     adopted_slot = i;
                     adopted_incarnation = g_volumes[i].mount_incarnation;
+                    g_volume_claims[i] |= kProbeClaim;
                     outcome = Outcome::AlreadyMounted;
                     break;
                 }
@@ -1135,6 +1144,7 @@ bool ProbeImpl(u32 block_handle, u32* out_index, bool run_selection, bool requir
                             log_data_start = v.data_start_sector;
                             adopted_bpb_sectors = static_cast<u64>(v.total_sectors);
                             adopted_incarnation = v.mount_incarnation;
+                            g_volume_claims[slot] = kProbeClaim;
                             AtomicStoreRelease(&g_volume_used[slot], true);
                             RecomputeVolumeHighWater();
                             Fat32InvalidateFatCache(&v);
@@ -1531,7 +1541,7 @@ void Fat32ProbeNewBlockDevices()
     RunSelectionHook(/*full_pass=*/true);
 }
 
-bool Fat32MountForeignReadOnly(u32 block_handle, u32* out_index)
+bool Fat32MountForeignReadOnly(u32 block_handle, u32* out_index, u64* out_incarnation)
 {
     KLOG_TRACE_SCOPE("fs/fat32", "Fat32MountForeignReadOnly");
 
@@ -1548,6 +1558,7 @@ bool Fat32MountForeignReadOnly(u32 block_handle, u32* out_index)
     const char* bpb_fail_msg = nullptr;
     GeometryStatus bpb_geom = GeometryStatus::Ok;
     u32 mounted_slot = kMaxVolumes;
+    u64 mounted_incarnation = 0;
     u32 log_vol_id = 0;
 
     {
@@ -1567,7 +1578,9 @@ bool Fat32MountForeignReadOnly(u32 block_handle, u32* out_index)
             }
             if (i >= 1u && g_volumes[i].mounted_read_only)
             {
+                ++g_volume_claims[i];
                 mounted_slot = i;
+                mounted_incarnation = g_volumes[i].mount_incarnation;
                 outcome = Outcome::AlreadyMounted;
                 break;
             }
@@ -1614,6 +1627,8 @@ bool Fat32MountForeignReadOnly(u32 block_handle, u32* out_index)
                     else
                     {
                         log_vol_id = v.volume_id;
+                        mounted_incarnation = v.mount_incarnation;
+                        g_volume_claims[slot] = 1u;
                         AtomicStoreRelease(&g_volume_used[slot], true);
                         RecomputeVolumeHighWater();
                         Fat32InvalidateFatCache(&v);
@@ -1626,6 +1641,8 @@ bool Fat32MountForeignReadOnly(u32 block_handle, u32* out_index)
         }
     }
 
+    if (out_incarnation != nullptr)
+        *out_incarnation = mounted_incarnation;
     if (outcome == Outcome::AlreadyMounted)
     {
         if (out_index != nullptr)
@@ -2063,16 +2080,18 @@ bool Fat32ForgetVolumeForGeneration(u32 block_handle, u32 expected_generation)
     return false;
 }
 
-bool Fat32ForgetVolumeAt(u32 index)
+bool Fat32ReleaseForeignVolume(u32 index, u64 incarnation)
 {
     // Foreign mounts are read-only and never in slot 0: refuse anything else
     // so a stale or wrong index can never retract the RW system volume.
-    if (index == 0 || index >= kMaxVolumes)
+    if (index == 0 || index >= kMaxVolumes || incarnation == 0)
         return false;
     Fat32MountGuard guard;
-    if (!AtomicLoadRelaxed(&g_volume_used[index]) || !g_volumes[index].mounted_read_only)
+    if (!AtomicLoadRelaxed(&g_volume_used[index]) || !g_volumes[index].mounted_read_only ||
+        g_volumes[index].mount_incarnation != incarnation || (g_volume_claims[index] & ~kProbeClaim) == 0u)
         return false;
-    ForgetUsedSlotLocked(index);
+    if (--g_volume_claims[index] == 0u)
+        ForgetUsedSlotLocked(index);
     return true;
 }
 

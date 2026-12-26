@@ -789,6 +789,10 @@ u64 Fat32SlotGeneration(const Volume& v, u64 slot_pos);
 // Record that slot `slot_pos` was allocated or freed (create, delete, the
 // delete half of rename). Returns the slot's new generation.
 u64 Fat32SlotGenerationBump(const Volume& v, u64 slot_pos);
+// Tell the file-changed hook (Fat32RegisterFileChangedHook) that the file at
+// `slot_pos` changes in this guard hold; 0 = any file of the volume may.
+// Fat32SlotGenerationBump does it for creates, deletes and renames.
+void Fat32NotifyFileChanged(const Volume& v, u64 slot_pos);
 // Absolute byte position of a directory record (`DirEntry::slot_pos`).
 inline u64 Fat32SlotPosition(const Volume& v, u64 sector_lba, u32 off_in_sec)
 {

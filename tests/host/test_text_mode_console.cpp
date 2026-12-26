@@ -172,6 +172,7 @@ void FramebufferEndCompose()
 void FramebufferPresent() {}
 void CursorHide() {}
 void CursorShow() {}
+void WindowInputReleaseAllKeys() {}
 void CompositorLock()
 {
     g_wrong_lock += g_lock_depth != 0 ? 1 : 0;

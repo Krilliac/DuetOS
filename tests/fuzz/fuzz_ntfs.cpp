@@ -81,11 +81,16 @@ u32 ReadSide(const Volume& v, DirEntry* root)
             FUZZ_ASSERT(n <= kList);
             continue;
         }
+        // The read every caller outside the driver makes: by full reference.
+        u64 nread = 0;
+        u64 live_size = 0;
+        if (NtfsReadByReference(v, root[i].mft_reference, root[i].sequence, 0, g_buf, sizeof(g_buf), &nread,
+                                &live_size))
+            FUZZ_ASSERT(nread <= sizeof(g_buf) && nread <= live_size);
         static u8 rec[kMaxMftRecordSize];
         DataLocation loc{};
         if (!NtfsReadMftRecord(v, root[i].mft_reference, rec) || !NtfsResolveData(v, rec, &loc))
             continue;
-        u64 nread = 0;
         (void)NtfsReadFile(v, rec, loc, 0, g_buf, sizeof(g_buf), &nread);
         FUZZ_ASSERT(nread <= sizeof(g_buf));
         (void)NtfsReadFile(v, rec, loc, loc.size_bytes / 2u, g_buf, 700, &nread);

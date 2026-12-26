@@ -264,6 +264,201 @@ int main()
         JsDomContextDestroy(c3);
     }
 
+    // A callback that keeps nothing uses no lasting script memory: a page clock,
+    // a menu that is clicked all day, and clicks nobody listens for.
+    {
+        Arena dom4(g_dom, sizeof(g_dom));
+        const char* html4 = "<div id=out><p id=a>0</p></div><p id=b>0</p><p id=c>0</p>";
+        Node* doc4 = ParseHtml(html4, static_cast<u32>(duetos::core::StrLen(html4)), dom4);
+        JsDomContext* c4 = JsDomContextCreate(doc4, dom4, g_console2, sizeof(g_console2));
+        Check(c4 != nullptr, "context 4 created");
+        if (c4 == nullptr)
+            return 1;
+        const auto run = [&](const char* src)
+        { return static_cast<bool>(JsDomContextRunScript(c4, src, static_cast<u32>(duetos::core::StrLen(src)))); };
+        Node* a = const_cast<Node*>(ById(doc4, "a"));
+        Node* b = const_cast<Node*>(ById(doc4, "b"));
+        JsDomContextSetClock(c4, 1000);
+
+        // 5,000 clicks on a node without a listener.
+        for (u32 i = 0; i < 5000; ++i)
+            JsDomContextDispatchClick(c4, b);
+        Check(run("var n = 0;"), "a script still runs after 5000 unheard clicks");
+
+        // An interval that writes to the page, for 5,000 ticks.
+        Check(run("var iv = setInterval(function () {"
+                  "  var el = document.getElementById('a'); el.textContent = '' + (n++);"
+                  "  el.style.color = n % 2 ? 'red' : 'blue'; el.classList.toggle('on');"
+                  "}, 1000);"),
+              "clock script runs");
+        u64 now = 1000;
+        for (u32 i = 0; i < 5000; ++i)
+            JsDomContextRunTimers(c4, now += 1000);
+        Check(Eq(TextOf(a), "4999"), "the clock shows its 5000th tick");
+
+        // The same through a bound method, a re-armed setTimeout and a promise job.
+        Check(run("clearInterval(iv); n = 0;"
+                  "var o = { k: 0, tick: function () { this.k++; b.textContent = 'k' + this.k;"
+                  "  return { made: 'r' + this.k }; } };"
+                  "var b = document.getElementById('b'), c = document.getElementById('c');"
+                  "var iv2 = setInterval(o.tick.bind(o), 1000);"
+                  "function arm() { n++; c.textContent = 'n' + n; setTimeout(arm, 1000); } arm();"
+                  "var jobs = 0;"
+                  "setInterval(function () { Promise.resolve({ v: 1 }).then(function (x) { jobs += x.v; }); }, 1000);"
+                  "var thrown = 0;"
+                  "setInterval(function () { thrown++; throw new Error('tick ' + thrown); }, 1000);"),
+              "second clock script runs");
+        for (u32 i = 0; i < 5000; ++i)
+            JsDomContextRunTimers(c4, now += 1000);
+        Check(Eq(TextOf(b), "k5000"), "a bound interval callback ran 5000 times");
+        Check(Eq(TextOf(ById(doc4, "c")), "n5001"), "a re-armed timeout ran 5000 times");
+        Check(run("console.log('jobs=' + jobs + ',' + thrown + ';');"), "a script runs after the clocks");
+        Check(Contains(g_console2, "jobs=5000,5000;"), "a promise job ran, and a callback threw, on every tick");
+
+        // A listener that reads the event, then one that throws. It keeps numbers
+        // only: a string or an object stored in an outer variable keeps the memory
+        // of its turn, because the engine has no collector (GAP at HostTurn in
+        // js_dom.cpp; the block below checks that such values stay valid).
+        Check(run("var hits = 0, seen = 0;"
+                  "document.getElementById('out').addEventListener('click', function (e) {"
+                  "  hits++; if (e.type + ':' + e.target.id === 'click:a') seen++; e.preventDefault();"
+                  "  if (hits > 2500) throw new Error('late ' + hits);"
+                  "});"),
+              "listener script runs");
+        bool prevented = true;
+        for (u32 i = 0; i < 5000; ++i)
+            prevented = JsDomContextDispatchClick(c4, a) && prevented;
+        Check(prevented, "every click reached the listener");
+        for (u32 i = 0; i < 5000; ++i)
+            JsDomContextDispatchKey(c4, a, "keydown", "Enter", 13);
+        Check(run("console.log('hits=' + hits + ',' + seen + ';');"), "a script runs after 5000 heard clicks");
+        Check(Contains(g_console2, "hits=5000,5000;"), "the listener counted every click");
+        JsDomContextDestroy(c4);
+    }
+
+    // A path deeper than the inline 64 ancestors: the first dispatch pins its
+    // path buffer in the middle of a turn, the later ones reuse it.
+    {
+        Arena dom6(g_dom, sizeof(g_dom));
+        const char* html6 = "<div id=top></div>";
+        Node* doc6 = ParseHtml(html6, static_cast<u32>(duetos::core::StrLen(html6)), dom6);
+        JsDomContext* c6 = JsDomContextCreate(doc6, dom6, g_console2, sizeof(g_console2));
+        Check(c6 != nullptr, "context 6 created");
+        if (c6 == nullptr)
+            return 1;
+        const auto run = [&](const char* src)
+        { return static_cast<bool>(JsDomContextRunScript(c6, src, static_cast<u32>(duetos::core::StrLen(src)))); };
+        Check(run("var deep = 0, top = document.getElementById('top'), cur = top;"
+                  "for (var i = 0; i < 80; i++) { var d = document.createElement('div'); cur.appendChild(d); cur = d; }"
+                  "cur.setAttribute('id', 'leaf');"
+                  "top.addEventListener('click', function (e) { if (e.target.id === 'leaf') deep++; });"),
+              "deep tree script runs");
+        Node* leaf = const_cast<Node*>(ById(doc6, "leaf"));
+        Check(leaf != nullptr, "the leaf exists");
+        for (u32 i = 0; leaf != nullptr && i < 3000; ++i)
+            JsDomContextDispatchClick(c6, leaf);
+        Check(run("console.log('deep=' + deep + ';');"), "a script runs after 3000 deep clicks");
+        Check(Contains(g_console2, "deep=3000;"), "every deep click bubbled to the top");
+        JsDomContextDestroy(c6);
+    }
+
+    // The edges: a turn that ends with promise jobs still queued, and callbacks
+    // that run when the script memory is already full.
+    {
+        Arena dom7(g_dom, sizeof(g_dom));
+        const char* html7 = "<p id=a>0</p>";
+        Node* doc7 = ParseHtml(html7, static_cast<u32>(duetos::core::StrLen(html7)), dom7);
+        JsDomContext* c7 = JsDomContextCreate(doc7, dom7, g_console2, sizeof(g_console2));
+        Check(c7 != nullptr, "context 7 created");
+        if (c7 == nullptr)
+            return 1;
+        const auto run = [&](const char* src)
+        { return static_cast<bool>(JsDomContextRunScript(c7, src, static_cast<u32>(duetos::core::StrLen(src)))); };
+        Node* a7 = const_cast<Node*>(ById(doc7, "a"));
+        JsDomContextSetClock(c7, 1000);
+        // The first job spends the pump's steps, so the turn ends with the
+        // second one still queued: what that one holds (a closure and a string
+        // made in the turn) must survive until a later checkpoint runs it.
+        Check(run("var spun = 0, word = '', stop = false;"
+                  "setTimeout(function () { let w = 'kept' + spun;"
+                  "  queueMicrotask(function () { spun++; while (!stop) {} });"
+                  "  queueMicrotask(function () { word = w; }); }, 10);"
+                  "document.getElementById('a').addEventListener('click', function () {"
+                  "  var junk = []; for (var i = 0; i < 200; i++) junk.push('j' + i); stop = true; });"),
+              "queued-job script runs");
+        JsDomContextRunTimers(c7, 1010);
+        JsDomContextRunTimers(c7, 1020);
+        // The listener allocates first (over the old turn, had it been given
+        // back), then this dispatch's checkpoint runs the job that was left.
+        JsDomContextDispatchClick(c7, a7);
+        for (u32 i = 0; i < 50; ++i)
+            JsDomContextDispatchKey(c7, a7, "keydown", "Enter", 13);
+        Check(run("console.log('word=' + word + ',' + spun + ';');"), "a script runs after the queued job");
+        Check(Contains(g_console2, "word=kept0,1;"), "the queued job kept its closure");
+
+        // Fill the arena (the fault cannot be caught), then keep the page busy.
+        Check(run("setInterval(function () { document.getElementById('a').textContent = 'full'; }, 1000);"),
+              "interval registered");
+        Check(!run("var hog = []; while (true) hog.push({ a: 1, b: 2 });"), "the arena fills up");
+        u64 now7 = 2000;
+        for (u32 i = 0; i < 200; ++i)
+        {
+            JsDomContextRunTimers(c7, now7 += 1000);
+            JsDomContextDispatchClick(c7, a7);
+            JsDomContextDispatchKey(c7, a7, "keydown", "Enter", 13);
+        }
+        Check(a7 != nullptr && a7->GetAttr("id") != nullptr, "the page survives callbacks on a full arena");
+        JsDomContextDestroy(c7);
+    }
+
+    // What a callback does keep stays valid while later callbacks run.
+    {
+        Arena dom5(g_dom, sizeof(g_dom));
+        const char* html5 = "<div id=out><p id=a>0</p></div><p id=b>0</p>";
+        Node* doc5 = ParseHtml(html5, static_cast<u32>(duetos::core::StrLen(html5)), dom5);
+        JsDomContext* c5 = JsDomContextCreate(doc5, dom5, g_console2, sizeof(g_console2));
+        Check(c5 != nullptr, "context 5 created");
+        if (c5 == nullptr)
+            return 1;
+        const auto run = [&](const char* src)
+        { return static_cast<bool>(JsDomContextRunScript(c5, src, static_cast<u32>(duetos::core::StrLen(src)))); };
+        JsDomContextSetClock(c5, 1000);
+        // Each first tick keeps something another way: a wrapper with its own
+        // property, an event, a listener, a timer closure, a style facade, a
+        // pending promise, an object with a new prototype.
+        Check(run("var log = [], kept = {}, tick = 0;"
+                  "document.getElementById('b').addEventListener('click', function (e) {"
+                  "  if (!kept.ev) { kept.ev = e; e.note = { text: 'note' + tick }; } });"
+                  "setInterval(function () {"
+                  "  tick++;"
+                  "  if (tick === 1) { var el = document.getElementById('a'); el.mine = { v: 'mine' + tick };"
+                  "    kept.style = el.style; kept.set = el.setAttribute; }"
+                  "  if (tick === 2) { let s = 'in' + tick; var el2 = document.getElementById('out');"
+                  "    el2.addEventListener('click', function () { log.push(s); }); }"
+                  "  if (tick === 3) { let t = 'late' + tick; setTimeout(function () { log.push(t); }, 5000); }"
+                  "  if (tick === 4) { document.getElementById('b').click(); }"
+                  "  if (tick === 5) { let v = 'job' + tick;"
+                  "    kept.p = new Promise(function (ok) { kept.ok = ok; });"
+                  "    kept.p.then(function (x) { log.push(v + x); }); }"
+                  "  if (tick === 6) { kept.ok('!' + tick); }"
+                  "  if (tick === 7) { kept.o = {}; Object.setPrototypeOf(kept.o, { hi: 'proto' + tick }); }"
+                  "  var junk = []; for (var i = 0; i < 20; i++) junk.push('x' + i + tick);"
+                  "}, 1000);"),
+              "keeping script runs");
+        for (u64 now = 2000; now < 40000; now += 1000)
+            JsDomContextRunTimers(c5, now);
+        JsDomContextDispatchClick(c5, const_cast<Node*>(ById(doc5, "a")));
+        Check(run("var a = document.getElementById('a'); kept.style.color = 'red'; kept.set.call(a, 'title', 'tt');"
+                  "console.log(a.mine.v, kept.ev.type, kept.ev.note.text, kept.ev.target.id, a.getAttribute('style'),"
+                  "  a.getAttribute('title'), kept.o.hi, log.join('/') + ';');"),
+              "kept values can be read");
+        Check(Contains(g_console2, "mine1 click note4 b color: red; tt proto7 job5!6/late3/in2;"),
+              "kept values are intact");
+        if (g_failures != 0)
+            std::fprintf(stderr, "console: %s\n", g_console2);
+        JsDomContextDestroy(c5);
+    }
+
     if (g_failures != 0)
     {
         std::fprintf(stderr, "%d failure(s)\n", g_failures);

@@ -5,14 +5,18 @@
 #include "arch/x86_64/serial.h"
 #include "arch/x86_64/traps.h"
 #include "cpu/percpu.h"
+#include "diag/panic_key.h"
+#include "diag/panic_wait.h"
 #include "drivers/gpu/display_power.h"
 #include "drivers/video/framebuffer.h"
+#include "drivers/watchdog/watchdog.h"
 #include "log/klog.h"
 #include "mm/frame_allocator.h"
 #include "mm/kheap.h"
 #include "mm/kstack.h"
 #include "sched/sched.h"
 #include "time/tick.h"
+#include "time/timekeeper.h"
 #include "util/build_config.h"
 #include "util/symbols.h"
 
@@ -594,33 +598,42 @@ bool Read8042Byte(u8& out)
     // Poll the 8042 status port forever. We don't have IRQs
     // (CLI was held by the panic path; even if STI were issued,
     // re-entering the keyboard ISR from a panicked kernel would
-    // be a worse outcome than this polling loop). Once any
-    // keypress arrives, write 0xFE to port 0x64 to issue a
-    // controller reset — every BIOS / UEFI / virtual board the
-    // framebuffer console supports respects it.
-    for (;;)
+    // be a worse outcome than this polling loop). Once a key is
+    // pressed (panic_key.h: not one from before the screen),
+    // write 0xFE to port 0x64 to issue a controller reset —
+    // every BIOS / UEFI / virtual board the framebuffer console
+    // supports respects it.
+    PanicKeys keys = {};
+    const u64 start_ns = time::MonotonicNs();
+    bool settled = false;
+    for (u64 polls = 0;; ++polls)
     {
+        settled = settled || PanicKeySettled(start_ns, time::MonotonicNs(), polls);
         u8 byte = 0;
-        if (Read8042Byte(byte))
+        if (Read8042Byte(byte) && PanicKeyWentDown(keys, byte) && settled)
         {
-            // Break-codes (high bit set) are key releases; ignore
-            // them so the user doesn't get a reset on the
-            // release of the key they were already holding when
-            // we entered the BSOD.
-            if ((byte & 0x80) == 0)
+            arch::SerialWrite("[bsod] key received — issuing 8042 reset\n");
+            arch::Outb(0x64, 0xFE);
+            // The reset takes a few microseconds. Spin
+            // through HLT in case it doesn't arrive.
+            for (;;)
             {
-                arch::SerialWrite("[bsod] key received — issuing 8042 reset\n");
-                arch::Outb(0x64, 0xFE);
-                // The reset takes a few microseconds. Spin
-                // through HLT in case it doesn't arrive.
-                for (;;)
-                {
-                    asm volatile("hlt");
-                }
+                asm volatile("hlt");
             }
         }
         asm volatile("pause" ::: "memory");
     }
+}
+
+// At most 72 characters: the narrowest screen is 640 pixels wide.
+const char* FooterText()
+{
+    // With a GDB stub, the machine takes no key until the debugger continues.
+    if (PanicWaitArmed())
+        return "STOPPED FOR A DEBUGGER (panic_wait=gdb), THEN ANY KEY REBOOTS";
+    return drivers::watchdog::WatchdogResetsAfterPanic()
+               ? "PRESS ANY KEY TO REBOOT (the watchdog reboots by itself in 64 s)"
+               : "PRESS ANY KEY TO REBOOT (the kernel will issue 8042 reset)";
 }
 
 } // namespace
@@ -756,11 +769,16 @@ void BsodRender(const char* subsystem, const char* message, duetos::u64 rip, due
     // Footer strip.
     const u32 footer_y = (H > 40) ? (H - 40) : 0;
     drivers::video::FramebufferFillRect(0, footer_y, W, 40, kAccentBlue);
-    DrawString(kPanelPad, footer_y + 14, "PRESS ANY KEY TO REBOOT (the kernel will issue 8042 reset)", kInkWhite,
-               kAccentBlue);
+    DrawString(kPanelPad, footer_y + 14, FooterText(), kInkWhite, kAccentBlue);
 
     drivers::video::FramebufferPresent();
+}
 
+void BsodWaitForKey()
+{
+    // No screen, so nobody was asked to press a key.
+    if (!drivers::video::FramebufferAvailable())
+        return;
     arch::SerialWrite("[bsod] rendered — waiting for keypress to reboot\n");
     WaitForKeyAndReset();
 }

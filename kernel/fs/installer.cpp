@@ -3,14 +3,13 @@
  *
  * Companion to installer.h. Drives the GPT-init + FAT32-format +
  * mount + ESP-staging sequence that turns a blank block device into
- * a DuetOS install layout. It stages the experimental direct UEFI
- * loader, optional kernel bytes, and GRUB configuration, but does not
- * install GRUB's BIOS/EFI boot images. The resulting disk is layout
- * preparation only, not a supported bootable installation.
+ * a DuetOS install layout: GRUB at the UEFI removable-media path, the
+ * kernel in both boot slots and the generated GRUB configuration. The
+ * disk starts under UEFI; nothing is installed for BIOS firmware.
  *
  * Failure semantics: every step before the GPT write is purely
- * validation; the disk is not touched until we've gated on
- * writability + size. After the GPT write the disk is committed
+ * validation; the disk is not touched until every refusal in
+ * installer.h has been checked. After the GPT write the disk is committed
  * and a partial failure leaves an inconsistent state that the
  * operator must repair (or re-run the installer). The Status
  * codes in installer.h let callers report exactly which stage
@@ -20,11 +19,13 @@
 #include "fs/installer.h"
 
 #include "arch/x86_64/serial.h"
+#include "core/boot_cmdline.h"
 #include "core/panic.h"
 #include "drivers/storage/block.h"
 #include "fs/boot_slot.h"
 #include "fs/duetfs.h"
 #include "fs/duetfs/include/duetfs.h"
+#include "fs/exfat.h"
 #include "fs/fat32.h"
 #include "fs/fat32_internal.h"
 #include "fs/gpt.h"
@@ -54,19 +55,6 @@ constexpr u32 InstallerMountKey(FsType fs_type, u32 block_handle, u32 fat32_volu
 {
     return fs_type == FsType::Fat32 ? fat32_volume_idx : block_handle;
 }
-
-// EFI System Partition: C12A7328-F81F-11D2-BA4B-00A0C93EC93B
-constexpr u8 kEspTypeGuid[gpt::kGuidBytes] = {
-    0x28, 0x73, 0x2A, 0xC1, 0x1F, 0xF8, 0xD2, 0x11, 0xBA, 0x4B, 0x00, 0xA0, 0xC9, 0x3E, 0xC9, 0x3B,
-};
-
-// Microsoft Basic Data: EBD0A0A2-B9E5-4433-87C0-68B6B72699C7. Used
-// for the system partition because Windows + Linux fdisk both
-// recognise it; a DuetOS-private system-partition GUID would force
-// every external tool that wants to read our disk to know our type.
-constexpr u8 kSystemTypeGuid[gpt::kGuidBytes] = {
-    0xA2, 0xA0, 0xD0, 0xEB, 0xE5, 0xB9, 0x33, 0x44, 0x87, 0xC0, 0x68, 0xB6, 0xB7, 0x26, 0x99, 0xC7,
-};
 
 void FillRandomGuid(u8 out[gpt::kGuidBytes])
 {
@@ -172,7 +160,7 @@ bool EnsureEspDir(const fat32::Volume* vol, const char* dir_path)
 }
 
 bool WriteEspBootSkeleton(const fat32::Volume* vol, const u8* explicit_efi_bytes, u64 explicit_efi_len,
-                          bool allow_ramfs_fallback, bool* out_efi_staged)
+                          bool allow_ramfs_fallback, bool* out_efi_staged, const StageProgress& progress)
 {
     if (out_efi_staged != nullptr)
         *out_efi_staged = false;
@@ -202,7 +190,7 @@ bool WriteEspBootSkeleton(const fat32::Volume* vol, const u8* explicit_efi_bytes
     }
     if (efi_bytes != nullptr && efi_len > 0)
     {
-        if (!StageFileVerified(vol, "/EFI/BOOT/BOOTX64.EFI", efi_bytes, efi_len))
+        if (!StageFileWithProgress(vol, "/EFI/BOOT/BOOTX64.EFI", efi_bytes, efi_len, InstallStep::BootLoader, progress))
             return false;
         if (out_efi_staged != nullptr)
             *out_efi_staged = true;
@@ -210,12 +198,14 @@ bool WriteEspBootSkeleton(const fat32::Volume* vol, const u8* explicit_efi_bytes
     return true;
 }
 
+constexpr char kSystemSentinelPath[] = "/boot/.duetos-installed";
+constexpr char kDuetFsSentinelPath[] = "/etc/installed";
+
 bool WriteDuetFsSystemSentinel(const duetfs::Device* dev)
 {
     if (dev == nullptr || dev->read == nullptr || dev->write == nullptr || dev->read_only != 0)
         return false;
     constexpr char kEtcDir[] = "/etc";
-    constexpr char kSentinelPath[] = "/etc/installed";
     u32 etc_node = 0;
     const u32 dir_st = duetfs::duetfs_create_path(dev, reinterpret_cast<const u8*>(kEtcDir), sizeof(kEtcDir),
                                                   duetfs::kKindDir, &etc_node);
@@ -223,15 +213,15 @@ bool WriteDuetFsSystemSentinel(const duetfs::Device* dev)
         return false;
 
     u32 sentinel_node = 0;
-    const u32 file_st = duetfs::duetfs_create_path(dev, reinterpret_cast<const u8*>(kSentinelPath),
-                                                   sizeof(kSentinelPath), duetfs::kKindFile, &sentinel_node);
+    const u32 file_st = duetfs::duetfs_create_path(dev, reinterpret_cast<const u8*>(kDuetFsSentinelPath),
+                                                   sizeof(kDuetFsSentinelPath), duetfs::kKindFile, &sentinel_node);
     if (file_st != duetfs::kStatusOk)
     {
         if (file_st != duetfs::kStatusNameExists)
             return false;
         duetfs::LookupResult lr{};
-        if (duetfs::duetfs_lookup(dev, reinterpret_cast<const u8*>(kSentinelPath), sizeof(kSentinelPath), &lr) !=
-                duetfs::kStatusOk ||
+        if (duetfs::duetfs_lookup(dev, reinterpret_cast<const u8*>(kDuetFsSentinelPath), sizeof(kDuetFsSentinelPath),
+                                  &lr) != duetfs::kStatusOk ||
             lr.kind != duetfs::kKindFile)
             return false;
         sentinel_node = lr.node_id;
@@ -243,8 +233,18 @@ bool WriteDuetFsSystemSentinel(const duetfs::Device* dev)
     return wr_st == duetfs::kStatusOk && written == payload_len;
 }
 
-bool WriteSystemSentinel(const fat32::Volume* vol, const u8* explicit_kern_bytes, u64 explicit_kern_len,
-                         bool allow_ramfs_fallback)
+bool WriteSystemSentinel(const fat32::Volume* vol)
+{
+    if (vol == nullptr)
+        return false;
+    SystemFileWriteScope system_scope(vol); // as in StageFallbackKernel
+    return EnsureEspDir(vol, "/boot") &&
+           WriteFileReplacing(vol, kSystemSentinelPath, kSystemSentinelPayload, sizeof(kSystemSentinelPayload) - 1);
+}
+
+// The kernel of the legacy single-kernel menu entry, on the system partition.
+bool StageFallbackKernel(const fat32::Volume* vol, const u8* explicit_kern_bytes, u64 explicit_kern_len,
+                         bool allow_ramfs_fallback, const StageProgress& progress)
 {
     if (vol == nullptr)
         return false;
@@ -253,11 +253,7 @@ bool WriteSystemSentinel(const fat32::Volume* vol, const u8* explicit_kern_bytes
     SystemFileWriteScope system_scope(vol);
     if (!EnsureEspDir(vol, "/boot"))
         return false;
-    const u64 sentinel_len = sizeof(kSystemSentinelPayload) - 1;
-    if (!WriteFileReplacing(vol, "/boot/.duetos-installed", kSystemSentinelPayload, sentinel_len))
-        return false;
-    // Optional legacy single-kernel write. Uses explicit kernel bytes when
-    // supplied, otherwise falls back to the `.incbin` stage-1 kernel ELF
+    // Explicit kernel bytes when supplied, otherwise the `.incbin` stage-1 kernel ELF
     // when DUETOS_INSTALLER_KERNEL_EMBED is ON.
     const u8* kern_bytes = explicit_kern_bytes;
     u64 kern_len = explicit_kern_len;
@@ -268,7 +264,8 @@ bool WriteSystemSentinel(const fat32::Volume* vol, const u8* explicit_kern_bytes
     }
     if (kern_bytes != nullptr && kern_len > 0)
     {
-        if (!StageFileVerified(vol, "/boot/duetos-kernel.elf", kern_bytes, kern_len))
+        if (!StageFileWithProgress(vol, "/boot/duetos-kernel.elf", kern_bytes, kern_len, InstallStep::SystemFiles,
+                                   progress))
             return false;
     }
     return true;
@@ -322,7 +319,89 @@ bool StageFileVerified(const fat32::Volume* vol, const char* path, const u8* byt
     return true;
 }
 
-bool StageBootArtifacts(const fat32::Volume* esp_vol, const BootArtifacts* artifacts, BootStageReport* out_report)
+bool StageFileWithProgress(const fat32::Volume* vol, const char* path, const u8* bytes, u64 len, InstallStep step,
+                           const StageProgress& progress)
+{
+    fat32::DirEntry entry{};
+    if (progress.fn == nullptr || vol == nullptr || path == nullptr || bytes == nullptr || len == 0 ||
+        fat32::Fat32LookupPath(vol, path, &entry))
+        return StageFileVerified(vol, path, bytes, len);
+    SystemFileWriteScope system_scope(vol);
+    // A chunk is as large as the disk is fast: 256 KiB takes milliseconds on
+    // NVMe and half a minute on a bad USB stick. An append costs the same few
+    // dozen commands whatever its size, so take the largest chunk that stays
+    // under 3 s: doubled after at most 1.5 s, halved past 3 s.
+    constexpr u64 kMinChunk = 16 * 1024;
+    constexpr u64 kMaxChunk = 256 * 1024;
+    constexpr u64 kQuickTicks = 150;
+    constexpr u64 kSlowTicks = 300;
+    u64 write_chunk = kMinChunk;
+    // USB sticks drop a transfer now and then. Giving up would cost the copy, and
+    // deleting the part already written takes minutes on such a stick.
+    u32 retries = 3;
+    const u64 total = len * 2; // write, then read back
+    for (u64 off = 0; off < len;)
+    {
+        const u64 want = (len - off < write_chunk) ? (len - off) : write_chunk;
+        const u64 started = sched::SchedNowTicks();
+        const i64 wrote = (off == 0) ? fat32::Fat32CreateAtPath(vol, path, bytes, want)
+                                     : fat32::Fat32AppendAtPath(vol, path, bytes + off, want);
+        if (wrote != static_cast<i64>(want))
+        {
+            core::LogWithValue(core::LogLevel::Warn, "fs/installer", "StageFileWithProgress: write failed at offset",
+                               off);
+            // Again only when the file is no longer than before. Fat32AppendAtPath
+            // links clusters before it stores the size, so a write that failed in
+            // between leaves clusters behind the end. The next append has to
+            // reuse them; one that writes behind them instead leaves a file that
+            // the read-back below rejects.
+            const bool exists = fat32::Fat32LookupPath(vol, path, &entry);
+            if (retries != 0 && (off == 0 ? !exists : exists && entry.size_bytes == off))
+            {
+                --retries;
+                continue;
+            }
+            (void)fat32::Fat32DeleteAtPath(vol, path);
+            return false;
+        }
+        off += want;
+        const u64 took = sched::SchedNowTicks() - started;
+        if (took <= kQuickTicks && write_chunk < kMaxChunk)
+            write_chunk *= 2;
+        else if (took > kSlowTicks && write_chunk > kMinChunk)
+            write_chunk /= 2;
+        progress.fn(progress.ctx, step, off, total);
+    }
+    bool same = fat32::Fat32Sync(vol) && fat32::Fat32LookupPath(vol, path, &entry) && entry.size_bytes == len;
+    u8 chunk[4096];
+    for (u64 off = 0; same && off < len;)
+    {
+        const u64 want = (len - off < sizeof(chunk)) ? (len - off) : sizeof(chunk);
+        same = fat32::Fat32ReadAt(vol, &entry, off, chunk, want) == static_cast<i64>(want);
+        if (!same && retries != 0)
+        {
+            --retries;
+            same = true;
+            continue;
+        }
+        for (u64 i = 0; same && i < want; ++i)
+            same = chunk[i] == bytes[off + i];
+        if (!same)
+        {
+            core::LogWithValue(core::LogLevel::Warn, "fs/installer", "StageFileWithProgress: read-back differs near",
+                               off);
+            break;
+        }
+        off += want;
+        progress.fn(progress.ctx, step, len + off, total);
+    }
+    if (!same)
+        (void)fat32::Fat32DeleteAtPath(vol, path);
+    return same;
+}
+
+bool StageBootArtifacts(const fat32::Volume* esp_vol, const BootArtifacts* artifacts, BootStageReport* out_report,
+                        const StageProgress& progress)
 {
     namespace bs = fs::boot_slot;
     if (esp_vol == nullptr)
@@ -336,14 +415,28 @@ bool StageBootArtifacts(const fat32::Volume* esp_vol, const BootArtifacts* artif
     const u8* efi_bytes = (artifacts != nullptr) ? artifacts->efi_bytes : nullptr;
     const u64 efi_size = (artifacts != nullptr) ? artifacts->efi_size : 0;
     const u8* kern_a_bytes = (artifacts != nullptr) ? artifacts->kernel_a_bytes : nullptr;
-    const u64 kern_a_size = (artifacts != nullptr) ? artifacts->kernel_a_size : 0;
+    u64 kern_a_size = (artifacts != nullptr) ? artifacts->kernel_a_size : 0;
     const u8* kern_b_bytes = (artifacts != nullptr) ? artifacts->kernel_b_bytes : nullptr;
-    const u64 kern_b_size = (artifacts != nullptr) ? artifacts->kernel_b_size : 0;
+    u64 kern_b_size = (artifacts != nullptr) ? artifacts->kernel_b_size : 0;
+    if (allow_fallback && (kern_a_bytes == nullptr || kern_a_size == 0) &&
+        (kern_b_bytes == nullptr || kern_b_size == 0))
+    {
+        // Both slots, so both A/B GRUB entries point at a verified kernel. Empty
+        // (0 bytes) in a build that embeds none.
+        kern_a_bytes = kern_b_bytes = RamfsKernelElfBytes();
+        kern_a_size = kern_b_size = RamfsKernelElfSize();
+    }
     const bs::GrubRootConfig* grub_root = (artifacts != nullptr) ? artifacts->grub_root : nullptr;
     const u64 initial_epoch = (artifacts != nullptr) ? artifacts->initial_epoch : 0;
 
     BootStageReport rep{};
-    if (!WriteEspBootSkeleton(esp_vol, efi_bytes, efi_size, allow_fallback, &rep.efi_staged))
+    const auto step = [&](InstallStep s)
+    {
+        if (progress.fn != nullptr)
+            progress.fn(progress.ctx, s, 0, 0);
+    };
+    step(InstallStep::BootLoader);
+    if (!WriteEspBootSkeleton(esp_vol, efi_bytes, efi_size, allow_fallback, &rep.efi_staged, progress))
     {
         core::Log(core::LogLevel::Error, "fs/installer", "StageBootArtifacts: ESP boot-skeleton write failed");
         return false;
@@ -360,56 +453,41 @@ bool StageBootArtifacts(const fat32::Volume* esp_vol, const BootArtifacts* artif
     slot_state.installed_epoch = initial_epoch;
     bs::Slot staged = bs::Slot::kInvalid;
 
-    const bool has_explicit_a = (kern_a_bytes != nullptr && kern_a_size > 0);
-    const bool has_explicit_b = (kern_b_bytes != nullptr && kern_b_size > 0);
-
-    if (has_explicit_a || has_explicit_b)
+    // A copy that fails ends the staging before the slot record is written, so
+    // no record names a slot whose kernel is not there. With no kernel at all
+    // (InstallOptions::layout_only in a build without one) the record names slot
+    // A, where the developer's own kernel goes.
+    if (kern_a_bytes != nullptr && kern_a_size > 0)
     {
-        if (has_explicit_a)
+        step(InstallStep::KernelA);
+        rep.slot_a_staged = StageFileWithProgress(esp_vol, bs::SlotKernelPath(bs::Slot::kA), kern_a_bytes, kern_a_size,
+                                                  InstallStep::KernelA, progress);
+        if (!rep.slot_a_staged)
         {
-            rep.slot_a_staged = StageFileVerified(esp_vol, bs::SlotKernelPath(bs::Slot::kA), kern_a_bytes, kern_a_size);
-            if (!rep.slot_a_staged)
-                return false;
-            staged = bs::Slot::kA;
+            core::Log(core::LogLevel::Error, "fs/installer", "StageBootArtifacts: slot A kernel copy failed");
+            return false;
         }
-        if (has_explicit_b)
+        staged = bs::Slot::kA;
+    }
+    if (kern_b_bytes != nullptr && kern_b_size > 0)
+    {
+        step(InstallStep::KernelB);
+        rep.slot_b_staged = StageFileWithProgress(esp_vol, bs::SlotKernelPath(bs::Slot::kB), kern_b_bytes, kern_b_size,
+                                                  InstallStep::KernelB, progress);
+        if (!rep.slot_b_staged)
         {
-            rep.slot_b_staged = StageFileVerified(esp_vol, bs::SlotKernelPath(bs::Slot::kB), kern_b_bytes, kern_b_size);
-            if (!rep.slot_b_staged)
-                return false;
+            core::Log(core::LogLevel::Error, "fs/installer", "StageBootArtifacts: slot B kernel copy failed");
+            return false;
+        }
+        staged = bs::Slot::kB;
+        fat32::DirEntry kernel_a{};
+        if (rep.slot_a_staged || fat32::Fat32LookupPath(esp_vol, bs::SlotKernelPath(bs::Slot::kA), &kernel_a))
             slot_state = bs::BeginInstallWithEpoch(slot_state, bs::Slot::kB, initial_epoch);
-            staged = bs::Slot::kB;
-        }
-    }
-    else if (allow_fallback)
-    {
-        const u8* slot_kern_bytes = RamfsKernelElfBytes();
-        const u64 slot_kern_len = RamfsKernelElfSize();
-        if (slot_kern_bytes != nullptr && slot_kern_len > 0)
-        {
-            // Seed slot A (active/fallback) and stage slot B (inactive target)
-            // so both A/B GRUB menuentries point at verified kernel ELFs.
-            rep.slot_a_staged =
-                StageFileVerified(esp_vol, bs::SlotKernelPath(bs::Slot::kA), slot_kern_bytes, slot_kern_len);
-            const bs::Slot target = bs::Other(slot_state.active);
-            rep.slot_b_staged = StageFileVerified(esp_vol, bs::SlotKernelPath(target), slot_kern_bytes, slot_kern_len);
-            if (rep.slot_b_staged)
-            {
-                slot_state = bs::BeginInstallWithEpoch(slot_state, target, initial_epoch);
-                staged = target;
-            }
-            else if (rep.slot_a_staged)
-            {
-                staged = bs::Slot::kA;
-            }
-            else
-            {
-                core::Log(core::LogLevel::Warn, "fs/installer",
-                          "StageBootArtifacts: slot-kernel stage/validate failed — legacy entry remains the boot path");
-            }
-        }
+        else // the only kernel there is: nothing to fall back to
+            slot_state.active = slot_state.last_healthy = bs::Slot::kB;
     }
 
+    step(InstallStep::BootMenu);
     if (!PersistSlotStateWithRoot(esp_vol, slot_state, grub_root))
     {
         core::Log(core::LogLevel::Error, "fs/installer", "StageBootArtifacts: ESP grub.cfg/slot-state write failed");
@@ -802,6 +880,32 @@ const char* StatusName(Status s)
         return "EspGrubCfgWriteFailed";
     case Status::SystemVolumeRecordFailed:
         return "SystemVolumeRecordFailed";
+    case Status::NoKernelImage:
+        return "NoKernelImage";
+    case Status::NoBootLoader:
+        return "NoBootLoader";
+    case Status::DiskInUse:
+        return "DiskInUse";
+    case Status::NotWholeDisk:
+        return "NotWholeDisk";
+    case Status::UnsupportedSectorSize:
+        return "UnsupportedSectorSize";
+    case Status::DiskChanged:
+        return "DiskChanged";
+    case Status::NotAuthorized:
+        return "NotAuthorized";
+    case Status::InstallMedia:
+        return "InstallMedia";
+    case Status::DiskTooLarge:
+        return "DiskTooLarge";
+    case Status::DiskUnreadable:
+        return "DiskUnreadable";
+    case Status::MountPointInUse:
+        return "MountPointInUse";
+    case Status::SystemFilesFailed:
+        return "SystemFilesFailed";
+    case Status::DetachFailed:
+        return "DetachFailed";
     }
     return "?";
 }
@@ -842,13 +946,488 @@ bool IsPartitionViewOf(u32 view, u32 disk, u64 first_lba, u64 last_lba)
            storage::BlockDeviceSectorCount(view) == last_lba - first_lba + 1;
 }
 
+// The whole disk behind a block handle: itself, or a partition view's parent.
+u32 WholeDiskOf(u32 handle)
+{
+    u32 parent = storage::kBlockHandleInvalid;
+    u64 first = 0;
+    return storage::BlockDevicePartitionOf(handle, &parent, &first) ? parent : handle;
+}
+
+// The block device under a mount, kBlockHandleInvalid when it has none.
+// MountEntry::block_handle is a per-backend key (see InstallerMountKey).
+u32 MountDevice(const MountEntry& e)
+{
+    switch (e.fs_type)
+    {
+    case FsType::Fat32:
+    {
+        const fat32::Volume* v = fat32::Fat32Volume(e.block_handle);
+        return (v != nullptr) ? v->block_handle : storage::kBlockHandleInvalid;
+    }
+    case FsType::Exfat:
+    {
+        const exfat::Volume* v = exfat::ExfatVolumeByIndex(e.block_handle - 1u);
+        return (v != nullptr) ? v->block_handle : storage::kBlockHandleInvalid;
+    }
+    case FsType::DuetFs:
+    case FsType::Ext4:
+    case FsType::Ntfs:
+        return e.block_handle;
+    case FsType::Ramfs:
+    case FsType::RamVol:
+    case FsType::Smb2:
+    case FsType::Nfs3:
+        break;
+    }
+    return storage::kBlockHandleInvalid;
+}
+
+bool NoteMountOnDisk(const MountEntry& e, MountId, void* cookie)
+{
+    auto* d = static_cast<TargetDisk*>(cookie);
+    const u32 dev = MountDevice(e);
+    if (dev >= storage::BlockDeviceCount() || WholeDiskOf(dev) != d->handle)
+        return true;
+    PlanText(d->mounted_at, sizeof(d->mounted_at)).Add(e.mount_point);
+    return false;
+}
+
+PartKind PartKindOf(const u8* type_guid)
+{
+    if (PlanGuidEq(type_guid, kPlanEspGuid))
+        return PartKind::EfiSystem;
+    if (PlanGuidEq(type_guid, kPlanBasicDataGuid))
+        return PartKind::BasicData;
+    if (PlanGuidEq(type_guid, kPlanMsReservedGuid))
+        return PartKind::MicrosoftReserved;
+    if (PlanGuidEq(type_guid, kPlanWinRecoveryGuid))
+        return PartKind::WindowsRecovery;
+    if (PlanGuidEq(type_guid, kPlanLinuxDataGuid))
+        return PartKind::LinuxData;
+    if (PlanGuidEq(type_guid, gpt::kDuetFsTypeGuid))
+        return PartKind::DuetFs;
+    if (PlanGuidEq(type_guid, gpt::kDuetCrashDumpTypeGuid))
+        return PartKind::DuetCrashDump;
+    return PartKind::Other;
+}
+
+// BlockDeviceGeneration of each disk that an install of this session started to
+// erase and did not finish; 0 = none. Such a disk passed CheckTarget and lost its
+// partition table to us, so the running system was not started from it, whatever
+// DuetOS partitions it carries now. A replacement in the slot has another
+// generation. Guarded by the storage-pass mutex.
+constinit u32 g_unfinished_generation[storage::kBlockMaxDevices] = {};
+
+bool UnfinishedInstallOn(const TargetDisk& d)
+{
+    return d.handle < storage::kBlockMaxDevices && d.generation != 0u &&
+           g_unfinished_generation[d.handle] == d.generation;
+}
+
+// The ISO's GRUB menu (boot/grub/grub.cfg) adds the word to every entry; the
+// menu of an installed disk (boot_slot.cpp) never does.
+bool StartedFromInstallMedia()
+{
+    return core::CmdlineMatches(core::FindBootCmdline(0), "install-media", "1");
+}
+
+bool HoldsDuetOsBootFile(const fat32::Volume* v)
+{
+    const char* const paths[] = {kSystemVolumeRecordPath, boot_slot::kSlotStateFilePath,
+                                 boot_slot::SlotKernelPath(boot_slot::Slot::kA),
+                                 boot_slot::SlotKernelPath(boot_slot::Slot::kB), "/boot/duetos-kernel.elf"};
+    for (const char* path : paths)
+    {
+        fat32::DirEntry e{};
+        if (fat32::Fat32LookupPath(v, path, &e))
+            return true;
+    }
+    return false;
+}
+
+// Could the running system, started from SOME installed disk, be on `d`? Which
+// disk GRUB loaded the kernel from is not known (`slot=` is absent on the
+// legacy menu entry, and two installs leave the system volume undecided), so
+// every doubt counts as yes.
+bool MayHoldRunningSystem(const TargetDisk& d)
+{
+    const fat32::Volume* const system = fat32::Fat32SystemVolume();
+    const fat32::Volume* const esp = fat32::Fat32EspVolume();
+    const bool undecided = system == nullptr;
+    if (UnfinishedInstallOn(d))
+    {
+        // Only a storage pass that has since picked a volume on it as the
+        // system's makes it one the system uses.
+        return (system != nullptr && WholeDiskOf(system->block_handle) == d.handle) ||
+               (esp != nullptr && WholeDiskOf(esp->block_handle) == d.handle);
+    }
+    if (undecided && (d.contents == DiskContents::Other || d.contents == DiskContents::Unknown))
+        return true;
+    for (u32 i = 0; i < d.part_count; ++i)
+    {
+        if (d.parts[i] == PartKind::DuetCrashDump || d.parts[i] == PartKind::DuetFs ||
+            (undecided && d.parts[i] == PartKind::EfiSystem))
+            return true;
+    }
+    for (u32 i = 0; i < fat32::Fat32VolumeCount(); ++i)
+    {
+        const fat32::Volume* v = fat32::Fat32Volume(i);
+        if (v != nullptr && WholeDiskOf(v->block_handle) == d.handle &&
+            (undecided || v == system || v == esp || HoldsDuetOsBootFile(v)))
+            return true;
+    }
+    return false;
+}
+
+// Fills contents, parts and install_media of a live device.
+void ReadContents(TargetDisk* out)
+{
+    bool ours = false; // carries a DuetOS partition type
+    for (u32 i = 0; i < gpt::GptDiskCount() && out->contents != DiskContents::Gpt; ++i)
+    {
+        const gpt::Disk* d = gpt::GptDisk(i);
+        if (d == nullptr || d->block_handle != out->handle)
+            continue;
+        out->contents = DiskContents::Gpt;
+        for (u32 p = 0; p < d->partition_count && p < kPlanMaxParts; ++p)
+        {
+            const PartKind kind = PartKindOf(d->partitions[p].type_guid);
+            out->parts[out->part_count++] = kind;
+            ours = ours || kind == PartKind::DuetCrashDump || kind == PartKind::DuetFs;
+        }
+    }
+    u8 head[4096];
+    if (out->sector_size < 512 || out->sector_size > sizeof(head))
+        return;
+    const u32 sectors = static_cast<u32>(sizeof(head) / out->sector_size);
+    // An install over the ISO leaves its descriptor behind in the reserved
+    // sectors of the new ESP, hence `ours`. A read error is not "no ISO": the
+    // disk stays Unknown, which CheckTarget refuses.
+    if (!ours && kIsoDescriptorOffset % out->sector_size == 0 &&
+        out->sector_count >= kIsoDescriptorOffset / out->sector_size + sectors)
+    {
+        if (storage::BlockDeviceReadForGeneration(out->handle, out->generation, kIsoDescriptorOffset / out->sector_size,
+                                                  sectors, head) < 0)
+        {
+            out->contents = DiskContents::Unknown;
+            return;
+        }
+        out->install_media = IsInstallMediaDescriptor(head);
+    }
+    if (out->contents == DiskContents::Gpt || out->sector_count < sectors)
+        return;
+    // Blank is said only after both ends: btrfs and Linux MD start behind the
+    // first 4 KiB, older MD formats keep their one block in the last 128 KiB.
+    const u64 end_span = 128 * 1024 / out->sector_size;
+    const u64 last = out->sector_count - sectors;
+    for (u64 lba = 0;;)
+    {
+        if (storage::BlockDeviceReadForGeneration(out->handle, out->generation, lba, sectors, head) < 0)
+            return;
+        // Only what was read: 520-byte sectors do not fill the buffer.
+        for (u32 i = 0; i < sectors * out->sector_size; ++i)
+        {
+            if (head[i] != 0)
+            {
+                out->contents = DiskContents::Other;
+                return;
+            }
+        }
+        if (lba == last)
+            break;
+        lba += sectors;
+        if (lba >= end_span && out->sector_count > end_span && lba < out->sector_count - end_span)
+            lba = out->sector_count - end_span;
+        if (lba > last)
+            lba = last;
+    }
+    out->contents = DiskContents::Blank;
+}
+
+Status StatusOfProblem(TargetProblem p)
+{
+    switch (p)
+    {
+    case TargetProblem::None:
+        return Status::Ok;
+    case TargetProblem::Gone:
+        return Status::InvalidHandle;
+    case TargetProblem::Partition:
+    case TargetProblem::MemoryDisk:
+        return Status::NotWholeDisk;
+    case TargetProblem::ReadOnly:
+        return Status::NotWritable;
+    case TargetProblem::SectorSize:
+        return Status::UnsupportedSectorSize;
+    case TargetProblem::TooSmall:
+        return Status::DiskTooSmall;
+    case TargetProblem::TooLarge:
+        return Status::DiskTooLarge;
+    case TargetProblem::Unreadable:
+        return Status::DiskUnreadable;
+    case TargetProblem::RunsSystem:
+    case TargetProblem::Mounted:
+        return Status::DiskInUse;
+    case TargetProblem::InstallMedia:
+        return Status::InstallMedia;
+    }
+    return Status::InvalidHandle;
+}
+
+struct MountsOnDisk
+{
+    u32 disk;
+    u32 count;
+    MountId ids[kMaxMounts];
+};
+
+bool CollectMountOnDisk(const MountEntry& e, MountId id, void* cookie)
+{
+    auto* m = static_cast<MountsOnDisk*>(cookie);
+    const u32 dev = MountDevice(e);
+    if (dev < storage::BlockDeviceCount() && WholeDiskOf(dev) == m->disk && m->count < kMaxMounts)
+        m->ids[m->count++] = id;
+    return true;
+}
+
+// `--replace`: drop the mounts and FAT32 volumes that live on `disk`, so
+// nothing keeps writing through them while the disk is laid out anew.
+bool DetachDiskVolumes(u32 disk)
+{
+    MountsOnDisk found{disk, 0, {}};
+    VfsMountEnumerate(&CollectMountOnDisk, &found);
+    for (u32 i = 0; i < found.count; ++i)
+    {
+        if (!VfsUmount(found.ids[i]))
+            return false;
+    }
+    for (u32 i = 0; i < fat32::Fat32VolumeCount(); ++i)
+    {
+        const fat32::Volume* v = fat32::Fat32Volume(i);
+        if (v != nullptr && WholeDiskOf(v->block_handle) == disk &&
+            !fat32::Fat32ForgetVolumeForGeneration(v->block_handle, v->block_generation))
+            return false;
+    }
+    return true;
+}
+
+// MountEntry::mount_seq of the /esp and /system that the last finished install
+// of this session mounted; 0 = none. `mount -t` accepts these paths as well, so
+// the path alone does not say whose mount it is. Guarded by the storage-pass
+// mutex.
+constinit u32 g_install_mount_seq[2] = {};
+
+struct InstallMountPoints
+{
+    // What an earlier install left there.
+    u32 count = 0;
+    MountId ids[2] = {};
+    // Everything else, by the whole disk under it (kBlockHandleInvalid: none).
+    u32 foreign_count = 0;
+    u32 foreign_disks[2] = {};
+};
+
+bool CollectInstallMountPoint(const MountEntry& e, MountId id, void* cookie)
+{
+    auto* m = static_cast<InstallMountPoints*>(cookie);
+    const bool esp = PlanStrEq(e.mount_point, "/esp");
+    if (!esp && !PlanStrEq(e.mount_point, "/system"))
+        return true;
+    // One mount per path (fs/mount.cpp), so two slots hold them all.
+    if (e.mount_seq != 0 && e.mount_seq == g_install_mount_seq[esp ? 0 : 1])
+    {
+        if (m->count < 2)
+            m->ids[m->count++] = id;
+    }
+    else if (m->foreign_count < 2)
+    {
+        const u32 dev = MountDevice(e);
+        m->foreign_disks[m->foreign_count++] =
+            dev < storage::BlockDeviceCount() ? WholeDiskOf(dev) : storage::kBlockHandleInvalid;
+    }
+    return true;
+}
+
+// The earlier install's volumes stay open, which keeps its disk "in use".
+void ReleaseInstallMountPoints()
+{
+    InstallMountPoints found{};
+    VfsMountEnumerate(&CollectInstallMountPoint, &found);
+    for (u32 i = 0; i < found.count; ++i)
+        (void)VfsUmount(found.ids[i]);
+}
+
+struct MountSeqQuery
+{
+    MountId id;
+    u32 seq;
+};
+
+bool ReadMountSeq(const MountEntry& e, MountId id, void* cookie)
+{
+    auto* q = static_cast<MountSeqQuery*>(cookie);
+    if (id == q->id)
+        q->seq = e.mount_seq;
+    return id != q->id;
+}
+
+u32 MountSeqOf(MountId id)
+{
+    MountSeqQuery q{id, 0};
+    VfsMountEnumerate(&ReadMountSeq, &q);
+    return q.seq;
+}
+
+// A FAT32 volume of the install, pinned as Fat32PinnedVolumeGuard wants it.
+struct InstallVolume
+{
+    const fat32::Volume* vol = nullptr;
+    u32 handle = storage::kBlockHandleInvalid;
+    u32 generation = 0;
+    u64 incarnation = 0;
+
+    // Deletes `path` and the volume's install record. False when one stays.
+    bool RemoveEvidence(const char* path) const
+    {
+        fat32::Fat32PinnedVolumeGuard pin(vol, handle, generation, incarnation);
+        if (!pin.Valid())
+            return false;
+        SystemFileWriteScope system_scope(vol);
+        const char* const files[] = {path, kSystemVolumeRecordPath};
+        bool gone = true;
+        for (const char* file : files)
+        {
+            fat32::DirEntry e{};
+            if (fat32::Fat32LookupPath(vol, file, &e))
+                gone = fat32::Fat32DeleteAtPath(vol, file) && gone;
+        }
+        return fat32::Fat32Sync(vol) && gone;
+    }
+};
+
+// Takes back what a later boot reads as an installed DuetOS (fs/system_volume.cpp;
+// registry_hive_sysvol.cpp for DuetFS): the slot record, the install note and the
+// install records. Left on a second disk by a failed install, any of them makes
+// the computer's own install ambiguous, and it then selects no system volume.
+// Best effort: a disk that is gone or takes no more writes keeps what it has, which
+// is why these files are also the last ones written.
+struct InstallEvidenceRollback
+{
+    InstallVolume esp;
+    InstallVolume system; // no volume on DuetFS
+    u32 duetfs_handle;    // kBlockHandleInvalid on FAT32
+    u32 duetfs_generation;
+    bool active = true;
+
+    ~InstallEvidenceRollback()
+    {
+        if (!active)
+            return;
+        bool gone = esp.RemoveEvidence(boot_slot::kSlotStateFilePath);
+        if (system.vol != nullptr)
+            gone = system.RemoveEvidence(kSystemSentinelPath) && gone;
+        if (duetfs_handle != storage::kBlockHandleInvalid)
+        {
+            const duetfs::Device dev = duetfs::MakeBlockHandleDeviceForGeneration(duetfs_handle, duetfs_generation);
+            const u32 st = dev.write == nullptr
+                               ? duetfs::kStatusIo
+                               : duetfs::duetfs_unlink_path(&dev, reinterpret_cast<const u8*>(kDuetFsSentinelPath),
+                                                            sizeof(kDuetFsSentinelPath));
+            gone = (st == duetfs::kStatusOk || st == duetfs::kStatusNotFound) && gone;
+        }
+        if (!gone)
+            core::Log(core::LogLevel::Warn, "fs/installer",
+                      "Install: could not clear the unfinished install; unplug that disk if DuetOS "
+                      "then finds no system volume");
+    }
+    void Commit() { active = false; }
+};
+
+// Progress of a format, as the install step it belongs to. Lives on the
+// installing task's stack for the length of the call.
+struct FormatStep
+{
+    const StageProgress& progress;
+    InstallStep step;
+
+    static void Report(void* ctx, u64 done, u64 total)
+    {
+        const auto* self = static_cast<const FormatStep*>(ctx);
+        if (self->progress.fn != nullptr)
+            self->progress.fn(self->progress.ctx, self->step, done, total);
+    }
+};
+
 } // namespace
 
+// What the install would copy: refuse before erasing anything when the disk
+// could not start afterwards.
+Status CheckPayload(const BootArtifacts* a)
+{
+    const bool fallback = a == nullptr || a->allow_ramfs_fallback;
+    const bool kernel = (a != nullptr && ((a->kernel_a_bytes != nullptr && a->kernel_a_size > 0) ||
+                                          (a->kernel_b_bytes != nullptr && a->kernel_b_size > 0))) ||
+                        (fallback && RamfsKernelElfBytes() != nullptr && RamfsKernelElfSize() > 0);
+    if (!kernel)
+        return Status::NoKernelImage;
+    const bool loader = (a != nullptr && a->efi_bytes != nullptr && a->efi_size > 0) ||
+                        (fallback && RamfsBootX64EfiBytes() != nullptr && RamfsBootX64EfiSize() > 0);
+    return loader ? Status::Ok : Status::NoBootLoader;
+}
+
+void DescribeTarget(u32 block_handle, TargetDisk* out)
+{
+    if (out == nullptr)
+        return;
+    *out = TargetDisk{};
+    out->handle = block_handle;
+    if (block_handle >= storage::BlockDeviceCount() || !storage::BlockDeviceIsAlive(block_handle))
+        return;
+    out->generation = storage::BlockDeviceGeneration(block_handle);
+    out->alive = true;
+    PlanText(out->name, sizeof(out->name)).Add(storage::BlockDeviceName(block_handle));
+    out->is_partition = storage::BlockDeviceIsPartition(block_handle);
+    out->ram_backed = storage::BlockDeviceIsRamBacked(block_handle);
+    out->writable = storage::BlockDeviceIsWritable(block_handle);
+    out->sector_size = storage::BlockDeviceSectorSize(block_handle);
+    out->sector_count = storage::BlockDeviceSectorCount(block_handle);
+    VfsMountEnumerate(&NoteMountOnDisk, out);
+    // An open volume keeps writing without a mount point too: an install that
+    // moves /esp and /system leaves those of the disk before it.
+    for (u32 i = 0; i < fat32::Fat32VolumeCount(); ++i)
+    {
+        const fat32::Volume* v = fat32::Fat32Volume(i);
+        out->open_volume = out->open_volume || (v != nullptr && WholeDiskOf(v->block_handle) == block_handle);
+    }
+    ReadContents(out);
+    out->runs_system = !StartedFromInstallMedia() && MayHoldRunningSystem(*out);
+}
+
+Status CheckMountPoints(u32 disk, bool replace_mounted)
+{
+    InstallMountPoints found{};
+    VfsMountEnumerate(&CollectInstallMountPoint, &found);
+    for (u32 i = 0; i < found.foreign_count; ++i)
+    {
+        if (!replace_mounted || found.foreign_disks[i] != disk)
+            return Status::MountPointInUse;
+    }
+    return Status::Ok;
+}
+
 Status InstallWithArtifacts(u32 block_handle, bool use_duetfs_system, const BootArtifacts* artifacts,
-                            Report* out_report)
+                            Report* out_report, const InstallOptions* options)
 {
     if (out_report == nullptr)
         return Status::InvalidHandle;
+    const InstallOptions opt = (options != nullptr) ? *options : InstallOptions{};
+    const StageProgress progress{opt.progress, opt.progress_ctx};
+    const auto step = [&](InstallStep s)
+    {
+        if (progress.fn != nullptr)
+            progress.fn(progress.ctx, s, 0, 0);
+    };
 
     if (block_handle >= storage::BlockDeviceCount())
     {
@@ -860,8 +1439,24 @@ Status InstallWithArtifacts(u32 block_handle, bool use_duetfs_system, const Boot
     // pinned to this generation (or the atomically returned child partition
     // generations) so a replacement disk reusing the slot is refused.
     const u32 validated_generation = storage::BlockDeviceGeneration(block_handle);
-    if (validated_generation == 0u || !storage::BlockDeviceIsAlive(block_handle) ||
-        !storage::BlockDeviceIsWritable(block_handle))
+    if (opt.expected_generation != 0u && opt.expected_generation != validated_generation)
+    {
+        core::Log(core::LogLevel::Warn, "fs/installer", "Install: refused, not the disk that was confirmed");
+        return Status::DiskChanged;
+    }
+    // Ok while the validated device is still in its slot.
+    const auto same_device = [&]() -> Status
+    {
+        if (validated_generation == 0u || !storage::BlockDeviceIsAlive(block_handle))
+            return Status::InvalidHandle;
+        return storage::BlockDeviceGeneration(block_handle) == validated_generation ? Status::Ok : Status::DiskChanged;
+    };
+    if (const Status device = same_device(); device != Status::Ok)
+    {
+        core::Log(core::LogLevel::Warn, "fs/installer", "Install: the disk is not connected");
+        return device;
+    }
+    if (!storage::BlockDeviceIsWritable(block_handle))
     {
         core::Log(core::LogLevel::Warn, "fs/installer", "Install: block handle not writable");
         return Status::NotWritable;
@@ -873,6 +1468,16 @@ Status InstallWithArtifacts(u32 block_handle, bool use_duetfs_system, const Boot
     {
         core::Log(core::LogLevel::Warn, "fs/installer", "Install: layout planner refused this disk size");
         return plan;
+    }
+    if (!opt.layout_only)
+    {
+        const Status payload = CheckPayload(artifacts);
+        if (payload != Status::Ok)
+        {
+            core::LogWithString(core::LogLevel::Warn, "fs/installer", "Install: refused, the disk would not start",
+                                "reason", StatusName(payload));
+            return payload;
+        }
     }
     const u64 esp_first = layout.esp_first_lba;
     const u64 esp_last = layout.esp_last_lba;
@@ -898,14 +1503,16 @@ Status InstallWithArtifacts(u32 block_handle, bool use_duetfs_system, const Boot
     Utf16LePartitionName("DuetOS CrashDump", sizeof("DuetOS CrashDump") - 1, crash_name);
 
     gpt::PartitionSpec specs[3];
-    specs[0].type_guid = kEspTypeGuid;
+    specs[0].type_guid = kPlanEspGuid;
     specs[0].unique_guid = esp_unique;
     specs[0].first_lba = esp_first;
     specs[0].last_lba = esp_last;
     specs[0].attributes = 0;
     specs[0].name_utf16le = esp_name;
 
-    specs[1].type_guid = use_duetfs_system ? gpt::kDuetFsTypeGuid : kSystemTypeGuid;
+    // FAT32: Microsoft Basic Data, which Windows and Linux tools recognise; a
+    // private GUID would hide the volume from every other system.
+    specs[1].type_guid = use_duetfs_system ? gpt::kDuetFsTypeGuid : kPlanBasicDataGuid;
     specs[1].unique_guid = sys_unique;
     specs[1].first_lba = sys_first;
     specs[1].last_lba = sys_last;
@@ -919,32 +1526,10 @@ Status InstallWithArtifacts(u32 block_handle, bool use_duetfs_system, const Boot
     specs[2].attributes = 0;
     specs[2].name_utf16le = crash_name;
 
-    // All preconditions and layout checks have passed, and the caller
-    // already verified the operator's literal "INSTALL" confirmation.
-    // Snapshot the owned-write registry and guard all speculative
-    // installer registrations with RAII rollback so any failure before
-    // Install() finishes leaves zero permanent whole-disk allow-list
-    // entries behind (Hardware-Safety.md).
-    struct OwnedRegionRollbackGuard
-    {
-        u64 snap;
-        bool active;
-        ~OwnedRegionRollbackGuard()
-        {
-            if (active)
-                storage::BlockOwnedRegionRollback(snap);
-        }
-        void Commit() { active = false; }
-    };
-    OwnedRegionRollbackGuard owned_guard{storage::BlockOwnedRegionSnapshot(), true};
-
-    if (!storage::BlockOwnedRegionAddForGeneration(block_handle, validated_generation, 0, disk_sectors,
-                                                   "installer-target"))
-    {
-        core::Log(core::LogLevel::Error, "fs/installer", "Install: target device changed before ownership grant");
-        return Status::NotWritable;
-    }
-
+    // Only the size of the disk and the payload have been checked so far. The
+    // disk itself, the mount points and the session are checked below, under the
+    // storage-pass mutex, right before the first write.
+    //
     // The install is a storage pass of its own: hold the storage-pass mutex
     // (fs/system_volume.h) from before the GPT write until Install() returns.
     // While it is held no other pass (the "sysvol-settle" task's late pass,
@@ -956,14 +1541,62 @@ Status InstallWithArtifacts(u32 block_handle, bool use_duetfs_system, const Boot
     // later records then revoked it. The installer's own Fat32Probe runs only
     // the single-device selection, which defers and never writes; the first
     // full pass after release sees the install records and selects them.
-    // Destroyed after part_guard (declared later), so a failed install's
-    // partitions and volumes are torn down before any other pass can see
-    // them. Lock order: mutex -> install grant (a flag) / block spinlock,
+    // Destroyed after owned_guard and part_guard (declared later), so a failed
+    // install's partitions, volumes and allow-list row are gone before any
+    // other pass can see them. Lock order: mutex -> install grant (a flag) / block spinlock,
     // never the reverse; the grant is taken, and dropped, inside this hold.
     // Nothing from here to the return takes the mutex again (it is not
     // recursive): the GPT, FAT32, DuetFS, record and mount calls below never
     // start a storage pass.
     SystemVolumeStoragePassScope storage_pass;
+
+    // Everything registered for the disk on the owned-write allow-list from
+    // here on is taken back by any return before Install() finishes, so a
+    // failure leaves no permanent whole-disk entry behind (Hardware-Safety.md).
+    // Marked and rolled back inside the hold above: a pass that ran while this
+    // one waited may have registered a volume on the same disk, and that row
+    // is not the install's to delete. The partition views' own entries go with
+    // the views (part_guard).
+    struct OwnedRegionRollbackGuard
+    {
+        u64 snap;
+        u32 disk;
+        bool active;
+        ~OwnedRegionRollbackGuard()
+        {
+            if (active)
+                storage::BlockOwnedRegionRollback(snap, disk);
+        }
+        void Commit() { active = false; }
+    };
+    OwnedRegionRollbackGuard owned_guard{storage::BlockOwnedRegionSnapshot(), block_handle, true};
+
+    // Same rule the disk list applies, asked again now that no storage pass can
+    // bring up another volume on the disk.
+    {
+        const Status device = same_device();
+        if (device != Status::Ok)
+        {
+            core::Log(core::LogLevel::Warn, "fs/installer", "Install: refused, the disk changed while waiting");
+            return device;
+        }
+        TargetDisk target{};
+        DescribeTarget(block_handle, &target);
+        const Status refused =
+            StatusOfProblem(CheckTarget(target, kMinInstallSectors, {opt.replace_mounted, opt.replace_media}));
+        if (refused != Status::Ok)
+        {
+            core::LogWithString(core::LogLevel::Warn, "fs/installer", "Install: refused, unsuitable target", "reason",
+                                StatusName(refused));
+            return refused;
+        }
+        const Status mounts = CheckMountPoints(block_handle, opt.replace_mounted);
+        if (mounts != Status::Ok)
+        {
+            core::Log(core::LogLevel::Warn, "fs/installer", "Install: refused, /esp or /system is taken by a mount");
+            return mounts;
+        }
+    }
 
     // Scoped, kernel-owned install grant, held across the GPT write ONLY (the
     // PMBR + GPT header are the writes the Production guard refuses). It is
@@ -974,12 +1607,23 @@ Status InstallWithArtifacts(u32 block_handle, bool use_duetfs_system, const Boot
     // checker off LBA 0/1 during the write and then re-baselines exactly the
     // sectors the grant wrote, on success, partial write and failure alike,
     // before the grant ends and drops every mark.
+    step(InstallStep::PartitionTable);
     bool gpt_written = false;
     {
-        if (!CallerMaySpendInstallGrant())
+        if (!CallerMaySpendInstallGrant() ||
+            (opt.expected_session != 0u && core::AuthCurrentSession().generation != opt.expected_session))
         {
             core::Log(core::LogLevel::Warn, "fs/installer", "Install: refused, the calling session is not an admin");
-            return Status::NotWritable;
+            return Status::NotAuthorized;
+        }
+        // Only a disk and a caller that nothing refused go on the owned-write
+        // allow-list.
+        if (!storage::BlockOwnedRegionAddForGeneration(block_handle, validated_generation, 0, disk_sectors,
+                                                       "installer-target"))
+        {
+            core::Log(core::LogLevel::Error, "fs/installer", "Install: ownership registration refused");
+            const Status device = same_device();
+            return device != Status::Ok ? device : Status::NotWritable;
         }
         storage::BlockInstallGrant install_grant(block_handle, validated_generation);
         if (!install_grant.Held())
@@ -987,6 +1631,12 @@ Status InstallWithArtifacts(u32 block_handle, bool use_duetfs_system, const Boot
             core::Log(core::LogLevel::Error, "fs/installer", "Install: install grant refused for this device");
             return Status::NotWritable;
         }
+        if (opt.replace_mounted && !DetachDiskVolumes(block_handle))
+        {
+            core::Log(core::LogLevel::Error, "fs/installer", "Install: a volume on the disk could not be detached");
+            return Status::DetachFailed;
+        }
+        g_unfinished_generation[block_handle] = validated_generation;
         core::BootSectorInstallWindow boot_sector_window(block_handle);
         gpt_written =
             gpt::GptInitDiskForGeneration(block_handle, validated_generation, disk_sectors, disk_guid, specs, 3);
@@ -1062,13 +1712,18 @@ Status InstallWithArtifacts(u32 block_handle, bool use_duetfs_system, const Boot
         return Status::PartitionRegisterFailed;
     }
 
-    const bool esp_formatted = fat32::Fat32FormatForGeneration(esp_handle, esp_gen, kEspSectors);
+    FormatStep format{progress, InstallStep::FormatEsp};
+    step(InstallStep::FormatEsp);
+    const bool esp_formatted =
+        fat32::Fat32FormatForGeneration(esp_handle, esp_gen, kEspSectors, &FormatStep::Report, &format);
     (void)duetfs::duetfs_forget_mounts();
     if (!esp_formatted)
     {
         core::Log(core::LogLevel::Error, "fs/installer", "Install: Fat32Format(ESP) failed");
         return Status::EspFormatFailed;
     }
+    format.step = InstallStep::FormatSystem;
+    step(InstallStep::FormatSystem);
     if (use_duetfs_system)
     {
         // DuetFS chose for the system partition. Adapter cookies up
@@ -1094,7 +1749,8 @@ Status InstallWithArtifacts(u32 block_handle, bool use_duetfs_system, const Boot
     }
     else
     {
-        const bool sys_formatted = fat32::Fat32FormatForGeneration(sys_handle, sys_gen, sys_last - sys_first + 1);
+        const bool sys_formatted = fat32::Fat32FormatForGeneration(sys_handle, sys_gen, sys_last - sys_first + 1,
+                                                                   &FormatStep::Report, &format);
         (void)duetfs::duetfs_forget_mounts();
         if (!sys_formatted)
         {
@@ -1110,9 +1766,9 @@ Status InstallWithArtifacts(u32 block_handle, bool use_duetfs_system, const Boot
         core::Log(core::LogLevel::Error, "fs/installer", "Install: ESP probe after format failed");
         return Status::EspFormatFailed;
     }
+    step(InstallStep::SystemFiles);
     u32 sys_vol_idx = storage::kBlockHandleInvalid;
     u64 sys_incarnation = 0;
-    bool duetfs_sentinel_written = false;
     if (!use_duetfs_system)
     {
         if (!fat32::Fat32ProbeForGeneration(sys_handle, sys_gen, &sys_vol_idx, &sys_incarnation) ||
@@ -1141,39 +1797,55 @@ Status InstallWithArtifacts(u32 block_handle, bool use_duetfs_system, const Boot
         fat32::Fat32PinnedVolumeGuard sys_pin(sys_vol, sys_handle, sys_gen, sys_incarnation);
         if (!sys_pin.Valid())
         {
-            core::Log(core::LogLevel::Error, "fs/installer", "Install: system volume replaced before sentinel write");
+            core::Log(core::LogLevel::Error, "fs/installer", "Install: system volume replaced before the kernel copy");
             return Status::SystemFormatFailed;
         }
-        if (!WriteSystemSentinel(sys_vol, legacy_kern, legacy_kern_len, allow_fallback))
+        if (!StageFallbackKernel(sys_vol, legacy_kern, legacy_kern_len, allow_fallback, progress))
         {
-            // Sentinel is informational; format succeeded so we
-            // don't unwind. Log loud.
-            core::Log(core::LogLevel::Warn, "fs/installer", "Install: system sentinel write failed (continuing)");
-        }
-    }
-    else
-    {
-        // Write the DuetFS installation sentinel (/etc/installed) through the
-        // Rust DuetFS FFI (duetfs_create_path + duetfs_write_at), pinned to
-        // `(sys_handle, sys_gen)`.
-        const duetfs::Device sys_dev = duetfs::MakeBlockHandleDeviceForGeneration(sys_handle, sys_gen);
-        duetfs_sentinel_written = WriteDuetFsSystemSentinel(&sys_dev);
-        if (!duetfs_sentinel_written)
-        {
-            core::Log(core::LogLevel::Warn, "fs/installer",
-                      "Install: DuetFS /etc/installed sentinel write failed (continuing)");
+            // Missed, the fallback menu entry has nothing to start, and a disk that
+            // drops a file after the retries is not one to call installed.
+            core::Log(core::LogLevel::Error, "fs/installer", "Install: system file copy failed");
+            return Status::SystemFilesFailed;
         }
     }
 
     const fat32::Volume* esp_vol = fat32::Fat32Volume(esp_vol_idx);
+    // From the slot record on, a failure has something to take back. Declared
+    // after part_guard, so it runs while the volumes are still open.
+    InstallEvidenceRollback evidence_guard{
+        {esp_vol, esp_handle, esp_gen, esp_incarnation},
+        use_duetfs_system ? InstallVolume{}
+                          : InstallVolume{fat32::Fat32Volume(sys_vol_idx), sys_handle, sys_gen, sys_incarnation},
+        use_duetfs_system ? sys_handle : storage::kBlockHandleInvalid,
+        sys_gen};
     BootStageReport stage_report{};
     {
         fat32::Fat32PinnedVolumeGuard esp_pin(esp_vol, esp_handle, esp_gen, esp_incarnation);
-        if (!esp_pin.Valid() || !StageBootArtifacts(esp_vol, artifacts, &stage_report))
+        if (!esp_pin.Valid() || !StageBootArtifacts(esp_vol, artifacts, &stage_report, progress))
         {
             core::Log(core::LogLevel::Error, "fs/installer", "Install: ESP boot-artifact staging failed");
             return Status::EspGrubCfgWriteFailed;
         }
+    }
+    // The install note, last of the files: a power cut before this point leaves
+    // no note on the disk.
+    bool note_written = false;
+    if (use_duetfs_system)
+    {
+        // Through the Rust DuetFS FFI, pinned to `(sys_handle, sys_gen)`.
+        const duetfs::Device sys_dev = duetfs::MakeBlockHandleDeviceForGeneration(sys_handle, sys_gen);
+        note_written = WriteDuetFsSystemSentinel(&sys_dev);
+    }
+    else
+    {
+        const fat32::Volume* sys_vol = fat32::Fat32Volume(sys_vol_idx);
+        fat32::Fat32PinnedVolumeGuard sys_pin(sys_vol, sys_handle, sys_gen, sys_incarnation);
+        note_written = sys_pin.Valid() && WriteSystemSentinel(sys_vol);
+    }
+    if (!note_written)
+    {
+        core::Log(core::LogLevel::Error, "fs/installer", "Install: install note write failed");
+        return Status::SystemFilesFailed;
     }
     // Install records (SYSVOL.DAT) that let the next boot pick this install's
     // system volume and ESP; pinned to the exact probed mount incarnations and
@@ -1205,6 +1877,7 @@ Status InstallWithArtifacts(u32 block_handle, bool use_duetfs_system, const Boot
         return Status::EspMountFailed;
     }
 
+    ReleaseInstallMountPoints();
     const MountId esp_mount = VfsMountPinned(
         "/esp", FsType::Fat32, InstallerMountKey(FsType::Fat32, esp_handle, esp_vol_idx), esp_gen, esp_incarnation);
     if (esp_mount == kInvalidMountId)
@@ -1239,8 +1912,11 @@ Status InstallWithArtifacts(u32 block_handle, bool use_duetfs_system, const Boot
     out_report->efi_staged = stage_report.efi_staged;
     out_report->slot_a_staged = stage_report.slot_a_staged;
     out_report->slot_b_staged = stage_report.slot_b_staged;
-    out_report->duetfs_sentinel_written = duetfs_sentinel_written;
 
+    g_install_mount_seq[0] = MountSeqOf(esp_mount);
+    g_install_mount_seq[1] = MountSeqOf(sys_mount);
+    g_unfinished_generation[block_handle] = 0u;
+    evidence_guard.Commit();
     part_guard.Commit();
     owned_guard.Commit();
     core::Log(core::LogLevel::Info, "fs/installer", "Install: complete");
@@ -1278,12 +1954,14 @@ Status PlanLayout(u64 disk_sectors, Report* out_report)
 
     if (sys_first > sys_last || sys_last - sys_first + 1 < kMinSystemSectors)
         return Status::DiskTooSmall;
+    static_assert(kMaxInstallSectors == storage::kPartitionCookieMaxFirstLba + kCrashDumpSectors + 33,
+                  "CheckTarget's ceiling is the largest disk this planner takes");
     // Partition-view cookies encode first_lba in 41 bits (block.h): reject an
     // oversized disk whose crash-dump partition starts past the cookie ceiling
     // BEFORE any GPT/disk write can happen.
     if (esp_first > storage::kPartitionCookieMaxFirstLba || sys_first > storage::kPartitionCookieMaxFirstLba ||
         crash_first > storage::kPartitionCookieMaxFirstLba)
-        return Status::PartitionRegisterFailed;
+        return Status::DiskTooLarge;
 
     out_report->esp_first_lba = esp_first;
     out_report->esp_last_lba = esp_last;
@@ -1371,10 +2049,9 @@ void InstallerSelfTest()
     // exceeds the 41-bit partition-cookie ceiling must be refused up front.
     {
         Report r{};
-        const u64 max_ok_sectors = storage::kPartitionCookieMaxFirstLba + kCrashDumpSectors + 33ULL;
-        AssertOrPanic(PlanLayout(max_ok_sectors, &r) == Status::Ok,
+        AssertOrPanic(PlanLayout(kMaxInstallSectors, &r) == Status::Ok,
                       "selftest: max cookie-addressable disk should succeed");
-        AssertOrPanic(PlanLayout(max_ok_sectors + 1ULL, &r) == Status::PartitionRegisterFailed,
+        AssertOrPanic(PlanLayout(kMaxInstallSectors + 1ULL, &r) == Status::DiskTooLarge,
                       "selftest: disk past partition-cookie ceiling must refuse");
     }
     // Stage-first staging-path derivation checks.

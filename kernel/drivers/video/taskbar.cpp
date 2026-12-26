@@ -11,6 +11,7 @@
 #include "drivers/video/blend_math.h"
 #include "drivers/video/chrome_text.h"
 #include "drivers/video/chrome_text_layout.h"
+#include "drivers/video/contrast.h"
 #include "drivers/video/cursor.h"
 #include "drivers/video/duet_start_menu.h"
 #include "drivers/video/framebuffer.h"
@@ -246,13 +247,17 @@ u32 RightReserve()
     // Under the island the cells pack tighter than on a full-width
     // strip: stats pill ~196 + tray ~74 + clock ~56 + rail 6 + gaps.
     // Measuring the strip's looser 400 there is what left a dead gap
-    // between the last app button and the stats pill; 330 was tuned for
-    // the "60.0 FPS" half, and "MEM 100%" is a few pixels wider, enough
-    // to push the pill against the last app button. The pill's divider
-    // gap (kDividerGap in TaskbarRedraw) is 15 px where two caption
-    // spaces measured about 6, hence 344 + 9.
+    // between the last app button and the stats pill. The text is
+    // measured, because a fixed width was wrong each time a caption or
+    // the font changed (330, then 353).
     if (pill && ThemeCurrent().taskbar_island && ThemeTactilityEffective())
-        return 353u;
+    {
+        // The widest text each half can hold, so 100 % on both sides still
+        // leaves the last app button alone.
+        const u32 pill_text_w = ChromeTextMeasure(ChromeTextRole::Caption, "CPU 100%") + kStatsPillSepW +
+                                ChromeTextMeasure(ChromeTextRole::Caption, "MEM 100%");
+        return TaskbarIslandRightReserve(pill_text_w, ChromeTextMeasure(ChromeTextRole::Caption, "WED 12/28"));
+    }
     return pill ? 460u : 180u;
 }
 
@@ -1096,7 +1101,7 @@ void DrawAeroTaskbar()
         date[d_off++] = static_cast<char>('0' + rtc.day % 10u);
         date[d_off] = '\0';
 
-        const bool use_ttf_clock = (ChromeTextRoleHeight(ChromeTextRole::Title) == 13u);
+        const bool use_ttf_clock = ChromeTextUsesTtf();
         const TaskbarClockRows rows = ComputeTaskbarClockRows(g_y, bar_h, use_ttf_clock);
         const u32 clk_w = ChromeTextMeasure(ChromeTextRole::Title, clk);
         const u32 dt_w = ChromeTextMeasure(ChromeTextRole::Caption, date);
@@ -1880,7 +1885,7 @@ void TaskbarRedraw()
     const u32 block_x = (cluster_right > bar_x + block_w) ? cluster_right - block_w : bar_x;
     // Two-row stack inside the taskbar height — top row above the
     // strip's vertical centre, bottom row below.
-    const bool use_ttf_clock = (ChromeTextRoleHeight(ChromeTextRole::Title) == 13u);
+    const bool use_ttf_clock = ChromeTextUsesTtf();
     const TaskbarClockRows clock_rows = ComputeTaskbarClockRows(g_y, g_h, use_ttf_clock);
     const u32 row_top_y = clock_rows.top_y;
     const u32 row_bot_y = clock_rows.bot_y;
@@ -2143,7 +2148,7 @@ void TaskbarRedraw()
             ::duetos::sched::SchedStatsSampleSnapshot sched_samples{};
             ::duetos::sched::SchedStatsSampleSnapshotRead(&sched_samples);
             const u32 cpu_pct = LatestCpuPct(sched_samples);
-            // "7%", like the memory figure and the Kernel gadget beside it.
+            // "7%", like the memory figure beside it.
             // A leading zero ("07%") read as a placeholder, and two
             // hand-placed digits could not show 100.
             char cpu_txt[8];
@@ -2168,8 +2173,8 @@ void TaskbarRedraw()
             // Fixed room on each side of the divider hairline. Two caption
             // spaces split in half left "MEM" 2 px from the line under the
             // TTF face.
-            constexpr u32 kDividerGap = 7;
-            constexpr u32 sep_w = 2 * kDividerGap + 1;
+            constexpr u32 kDividerGap = kStatsPillDividerGap;
+            constexpr u32 sep_w = kStatsPillSepW;
             const u32 left_w = cpu_label_w + cpu_val_w;
             const u32 right_w = mem_label_w + mem_val_w;
             constexpr u32 kSparkW = 52;
@@ -2188,9 +2193,10 @@ void TaskbarRedraw()
                 FramebufferDrawRoundRect(pill_x, pill_y, pill_w, pill_h, pill_radius, g_border);
                 const u32 pill_text_y = ChromeTextCenterY(ChromeTextRole::Caption, pill_y, pill_h);
                 // Left half: "CPU NN%". The label picks up the theme
-                // accent, the digits the bright ink.
-                ChromeTextDraw(ChromeTextRole::Caption, pill_x + pill_pad_x, pill_text_y, "CPU", g_accent,
-                               g_tab_inactive);
+                // accent, as far as it can be read on the pill, the digits
+                // the bright ink.
+                ChromeTextDraw(ChromeTextRole::Caption, pill_x + pill_pad_x, pill_text_y, "CPU",
+                               ReadableTint(g_accent, g_tab_inactive), g_tab_inactive);
                 ChromeTextDraw(ChromeTextRole::Caption, pill_x + pill_pad_x + cpu_label_w, pill_text_y, cpu_txt, g_fg,
                                g_tab_inactive);
                 const u32 spark_x = pill_x + pill_pad_x + left_w + kSparkGap;
@@ -2210,7 +2216,8 @@ void TaskbarRedraw()
                                       1000u;
                 const u32 amber_ink = (pill_luma > 128u) ? 0x009A5B06u : 0x00F5B73Au;
                 const u32 right_x = spark_x + kSparkW + sep_w;
-                ChromeTextDraw(ChromeTextRole::Caption, right_x, pill_text_y, "MEM", amber_ink, g_tab_inactive);
+                ChromeTextDraw(ChromeTextRole::Caption, right_x, pill_text_y, "MEM",
+                               ReadableTint(amber_ink, g_tab_inactive), g_tab_inactive);
                 ChromeTextDraw(ChromeTextRole::Caption, right_x + mem_label_w, pill_text_y, mem_txt, g_fg,
                                g_tab_inactive);
                 tray_right = (pill_x >= tray_gap) ? pill_x - tray_gap : 0;

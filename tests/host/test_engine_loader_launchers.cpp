@@ -430,7 +430,6 @@ void TestSourceWiringAndSec008Contracts()
     EXPECT_TRUE(pe_loader.find("CanonicalizeDllAlias(") != std::string::npos);
     EXPECT_TRUE(pe_loader.find("PeLoadStream(") != std::string::npos);
     EXPECT_TRUE(pe_loader.find("MapSectionsStream(") != std::string::npos);
-    EXPECT_TRUE(pe_loader.find("PeImportsDllOrAlias(") != std::string::npos);
 
     // Spawn registers all 5 new Wave-5 DLLs + streaming + alias demand-load.
     EXPECT_TRUE(spawn_cpp.find("\"shcore.dll\"") != std::string::npos);
@@ -438,16 +437,15 @@ void TestSourceWiringAndSec008Contracts()
     EXPECT_TRUE(spawn_cpp.find("\"uiautomationcore.dll\"") != std::string::npos);
     EXPECT_TRUE(spawn_cpp.find("kBinImm32_32DllBytes") != std::string::npos);
     EXPECT_TRUE(spawn_cpp.find("kBinWininet_32DllBytes") != std::string::npos);
-    EXPECT_TRUE(spawn_cpp.find("PeImportsDllOrAlias(") != std::string::npos);
+    EXPECT_TRUE(spawn_cpp.find("MarkPreloadRowsForImport(") != std::string::npos);
     EXPECT_TRUE(spawn_cpp.find("PeLoadStream(") != std::string::npos);
     EXPECT_TRUE(spawn_cpp.find("u64 SpawnPeFromFat32(") != std::string::npos);
 
-    // Runtime DLL lookup & LoadLibrary alias wiring (literal-first, case-folded
-    // /lib/ lookup, then canonical alias fallback across pe_loader/process/syscall).
+    // Runtime DLL lookup & LoadLibrary alias wiring across pe_loader, process and
+    // syscall. test_dll_preload_policy runs FindBuiltinDll: case, suffix, alias.
     EXPECT_TRUE(pe_loader.find("if (try_target(dll_name))") != std::string::npos);
     EXPECT_TRUE(proc_cpp.find("CanonicalizeDllAlias(") != std::string::npos);
-    EXPECT_TRUE(syscall_cpp.find("CanonicalizeDllAlias(") != std::string::npos);
-    EXPECT_TRUE(syscall_cpp.find("lookup_lib(lower_leaf)") != std::string::npos);
+    EXPECT_TRUE(syscall_cpp.find("FindBuiltinDll(builtin_table, builtin_count, kname)") != std::string::npos);
 
     // All 4 launchers use SpawnPeFromFat32.
     EXPECT_TRUE(boot_cpp.find("SpawnPeFromFat32(") != std::string::npos);

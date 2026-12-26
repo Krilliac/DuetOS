@@ -399,6 +399,122 @@ ExecContext* AllocExecContexts(Program* prog, u32 count, u32 heap_cap, bool need
     return ctxs;
 }
 
+struct SamplerState
+{
+    ::duetos::subsystems::graphics::internal::SamplerAddressMode mode_u;
+    ::duetos::subsystems::graphics::internal::SamplerAddressMode mode_v;
+    u8 filter;
+};
+
+// What a VkSampler says about addressing and filtering. Each of the three
+// lookups takes the ICD lock, so a draw asks once per sampler.
+SamplerState ResolveSampler(Program* prog, u64 sampler)
+{
+    using ::duetos::subsystems::graphics::internal::DrawLookups;
+    DrawLookups* const lookups = prog->draw_lookups;
+    if (lookups != nullptr)
+    {
+        for (u32 i = 0; i < lookups->sampler_count; ++i)
+        {
+            const DrawLookups::SamplerSlot& s = lookups->samplers[i];
+            if (s.handle == sampler)
+                return SamplerState{s.mode_u, s.mode_v, s.filter};
+        }
+    }
+    const SamplerState state{::duetos::subsystems::graphics::internal::SamplerAddressModeFor(sampler),
+                             ::duetos::subsystems::graphics::internal::SamplerAddressModeVFor(sampler),
+                             ::duetos::subsystems::graphics::internal::SamplerMagFilterFor(sampler)};
+    if (lookups != nullptr && lookups->sampler_count < DrawLookups::kSlots)
+        lookups->samplers[lookups->sampler_count++] =
+            DrawLookups::SamplerSlot{sampler, state.mode_u, state.mode_v, state.filter};
+    return state;
+}
+
+template <typename T> u64 ZeroArray(T* p, u64 count)
+{
+    for (u64 i = 0; i < count; ++i)
+        p[i] = T{};
+    return count * sizeof(T);
+}
+
+// Make a context that has run as good as a new one: the per-id tables, the part
+// of the heap that was handed out, the per-invocation storage and the run state.
+// Returns the bytes cleared.
+u64 RecycleExecContext(ExecContext& ec)
+{
+    u64 cleared = ZeroArray(ec.scalar, ec.id_cap);
+    cleared += ZeroArray(ec.composite_offset, ec.id_cap);
+    cleared += ZeroArray(ec.type_of, ec.id_cap);
+    cleared += ZeroArray(ec.var_index, ec.id_cap);
+    cleared += ZeroArray(ec.sampled_binding, ec.id_cap);
+    cleared += ZeroArray(ec.input_loc, ec.id_cap);
+    cleared += ZeroArray(ec.heap, (ec.heap_used < ec.heap_cap) ? ec.heap_used : ec.heap_cap);
+    if (ec.input_override != nullptr)
+        cleared += ZeroArray(ec.input_override, ec.input_override_cap);
+    if (ec.output_override != nullptr)
+        cleared += ZeroArray(ec.output_override, ec.output_override_cap);
+    if (ec.private_override != nullptr)
+        cleared += ZeroArray(ec.private_override, ec.private_override_cap);
+    ExecContext fresh{};
+    fresh.prog = ec.prog;
+    fresh.id_cap = ec.id_cap;
+    fresh.heap_cap = ec.heap_cap;
+    fresh.scalar = ec.scalar;
+    fresh.composite_offset = ec.composite_offset;
+    fresh.heap = ec.heap;
+    fresh.type_of = ec.type_of;
+    fresh.var_index = ec.var_index;
+    fresh.sampled_binding = ec.sampled_binding;
+    fresh.input_loc = ec.input_loc;
+    fresh.input_override = ec.input_override;
+    fresh.input_override_cap = ec.input_override_cap;
+    fresh.output_override = ec.output_override;
+    fresh.output_override_cap = ec.output_override_cap;
+    fresh.private_override = ec.private_override;
+    fresh.private_override_cap = ec.private_override_cap;
+    ec = fresh;
+    return cleared;
+}
+
+// The contexts of one run: the block the draw keeps (BeginRuns), made new again,
+// or a fresh one. Sets prog->last_run_work to the cost of the clearing.
+ExecContext* TakeExecContexts(Program* prog, u32 count, u32 heap_cap, bool per_invocation_storage)
+{
+    if (prog == nullptr)
+        return nullptr;
+    auto* kept = static_cast<ExecContext*>(prog->run_arena);
+    prog->run_arena = nullptr;
+    if (kept != nullptr)
+    {
+        // The shape of a block follows from the shader and these three numbers;
+        // a draw asks for the same shape every time.
+        if (prog->run_arena_lanes == count && kept[0].heap_cap == heap_cap &&
+            (kept[0].input_override != nullptr) == per_invocation_storage)
+        {
+            u64 cleared = 0;
+            for (u32 c = 0; c < count; ++c)
+                cleared += RecycleExecContext(kept[c]);
+            prog->last_run_work = static_cast<u32>(cleared / kArenaBytesPerWorkUnit);
+            return kept;
+        }
+        ::duetos::mm::KFree(kept);
+    }
+    return AllocExecContexts(prog, count, heap_cap, per_invocation_storage, per_invocation_storage,
+                             per_invocation_storage);
+}
+
+// Give the contexts back: kept for the next run of the draw, or freed.
+void ReturnExecContexts(Program* prog, ExecContext* ctxs, u32 count)
+{
+    if (prog->keep_run_arena)
+    {
+        prog->run_arena = ctxs;
+        prog->run_arena_lanes = count;
+        return;
+    }
+    ::duetos::mm::KFree(ctxs);
+}
+
 const TypeRecord* TypeOf(const Program* p, u32 type_id)
 {
     if (type_id == 0 || type_id >= kMaxIds || p->id_kinds[type_id] != IdKind::Type)
@@ -1821,7 +1937,8 @@ void ExecuteBlock(ExecContext& ec, u32 block_index, u32 start_instr)
                 {
                     const u64 bound = LookupDescriptor(ec.prog, dset, dbind);
                     if (bound != 0)
-                        ::duetos::subsystems::graphics::internal::QueryImageSize(bound, &w_dim, &h_dim, &d_dim);
+                        ::duetos::subsystems::graphics::internal::QueryImageSize(bound, &w_dim, &h_dim, &d_dim,
+                                                                                 ec.prog->draw_lookups);
                 }
                 u32 r3[3] = {w_dim, h_dim, d_dim};
                 StoreResultComponents(ec, rid, tid, r3, 3);
@@ -1849,14 +1966,10 @@ void ExecuteBlock(ExecContext& ec, u32 block_index, u32 start_instr)
                     const u64 bound = LookupDescriptor(ec.prog, dset, dbind);
                     if (bound != 0)
                     {
-                        const u64 sampler = LookupSampler(ec.prog, dset, dbind);
-                        const ::duetos::subsystems::graphics::internal::SamplerAddressMode mode_u =
-                            ::duetos::subsystems::graphics::internal::SamplerAddressModeFor(sampler);
-                        const ::duetos::subsystems::graphics::internal::SamplerAddressMode mode_v =
-                            ::duetos::subsystems::graphics::internal::SamplerAddressModeVFor(sampler);
-                        const u8 filter = ::duetos::subsystems::graphics::internal::SamplerMagFilterFor(sampler);
+                        const SamplerState sampler = ResolveSampler(ec.prog, LookupSampler(ec.prog, dset, dbind));
                         (void)::duetos::subsystems::graphics::internal::SampleImageSf32(
-                            bound, coord_buf[0], coord_buf[1], r4, mode_u, mode_v, filter);
+                            bound, coord_buf[0], coord_buf[1], r4, sampler.mode_u, sampler.mode_v, sampler.filter,
+                            ec.prog->draw_lookups);
                     }
                 }
                 StoreResultComponents(ec, rid, tid, r4, 4);
@@ -1884,8 +1997,8 @@ void ExecuteBlock(ExecContext& ec, u32 block_index, u32 start_instr)
                         const i32 py = (cn >= 2) ? static_cast<i32>(coord_buf[1]) : 0;
                         if (px >= 0 && py >= 0)
                         {
-                            ::duetos::subsystems::graphics::internal::FetchTexel(bound, static_cast<u32>(px),
-                                                                                 static_cast<u32>(py), r4);
+                            ::duetos::subsystems::graphics::internal::FetchTexel(
+                                bound, static_cast<u32>(px), static_cast<u32>(py), r4, ec.prog->draw_lookups);
                         }
                     }
                 }
@@ -1915,8 +2028,8 @@ void ExecuteBlock(ExecContext& ec, u32 block_index, u32 start_instr)
                         const i32 py = (cn >= 2) ? static_cast<i32>(coord_buf[1]) : 0;
                         if (px >= 0 && py >= 0)
                         {
-                            ::duetos::subsystems::graphics::internal::WriteTexel(bound, static_cast<u32>(px),
-                                                                                 static_cast<u32>(py), texel_buf);
+                            ::duetos::subsystems::graphics::internal::WriteTexel(
+                                bound, static_cast<u32>(px), static_cast<u32>(py), texel_buf, ec.prog->draw_lookups);
                         }
                     }
                 }
@@ -2469,7 +2582,7 @@ bool ExecuteEntryPointReportKill(Program* prog, const char* name, bool* out_kill
         return false;
     prog->last_run_work = 0;
 
-    ExecContext* ec_ptr = AllocExecContexts(prog, 1u, kSsaHeapBytes, false, false, false);
+    ExecContext* ec_ptr = TakeExecContexts(prog, 1u, kSsaHeapBytes, /*per_invocation_storage=*/false);
     if (ec_ptr == nullptr)
         return false;
 
@@ -2482,7 +2595,7 @@ bool ExecuteEntryPointReportKill(Program* prog, const char* name, bool* out_kill
     const bool ok = !ec.failed;
     const bool killed = ec.killed;
     prog->last_run_work += ec.step_count;
-    ::duetos::mm::KFree(ec_ptr);
+    ReturnExecContexts(prog, ec_ptr, 1u);
 
     if (!ok)
         return false;
@@ -2495,6 +2608,23 @@ bool ExecuteEntryPointReportKill(Program* prog, const char* name, bool* out_kill
 bool ExecuteEntryPoint(Program* prog, const char* name)
 {
     return ExecuteEntryPointReportKill(prog, name, nullptr);
+}
+
+void BeginRuns(Program* prog)
+{
+    if (prog != nullptr)
+        prog->keep_run_arena = true;
+}
+
+void EndRuns(Program* prog)
+{
+    if (prog == nullptr)
+        return;
+    prog->keep_run_arena = false;
+    if (prog->run_arena != nullptr)
+        ::duetos::mm::KFree(prog->run_arena);
+    prog->run_arena = nullptr;
+    prog->run_arena_lanes = 0;
 }
 
 bool ExecuteComputeWorkgroup(Program* prog, const char* name, const u32 num_workgroups[3], const u32 workgroup_id[3],
@@ -2633,10 +2763,7 @@ bool ExecuteFragmentQuad(Program* prog, const char* name, const QuadFragmentInpu
         return false;
     prog->last_run_work = 0;
 
-    ExecContext* lanes = AllocExecContexts(prog, 4u, kMultiSsaHeapBytes,
-                                           /*need_input_override=*/true,
-                                           /*need_output_override=*/true,
-                                           /*need_private_override=*/true);
+    ExecContext* lanes = TakeExecContexts(prog, 4u, kMultiSsaHeapBytes, /*per_invocation_storage=*/true);
     if (lanes == nullptr)
         return false;
 
@@ -2767,7 +2894,7 @@ bool ExecuteFragmentQuad(Program* prog, const char* name, const QuadFragmentInpu
             }
         }
     }
-    ::duetos::mm::KFree(lanes);
+    ReturnExecContexts(prog, lanes, 4u);
 
     __atomic_fetch_add(&::duetos::subsystems::graphics::internal::g_spirv_entry_point_executions, completed,
                        __ATOMIC_RELAXED);

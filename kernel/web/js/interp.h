@@ -96,6 +96,7 @@ enum class PrimHint : u8
 };
 
 struct Microtask;
+struct Coroutine;
 
 struct Interp
 {
@@ -108,6 +109,10 @@ struct Interp
     // InstallBuiltins; null before that (the engine creates no plain
     // objects before builtins are installed).
     JsObject* objectProto = nullptr;
+
+    // Array.prototype, once a script has asked for it (builtins.cpp
+    // ArrayPrototype); null until then.
+    JsObject* arrayProto = nullptr;
 
     // Shared Error.prototype (inherits Object.prototype, carries toString).
     JsObject* errorProto = nullptr;
@@ -140,8 +145,21 @@ struct Interp
     const u8* argArenaBase = nullptr;
     u64 argArenaStamp = 0;
 
+    // Generators and async functions (coroutine.h): the body that is running
+    // now, whether RunVm returned because it suspended, the value that unwinds
+    // a body for generator.return(), and the prototype of generator objects.
+    Coroutine* curCo = nullptr;
+    bool coSuspended = false;
+    JsObject* coReturnMarker = nullptr;
+    JsObject* generatorProto = nullptr;
+
     // Reusable RegExp VM scratch buffers (cached in I.arena across matches).
     ReScratch reScratch{};
+
+    // Map / Set / WeakMap / WeakSet (web/js/collections.h, indexed by CollKind):
+    // the constructors, and their prototypes once a page has used them.
+    JsFunction* collectionCtors[4] = {};
+    JsObject* collectionProtos[4] = {};
 
     // Promise job queue (web/js/promise.h): FIFO + free list of drained nodes.
     JsObject* promiseProto = nullptr;
@@ -237,13 +255,9 @@ class PropMeter
     Mode m_mode;
 };
 
-// The same for a variable lookup. GAP: only the bytes of the name count, not
-// the number of names in scope -- revisit with an index over scope names.
-class ScopeMeter : public PropMeter
-{
-  public:
-    explicit ScopeMeter(Interp& interp) : PropMeter(interp, kKeysOnly) {}
-};
+// A variable lookup costs the same way, over every scope up to the one that has
+// the name.
+using ScopeMeter = PropMeter;
 
 // Charges a walk over all own slots of `o` (keys, copy, freeze). Slots of
 // deleted properties stay in the chain, so propCount would be too low.
@@ -284,6 +298,18 @@ struct ArenaWorkGuard
     ArenaWorkGuard& operator=(const ArenaWorkGuard&) = delete;
 };
 
+// DP-13: call before a host callback / a property hook of a host object.
+inline void NoteHostCall(Interp& I, const JsFunction* fn)
+{
+    if (!fn->hostNotes)
+        I.arena.Poison();
+}
+inline void NoteHostHook(Interp& I, const JsObject* o)
+{
+    if (!HostKindNotes(o->hostKind))
+        I.arena.Poison();
+}
+
 // Function.prototype.bind payload (JsFunction::nativeCtx of a kFnBound
 // function). Arena-owned; `args` holds `argc` pre-bound arguments.
 struct JsBoundFn
@@ -321,8 +347,9 @@ struct IterCursor
 
 // GetIterator: TypeError ("... is not iterable") for a non-iterable.
 Result<void> IterOpen(Interp& I, const JsValue& v, IterCursor& c);
-// IteratorStep: true + *out when a value was produced, false when done.
-Result<bool> IterStep(Interp& I, IterCursor& c, JsValue& out);
+// IteratorStep: true + *out when a value was produced, false when done. With
+// `sent` (`yield*`) it is what next() gets, and *out is also set when done.
+Result<bool> IterStep(Interp& I, IterCursor& c, JsValue& out, const JsValue* sent = nullptr);
 // IteratorClose for an early exit (break/return): calls iter.return().
 Result<void> IterClose(Interp& I, IterCursor& c);
 // Drain an iterable into a fresh array (spread / destructuring / Array.from).
@@ -436,8 +463,29 @@ Result<bool> LooseEqualsResult(Interp& I, const JsValue& a, const JsValue& b);
 // `typeof` operator string.
 const char* TypeofString(const JsValue& v);
 
-// Parse a numeric literal's fractional text into Sf32 (used by lexer
-// fallback and parseFloat). Returns false if not a valid number.
-bool ParseNumberText(const char* s, u32 len, bool& isInt, i64& iv, Sf32& fv);
+// StringNumericLiteral (ECMA-262 7.1.4.1) around optional white space, correctly
+// rounded. Returns false if the text is not a number.
+bool ParseNumberText(const char* s, u32 len, JsValue& out);
+// Bytes of white space and line terminators at the start of `s`.
+u32 LeadingJsSpace(const char* s, u32 len);
+// s[i, e) is s without the white space around it (String.prototype.trim).
+void TrimJsSpace(const char* s, u32 len, u32& i, u32& e);
+// The number that a run of digits of `radix` spells: correctly rounded for 10
+// and for powers of two, close to it for the others. Digits only.
+Sf64 DigitsToF64(const char* s, u32 len, u32 radix);
+// Number::toString(v, 10) without a NUL; never more than kNumberTextMax bytes.
+inline constexpr u32 kNumberTextMax = 32;
+u32 WriteNumberText(Sf64 v, char* out, u32 cap);
+// ChargeBulk items for work far above that of an ordinary step: decimal text of
+// a number that is not a small integer, and one elementary function.
+inline constexpr u32 kNumberTextItems = 4 * 64;
+// What reading a number of `digits` digits costs on top of its characters: past
+// 19 of them the exact value takes big-number work, which grows up to about 770
+// digits (more cannot change the result).
+inline constexpr u32 BigDigitItems(u32 digits)
+{
+    return digits > 19 ? 8u * (digits < 770 ? digits : 770) : 0;
+}
+inline constexpr u32 kElementaryFnItems = 4 * 64;
 
 } // namespace duetos::web::js

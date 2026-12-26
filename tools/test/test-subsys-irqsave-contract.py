@@ -283,6 +283,7 @@ class SubsystemIrqsaveContractTests(unittest.TestCase):
             "KMalloc",
             "KFree",
             "AllocateFrame",
+            "AllocateUserFrame",
             "FreeFrame",
             "ProcessLinuxSignalRestorePending",
         )
@@ -345,7 +346,7 @@ class SubsystemIrqsaveContractTests(unittest.TestCase):
 
     def test_memfd_and_signal_deliver_unlock_before_alloc_copy_and_wake(self) -> None:
         memfd_alloc = function_body(self.extra_cpp, r"i32\s+MemfdAlloc")
-        ordered(memfd_alloc, "SpinLockGuard", "g_memfd_lock", "KMalloc", "AllocateFrame", "g_memfd_lock")
+        ordered(memfd_alloc, "SpinLockGuard", "g_memfd_lock", "KMalloc", "AllocateUserFrame", "g_memfd_lock")
 
         memfd_release = function_body(self.extra_cpp, r"void\s+MemfdRelease")
         ordered(memfd_release, "SpinLockGuard", "g_memfd_lock", "FreeFrame", "KFree")

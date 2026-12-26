@@ -23,7 +23,7 @@
 #include "fs/duetfs/include/duetfs.h"
 #include "fs/fat32.h"
 #include "fs/gpt.h"
-#include "fs/installer.h"
+#include "fs/installer_plan.h"
 #include "fs/mount.h"
 #include "fs/ramfs.h"
 
@@ -102,7 +102,7 @@ void CmdLsblk()
 {
     namespace storage = duetos::drivers::storage;
     const duetos::u32 count = storage::BlockDeviceCount();
-    ConsoleWrite("NAME       HANDLE  SECT_SZ  SECT_COUNT       MODE  TRIM");
+    ConsoleWrite("NAME       HANDLE  SECT_SZ  SECT_COUNT       MODE  TRIM  TYPE  SIZE");
     ConsoleWriteln("");
     for (duetos::u32 i = 0; i < count; ++i)
     {
@@ -126,7 +126,12 @@ void CmdLsblk()
         ConsoleWrite("  ");
         ConsoleWrite(storage::BlockDeviceIsWritable(i) ? "rw" : "ro");
         ConsoleWrite("    ");
-        ConsoleWriteln(storage::BlockDeviceSupportsDiscard(i) ? "yes" : "no");
+        ConsoleWrite(storage::BlockDeviceSupportsDiscard(i) ? "yes" : "no ");
+        ConsoleWrite(storage::BlockDeviceIsPartition(i) ? "   part  " : "   disk  ");
+        char size[32];
+        duetos::fs::installer::PlanText(size, sizeof(size))
+            .AddSize(storage::BlockDeviceSectorCount(i) * storage::BlockDeviceSectorSize(i));
+        ConsoleWriteln(size);
     }
     if (count == 0)
     {
@@ -282,15 +287,14 @@ void CmdMkfs(u32 argc, char** argv)
         ConsoleWriteln("  ERASE   literal token — destructive, lays a fresh FAT32 BPB");
         return;
     }
-    duetos::u64 handle_u64 = 0;
-    if (!ParseU64Str(argv[1], &handle_u64) || handle_u64 >= 0xFFFFu)
+    duetos::u32 handle = 0;
+    if (!duetos::fs::installer::ParseHandleHex(argv[1], &handle))
     {
         ConsoleWrite("mkfs: bad handle '");
         ConsoleWrite(argv[1]);
         ConsoleWriteln("'");
         return;
     }
-    const duetos::u32 handle = static_cast<duetos::u32>(handle_u64);
     bool ok = false;
     for (duetos::u32 i = 0; i < storage::BlockDeviceCount(); ++i)
     {
@@ -369,15 +373,14 @@ void CmdMkfsDuetfs(u32 argc, char** argv)
         ConsoleWriteln("  ERASE   literal token — destructive, lays a fresh DuetFS image");
         return;
     }
-    duetos::u64 handle_u64 = 0;
-    if (!ParseU64Str(argv[1], &handle_u64) || handle_u64 >= 0xFFFFu)
+    duetos::u32 handle = 0;
+    if (!duetos::fs::installer::ParseHandleHex(argv[1], &handle))
     {
         ConsoleWrite("mkfs.duetfs: bad handle '");
         ConsoleWrite(argv[1]);
         ConsoleWriteln("'");
         return;
     }
-    const duetos::u32 handle = static_cast<duetos::u32>(handle_u64);
     bool ok_handle = false;
     for (duetos::u32 i = 0; i < storage::BlockDeviceCount(); ++i)
     {
@@ -472,179 +475,6 @@ void CmdMkfsDuetfs(u32 argc, char** argv)
         return;
     }
     ConsoleWriteln("mkfs.duetfs OK — superblock probe re-validates (no free /disks/duetfsN slot for auto-mount)");
-}
-
-// `install <handle> INSTALL` — run the disk-installer pipeline.
-// DESTRUCTIVE. Lays down a fresh GPT (ESP + system + crash-dump),
-// formats the ESP and system, generates /esp/boot/grub/grub.cfg,
-// stages GRUB's x86_64-efi image as the ESP's BOOTX64.EFI plus optional
-// kernel bytes, and mounts the new partitions at /esp + /system. The GRUB
-// image is meant to boot the disk under UEFI (not yet proven by
-// installer-uefi-boot-smoke.sh); no BIOS boot image is written.
-// Admin-gated; requires the literal "INSTALL" confirmation token to proceed.
-void CmdInstall(u32 argc, char** argv)
-{
-    namespace storage = duetos::drivers::storage;
-    namespace inst = duetos::fs::installer;
-    if (!RequireAdmin("INSTALL"))
-        return;
-    if (argc < 3 || argv == nullptr)
-    {
-        ConsoleWriteln("usage: install <handle-hex> INSTALL [--duetfs]");
-        ConsoleWriteln("  handle    block-device handle from `lsblk` (hex)");
-        ConsoleWriteln("  INSTALL   literal token — destructive, lays a fresh GPT + ESP + system");
-        ConsoleWriteln("  --duetfs  format the system partition as DuetFS (journalled, CRC,");
-        ConsoleWriteln("            encryption-capable). Default: FAT32 (interoperable).");
-        ConsoleWriteln("");
-        ConsoleWriteln("layout (~550 MiB minimum):");
-        ConsoleWriteln("  LBA 0..33       — PMBR + primary GPT");
-        ConsoleWriteln("  LBA 34..        — ESP (FAT32, 512 MiB)");
-        ConsoleWriteln("  LBA esp_end+1.. — System (FAT32 or DuetFS, takes remaining space)");
-        ConsoleWriteln("  last 4 MiB      — Crash-dump (kDuetCrashDumpTypeGuid)");
-        ConsoleWriteln("  trailing 33 LBA — Backup GPT");
-        return;
-    }
-    duetos::u64 handle_u64 = 0;
-    if (!ParseU64Str(argv[1], &handle_u64) || handle_u64 >= 0xFFFFu)
-    {
-        ConsoleWrite("install: bad handle '");
-        ConsoleWrite(argv[1]);
-        ConsoleWriteln("'");
-        return;
-    }
-    const duetos::u32 handle = static_cast<duetos::u32>(handle_u64);
-    if (handle >= storage::BlockDeviceCount())
-    {
-        ConsoleWriteln("install: handle out of range — see `lsblk`");
-        return;
-    }
-    const bool confirm = argv[2][0] == 'I' && argv[2][1] == 'N' && argv[2][2] == 'S' && argv[2][3] == 'T' &&
-                         argv[2][4] == 'A' && argv[2][5] == 'L' && argv[2][6] == 'L' && argv[2][7] == '\0';
-    if (!confirm)
-    {
-        ConsoleWriteln("install: confirmation token missing — pass literal INSTALL");
-        return;
-    }
-    bool use_duetfs = false;
-    if (argc >= 4 && argv[3] != nullptr)
-    {
-        const char* flag = argv[3];
-        if (flag[0] == '-' && flag[1] == '-' && flag[2] == 'd' && flag[3] == 'u' && flag[4] == 'e' && flag[5] == 't' &&
-            flag[6] == 'f' && flag[7] == 's' && flag[8] == '\0')
-        {
-            use_duetfs = true;
-        }
-        else
-        {
-            ConsoleWrite("install: unrecognised flag '");
-            ConsoleWrite(flag);
-            ConsoleWriteln("' — only --duetfs is supported");
-            return;
-        }
-    }
-    ConsoleWrite("install: target ");
-    ConsoleWrite(storage::BlockDeviceName(handle));
-    ConsoleWrite(" (");
-    WriteHexCol(storage::BlockDeviceSectorCount(handle), 0);
-    ConsoleWrite(" sectors, system=");
-    ConsoleWrite(use_duetfs ? "DuetFS" : "FAT32");
-    ConsoleWriteln(")");
-
-    inst::Report report{};
-    const inst::Status st = inst::Install(handle, use_duetfs, &report);
-    if (st != inst::Status::Ok)
-    {
-        ConsoleWrite("install: failed — ");
-        ConsoleWriteln(inst::StatusName(st));
-        if (st == inst::Status::DiskTooSmall)
-        {
-            ConsoleWrite("install: the disk is too small; at least ");
-            WriteHexCol(inst::kMinInstallSectors, 0);
-            ConsoleWriteln(" sectors are needed (512 MiB ESP + 34 MiB system + crash dump)");
-        }
-        return;
-    }
-    ConsoleWriteln("install: complete");
-    ConsoleWrite("  ESP        handle=");
-    WriteHexCol(report.esp_handle, 4);
-    ConsoleWrite(" lba ");
-    WriteHexCol(report.esp_first_lba, 0);
-    ConsoleWrite("..");
-    WriteHexCol(report.esp_last_lba, 0);
-    ConsoleWriteln(" mounted at /esp");
-    ConsoleWrite("  System     handle=");
-    WriteHexCol(report.system_handle, 4);
-    ConsoleWrite(" lba ");
-    WriteHexCol(report.system_first_lba, 0);
-    ConsoleWrite("..");
-    WriteHexCol(report.system_last_lba, 0);
-    ConsoleWriteln(" mounted at /system");
-    ConsoleWrite("  Crash-dump lba ");
-    WriteHexCol(report.crashdump_first_lba, 0);
-    ConsoleWrite("..");
-    WriteHexCol(report.crashdump_last_lba, 0);
-    ConsoleWriteln(" reserved (DuetOS-private type GUID)");
-    // Boot-staging status. BOOTX64.EFI is always embedded (small — 6 KiB,
-    // built by boot/uefi/) and stamped into the ESP, but that direct loader
-    // is experimental and does not hand off to the kernel. The kernel ELF is
-    // gated by DUETOS_INSTALLER_KERNEL_EMBED; report byte staging separately
-    // from supported bootability.
-    const duetos::u64 kern_len = duetos::fs::RamfsKernelElfSize();
-    if (report.efi_staged)
-    {
-        ConsoleWriteln("  ESP /EFI/BOOT/BOOTX64.EFI staged + read-back validated");
-    }
-    else
-    {
-        ConsoleWriteln("  ESP /EFI/BOOT/BOOTX64.EFI skipped (no embedded EFI blob)");
-    }
-    if (report.slot_a_staged)
-    {
-        ConsoleWriteln("  ESP /boot/duetos-kernel-a.elf staged + read-back validated");
-    }
-    if (report.staged_slot != 0)
-    {
-        const char slot_name = (report.staged_slot == 2) ? 'b' : 'a';
-        ConsoleWrite("  ESP /boot/duetos-kernel-");
-        ConsoleWriteChar(slot_name);
-        ConsoleWriteln(".elf staged + read-back validated");
-        ConsoleWrite("  A/B state persisted: pending=");
-        ConsoleWriteChar(slot_name);
-        ConsoleWriteln("; grub.cfg selects the new slot once GRUB is installed,");
-        ConsoleWriteln("    falling back to the other slot, then the legacy /system kernel");
-    }
-    else if (kern_len > 0)
-    {
-        ConsoleWriteln("  ESP slot-kernel staging FAILED — grub.cfg falls back to the");
-        ConsoleWriteln("    legacy /system kernel; re-run install or stage");
-        ConsoleWriteln("    /boot/duetos-kernel-b.elf onto the ESP by hand");
-    }
-    if (use_duetfs)
-    {
-        if (report.duetfs_sentinel_written)
-        {
-            ConsoleWriteln("  /system formatted as DuetFS (/etc/installed sentinel written)");
-        }
-        else
-        {
-            ConsoleWriteln("  /system formatted as DuetFS (warning: /etc/installed sentinel write failed)");
-        }
-    }
-    else if (kern_len == 0)
-    {
-        ConsoleWriteln("  /system kernel.elf not embedded (DUETOS_INSTALLER_KERNEL_EMBED=OFF)");
-        ConsoleWriteln("    — stage /system/boot/duetos-kernel.elf from the live ISO");
-        ConsoleWriteln("    or via USB. Rebuild with -DDUETOS_INSTALLER_KERNEL_EMBED=ON");
-        ConsoleWriteln("    to include kernel bytes (GRUB boot images are still required).");
-    }
-    else
-    {
-        ConsoleWrite("  /system /boot/duetos-kernel.elf written (");
-        WriteHexCol(kern_len, 0);
-        ConsoleWriteln(" bytes)");
-    }
-    ConsoleWriteln("  NOT BOOTABLE YET: install GRUB BIOS/EFI boot images and use the");
-    ConsoleWriteln("    generated Multiboot2 grub.cfg for the supported release path.");
 }
 
 // `lastdump` — operator readout for the last-built minidump.

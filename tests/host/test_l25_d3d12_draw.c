@@ -50,6 +50,7 @@ static void dx_bb_destroy(DxBackBuffer* bb)
 
 #define __declspec(x)
 #include "../../userland/libs/d3d12/d3d12.c"
+#include "../../userland/libs/dx_sdk_layout.h"
 #undef __declspec
 
 /* Caller-side structs exactly as userland/apps/dx_demo/dx_demo.c declares them. */
@@ -171,19 +172,17 @@ int main(void)
 
     static const char kPos[] = "POSITION";
     static const char kCol[] = "COLOR";
-    BYTE ied[64] = {0};
-    *(const char**)(ied + 0) = kPos;
-    *(UINT*)(ied + 12) = 6;
-    *(UINT*)(ied + 20) = 0;
-    *(const char**)(ied + 32) = kCol;
-    *(UINT*)(ied + 44) = 87;
-    *(UINT*)(ied + 52) = 12;
-    BYTE psodesc[400] = {0};
-    *(const void**)(psodesc + 348) = (const void*)ied;
-    *(UINT*)(psodesc + 356) = 2;
-    *(UINT*)(psodesc + 368) = 3;
+    const SdkD3D12InputElement ied[2] = {{kPos, 0, 6, 0, 0, 0, 0}, {kCol, 0, 87, 0, 12, 0, 0}};
+    SdkD3D12GraphicsPipelineState psodesc;
+    memset(&psodesc, 0, sizeof(psodesc));
+    psodesc.BlendState.RenderTarget[0].RenderTargetWriteMask = 0x0F;
+    psodesc.RasterizerState.FillMode = 3; /* SOLID */
+    psodesc.RasterizerState.CullMode = 1; /* NONE */
+    psodesc.InputLayout.pInputElementDescs = ied;
+    psodesc.InputLayout.NumElements = 2;
+    psodesc.PrimitiveTopologyType = 3;
     void* pso = NULL;
-    W2A_EXPECT(((PFN_GPSO)dev_vt[10])(dev, psodesc, NULL, &pso) >= 0 && pso);
+    W2A_EXPECT(((PFN_GPSO)dev_vt[10])(dev, &psodesc, NULL, &pso) >= 0 && pso);
 
     void** list_vt = *(void***)list;
     float bg[4] = {0.125f, 0.125f, 0.125f, 1.0f};

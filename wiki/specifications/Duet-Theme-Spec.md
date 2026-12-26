@@ -101,6 +101,31 @@ Duet themes. Inter and JetBrains Mono are not shipped. The 8×8 bitmap
 font (`kernel/drivers/video/font8x8.h`) remains the console font and
 the font of the bitmap themes.
 
+### Sizes and colour roles in code (2026-12-21)
+
+The paragraphs above are the v0 history. What ships now: Liberation Sans
+through the TrueType rasteriser, kerned, at the sizes of the UI metrics
+table (`kernel/drivers/video/ui_metrics.h`: heading / title / body /
+caption 16 / 13 / 13 / 11; the table also holds 18 / 14 / 14 / 12 for
+screens from 1600 px wide, not applied until the app layouts follow, see
+`kUiTextFollowsStep`). The same header names the colour roles every surface uses:
+ink, muted ink (alpha 166), disabled (96), `border_strong` (128),
+`accent_text`, the accent fill and the text on it, and the hover / pressed /
+selected washes (accent at 32 / 56 / 72). `Theme::accent_text` is set on the
+four themes whose accent is below 4.5:1 on their surface:
+
+| Theme | accent | accent_text | on the surface |
+|---|---|---|---|
+| Duet Light | `#0F8C80` | `#0A665E` | 5.88:1 |
+| Duet Blue | `#0078D7` | `#4AA3F0` | 6.49:1 |
+| Duet Violet | `#8B5CF6` | `#A78BFA` | 6.43:1 |
+| Duet Aero Light | `#0284C7` | `#0369A1` | 5.56:1 |
+
+The app-interior muted ink is `#8D99A7` on dark fills and `#525E6B` on
+light ones (4.5:1 or better on every client fill of these themes and on
+the wash, recess and selection surfaces an app lays over it).
+See [UI Toolkit](../subsystems/UI-Toolkit.md), "UI metrics and colour roles".
+
 ## Window chrome — what the prototype wants vs. what we ship
 
 | Prototype spec                                         | Ships in v0 Duet palette? | Notes |

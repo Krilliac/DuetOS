@@ -16,6 +16,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
+#include <string>
 #include <thread>
 
 using namespace duetos;
@@ -26,6 +27,16 @@ namespace
 struct PanicHaltReached
 {
 };
+
+// What a panic did, in order:
+//   D dump written, S screen painted, X exit code of a smoke run, G stopped
+//   for a debugger, W chipset watchdog let go, K wait for a key (with a screen
+//   it never returns), H halt.
+std::string g_steps;
+bool g_exit_device = true;     // QEMU's isa-debug-exit ends the VM at X
+bool g_screen = false;         // is there a framebuffer?
+bool g_panic_wait_gdb = false; // panic_wait=gdb
+bool g_smoke_profile = false;  // smoke=<profile>
 
 std::atomic<bool> g_panic_in_progress{false};
 std::atomic<u32> g_blocking_fix_record_calls{0};
@@ -84,9 +95,9 @@ bool PanicInProgress()
 {
     return g_panic_in_progress.load();
 }
-void PanicInProgressMark()
+bool PanicInProgressMark()
 {
-    g_panic_in_progress.store(true);
+    return !g_panic_in_progress.exchange(true);
 }
 void SerialEnterPanicMode() {}
 void NmiWatchdogDisable() {}
@@ -101,12 +112,20 @@ u64 ReadRbp()
 {
     return 0;
 }
+void TestExitSignal(u32)
+{
+    g_steps += 'X';
+    if (g_exit_device)
+        throw PanicHaltReached{};
+}
 [[noreturn]] void TestExit(u32)
 {
+    g_steps += 'X';
     throw PanicHaltReached{};
 }
 [[noreturn]] void Halt()
 {
+    g_steps += 'H';
     throw PanicHaltReached{};
 }
 } // namespace duetos::arch
@@ -121,10 +140,11 @@ namespace duetos::test
 enum class SmokeProfile : u8
 {
     None = 0,
+    Bringup = 1,
 };
 SmokeProfile SmokeProfileGet()
 {
-    return SmokeProfile::None;
+    return g_smoke_profile ? SmokeProfile::Bringup : SmokeProfile::None;
 }
 } // namespace duetos::test
 
@@ -144,16 +164,37 @@ u32 EncodeExit(BootExitCode, u8)
 }
 bool PanicWaitArmed()
 {
-    return false;
+    return g_panic_wait_gdb;
 }
-void PanicWaitForDebugger() {}
+// Comes back when the debugger says so, or at once without one
+// (test_panic_endings).
+void PanicWaitForDebugger()
+{
+    g_steps += 'G';
+}
 void SoftLockupDisable() {}
 void TlbHistoryDump() {}
-void BsodRender(const char*, const char*, u64, u64, u64, u64, bool) {}
+// Paints and returns: test-watchdog-nonblocking-contract.py holds the real one
+// to that.
+void BsodRender(const char*, const char*, u64, u64, u64, u64, bool)
+{
+    g_steps += 'S';
+}
+// Without a screen there is nobody to press a key; with one it never returns.
+void BsodWaitForKey()
+{
+    if (!g_screen)
+        return;
+    g_steps += 'K';
+    throw PanicHaltReached{};
+}
 
 namespace minidump
 {
-void EmitMinidump(u64, u64, u64, u32) {}
+void EmitMinidump(u64, u64, u64, u32)
+{
+    g_steps += 'D';
+}
 } // namespace minidump
 
 core::Result<void> FixJournalRecord(FixDetector, const char*, const char*, u64, u64)
@@ -174,6 +215,15 @@ void FixJournalRecordFromTrap2(FixDetector detector, u64, u64 ctx_b, u64)
     g_last_trap_ctx_b = ctx_b;
 }
 } // namespace duetos::diag
+
+namespace duetos::drivers::watchdog
+{
+// The real one starts the chipset watchdog's countdown (test_chipset_watchdog).
+void WatchdogPanicDone()
+{
+    g_steps += 'W';
+}
+} // namespace duetos::drivers::watchdog
 
 extern "C" void duetos_arch_PanicCaptureShim() {}
 
@@ -431,6 +481,76 @@ void TestGmS0702PanicUsesLockFreeFixJournalRecorder()
     EXPECT_EQ(g_last_trap_ctx_b, 0xCAFEBABEULL);
 }
 
+std::string RunPanic(bool with_value, bool recursive = false)
+{
+    g_panic_in_progress.store(recursive);
+    g_steps.clear();
+    try
+    {
+        if (with_value)
+            core::PanicWithValue("test/subsys", "how a panic ends", 1);
+        else
+            core::Panic("test/subsys", "how a panic ends");
+    }
+    catch (const PanicHaltReached&)
+    {
+    }
+    g_panic_in_progress.store(false);
+    return g_steps;
+}
+
+void ExpectSteps(const std::string& got, const char* want, int line)
+{
+    if (got == want)
+        return;
+    std::fprintf(stderr, "%s:%d: FAIL: panic did %s, expected %s\n", __FILE__, line, got.c_str(), want);
+    ++::duetos_host_test::failure_count();
+}
+#define EXPECT_STEPS(got, want) ExpectSteps((got), (want), __LINE__)
+
+// Every way a panic ends hands the machine to the chipset watchdog, after the
+// dump is on disk and never before: a panicked machine that stays halted for
+// good never falls back to its old boot slot, one that is reset too early has
+// no dump. Also a panic inside a panic, which ends without a dump, and also on
+// a machine with a screen, where the panic ends in the wait for a key.
+void TestTheDumpThenTheWatchdogThenTheKey()
+{
+    for (const bool with_value : {false, true})
+    {
+        for (const bool screen : {false, true})
+        {
+            g_screen = screen;
+            EXPECT_STEPS(RunPanic(with_value), screen ? "DSWK" : "DSWH");
+            EXPECT_STEPS(RunPanic(with_value, /*recursive=*/true), "WH");
+        }
+    }
+    g_screen = false;
+}
+
+// The screen asks for a key, so every machine that is still there after the
+// exit code of a smoke run (no isa-debug-exit) or after the stop for a
+// debugger must take one.
+void TestTheKeyWorksAfterEveryEnding()
+{
+    for (const bool with_value : {false, true})
+    {
+        g_smoke_profile = true;
+        g_screen = true;
+        EXPECT_STEPS(RunPanic(with_value), "DSX");
+        g_exit_device = false;
+        EXPECT_STEPS(RunPanic(with_value), "DSXWK");
+        // A smoke run does not stop for a debugger.
+        g_panic_wait_gdb = true;
+        EXPECT_STEPS(RunPanic(with_value), "DSXWK");
+        g_smoke_profile = false;
+        g_exit_device = true;
+        EXPECT_STEPS(RunPanic(with_value), "DSGWK");
+        g_screen = false;
+        EXPECT_STEPS(RunPanic(with_value), "DSGWH");
+        g_panic_wait_gdb = false;
+    }
+}
+
 // gm:s10:00 -- HungTaskSelfTest must survive a delayed victim thread without stack UAF or TSan race.
 void TestGmS1000HungTaskSelfTestNoStackUaf()
 {
@@ -507,6 +627,8 @@ void TestHungTaskSelfTestWaitsForASlowVictim()
 int main()
 {
     TestGmS0702PanicUsesLockFreeFixJournalRecorder();
+    TestTheDumpThenTheWatchdogThenTheKey();
+    TestTheKeyWorksAfterEveryEnding();
     TestGmS1000HungTaskSelfTestNoStackUaf();
     if (TestHungTaskSelfTestIgnoresOtherBlockedTasks())
         TestHungTaskSelfTestWaitsForASlowVictim();

@@ -45,7 +45,9 @@ fall through to the old code.
 - The user root mirrors `PML4[0..255]`; `kpti::SetUserHalfPml4e` is the only
   writer of a user-half PML4 entry (`WalkToPteIn`, the prune path,
   `FreeUserHalfTables`), so both roots always agree on the user half.
-- `PML4[256..510]` of the user root are empty; `PML4[511]` points at one
+- `PML4[256..510]` of the user root are empty, the map of RAM above 1 GiB
+  (`PML4[273]`) included; the self-test looks a high address up in a live
+  user root and prints `high-map=kernel-only`. `PML4[511]` points at one
   shared trampoline PDPT holding 4 KiB supervisor PTEs for:
   - `.entry.text` (RO + X): `exceptions.S`, `kpti_entry.S`, the native,
     Linux and NT syscall stubs, `usermode.S`;

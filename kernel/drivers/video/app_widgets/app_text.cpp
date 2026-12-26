@@ -18,6 +18,7 @@
 #include "arch/x86_64/serial.h"
 #include "debug/probes.h"
 #include "drivers/video/blend_math.h"
+#include "drivers/video/contrast.h"
 #include "drivers/video/framebuffer.h"
 
 namespace duetos::drivers::video::app_widgets
@@ -211,7 +212,7 @@ void AppPillDraw(u32 x, u32 y, u32 row_h, const char* label, u32 ink, u32 bg)
     const u32 pill_y = (row_h > pill_h) ? y + (row_h - pill_h) / 2 : y;
     const u32 fill = BlendOver(bg, ink, static_cast<u8>(kPillTintAlpha));
     FramebufferFillRoundRect(x, pill_y, pill_w, pill_h, 3, fill);
-    ChromeTextDraw(ChromeTextRole::Caption, x + kPillPadX, pill_y + kPillPadY, label, ink, fill);
+    ChromeTextDraw(ChromeTextRole::Caption, x + kPillPadX, pill_y + kPillPadY, label, ReadableTint(ink, fill), fill);
 }
 
 u32 AppRowDotWidth()

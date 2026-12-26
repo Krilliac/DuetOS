@@ -183,6 +183,15 @@ WaitQueueBlockResult WaitQueueBlockIfSequenceUnchangedTimeoutCancellable(WaitQue
 }
 } // namespace duetos::sched
 
+// Ctrl+C asks the chain's stop hook first (shell_depth.cpp): one task here.
+namespace duetos::core::shell::internal
+{
+duetos::u64 ShellChainKey()
+{
+    return 1;
+}
+} // namespace duetos::core::shell::internal
+
 int main()
 {
     core::SerialInputStart();

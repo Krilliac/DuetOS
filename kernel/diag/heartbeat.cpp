@@ -7,6 +7,7 @@
 #include "drivers/storage/ahci.h"
 #include "drivers/storage/nvme.h"
 #include "drivers/usb/xhci.h"
+#include "drivers/watchdog/watchdog.h"
 #include "mm/frame_allocator.h"
 #include "mm/kheap.h"
 #include "sched/sched.h"
@@ -502,6 +503,8 @@ void RegisterHeartbeatKstats()
     static constinit bool s_marked_healthy = false;
     if (!g_boot_attempt_charged)
         g_boot_attempt_charged = BootSlotStep(/*confirm_healthy=*/false);
+    ::duetos::drivers::watchdog::WatchdogInit();
+    ::duetos::drivers::watchdog::WatchdogTestHang();
     // Register all heartbeat-observed counters into the kstat
     // registry on the very first beat. One-shot via a static guard;
     // subsequent beats just walk the registry via `/proc/kstat`.
@@ -689,13 +692,16 @@ void RegisterHeartbeatKstats()
 
 // The hung-task detector on its own task. Nothing here touches storage: the
 // heartbeat does (boot-slot record, boot-sector health scan), and a read
-// that never returns must not silence the detector that reports it.
+// that never returns must not silence the detector that reports it. For the
+// same reason the chipset watchdog (watchdog=1) is reloaded here: one wedged
+// USB stick is no cause to reset a machine that still schedules.
 [[noreturn]] void HungTaskWatchMain(void* /*arg*/)
 {
     for (;;)
     {
         sched::SchedSleepTicks(kHeartbeatTicks);
         ::duetos::diag::HungTaskTick();
+        ::duetos::drivers::watchdog::WatchdogPet();
     }
 }
 

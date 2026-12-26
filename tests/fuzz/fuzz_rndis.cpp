@@ -18,18 +18,20 @@
 // the real walkers + reply parsers run on fuzzed bytes (the fuzz_aml
 // model). ASan/UBSan guard the offset arithmetic.
 //
-// NOT reached: the rndis-rx bulk deframer (a `for (;;)` task the
-// stubbed SchedCreate never starts). That loop is the OTHER classic
-// length/offset OOB site (MessageLength vs DataOffset + DataLength
-// containment); a u32-wrap OOB read found there while writing this
-// harness was fixed in rndis.cpp (see RxPollEntry). Making the
-// deframer body fuzzable would need a small kernel seam extracting it
-// from the task loop — out of scope for this harness.
+// The bulk-IN deframer is a second parser of device bytes. It runs in the
+// rndis-rx task, which the stubbed SchedCreate never starts, so the harness
+// calls the walker of rndis_rx.h itself, on an exact-size copy of the input
+// (the kernel receives into a frame, which would hide a short over-read).
+
+#include "fuzz_input.h"
 
 #include "drivers/usb/rndis.h"
+#include "drivers/usb/rndis_rx.h"
 
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
+#include <memory>
 
 extern "C" void UsbnetFuzzFeed(const uint8_t* data, uint32_t size);
 
@@ -40,5 +42,19 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size)
 
     UsbnetFuzzFeed(data, static_cast<uint32_t>(size));
     (void)duetos::drivers::usb::RndisProbe();
+
+    const auto got = static_cast<duetos::u32>(size);
+    const std::unique_ptr<duetos::u8[]> xfer(new duetos::u8[size]);
+    if (size != 0)
+        std::memcpy(xfer.get(), data, size);
+    duetos::u32 delivered = 0;
+    const auto walk = duetos::drivers::usb::RndisWalkRxRecords(xfer.get(), got,
+                                                               [&](const duetos::u8* frame, duetos::u32 len)
+                                                               {
+                                                                   FUZZ_ASSERT(len >= 14 && len <= got);
+                                                                   fuzzin::Touch(frame, len);
+                                                                   ++delivered;
+                                                               });
+    FUZZ_ASSERT(walk.delivered == delivered);
     return 0;
 }

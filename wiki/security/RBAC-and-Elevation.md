@@ -74,7 +74,8 @@ This slice adds:
    prompt onto the kernel's full-screen secure screen (see
    *Secure Attention Key* below).
 5. **Win32 UAC mapping:** `NtAdjustPrivilegesToken` translates mapped
-   privileges into kernel operations. Disable clears live authority,
+   privileges into kernel operations. Disable clears live authority
+   (SeBackup / SeRestore: only a flag, file access stays),
    `SE_PRIVILEGE_REMOVED` permanently lowers the Process ceiling, and
    enable-on-miss requests a positive-duration broker lease. ACL and
    integrity-level probes remain cosmetic facades.
@@ -522,8 +523,25 @@ and none of either may remain after each dismissal or on the login gate.
 
 - `NtAdjustPrivilegesToken` — maps supported LUIDs to `kCap*`. Disable
   clears live durable/leased bits, `SE_PRIVILEGE_REMOVED` lowers the
-  monotonic ceiling, and enable-on-miss calls the broker. PreviousState
+  monotonic ceiling, and enable-on-miss calls the broker. SeBackup and
+  SeRestore are different: disable and enable switch a flag, never a file
+  capability, and an enable without the capability is "not all assigned"
+  without a prompt; only `SE_PRIVILEGE_REMOVED` drops the capability. PreviousState
   reports the pre-request effective snapshot.
+  The length of NewState is taken from its own `PrivilegeCount`;
+  `BufferLength` only sizes PreviousState and is ignored without that
+  pointer (it used to be sent as the NewState length too, which refused
+  the normal call with `BufferLength` 0). A call that fails changes
+  nothing: `SYS_TOKEN_ADJUST` checks the request, sizes PreviousState
+  (4 + 12 per privilege, 52 for disable-all) and writes it before the
+  first change and before any elevation prompt. Too small a buffer is
+  `STATUS_BUFFER_TOO_SMALL` here and `ERROR_INSUFFICIENT_BUFFER` from
+  `AdjustTokenPrivileges` (both bitnesses), with the needed size in
+  ReturnLength. PreviousState lists every privilege of the request, also
+  unchanged and removed ones; Windows lists only those it modified, so
+  the size needed here can be larger than there. Host tests:
+  `token_adjust`, `dp_win32_ntdll`, `win32_token_prev_small`,
+  `win32_token_prev_small_32`.
 - `RtlAdjustPrivilege` — MISSING (no export).
 - `OpenProcessToken` / `LookupPrivilegeValue` — cosmetic facade, no
   broker call. They return believable handles; the actual gate fires

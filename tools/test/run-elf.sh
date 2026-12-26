@@ -381,7 +381,7 @@ grep -nE '^\[elf-load\]|^\[ring3\]' "${LOG}" | head -n 40 || echo "  (none)"
 echo
 
 echo "--- faults (PANIC / TRIPLE / #GP / #PF / task-kill) ---"
-grep -nE 'PANIC|TRIPLE|#GP|#PF|task-kill|kernel oops' "${LOG}" | head -n 40 || echo "  (none)"
+grep -nE '\[panic-precis|CPU EXCEPTION|DOUBLE FAULT|wild-kernel-rip|PANIC|TRIPLE|#GP|#PF|task-kill|kernel oops' "${LOG}" | head -n 40 || echo "  (none)"
 echo
 
 echo "--- verdict ---"

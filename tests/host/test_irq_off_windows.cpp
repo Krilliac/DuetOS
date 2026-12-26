@@ -131,6 +131,10 @@ core::Result<PhysAddr> AllocateFrame()
     std::memset(g_frames[pa].get(), 0xA5, kPageSize); // a recycled frame is never clean
     return PhysAddr{pa};
 }
+core::Result<PhysAddr> AllocateUserFrame()
+{
+    return AllocateFrame();
+}
 void FreeFrame(PhysAddr frame)
 {
     if (g_lock_depth != 0)

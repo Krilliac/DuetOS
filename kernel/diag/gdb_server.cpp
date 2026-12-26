@@ -17,6 +17,7 @@
 #include "core/panic.h"
 #include "cpu/percpu.h"
 #include "debug/breakpoints.h"
+#include "drivers/watchdog/watchdog.h"
 #include "log/klog.h"
 #include "util/saturating.h"
 
@@ -1602,6 +1603,8 @@ bool GdbServerEnterAndWait(StopReason reason, GdbServerRegSnapshot& stop_regs, b
         return false;
     }
     g_stop_rendezvous = rendezvous;
+    // khungtask is frozen too; its next report starts the timer again.
+    drivers::watchdog::WatchdogPause();
 
     // Only now, owning the stop generation, publish this CPU's registers
     // into the shared session state (B22). Writing g_trap_snapshot before
@@ -1695,7 +1698,9 @@ bool GdbServerEnterAndWait(StopReason reason, GdbServerRegSnapshot& stop_regs, b
     // event-driven RX.
     while (!g_resume_signalled)
     {
-        const u8 byte = arch::SerialCom2ReadByteBlocking();
+        // Holds the chipset watchdog again while it waits: an i6300ESB hold
+        // lasts 34 minutes, a session at a breakpoint can last longer.
+        const u8 byte = arch::SerialCom2ReadByteBlocking(&drivers::watchdog::WatchdogPause);
         GdbServerReceiveByte(byte);
     }
     g_last_resume = g_resume_pending;

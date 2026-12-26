@@ -133,7 +133,7 @@ i64 SockIocpCompleteIocp(core::Process* proc, u32 sock_idx, u64 bytes_transferre
 /// Detach any IOCP port and KEvent bindings held by `sock_idx` and release
 /// their retained KObject references. Invoked automatically via
 /// `net::SocketRegisterCloseHook` outside `g_sock_lock`.
-void SockIocpOnSocketClose(u32 sock_idx);
+void SockIocpOnSocketClose(u32 sock_idx, u64 generation);
 
 /// Sweep all remaining socket IOCP / KEvent bindings owned by `pid` on process
 /// teardown. Idempotent alongside `SockIocpOnSocketClose`.

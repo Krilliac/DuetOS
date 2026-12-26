@@ -251,6 +251,7 @@ void CompositorLock() {}
 void CompositorUnlock() {}
 void CursorHide() {}
 void CursorShow() {}
+void WindowInputReleaseAllKeys() {} // RunPrompt forgets the polled keys (test_lg_broker_sak_prompt)
 bool FramebufferScreenHeld()
 {
     return g_guard_panel_left;

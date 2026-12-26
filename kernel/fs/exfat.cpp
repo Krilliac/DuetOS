@@ -45,6 +45,9 @@ inline constexpr u32 kMaxChainClusters = 65536;
 
 constinit Volume g_volumes[kMaxVolumes] = {};
 constinit bool g_volume_used[kMaxVolumes] = {};
+// ExfatMountForeignReadOnly calls that ExfatReleaseForeignVolume has not undone
+// yet, under ExfatGuard. Set when the slot is taken.
+constinit u32 g_volume_claims[kMaxVolumes] = {};
 constinit ExfatUpcaseTable g_upcase_tables[kMaxVolumes] = {};
 // Per-slot mount epoch (ExfatVolumeEpoch); written under ExfatGuard, read
 // lock-free.
@@ -2717,7 +2720,7 @@ bool ExfatVolumeIsReadOnly(const Volume* v)
     return slot;
 }
 
-bool ExfatMountForeignReadOnly(u32 block_handle, u32* out_index)
+bool ExfatMountForeignReadOnly(u32 block_handle, u32* out_index, u64* out_epoch)
 {
     KLOG_TRACE_SCOPE("fs/exfat", "ExfatMountForeignReadOnly");
     ExfatGuard guard;
@@ -2733,6 +2736,9 @@ bool ExfatMountForeignReadOnly(u32 block_handle, u32* out_index)
         {
             if (out_index != nullptr)
                 *out_index = i;
+            if (out_epoch != nullptr)
+                *out_epoch = LoadVolumeEpoch(i);
+            ++g_volume_claims[i];
             return true;
         }
     }
@@ -2769,8 +2775,11 @@ bool ExfatMountForeignReadOnly(u32 block_handle, u32* out_index)
         g_no_flush_warned[v.block_handle] = false;
     g_volume_used[slot] = true;
     RecomputeVolumeHighWater();
+    g_volume_claims[slot] = 1u;
     if (out_index != nullptr)
         *out_index = slot;
+    if (out_epoch != nullptr)
+        *out_epoch = LoadVolumeEpoch(slot);
 
     // Deliberately NEVER call BlockOwnedRegionAdd: the volume is foreign and
     // strictly read-only, so both Volume::read_only and the block-layer
@@ -2815,15 +2824,17 @@ bool ExfatForgetVolume(u32 block_handle)
     return false;
 }
 
-bool ExfatForgetVolumeAt(u32 index)
+bool ExfatReleaseForeignVolume(u32 index, u64 epoch)
 {
-    // Foreign mounts are read-only and never in slot 0 (see Fat32ForgetVolumeAt).
-    if (index == 0 || index >= kMaxVolumes)
+    // Foreign mounts are read-only and never in slot 0 (see Fat32ReleaseForeignVolume).
+    if (index == 0 || index >= kMaxVolumes || epoch == 0)
         return false;
     ExfatGuard guard;
-    if (!g_volume_used[index] || !g_volumes[index].read_only)
+    if (!g_volume_used[index] || !g_volumes[index].read_only || LoadVolumeEpoch(index) != epoch ||
+        g_volume_claims[index] == 0u)
         return false;
-    ForgetUsedSlotLocked(index);
+    if (--g_volume_claims[index] == 0u)
+        ForgetUsedSlotLocked(index);
     return true;
 }
 

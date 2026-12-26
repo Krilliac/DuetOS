@@ -44,6 +44,7 @@ struct FakeNode
 
 // Slot order within a directory is table order.
 std::vector<FakeNode> g_volume;
+duetos::u32 g_readdir_calls = 0;
 
 void BuildVolume()
 {
@@ -96,6 +97,7 @@ Device DeviceForMountHandle(u32)
 extern "C" u32 duetfs_readdir(const Device*, u32 dir_node_id, u32 start_index, DirEntry* out, usize out_max,
                               usize* out_count)
 {
+    ++g_readdir_calls;
     u32 slot = 0;
     usize produced = 0;
     for (const FakeNode& n : g_volume)
@@ -490,10 +492,33 @@ void TestTheDeepestPathFilesCanHold()
     EXPECT_TRUE(At(duetos::apps::files::kMaxDepth, "d7"));
 }
 
+// Each readdir call checks the whole directory, and the view keeps kFatMax
+// entries: a folder with thousands of them must not be paged to its end.
+void TestLargeFolderIsReadOnce()
+{
+    ResetFiles();
+    static char names[1000][16];
+    for (u32 i = 0; i < 1000; ++i)
+    {
+        std::snprintf(names[i], sizeof(names[i]), "many%04u", i);
+        g_volume.push_back({1000 + i, 4, duetos::fs::duetfs::kKindFile, names[i]});
+    }
+    FilesOpenPath("/duetfs/var");
+    EXPECT_TRUE(At(2, "var"));
+    g_readdir_calls = 0;
+    duetos::apps::files::RescanDuetFs();
+    EXPECT_EQ(g_state.duet_count, 64u);
+    EXPECT_TRUE(Lists("log"));
+    EXPECT_TRUE(Lists("many0062"));
+    EXPECT_FALSE(Lists("many0063"));
+    EXPECT_TRUE(g_readdir_calls <= 2u);
+}
+
 } // namespace
 
 int main()
 {
+    TestLargeFolderIsReadOnce();
     TestWalksToTheFolder();
     TestStopsAtTheDeepestFolderThatExists();
     TestNamesMatchExactlyAndOnlyFolders();

@@ -77,7 +77,9 @@ inline constexpr u32 kMaxNdpEntries = 16u;
 inline constexpr u32 kMaxNdpOptions = 16u;
 inline constexpr u32 kMaxRaPrefixes = 4u;
 inline constexpr u32 kMaxRaRdnssServers = 4u;
-inline constexpr u32 kMaxSlaacAddresses = 4u;
+inline constexpr u32 kMaxSlaacAddresses = 4u;                    // any advertisement may fill these
+inline constexpr u32 kSlaacTableSlots = kMaxSlaacAddresses + 1u; // and one place that can be taken over
+inline constexpr u32 kSlaacTwoHoursSecs = 7200u;                 // RFC 4862 §5.5.3 (e)
 inline constexpr u32 kIpv6MinMtu = 1280u;
 inline constexpr u64 kNdpTicksPerSecond = 100u;
 inline constexpr u64 kNdpDefaultReachableTicks = 3000u; // 30 s at 100 Hz
@@ -274,18 +276,20 @@ struct SlaacAddressEntry
     bool in_use = false;
     Ipv6Address address{};
     Ipv6Address prefix{};
+    Ipv6Address router_ip{}; // who announced the prefix; the last default router that did, if any
+    u64 announced_ra = 0u;   // which accepted RA that was (SlaacInterfaceState::ra_accepted)
     u8 prefix_len = 64u;
     bool on_link = false;
     u32 valid_lifetime_s = 0u;
     u32 preferred_lifetime_s = 0u;
-    u64 installed_tick = 0u;
+    u64 install_seq = 0u; // order of configuration on the interface; a refresh keeps it
     u64 valid_until_tick = 0u;
     u64 preferred_until_tick = 0u;
 };
 
 struct SlaacInterfaceState
 {
-    SlaacAddressEntry addresses[kMaxSlaacAddresses] = {};
+    SlaacAddressEntry addresses[kSlaacTableSlots] = {};
     bool has_default_router = false;
     Ipv6Address default_router_ip{};
     bool has_default_router_mac = false;
@@ -296,6 +300,7 @@ struct SlaacInterfaceState
     u32 reachable_time_ms = 0u;
     u32 retrans_timer_ms = 0u;
     RaRdnssInfo rdnss{};
+    u64 installs = 0u; // addresses configured so far, see SlaacAddressEntry::install_seq
     u64 ra_accepted = 0u;
     u64 ra_rejected = 0u;
 };
@@ -307,9 +312,15 @@ struct SlaacTable
     void Reset();
     void ResetInterface(u32 iface_index);
 
-    /// Apply an already-parsed RA to `iface_index`, deriving up to
-    /// `kMaxSlaacAddresses` (4) global unicast addresses from autonomous `/64`
-    /// PIOs via `DeriveSlaacAddress(prefix, iface_mac)`.
+    /// Apply an already-parsed RA to `iface_index`, deriving global unicast
+    /// addresses from autonomous `/64` PIOs via `DeriveSlaacAddress(prefix,
+    /// iface_mac)`. Lifetimes follow RFC 4862 §5.5.3 (e), two-hour rule
+    /// included. The first `kMaxSlaacAddresses` (4) addresses go to whoever
+    /// announces them and stay until they expire: an RA is not authenticated,
+    /// so none may drop an address in use. One more place is for a default
+    /// router none of whose preferred prefixes is configured, for its first
+    /// one, so that senders who came earlier cannot keep it out. Only what
+    /// sits in that place is replaced, by the next router in the same position.
     bool ApplyRa(u32 iface_index, const MacAddress& iface_mac, const RouterAdvertisement& ra, u64 now_tick);
 
     /// Parse, validate, and apply a raw inbound ICMPv6 RA message to `iface_index`.
@@ -430,6 +441,7 @@ struct NdpCache
 
 // Spinlock-guarded global kernel NDP cache (BSS-backed) for live shell / stack queries.
 void GlobalNdpReset();
+void GlobalNdpResetInterface(u32 iface_index);
 bool GlobalNdpLookup(u32 iface_index, const Ipv6Address& ip, u64 now_tick, NdpEntry* out_entry);
 bool GlobalNdpBeginResolve(u32 iface_index, const Ipv6Address& ip, u64 now_tick);
 bool GlobalNdpUpsertReachable(u32 iface_index, const Ipv6Address& ip, const MacAddress& mac, u64 now_tick,

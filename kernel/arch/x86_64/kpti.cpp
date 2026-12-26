@@ -441,6 +441,12 @@ void KptiSelfTestOnRoot(const u64* kernel_pml4)
     const bool entry_present = mm::kpti::RootMapsVa(user, reinterpret_cast<u64>(_entry_text_start), TableVirt);
     const bool kernel_has_text = mm::kpti::RootMapsVa(kernel_pml4, kernel_text, TableVirt);
     const bool roundtrips = cnt_syscall + cnt_idt != 0;
+    // The high map reaches every process's pages. ValidateUserRoot already
+    // rejects its PML4 slot; look a real address up as well.
+    const mm::HighMapRuns& high_ram = mm::FrameAllocatorHighRam();
+    const u64 high_va = (high_ram.count != 0) ? mm::kHighMapBase + high_ram.run[0].base : 0;
+    const bool high_absent = high_va == 0 || !mm::kpti::RootMapsVa(user, high_va, TableVirt);
+    const bool kernel_has_high = high_va == 0 || mm::kpti::RootMapsVa(kernel_pml4, high_va, TableVirt);
 
     u64 code = 0;
     if (report.fault != mm::kpti::UserRootFault::kNone)
@@ -471,6 +477,14 @@ void KptiSelfTestOnRoot(const u64* kernel_pml4)
     {
         code = 0x206;
     }
+    else if (!high_absent)
+    {
+        code = 0x207;
+    }
+    else if (!kernel_has_high)
+    {
+        code = 0x208;
+    }
 
     if (code != 0)
     {
@@ -496,6 +510,8 @@ void KptiSelfTestOnRoot(const u64* kernel_pml4)
     SerialWriteHex(cnt_exit);
     SerialWrite(" paranoid=");
     SerialWriteHex(__atomic_load_n(&g_kpti_paranoid_entries, __ATOMIC_RELAXED));
+    SerialWrite(" high-map=");
+    SerialWrite(high_va == 0 ? "none" : "kernel-only");
     SerialWrite(" bad-iret=");
     SerialWriteHex(__atomic_load_n(&g_kpti_bad_iret_entries, __ATOMIC_RELAXED));
     SerialWrite(g_kpti_pcid != 0 ? " pcid=yes\n" : " pcid=no\n");

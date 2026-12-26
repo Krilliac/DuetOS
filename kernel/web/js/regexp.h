@@ -18,13 +18,13 @@
  *      instruction count is capped (kMaxProgram) and a pattern that
  *      would exceed it fails to compile.
  *   2. Matching runs a bytecode VM with an EXPLICIT, arena-allocated
- *      backtracking stack (kMaxBacktrack frames) — NOT C++ recursion.
+ *      backtracking stack (kReStackWords) — NOT C++ recursion.
  *      The VM is a single non-recursive loop; no matcher frame nests a
  *      native call. Stack overflow is therefore impossible.
  *   3. Every VM step decrements a step budget (seeded from the
  *      interpreter's remaining budget). Catastrophic backtracking
- *      exhausts the budget and the match returns "no match" instead of
- *      hanging the boot.
+ *      exhausts the budget and the search ends without an answer
+ *      (ReMatch::budgetExhausted) instead of hanging the boot.
  *   4. The scanned input length is capped (kMaxInput).
  *
  * SUBSET implemented (deliberately NOT full ES regex):
@@ -62,21 +62,24 @@ using duetos::core::Result;
 
 // ---- bounds (all enforced; a pattern/input past a bound is rejected) ----
 //
-// kReMaxBacktrack * sizeof(ReThread) is allocated from the eval arena per
-// match attempt, so these are sized to stay well within the default
-// 512 KiB engine arena: a ReThread is 8 + 2*kReMaxGroups*4 bytes, so at
-// kReMaxGroups=16 / kReMaxBacktrack=512 the stack is ~70 KiB. A pattern
-// needing more live forks than the cap degrades to a possible missed
-// match (safety valve), never a hang or an over-allocation.
+// The backtrack stack (kReStackWords, 78 KiB) is allocated from the eval arena
+// per page (or per match without a ReScratch), so it is sized to stay well
+// within a tab's script memory. A frame holds only the capture and loop slots
+// that the program has: about 3,900 frames for a pattern without groups, about
+// 390 at the limits below. A repeated single character, `.` or class needs one
+// frame however often it repeats (ReOp::Repeat); a repeated group needs one or
+// more for each round that has another way to go on. A pattern that needs more
+// live frames gives no answer (ReMatch::stackFull), which the script sees as a
+// RangeError.
 inline constexpr u32 kReMaxProgram = 2048;      // compiled instruction cap
 inline constexpr u32 kReMaxClasses = 256;       // distinct char-class tables
 inline constexpr u32 kReMaxUnicodeRanges = 256; // non-ASCII class ranges per program
 inline constexpr u32 kReMaxParseDepth = 64;     // max nested group depth during compile
-inline constexpr u32 kReMaxBacktrack = 512;     // explicit backtrack frames
+inline constexpr u32 kReStackWords = 512 * 39;  // explicit backtrack stack, in u32 words
 inline constexpr u32 kReMaxAssertDepth = 32;    // explicit lookaround assertion stack depth
 inline constexpr u32 kReMaxGroups = 16;         // capturing groups (incl. group 0)
-inline constexpr u32 kReMaxLoopSlots = 4;       // nested zero-width quantifier guard slots
-// ReExec scans caller-owned input in place with O(1) arena memory (~70 KiB
+inline constexpr u32 kReMaxLoopSlots = 16;      // nested zero-width quantifier guard slots
+// ReExec scans caller-owned input in place with O(1) arena memory (~80 KiB
 // regardless of input length) and bounds work via stepBudget, so inputs well
 // above 1 MiB (up to 16 MiB) are scanned safely without truncation or OOM.
 inline constexpr u32 kReMaxInput = 16u << 20;     // 16 MiB scanned-input safety bound
@@ -229,6 +232,7 @@ enum class ReOp : u8
     Match,          // accept: whole pattern matched
     Jmp,            // unconditional jump to arg.x
     Split,          // try arg.x first; on backtrack try arg.y (the "fork")
+    Repeat,         // match the next instruction (Char/CodePoint/Any/Class) arg.x to arg.y times, arg.n = lazy
     Save,           // record current input pos into capture slot arg.n
     AssertBol,      // assert beginning-of-line (^)
     AssertEol,      // assert end-of-line ($)
@@ -290,6 +294,8 @@ struct ReProgram
     ReUnicodeRange* uniRanges;
     u32 uniRangeCount;
     u32 groupCount;     // number of capturing groups, including group 0
+    u32 loopSlots;      // zero-width guard slots in use (ReInst::n of the Loop* ops)
+    bool hasBackrefs;   // true if program contains any Backref
     bool hasAssertions; // true if program contains any AssertStart lookaround
     bool global;        // 'g'
     bool ignoreCase;    // 'i'
@@ -312,8 +318,10 @@ struct ReProgram
 Result<ReProgram*> ReCompile(Arena& arena, const char* pattern, u32 patLen, const char* flags, u32 flagLen);
 
 // The outcome of a single match attempt. `matched` false means no match
-// (this includes the budget-exhausted "give up" case — a hostile
-// pattern degrades to no-match, never a hang). On a match, `caps` holds
+// or no answer at all when `budgetExhausted` (steps or stack) or `noMemory` is
+// set: a caller must report those as an error,
+// because a page's own sanitizer would let through what it "did not find".
+// On a match, `caps` holds
 // 2*groupCount slots: caps[2k] = start, caps[2k+1] = end of group k, or
 // kReNoCap for an unmatched group.
 inline constexpr u32 kReNoCap = 0xFFFFFFFFu;
@@ -322,6 +330,8 @@ struct ReMatch
 {
     bool matched;
     bool budgetExhausted;       // true when step/backtrack safety budget terminated search
+    bool stackFull;             // unmatched because the backtrack stack or kReMaxAssertDepth was reached
+    bool noMemory;              // unmatched because the matcher's stacks could not be allocated
     u32 start;                  // overall match start (group 0)
     u32 end;                    // overall match end (group 0)
     u32 caps[2 * kReMaxGroups]; // capture starts/ends
@@ -343,19 +353,18 @@ struct JsRegExp
 // Run `prog` against `input[startAt..len)`, finding the leftmost match
 // at or after `startAt` (or strictly anchored at `startAt` when
 // `prog->sticky` is true). `stepBudget` bounds total VM steps; when it
-// hits zero the search returns no-match. The arena is used for the
+// hits zero the search ends with `budgetExhausted`. The arena is used for the
 // explicit backtracking stack. Never recurses; never overflows the
 // kernel stack.
 ReMatch ReExec(Arena& arena, const ReProgram* prog, const char* input, u32 len, u32 startAt, u64 stepBudget);
 
 // Reusable per-interpreter scratch buffers for ReExecBudgeted so repeated
-// regex matches inside one eval do not re-allocate ~74 KiB from the bump
+// regex matches inside one eval do not re-allocate ~80 KiB from the bump
 // arena on every call. Invalidated automatically on arena rewind/reset.
-struct ReThread;
 struct ReAssertFrame;
 struct ReScratch
 {
-    ReThread* threads = nullptr;
+    u32* frames = nullptr;
     ReAssertFrame* asserts = nullptr;
     const u8* arenaBase = nullptr;
     u64 arenaStamp = 0;

@@ -230,6 +230,9 @@ void WakeReader()
 constinit util::SatU64 g_irqs_seen = 0;
 constinit util::SatU64 g_bytes_buffered = 0;
 constinit util::SatU64 g_bytes_dropped = 0;
+// Key events KeyboardLookAhead had no room for; reported with the dropped
+// scan codes. Reader task only.
+constinit u64 g_ahead_dropped = 0;
 
 // One command byte to the keyboard while its interrupt is live: KbdCommand
 // (task) raises g_command_waiting, IrqHandler hands it the acknowledgement
@@ -1390,6 +1393,12 @@ bool KeyboardLookAhead(bool (*wanted)(const KeyEvent&))
             g_ahead[(g_ahead_first + g_ahead_count) % kAheadSize] = ev;
             ++g_ahead_count;
         }
+        else
+        {
+            // Lost, a release included: say so once and count every one.
+            KLOG_ONCE_WARN("drivers/ps2kbd", "key look-ahead full: keys typed during this command are being lost");
+            ++g_ahead_dropped;
+        }
         if (secure_attention)
             return true;
     }
@@ -1401,7 +1410,7 @@ Ps2Stats Ps2KeyboardStats()
     return Ps2Stats{
         .irqs_seen = g_irqs_seen,
         .bytes_buffered = g_bytes_buffered,
-        .bytes_dropped = g_bytes_dropped,
+        .bytes_dropped = g_bytes_dropped + g_ahead_dropped,
     };
 }
 

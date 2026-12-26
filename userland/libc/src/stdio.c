@@ -33,11 +33,6 @@ size_t puts_str(const char* s)
     return rc > 0 ? (size_t)rc : 0;
 }
 
-size_t println(const char* s)
-{
-    return puts_str(s) + puts_char('\n');
-}
-
 /* Convert unsigned `u` into base-10 ASCII at `out` (caller-sized buffer
  * of at least 20 bytes for ULONG_MAX). Returns the number of bytes
  * written. */
@@ -123,12 +118,12 @@ size_t print_hex(unsigned long v, unsigned width)
     return rc > 0 ? (size_t)rc : 0;
 }
 
-/* print_fmt collects its output here and hands it to write() once, so a
+/* print_fmt and println collect their output here and hands it to write() once, so a
  * line from one program is not split by another's. Output longer than the
  * buffer goes out in buffer-sized pieces. */
 typedef struct
 {
-    char data[256];
+    char data[512];
     size_t len;
     size_t total; /* bytes write() accepted */
 } FmtOut;
@@ -151,6 +146,18 @@ static void fmt_put(FmtOut* out, const char* s, size_t n)
             fmt_flush(out);
         out->data[out->len++] = s[i];
     }
+}
+
+size_t println(const char* s)
+{
+    FmtOut out;
+    out.len = 0;
+    out.total = 0;
+    if (s != NULL)
+        fmt_put(&out, s, strlen(s));
+    fmt_put(&out, "\n", 1);
+    fmt_flush(&out);
+    return out.total;
 }
 
 /* Tiny printf — see header for the supported specifier subset. */

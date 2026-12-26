@@ -736,6 +736,12 @@ Result<void> DwI2cMaster::Run(const u8* wr, u32 wr_len, u8* rd, u32 rd_len) cons
     const u64 start = m_ops.now_us(m_ops.ctx);
     u32 queued = 0u;
     u32 received = 0u;
+    // For the wait while part of the transfer is still to be queued: when the
+    // bus last took a command or gave a byte, and what was queued and in the
+    // transmit FIFO after the pass before.
+    u64 moved_at = start;
+    u32 queued_before = 0u;
+    u32 waiting_before = 0u;
     for (;;)
     {
         const u32 intr = Read(dw_i2c_reg::kIcRawIntrStat);
@@ -752,10 +758,12 @@ Result<void> DwI2cMaster::Run(const u8* wr, u32 wr_len, u8* rd, u32 rd_len) cons
         if ((intr & dw_i2c_reg::kIntrRxOver) != 0u)
             return Err{ErrorCode::IoError};
 
+        const u32 received_before = received;
         for (u32 n = Read(dw_i2c_reg::kIcRxflr); n > 0u && received < rd_len; --n)
             rd[received++] = static_cast<u8>(Read(dw_i2c_reg::kIcDataCmd) & dw_i2c_reg::kDataCmdDataMask);
 
         u32 waiting = Read(dw_i2c_reg::kIcTxflr); // commands the bus has not got to yet
+        const bool bus_moved = waiting != waiting_before || received != received_before;
         for (; waiting < m_tx_depth && queued < total; ++waiting, ++queued)
         {
             const bool last = queued + 1u == total;
@@ -772,12 +780,17 @@ Result<void> DwI2cMaster::Run(const u8* wr, u32 wr_len, u8* rd, u32 rd_len) cons
 
         if (queued == total && received == rd_len && (intr & dw_i2c_reg::kIntrStopDet) != 0u)
             return {};
-        const u64 elapsed = m_ops.now_us(m_ops.ctx) - start;
+        const u64 now = m_ops.now_us(m_ops.ctx);
+        const u64 elapsed = now - start;
         if (elapsed > limit)
         {
             AbortTransfer();
             return Err{ErrorCode::Timeout};
         }
+        if (bus_moved || queued != queued_before)
+            moved_at = now;
+        queued_before = queued;
+        waiting_before = waiting;
         // With everything queued, what is left is those commands and the byte
         // on the wire. The receive FIFO has room for all of it. A device that
         // holds the clock makes that estimate useless: then expect as long
@@ -788,6 +801,13 @@ Result<void> DwI2cMaster::Run(const u8* wr, u32 wr_len, u8* rd, u32 rd_len) cons
             quiet_us = (waiting + 1u) * byte_us;
             if (elapsed > quiet_us)
                 quiet_us = static_cast<u32>(elapsed); // below `limit`
+        }
+        else
+        {
+            // More to queue than the FIFOs take: a short wait while the bus
+            // works. If it stands still (the device holds the clock), expect
+            // as long again as it has stood, so a caller can give up the CPU.
+            quiet_us = static_cast<u32>(now - moved_at); // below `limit`
         }
         m_ops.pause(m_ops.ctx, quiet_us);
     }

@@ -209,6 +209,9 @@ SuspendMode PowerSuspendModeProbe();
 /// (always Ready). `resume` must not be nullptr — a participant with
 /// nothing to restore should not be registering. Returns false if the
 /// participant table is full, which is a build-time sizing bug.
+/// Any task, also several at once; back only when the hooks are in the
+/// table. Not from interrupt context: it waits for a task that is in the
+/// middle of registering.
 bool PowerSuspendRegister(const char* name, SuspendVerdict (*prepare)(), void (*resume)());
 
 /// Register a driver that CANNOT survive a sleep mode. Every attempt in

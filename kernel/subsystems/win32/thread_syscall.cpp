@@ -251,7 +251,7 @@ mm::PhysAddr AllocateInitializedFrame(const u8* initial, u64 initial_len)
     if (initial_len > mm::kPageSize || (initial_len != 0 && initial == nullptr))
         return mm::kNullFrame;
 
-    const mm::PhysAddr frame = mm::AllocateFrame().value_or(mm::kNullFrame);
+    const mm::PhysAddr frame = mm::AllocateUserFrame().value_or(mm::kNullFrame);
     if (frame == mm::kNullFrame)
         return mm::kNullFrame;
     {

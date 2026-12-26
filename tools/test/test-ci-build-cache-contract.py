@@ -19,8 +19,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import ci_workflow_lib as lib  # noqa: E402
 
 ACTION_USE = "./.github/actions/build-cache"
-# `apt-get install ... ccache ...`, possibly continued over backslash lines.
-APT_CCACHE = re.compile(r"apt-get install(?:[^\n]*\\\n)*[^\n]*\bccache\b")
+# `ci-apt-install.sh ... ccache ...`, possibly continued over backslash lines.
+APT_CCACHE = re.compile(r"ci-apt-install\.sh(?:[^\n]*\\\n)*[^\n]*\bccache\b")
 
 
 def violations(build_text: str, jobs: dict[str, str], release_text: str, action_text: str) -> list[str]:
@@ -29,7 +29,7 @@ def violations(build_text: str, jobs: dict[str, str], release_text: str, action_
         if "cmake --build" in block and ACTION_USE not in block:
             errs.append(f"build.yml job {name}: runs cmake --build without {ACTION_USE}")
         if ACTION_USE in block and not APT_CCACHE.search(block) and not re.search(r"ccache:\s*'false'", block):
-            errs.append(f"build.yml job {name}: uses {ACTION_USE} (launcher=ccache) but never apt-get installs ccache (or passes ccache: 'false')")
+            errs.append(f"build.yml job {name}: uses {ACTION_USE} (launcher=ccache) but never installs ccache (or passes ccache: 'false')")
     m = re.search(r"^concurrency:\s*\n(?:\s*#.*\n)*\s+group:\s*(.*)$", build_text, re.M)
     if not m or "github.event_name" not in m.group(1):
         errs.append("build.yml concurrency group must contain github.event_name")
@@ -55,15 +55,15 @@ def violations(build_text: str, jobs: dict[str, str], release_text: str, action_
 def self_test(action_text: str) -> None:
     bad_jobs = {
         "build-x": "steps:\n  - run: cmake --build b\n",
-        "no-ccache": f"steps:\n  - uses: {ACTION_USE}\n  - run: sudo apt-get install -y cmake ninja-build\n",
+        "no-ccache": f"steps:\n  - uses: {ACTION_USE}\n  - run: tools/build/ci-apt-install.sh cmake ninja-build\n",
     }
     ok_noccache = f"steps:\n  - uses: {ACTION_USE}\n    with:\n      ccache: 'false'\n"
     assert not [e for e in violations("", {"ok2": ok_noccache}, "", action_text) if "ok2:" in e]
-    ok_wrapped = f"steps:\n  - uses: {ACTION_USE}\n  - run: |\n      sudo apt-get install -y cmake \\\n        ccache ninja-build\n"
+    ok_wrapped = f"steps:\n  - uses: {ACTION_USE}\n  - run: |\n      tools/build/ci-apt-install.sh cmake \\\n        ccache ninja-build\n"
     assert not [e for e in violations("", {"ok": ok_wrapped}, "", action_text) if "ccache" in e and "ok:" in e]
     errs = violations("concurrency:\n  group: ${{ github.workflow }}\n", bad_jobs, "uses: actions/cache@v4\n", action_text)
     assert any("build-x" in e for e in errs), errs
-    assert any("no-ccache" in e and "never apt-get installs ccache" in e for e in errs), errs
+    assert any("no-ccache" in e and "never installs ccache" in e for e in errs), errs
     assert any("event_name" in e for e in errs), errs
     assert any("release.yml" in e for e in errs), errs
 

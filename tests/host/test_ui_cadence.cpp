@@ -102,6 +102,18 @@ u32 ChromeTextRoleHeight(ChromeTextRole)
     return 8;
 }
 void ChromeTextDraw(ChromeTextRole, u32, u32, const char*, u32, u32, ChromeTextWeight) {}
+// What AppLabel asks besides: 8x8 text, set at the top of its box.
+void ChromeTextDrawClippedTo(ChromeTextRole, u32, u32, const char*, u32, u32, ChromeTextWeight, const ChromeTextClip&)
+{
+}
+bool ChromeTextUsesTtf()
+{
+    return false;
+}
+u32 ChromeTextCenterY(ChromeTextRole, u32 box_y, u32)
+{
+    return box_y;
+}
 
 } // namespace duetos::drivers::video
 

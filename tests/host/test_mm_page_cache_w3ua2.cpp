@@ -99,6 +99,10 @@ core::Result<PhysAddr> AllocateFrame()
     g_frames.sharers[pa] = 0;
     return pa;
 }
+core::Result<PhysAddr> AllocateUserFrame()
+{
+    return AllocateFrame();
+}
 void FreeFrameLocked(PhysAddr frame)
 {
     g_frames.frames.erase(frame);

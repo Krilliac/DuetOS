@@ -275,6 +275,7 @@ extern "C"
         DuetTokenGroupEntry groups[DUET_TOKEN_MAX_GROUPS];
         uint32_t group_count;
         uint64_t cap_mask;
+        uint64_t priv_off; /* DUET_CAP_BIT_FS_READ / _WRITE: SeBackup / SeRestore is held but switched off */
         uint32_t session_id;
         uint32_t integrity_rid;
         uint32_t elevated;
@@ -2108,6 +2109,45 @@ extern "C"
  * Capability-backed Token State & GetTokenInformation / AccessCheck
  * ------------------------------------------------------------------ */
 
+    /* Mirror a successful SYS_TOKEN_ADJUST into the DLL's own token view.
+     * new_state is ignored for disable_all; new_len covers its entries. As in the
+     * kernel (token_syscall.h), SeBackup and SeRestore switch off and on without
+     * touching the file capabilities; only SE_PRIVILEGE_REMOVED takes them. */
+    DUET_SEC_FN void duet_sec_token_mirror_adjust(DuetTokenState* tok, int disable_all, const void* new_state,
+                                                  uint32_t new_len)
+    {
+        const uint64_t own_flags = DUET_CAP_BIT_FS_READ | DUET_CAP_BIT_FS_WRITE;
+        if (disable_all)
+        {
+            tok->cap_mask &= ~(DUET_CAP_BIT_DEBUG | DUET_CAP_BIT_SCHED_PRIORITY);
+            tok->priv_off |= own_flags;
+            tok->integrity_rid = 0x1000u;
+            return;
+        }
+        if (!new_state || new_len < 4u)
+            return;
+        const uint32_t cnt = duet_sec_rd32((const uint8_t*)new_state);
+        const uint8_t* p = (const uint8_t*)new_state + 4u;
+        for (uint32_t i = 0; i < cnt && 4ULL + (i + 1ULL) * 12ULL <= new_len; ++i)
+        {
+            const uint32_t luid_low = duet_sec_rd32(p + i * 12u);
+            const uint32_t attrs = duet_sec_rd32(p + i * 12u + 8u);
+            const uint64_t bit = luid_low == 14u   ? DUET_CAP_BIT_SCHED_PRIORITY
+                                 : luid_low == 17u ? DUET_CAP_BIT_FS_READ
+                                 : luid_low == 18u ? DUET_CAP_BIT_FS_WRITE
+                                 : luid_low == 20u ? DUET_CAP_BIT_DEBUG
+                                                   : 0ULL;
+            if ((attrs & DUET_SE_PRIVILEGE_REMOVED) != 0u)
+                tok->cap_mask &= ~bit;
+            else if (attrs != 0u)
+                tok->priv_off &= ~bit;
+            else if ((bit & own_flags) != 0ULL)
+                tok->priv_off |= bit;
+            else
+                tok->cap_mask &= ~bit;
+        }
+    }
+
     DUET_SEC_FN void duet_sec_token_init_from_caps(DuetTokenState* tok, uint64_t cap_mask, uint32_t session_id)
     {
         duet_sec_zero(tok, sizeof(*tok));
@@ -2257,14 +2297,14 @@ extern "C"
             {
                 privs[pcnt].LowPart = 17u;
                 privs[pcnt].HighPart = 0;
-                privs[pcnt].Attributes = DUET_SE_PRIVILEGE_ENABLED;
+                privs[pcnt].Attributes = (tok->priv_off & DUET_CAP_BIT_FS_READ) ? 0u : DUET_SE_PRIVILEGE_ENABLED;
                 ++pcnt;
             }
             if (tok->cap_mask & DUET_CAP_BIT_FS_WRITE)
             {
                 privs[pcnt].LowPart = 18u;
                 privs[pcnt].HighPart = 0;
-                privs[pcnt].Attributes = DUET_SE_PRIVILEGE_ENABLED;
+                privs[pcnt].Attributes = (tok->priv_off & DUET_CAP_BIT_FS_WRITE) ? 0u : DUET_SE_PRIVILEGE_ENABLED;
                 ++pcnt;
             }
             if (tok->cap_mask & DUET_CAP_BIT_DEBUG)

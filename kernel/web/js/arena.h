@@ -36,9 +36,13 @@
  *     scopes save/restore it) and a scope is released only if that
  *     offset is >= its mark, i.e. only containers born inside the scope
  *     were touched;
- *   - a host callback / host property hook retains JsValues in C++
- *     state, so it calls Poison() (the scope and every enclosing scope
- *     are kept);
+ *   - a host callback / host property hook that retains JsValues in C++
+ *     state calls Poison() (the scope and every enclosing scope are kept).
+ *     The interpreter does it for every callback that has not promised to do
+ *     it itself (JsFunction::hostNotes, HostKindNotes in object.h);
+ *   - the embedder runs one timer callback or event dispatch as a TURN
+ *     (TurnBegin / TurnEnd), a scope around everything else. RetainOutside
+ *     and RetainForTurn are the cheaper forms of Poison() inside a turn;
  *   - allocations the interpreter keeps for good (frame/arg stack
  *     chunks, RegExp scratch) call Pin(); ScopeEnd never rewinds below
  *     the pin watermark;
@@ -171,6 +175,50 @@ class Arena
     /// in this or any enclosing scope may be released.
     void Poison() { m_minDirty = 0; }
 
+    /// State outside the arena retained `p` for good. Something allocated
+    /// before the current turn began is in no open scope, so only a younger
+    /// (or unattributable) `p` keeps the scopes.
+    void RetainOutside(const void* p)
+    {
+        const uptr a = reinterpret_cast<uptr>(p);
+        const uptr b = reinterpret_cast<uptr>(m_base);
+        if (a < b || a - b >= m_turnBase)
+            Poison();
+    }
+
+    /// State outside the arena retained a value until the turn ends: every open
+    /// scope is kept, except the turn itself. Outside a turn this is Poison().
+    /// The embedder calls Poison() before TurnEnd if the value is still held.
+    void RetainForTurn()
+    {
+        if (m_turnBase < m_minDirty)
+            m_minDirty = m_turnBase;
+    }
+
+    /// One turn of the embedder's event loop. PRECONDITION: no scope is open
+    /// and no script is running on this arena.
+    struct Turn
+    {
+        u64 mark;
+        u64 saved;
+    };
+    Turn TurnBegin()
+    {
+        const Turn t{m_used, ScopeBegin()};
+        m_turnBase = t.mark;
+        // Keep the marks of the scopes inside above the turn's own: with equal
+        // marks RetainForTurn could not tell them apart. A full arena is fine:
+        // then nothing inside can allocate either.
+        if (Available() >= kTurnPad)
+            (void)Alloc(kTurnPad, 1);
+        return t;
+    }
+    void TurnEnd(const Turn& t)
+    {
+        m_turnBase = 0;
+        ScopeEnd(t.mark, t.saved);
+    }
+
     /// Open a scope. Returns the enclosing scope's dirty offset, to be
     /// handed back to ScopeEnd / ScopeEndKeeping / ScopeAbandon.
     u64 ScopeBegin()
@@ -271,6 +319,7 @@ class Arena
 
   private:
     static constexpr u64 kClean = ~0ULL;
+    static constexpr u64 kTurnPad = 1;
 
     void Rewind(u64 mark)
     {
@@ -290,6 +339,7 @@ class Arena
     bool m_oom = false;
     u64 m_pinned = 0;
     u64 m_minDirty = kClean;
+    u64 m_turnBase = 0; // mark of the open turn, 0 = none
 #ifdef DUETOS_JS_ARENA_POISON_RELEASE
     bool m_poison = true;
 #else

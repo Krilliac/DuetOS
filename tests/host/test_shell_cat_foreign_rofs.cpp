@@ -11,6 +11,7 @@
 
 #include "host_test_helper.h"
 
+#include "drivers/storage/block.h"
 #include "fs/duetfs.h"
 #include "fs/duetfs/include/duetfs.h"
 #include "fs/exfat.h"
@@ -20,6 +21,7 @@
 #include "fs/ramfs.h"
 #include "fs/tmpfs.h"
 #include "fs/vfs.h"
+#include "shell/shell_internal.h"
 
 #include <cstring>
 #include <string>
@@ -90,7 +92,7 @@ void ConsoleWriteln(const char* line)
 } // namespace
 
 // shell_interrupt.cpp (test_shell_local_interrupt runs the real one).
-bool ShellStopRequested()
+bool duetos::core::shell::internal::ShellStopRequested()
 {
     if (g_interrupt_at == 0 || ++g_polls < g_interrupt_at)
         return false;
@@ -106,6 +108,28 @@ bool ConsoleCaptureFull()
     return g_console.size() >= g_capture_size;
 }
 } // namespace duetos::drivers::video
+
+namespace duetos::drivers::storage
+{
+// A device large enough for every claimed size here.
+u32 BlockDeviceSectorSize(u32)
+{
+    return 512;
+}
+u64 BlockDeviceSectorCount(u32)
+{
+    return 1u << 20;
+}
+} // namespace duetos::drivers::storage
+
+namespace duetos::fs::exfat
+{
+bool ExfatVolumeInfo(u32, u64, VolumeInfo* out)
+{
+    *out = {};
+    return true;
+}
+} // namespace duetos::fs::exfat
 
 namespace duetos::fs
 {
@@ -183,18 +207,13 @@ const Volume* NtfsVolumeByHandle(u32 handle)
 {
     return handle == 1u ? &g_ntfs : nullptr;
 }
-core::Result<void> NtfsReadMftRecord(const Volume&, u64, u8*)
+core::Result<void> NtfsReadByReference(const Volume&, u64, u32, u64 offset, void* out, u64 len, u64* out_read,
+                                       u64* size)
 {
-    return {};
-}
-core::Result<void> NtfsResolveData(const Volume&, const u8*, DataLocation* out)
-{
-    out->valid = true;
-    return {};
-}
-core::Result<void> NtfsReadFile(const Volume&, const u8*, const DataLocation&, u64 offset, void* out, u64 len,
-                                u64* out_read)
-{
+    if (size != nullptr)
+        *size = 0;
+    if (len == 0)
+        return {};
     const i64 got = Serve(offset, out, len);
     if (got < 0)
         return core::Err{core::ErrorCode::IoError};
@@ -213,10 +232,19 @@ extern "C" u32 duetfs_read_file(const fs::duetfs::Device*, u32, u32 offset, void
     return fs::duetfs::kStatusOk;
 }
 
-namespace
+// The readers under cat: shared by the shell's translation units.
+namespace duetos::core::shell::internal
 {
 #include "scf_stream_fat32.inc"
-#include "scf_cat_must_end.inc"
+#include "scf_stream_fat32_file.inc"
+#include "scf_stream_node.inc"
+} // namespace duetos::core::shell::internal
+
+namespace
+{
+using duetos::core::shell::internal::ShellReadStatus;
+using duetos::core::shell::internal::ShellStreamFat32;
+using duetos::core::shell::internal::VfsStreamNode;
 #include "scf_vfs_cat_node.inc"
 
 bool ShellRequireFsRead(const char*)

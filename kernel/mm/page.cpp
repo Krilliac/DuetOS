@@ -18,6 +18,10 @@ constinit PhysAddr g_kernel_linked_start = 0;
 constinit PhysAddr g_kernel_linked_end = 0;
 constinit u64 g_kernel_phys_slide = 0;
 
+// RAM reachable through the high map. Written once on the boot CPU before any
+// high frame exists, read-only afterwards, so readers need no lock.
+constinit HighMapRuns g_high_map = {};
+
 [[noreturn]] void PanicPage(const char* message, u64 value)
 {
     core::PanicWithValue("mm/page", message, value);
@@ -48,6 +52,11 @@ void SetKernelPhysSlide(PhysAddr linked_start_phys, PhysAddr linked_end_phys, u6
     g_kernel_phys_slide = phys_slide;
 }
 
+void PublishHighPhysMap(const HighMapRuns& runs)
+{
+    g_high_map = runs;
+}
+
 bool TryVirtToPhys(uptr virt, PhysAddr* out_phys)
 {
     if (out_phys == nullptr)
@@ -76,6 +85,10 @@ void* PhysToVirt(PhysAddr phys)
 {
     if (phys >= kDirectMapBytes)
     {
+        if (HighMapContains(g_high_map, phys))
+        {
+            return reinterpret_cast<void*>(kHighMapBase + static_cast<uptr>(phys));
+        }
         KLOG_ERROR_V("mm/page", "PhysToVirt: address outside direct map", phys);
         PanicPage("PhysToVirt called outside direct map", phys);
     }
@@ -87,6 +100,10 @@ PhysAddr VirtToPhys(const void* virt)
     const uptr v = reinterpret_cast<uptr>(virt);
     if (v < kKernelVirtualBase || v >= kKernelVirtualBase + kDirectMapBytes)
     {
+        if (v >= kHighMapBase && HighMapContains(g_high_map, v - kHighMapBase))
+        {
+            return static_cast<PhysAddr>(v - kHighMapBase);
+        }
         KLOG_ERROR_V("mm/page", "VirtToPhys: address outside direct map", v);
         PanicPage("VirtToPhys called outside direct map", v);
     }

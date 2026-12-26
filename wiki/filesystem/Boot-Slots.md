@@ -417,14 +417,95 @@ pending entry); see "GRUB-side try counter" above.
 
 ## Installer Integration
 
-`installer::Install` (the shell's `install <handle> INSTALL`), with the
-embedded kernel ELF (`DUETOS_INSTALLER_KERNEL_EMBED=ON`), writes it to
-slot A and slot B on the fresh ESP, verifies each by byte-for-byte
-read-back, then makes B the pending slot (`BeginInstall` +
-`PersistSlotState`). If neither slot is written the record stays at the
-default, GRUB's entry 0 has no file, and GRUB falls back to the legacy
-entry on the system partition. With explicit artifacts a failed stage
-fails the install.
+`installer::Install` (the shell's `install`) stages the embedded kernel ELF
+into both slots of the fresh ESP, validates each copy by byte-for-byte
+read-back, then runs `BeginInstall` + `PersistSlotState`, so the first boot of
+the installed disk tries slot B with slot A and the system-partition kernel as
+fallbacks. Every `x86_64-release*` preset embeds the kernel
+(`DUETOS_INSTALLER_KERNEL_EMBED=ON`); a debug build does not.
+Any copy that fails fails the install: the boot loader, either slot, the boot
+menu files (`EspGrubCfgWriteFailed`), and the fallback kernel or the install note
+on the system partition (`SystemFilesFailed`, FAT32 and DuetFS alike). A disk that
+drops a file after the retries is not one to call installed. The slot record is
+written after both kernels, so no failure leaves an `active` slot without one; a
+caller that brings a kernel for slot B only gets B as the active slot. The
+partitions, volumes and allow-list row of a failed install are taken back.
+`layout_only` allows a build that carries no kernel or loader, and then lays out a
+disk that does not start; it does not excuse a failed copy of what the build has.
+Without a kernel its slot record still names slot A as active, which is where the
+developer's own kernel goes.
+
+**The files that say "installed" come last**: slot record and boot menu, then the
+install note (`/boot/.duetos-installed`, on DuetFS `/etc/installed`), then the
+install records (`SYSVOL.DAT`), system volume before ESP. A failure after the slot
+record deletes them again while the volumes are still open
+(`InstallEvidenceRollback`). On a second disk any of them would make the
+computer's own install ambiguous at its next boot, which then selects no system
+volume ([FAT32](FAT32.md), "System-volume selection"). This is best effort: a disk
+that is pulled out, or a power cut, in these last writes can leave some of them.
+Unplug or reinstall that disk then.
+
+**After a failure** the disk carries DuetOS partitions that no system was started
+from. `Install` keeps the block generation of each disk it began to erase
+(`g_unfinished_generation`) until an install on it finishes, and `DescribeTarget`
+does not count such a disk as the running system's, so "Run install again" works
+from an installed DuetOS too. A stick that was unplugged in between has a new
+generation and is judged like any other disk, and so is every disk after a restart:
+its DuetOS partitions then count as a possible running system. Install to it from
+the ISO.
+
+**Refusals come before the first write.** `Install` returns without touching
+the disk when the build carries no kernel or no GRUB image (`NoKernelImage`,
+`NoBootLoader`; `layout_only` opts out), or when
+`CheckTarget` (`fs/installer_plan.h`) rejects the disk: a partition or RAM
+disk, read-only, not 512-byte sectors, too small, too large (1 PiB), in use (`--replace`
+detaches the volumes instead) or DuetOS install media (`--replace-media`). In
+use means a mounted volume, or an open FAT32 volume without a mount point: a
+second install in one session moves `/esp` and `/system` to its own disk and
+leaves the volumes of the first one open. Two
+refusals have no override: a disk this system may have been started from, and
+one whose first sectors or ISO descriptor cannot be read (`DiskUnreadable`),
+since nobody can say what would be erased. A disk "looks blank" when its first
+and last 128 KiB are all zero.
+
+`mount -t` accepts `/esp` and `/system` too. When something other than an
+install of this session is mounted there, `Install` refuses
+(`MountPointInUse`); detach it with `mount -u`.
+
+The kernel cannot tell which disk GRUB loaded it from: the legacy menu entry
+names no slot, and two installs leave the system volume undecided. So the ISO's
+menu says it instead, with `install-media=1` on every entry. A boot without that
+word counts as one from an installed disk, and `DescribeTarget` then refuses
+every disk that could hold the running system: the selected system volume or
+ESP, DuetOS boot files on a FAT32 volume, a DuetOS partition type; and while no
+system volume is selected, also any FAT32 or EFI system partition and any
+content that no partition table describes. To install over an old DuetOS, start
+from the ISO. Media written by `tools/image/build-removable-media.sh` does not
+carry the word, so it can install on other disks but not over a DuetOS.
+
+Install media is recognised by the ISO's volume id (`DUETOS_INSTALL`, set in
+`kernel/CMakeLists.txt`). Side ISOs that the `tools/` scripts build have
+another id and are listed as ordinary data.
+
+**The command** (`kernel/shell/shell_install.cpp`). `install` lists the disks
+with size and contents and a reason for each one that is not available
+(partitions and memory disks have no row; named directly, they get their reason), asks
+for a name, then for the line `ERASE <name>`. Both answers count only from the
+input line, console and login session that asked, within two minutes; anything
+else cancels. The disk's block generation is pinned, so a stick swapped in
+between is refused (`DiskChanged`). `install DISK INSTALL` skips the questions
+for scripts. The work runs on a kernel task named `installer`. The formatter
+calls back after every write (up to 64 KiB of zeros at a time), a file copy
+after every chunk: 16 to 256 KiB, the largest that the disk takes in under three
+seconds. Up to three failed transfers per file are tried again; the byte-for-byte
+read-back decides. A failed append can leave clusters linked behind the end of
+the file, so its retry succeeds only when `Fat32AppendAtPath` reuses them. `ProgressPacer` turns the calls into a
+line every 2 s and a short sleep every 40 ms, so the console stays usable and
+the soft-lockup / runaway-cpu / irq-storm checks stay quiet. Progress and the
+result also go to COM1 as `[install] ...` lines, which release builds print
+too. The storage-pass mutex is held for the whole install, so `sysvol-settle`,
+which waits for it, logs a `hung-task` warning about once a minute while a slow
+disk is being installed.
 
 **Partition rollback.** `Install` creates the ESP, system and crash-dump
 partition block devices, then probes FAT32 volumes and mounts `/esp` and
@@ -432,7 +513,9 @@ partition block devices, then probes FAT32 volumes and mounts `/esp` and
 after the creates and undoes whatever exists on every later failure: `VfsUmount`
 the mounts, `Fat32ForgetVolume` the volumes, then `BlockDeviceUnregister` the
 devices in reverse order, all before the owned-region guard rolls the
-allow-list back. `Commit()` releases it when the install is whole. The
+allow-list back. The target disk goes on that list only after the last check of
+disk, mount points and session, and the rollback removes the regions registered
+for that disk since then, also one that took a freed slot. `Commit()` releases it when the install is whole. The
 partition views own no heap cookie (a view's cookie is an encoded value), so
 the unregisters free everything. The
 guard itself is host-tested (`test_installer_partition_rollback_l02`); that
@@ -472,7 +555,7 @@ selection. `tools/test/bootslot-grubenv-smoke.sh`
 boots that same image under OVMF from an NVMe ESP with the generated
 grub.cfg. `tools/test/installer-uefi-boot-smoke.sh` drives the whole flow
 (install from a GRUB ISO onto a blank NVMe disk, remove the ISO, boot the
-disk).
+disk to its login gate) on the published `x86_64-release` shape.
 
 ## Power-Cut Recovery
 
@@ -547,7 +630,7 @@ case to the self-test.
   a GRUB x86_64-efi image; no BIOS core image is installed, so an
   installed disk boots only under UEFI. A build host without
   `grub-mkimage` + `/usr/lib/grub/x86_64-efi` embeds no loader: the
-  install then WARNs that the disk will not boot under UEFI.
+  install then refuses with `NoBootLoader`.
 - **The ESP is 512 MiB.** Two debug-build slot kernels (~80 MiB each) plus
   GRUB fit with room to grow; the installer refuses disks under
   `kMinInstallSectors` (~550 MiB: ESP + 34 MiB system + 4 MiB crash dump).

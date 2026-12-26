@@ -36,7 +36,7 @@ fail_lines=$(grep -c '\[xhci-restart-selftest\] FAIL' "${LOG}" || true)
 up_lines=$(grep -c '\[xhci\] controllers brought up' "${LOG}" || true)
 kbd_bound_lines=$(grep -cE '\[xhci\] enumeration:.*kbd-bound=0x0*1([^0-9a-fA-F]|$)' "${LOG}" || true)
 mouse_bound_lines=$(grep -cE '\[xhci\] enumeration:.*mouse-bound=0x0*1([^0-9a-fA-F]|$)' "${LOG}" || true)
-panic_lines=$(grep -cE 'PANIC|TRIPLE|kernel oops|KASSERT' "${LOG}" || true)
+panic_lines=$(grep -cE '\[panic-precis|CPU EXCEPTION|DOUBLE FAULT|wild-kernel-rip|PANIC|TRIPLE|kernel oops|KASSERT' "${LOG}" || true)
 any_fail_lines=$(grep -cE '\] FAIL($|[^A-Za-z0-9_])' "${LOG}" || true)
 if [[ "${qemu_rc}" != "33" ]]; then
     echo "xhci-restart-smoke: expected clean TestExit qemu_rc=33, got ${qemu_rc}" >&2
@@ -53,7 +53,7 @@ if [[ "${fail_lines}" != "0" ]]; then
 fi
 if [[ "${panic_lines}" != "0" ]]; then
     echo "xhci-restart-smoke: saw ${panic_lines} panic/fault line(s)" >&2
-    grep -E 'PANIC|TRIPLE|kernel oops|KASSERT' "${LOG}" >&2 | head -n 10 || true
+    grep -E '\[panic-precis|CPU EXCEPTION|DOUBLE FAULT|wild-kernel-rip|PANIC|TRIPLE|kernel oops|KASSERT' "${LOG}" >&2 | head -n 10 || true
     fail=1
 fi
 if [[ "${any_fail_lines}" != "0" ]]; then

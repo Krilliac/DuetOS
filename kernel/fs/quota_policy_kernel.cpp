@@ -26,6 +26,7 @@
 #include "sched/sched.h"
 #include "time/tick.h"
 #include "time/timekeeper.h"
+#include "util/string.h"
 
 namespace duetos::fs::quota
 {
@@ -48,6 +49,10 @@ constinit bool g_write_failing = false; // and was reported: one WARN per streak
 constinit char g_next[kQuotaPolicyTextCap] = {};
 constinit char g_saved[kQuotaPolicyTextCap] = {};
 constinit u32 g_saved_len = 0;
+// QUOTA.DAT may be on the disk but could not be read at boot. It may hold
+// other mounts' limits, so nothing is written over it until a walk of the
+// directory shows that there is no such file.
+constinit bool g_disk_copy_unread = false;
 constinit bool g_task_started = false;
 
 bool SameAsSaved(u32 len)
@@ -66,6 +71,42 @@ bool SameAsSaved(u32 len)
     return true;
 }
 
+enum class QuotaFile : u8
+{
+    Found,
+    Absent,     // the root directory reads to its end and has no such name
+    Unreadable, // cannot tell
+};
+
+// One walk of the root directory decides. Fat32LookupPath answers false for a
+// missing name and for a failed directory read alike, and a second walk that
+// works does not say what the first one missed.
+QuotaFile FindQuotaFile(const fat32::Volume* vol, fat32::DirEntry* out)
+{
+    constexpr u32 kBatch = 8;
+    constexpr u32 kMaxRounds = 65536u; // more records than a 2 MiB directory holds
+    fat32::DirEntry batch[kBatch];
+    u64 slot = 0;
+    bool end = false;
+    for (u32 round = 0; !end && round < kMaxRounds; ++round)
+    {
+        const i64 got = fat32::Fat32ListDirWindow(vol, vol->root_cluster, slot, batch, kBatch, &slot, &end);
+        if (got < 0)
+        {
+            return QuotaFile::Unreadable;
+        }
+        for (i64 i = 0; i < got; ++i)
+        {
+            if (core::StrEqualCaseInsensitive(batch[i].name, kQuotaFile))
+            {
+                *out = batch[i];
+                return QuotaFile::Found;
+            }
+        }
+    }
+    return end ? QuotaFile::Absent : QuotaFile::Unreadable;
+}
+
 // g_file_lock held.
 bool WriteLocked(u32 len)
 {
@@ -73,6 +114,20 @@ bool WriteLocked(u32 len)
     if (vol == nullptr)
     {
         return false;
+    }
+    if (g_disk_copy_unread)
+    {
+        fat32::DirEntry entry{};
+        if (FindQuotaFile(vol, &entry) != QuotaFile::Absent)
+        {
+            if (!g_write_failing)
+            {
+                KLOG_WARN("fs/quota", "QUOTA.DAT was not read at boot: not writing over it (restart to load it)");
+            }
+            g_write_failing = true;
+            return false;
+        }
+        g_disk_copy_unread = false; // the directory reads and holds no such file
     }
     SystemFileWriteScope scope(vol);
     (void)fat32::Fat32DeleteAtPath(vol, kQuotaStaging);
@@ -234,8 +289,18 @@ void QuotaPolicyLoad()
         return;
     }
     fat32::DirEntry entry{};
-    if (!fat32::Fat32LookupPath(vol, kQuotaFile, &entry))
+    const QuotaFile looked_up = FindQuotaFile(vol, &entry);
+    if (looked_up != QuotaFile::Found)
     {
+        // A read error is not "no quota was ever set": say so, and keep the file.
+        const bool unreadable = looked_up == QuotaFile::Unreadable;
+        sched::MutexLock(&g_file_lock);
+        g_disk_copy_unread = unreadable;
+        sched::MutexUnlock(&g_file_lock);
+        if (unreadable)
+        {
+            KLOG_WARN("fs/quota", "QUOTA.DAT could not be looked up (read error): no quotas applied, file kept");
+        }
         return;
     }
     sched::MutexLock(&g_file_lock);
@@ -249,10 +314,14 @@ void QuotaPolicyLoad()
         }
         g_saved_len = static_cast<u32>(got);
     }
+    // A file whose content cannot be read is kept like one that cannot be
+    // looked up. A malformed one is replaced by the next save.
+    g_disk_copy_unread = got < 0;
     sched::MutexUnlock(&g_file_lock);
     if (!ok)
     {
-        KLOG_WARN("fs/quota", "QUOTA.DAT is unreadable or malformed: no quotas applied");
+        KLOG_WARN("fs/quota", got < 0 ? "QUOTA.DAT could not be read: no quotas applied, file kept"
+                                      : "QUOTA.DAT is malformed: no quotas applied");
         return;
     }
     StartFlushTask();

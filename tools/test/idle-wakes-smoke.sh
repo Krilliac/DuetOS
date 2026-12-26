@@ -11,7 +11,9 @@
 # the worst of the last IDLE_BEATS beats. The line lists only the busiest tasks
 # (kTopTasks in kernel/diag/wake_rate.h), so a task that is not on it is judged
 # by the smallest count that is: absent means "at most that many". A boot without the line, or without the
-# device's own attach marker, is a failure, never a pass.
+# device's own attach marker, is a failure, never a pass. Only finished lines
+# count (tools/test/guest-log.sh): QEMU is stopped as soon as the last beat is
+# there, and a beat that is still being written lacks tasks.
 #
 # Run from repo root:
 #     bash tools/test/idle-wakes-smoke.sh
@@ -24,6 +26,8 @@
 #   IDLE_BEATS      beats sampled at the end of the run (default 4)
 #   IDLE_EXTRA_ARGS extra kernel command line
 #   LOG             serial log path (default build/<preset>/idle-wakes-smoke.log)
+#   OVMF_CODE       firmware image (default /usr/share/OVMF/OVMF_CODE_4M.fd)
+#   OVMF_VARS       its variable store, copied per run (default /usr/share/OVMF/OVMF_VARS_4M.fd)
 #
 # Exit: 0 pass, 1 fail, 2 missing prerequisite.
 
@@ -40,6 +44,9 @@ BUILD_DIR="${REPO_ROOT}/build/${PRESET}"
 LOG="${LOG:-${BUILD_DIR}/idle-wakes-smoke.log}"
 KERNEL_ELF="${BUILD_DIR}/kernel/duetos-kernel.elf"
 OVMF_CODE="${OVMF_CODE:-/usr/share/OVMF/OVMF_CODE_4M.fd}"
+OVMF_VARS="${OVMF_VARS:-/usr/share/OVMF/OVMF_VARS_4M.fd}"
+# shellcheck source=tools/test/guest-log.sh
+source "${SCRIPT_DIR}/guest-log.sh"
 
 for tool in qemu-system-x86_64 grub-mkrescue timeout python3; do
     if ! command -v "${tool}" >/dev/null 2>&1; then
@@ -47,7 +54,7 @@ for tool in qemu-system-x86_64 grub-mkrescue timeout python3; do
         exit 2
     fi
 done
-for file in "${KERNEL_ELF}" "${OVMF_CODE}"; do
+for file in "${KERNEL_ELF}" "${OVMF_CODE}" "${OVMF_VARS}"; do
     if [[ ! -f "${file}" ]]; then
         echo "idle-wakes: missing ${file}" >&2
         exit 2
@@ -61,7 +68,7 @@ cleanup() {
     rm -rf "${WORK}"
 }
 trap cleanup EXIT
-cp /usr/share/OVMF/OVMF_VARS_4M.fd "${WORK}/vars.fd"
+cp "${OVMF_VARS}" "${WORK}/vars.fd"
 mkdir -p "${WORK}/iso/boot/grub"
 cp "${KERNEL_ELF}" "${WORK}/iso/boot/duetos-kernel.elf"
 cat > "${WORK}/iso/boot/grub/grub.cfg" <<EOF
@@ -110,7 +117,7 @@ QEMU_PID=$!
 SETTLE_BEATS=6
 deadline=$((SECONDS + TIMEOUT_SECS))
 while kill -0 "${QEMU_PID}" 2>/dev/null && ((SECONDS < deadline)); do
-    n=$(grep -c "task_wakes_top" "${LOG}" || true)
+    n=$(finished_lines "${LOG}" | grep -a -c "task_wakes_top" || true)
     if ((n >= SETTLE_BEATS + BEATS)); then
         break
     fi
@@ -120,7 +127,9 @@ kill "${QEMU_PID}" 2>/dev/null || true
 wait "${QEMU_PID}" 2>/dev/null || true
 QEMU_PID=""
 
-TASKS="${TASKS}" MAX="${MAX}" BEATS="${BEATS}" SETTLE="${SETTLE_BEATS}" python3 - "${LOG}" <<'PY'
+# The guest was stopped in the middle of whatever it wrote last.
+finished_lines "${LOG}" > "${WORK}/finished.log"
+TASKS="${TASKS}" MAX="${MAX}" BEATS="${BEATS}" SETTLE="${SETTLE_BEATS}" python3 - "${WORK}/finished.log" <<'PY'
 import os, re, sys
 
 text = open(sys.argv[1], errors="replace").read()

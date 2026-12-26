@@ -440,7 +440,8 @@ void DoFileWrite(arch::TrapFrame* frame)
     // Write up to rdx bytes from rsi into the handle at its current cursor.
     // Pipe and DevPts stream handles authorize writes by handle possession +
     // granted_access; every filesystem backing dynamically enforces
-    // kCapFsWrite inside WriteForProcessSyscall (so least-privilege children
+    // kCapFsWrite, or a write grant that covers the file, inside
+    // WriteForProcessSyscall (so least-privilege children
     // without kCapFsWrite can still write to inherited pipes and PTYs).
     core::Process* proc = core::CurrentProcess();
     if (proc == nullptr)
@@ -521,8 +522,8 @@ void DoFileReadAt(arch::TrapFrame* frame)
 void DoFileWriteAt(arch::TrapFrame* frame)
 {
     KDBG_3V(Win32Thunk, "win32/file", "DoFileWriteAt", "handle", frame->rdi, "count", frame->rdx, "off_lo", frame->r10);
-    // Positional WriteFile (OVERLAPPED.Offset). kCapFsWrite is gated
-    // centrally by `SyscallGate` (cap_table.def), like SYS_FILE_WRITE.
+    // Positional WriteFile (OVERLAPPED.Offset). kCapFsWrite, or a path grant
+    // that covers the target, is checked centrally by `SyscallGate`.
     core::Process* proc = core::CurrentProcess();
     u64 position = 0;
     if (proc == nullptr || !DecodeSplitOffset(frame, &position))
@@ -570,8 +571,8 @@ void DoFileCreate(arch::TrapFrame* frame)
     // Returns an opaque positive generation-tagged handle or u64(-1).
     // kCapFsWrite (which also implies create privilege; splitting
     // create into its own cap would just bloat the sandbox profile
-    // without buying anything today) is gated centrally by
-    // `SyscallGate` (cap_table.def).
+    // without buying anything today), or a path grant that covers the
+    // target, is checked centrally by `SyscallGate`.
     core::Process* proc = core::CurrentProcess();
     if (proc == nullptr)
     {
@@ -641,7 +642,9 @@ void DoFileUnlink(arch::TrapFrame* frame)
     constexpr u64 kStatusObjectNameNotFound = 0xC0000034ULL;
     constexpr u64 kStatusSharingViolation = 0xC0000043ULL;
     core::Process* proc = core::CurrentProcess();
-    if (proc == nullptr || !core::ProcessHasCap(proc, core::kCapFsWrite))
+    // Without the cap a write grant still allows it; UnlinkForProcess then
+    // refuses every path outside that grant.
+    if (proc == nullptr || (!core::ProcessHasCap(proc, core::kCapFsWrite) && !core::ProcessWritesLimitedToGrants(proc)))
     {
         core::RecordSandboxDenial(core::kCapFsWrite);
         frame->rax = kStatusAccessDenied;
@@ -680,8 +683,8 @@ void DoFileUnlink(arch::TrapFrame* frame)
 void DoFileRename(arch::TrapFrame* frame)
 {
     // MoveFileW. rdi = src_path, rsi = src_cap,
-    // rdx = dst_path, r10 = dst_cap. kCapFsWrite is gated centrally
-    // by `SyscallGate` (cap_table.def).
+    // rdx = dst_path, r10 = dst_cap. kCapFsWrite, or a path grant that
+    // covers both paths, is checked centrally by `SyscallGate`.
     KDBG_2V(Win32Thunk, "win32/file", "DoFileRename", "user_src", frame->rdi, "user_dst", frame->rdx);
     constexpr u64 kStatusSuccess = 0;
     constexpr u64 kStatusInvalidParameter = 0xC000000DULL;

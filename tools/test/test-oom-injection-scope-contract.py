@@ -82,18 +82,18 @@ class InjectionIsTaskScoped(unittest.TestCase):
         selftest = SRC[SRC.index("void FrameAllocatorOomInjectionSelfTest()"):]
         self.assertIn("g_fail_after != 0", selftest)
 
-    def test_all_three_allocation_paths_are_covered(self) -> None:
-        # AllocateFrameNode, AllocateFrame and AllocateContiguousFrames each
-        # consume the counter through one helper; the warm-pool fast path
-        # consults the predicate directly.
+    def test_every_allocation_path_is_covered(self) -> None:
+        # AllocateFrameNode, AllocateFrame, AllocateUserFrame and
+        # AllocateContiguousFrames each consume the counter through one helper;
+        # the warm-pool fast path consults the predicate directly.
         for impl in ("AllocateFrameNodeUnaccounted", "AllocateFrameUnaccounted",
-                     "AllocateContiguousFramesUnaccounted"):
+                     "AllocateUserFrameUnaccounted", "AllocateContiguousFramesUnaccounted"):
             body = SRC[SRC.index(f"static core::Result<PhysAddr> {impl}("):]
             body = body[: body.index("\n}")]
             self.assertIn("if (OomInjectionFires())", body, impl)
-        pool_path = SRC[SRC.index("static core::Result<PhysAddr> AllocateFrameUnaccounted("):]
-        pool_path = pool_path[: pool_path.index("g_pool_alloc_hits")]
-        self.assertIn("!" + PREDICATE + "()", pool_path)
+        pool_path = SRC[SRC.index("static PhysAddr PopPooledFrame("):]
+        self.assertRegex(pool_path[: pool_path.index("g_pool_alloc_hits")],
+                         re.escape(PREDICATE) + r"\(\)[^;]*\)\s*\{\s*return kNullFrame;")
 
     def test_the_counter_is_consumed_in_one_gated_place(self) -> None:
         self.assertEqual(SRC.count("--g_fail_after"), 1)

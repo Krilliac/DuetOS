@@ -759,13 +759,15 @@ void SerialCom2WriteByte(u8 byte)
     ++g_serial_bytes_dropped;
 }
 
-u8 SerialCom2ReadByteBlocking()
+u8 SerialCom2ReadByteBlocking(void (*on_wait)())
 {
     // SerialLsrRxReady, as on COM1: with no COM2 the LSR floats to 0xFF,
     // and a bare data-ready test would hand the GDB stub 0xFF junk bytes.
+    u32 polls = 0;
     while (!SerialLsrRxReady(Inb(kCom2Port + kRegLineStatus)))
     {
-        // spin
+        if (on_wait != nullptr && (++polls & 0xFFFFFu) == 0u)
+            on_wait();
     }
     return Inb(kCom2Port + kRegData);
 }

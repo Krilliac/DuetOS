@@ -1053,6 +1053,44 @@ void TestBondHijackRefused()
 
 } // namespace
 
+// A second pairing on the same link (the peer's Security Request asks for an
+// upgrade, bt_host keeps one session per link) starts with no keys received:
+// what the first one left behind must neither refuse nor stand in for them.
+void TestPairAgainOnSameLink()
+{
+    for (const bool legacy : {false, true})
+    {
+        World& w = *NewWorld();
+        w.r.legacy = legacy;
+        SmpPolicy pol = SmpDefaultPolicy();
+        pol.allow_legacy = true;
+        Setup(w, pol);
+        w.store.SetAllowRepair(true);
+        EXPECT_TRUE(w.session.StartPairing());
+        Pump(w);
+        EXPECT_TRUE(w.session.State() == SmpState::Paired);
+
+        w.enc_started = false;
+        w.r.irk[0] ^= 0xFF;
+        w.r.legacy_ltk[0] ^= 0xFF;
+        const u8 want_mitm[2] = {kSmpSecurityRequest, static_cast<u8>(kSmpAuthBonding | kSmpAuthMitm | kSmpAuthSc)};
+        EXPECT_TRUE(w.session.HandlePdu(want_mitm, sizeof want_mitm));
+        Pump(w);
+        EXPECT_TRUE(w.session.State() == SmpState::Paired);
+        EXPECT_EQ(w.completions, 2);
+        EXPECT_EQ(w.complete_status, 0);
+        const SmpBond* b = w.store.Find(w.peripheral);
+        EXPECT_TRUE(b != nullptr);
+        if (b != nullptr)
+        {
+            EXPECT_TRUE(b->has_ltk && b->has_identity && b->has_csrk);
+            EXPECT_EQ(std::memcmp(b->irk, w.r.irk, 16), 0);
+            if (legacy)
+                EXPECT_EQ(std::memcmp(b->ltk, w.r.legacy_ltk, 16), 0);
+        }
+    }
+}
+
 int main()
 {
     TestPduHelpers();
@@ -1064,6 +1102,7 @@ int main()
     TestHostile();
     TestBondReplacementPolicy();
     TestBondHijackRefused();
+    TestPairAgainOnSameLink();
     TestJustWorksNeedsApproval();
     return duetos_host_test::finish_main("bt_smp");
 }

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "util/compiler.h"
 #include "util/types.h"
 
 /*
@@ -92,7 +93,32 @@ struct PeExports
     u32 export_dir_lo; // Export Directory's RVA (inclusive)
     u32 export_dir_hi; // export_dir_lo + directory size (exclusive) -- forwarder detection range
     u32 size_of_image; // Optional Header SizeOfImage -- non-forwarder RVAs must be < size_of_image
+
+    // Kept from the one header parse, so a lookup never reads the headers again.
+    u64 section_base;  // file offset of the section table (whole table is inside the file)
+    u16 section_count; // number of 40-byte section headers
+    u32 name_hash;     // PeDllNameHash of the DLL's own name; 0 when it has none
 };
+
+/// Case-insensitive hash of a DLL name without its ".dll" suffix. Equal names
+/// (in the import resolver's sense) always hash equal, so a differing hash
+/// rules an image out without reading its name. 0 for a null name.
+DUETOS_NO_SANITIZE_UWRAP inline constexpr u32 PeDllNameHash(const char* name)
+{
+    if (name == nullptr)
+        return 0;
+    const auto lower = [](char c) { return (c >= 'A' && c <= 'Z') ? static_cast<char>(c + ('a' - 'A')) : c; };
+    u64 n = 0;
+    while (name[n] != '\0')
+        ++n;
+    if (n > 4 && name[n - 4] == '.' && lower(name[n - 3]) == 'd' && lower(name[n - 2]) == 'l' &&
+        lower(name[n - 1]) == 'l')
+        n -= 4;
+    u32 hash = 2166136261u; // FNV-1a
+    for (u64 i = 0; i < n; ++i)
+        hash = (hash ^ static_cast<u8>(lower(name[i]))) * 16777619u;
+    return hash;
+}
 
 /// Maximum number of exports we tolerate in a single image.
 /// MSVCP140 exports ~16k symbols; ntdll exports ~2.5k. 65536 is
@@ -162,6 +188,10 @@ bool PeExportLookupOrdinal(const PeExports& exp, u32 ordinal, PeExport& out);
 /// scan on a malformed name RVA at the midpoint so a single bad
 /// slot can't mis-discard half the table.
 bool PeExportLookupName(const PeExports& exp, const char* name, PeExport& out);
+
+/// Total PeExportLookupName calls since boot (relaxed counter; the launch
+/// summary and the `loader:export_lookups` kstat read it).
+u64 PeExportLookupNameCount();
 
 /// Resolve the DLL's own name as embedded in the Export
 /// Directory. Returns a borrowed pointer into the file buffer,

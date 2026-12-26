@@ -1,6 +1,7 @@
 #pragma once
 
 #include "loader/dll_loader.h"
+#include "proc/launch_timing.h"
 #include "mm/address_space.h"
 #include "proc/user_stack.h"
 #include "util/types.h"
@@ -318,11 +319,6 @@ inline constexpr u64 PeSectionCopyBytes(u32 raw_size, u64 mapped_bytes)
     return u64(raw_size) < mapped_bytes ? u64(raw_size) : mapped_bytes;
 }
 
-/// Like `PeImportsDll`, but also matches when any static or delay-load import
-/// canonicalises via `CanonicalizeDllAlias` or `ApiSetResolveStatic` to
-/// `canonical_target` (case-insensitive, `.dll`-suffix-tolerant).
-bool PeImportsDllOrAlias(const u8* file, u64 file_len, const char* canonical_target);
-
 /// Maximum PE header prefix read into kernel memory for streaming PE loads.
 /// Covers DOS stub + NT headers + Optional Header + >1,500 section headers.
 inline constexpr u64 kPeStreamHeaderMaxBytes = 64ULL * 1024;
@@ -335,12 +331,14 @@ inline constexpr u64 kPeStreamHeaderMaxBytes = 64ULL * 1024;
 ///   - `stream_file`: optional single-pass sequential stream from offset 0 up
 ///     to `file_len` (stops early when `cb` returns false). Falls back to
 ///     chunked `read_at` if null.
+///   - `timing`: optional launch clock; the mapper charges SHA-256 work to it.
 struct PeByteSource
 {
     u64 file_len = 0;
     bool (*read_at)(void* ctx, u64 offset, void* dst, u64 len) = nullptr;
     bool (*stream_file)(void* ctx, bool (*cb)(const u8* data, u64 len, void* cb_ctx), void* cb_ctx) = nullptr;
     void* ctx = nullptr;
+    LaunchTiming* timing = nullptr;
 };
 
 struct PeLoadResult
@@ -414,10 +412,12 @@ bool PeStreamIsPe32(const u8* hdr, u64 hdr_len, u64 total_file_len);
 u64 PeStreamPreferredBaseOf(const u8* hdr, u64 hdr_len, u64 total_file_len);
 u64 PeStreamImageSizeOf(const u8* hdr, u64 hdr_len, u64 total_file_len);
 u32 PeStreamEnumImportDlls(const PeByteSource& src, const u8* hdr, u64 hdr_len, PeImportDllFn fn, void* ctx);
+struct PeIatMissTable;
 PeLoadResult PeLoadStream(const PeByteSource& src, const u8* hdr, u64 hdr_len, duetos::mm::AddressSpace* as,
                           const char* program_name, u64 aslr_delta, const DllImage* preloaded_dlls = nullptr,
                           u64 preloaded_dll_count = 0, const char* cmdline = nullptr,
-                          const char* guard_host_name = nullptr);
+                          const char* guard_host_name = nullptr, PeIatMissTable* iat_misses = nullptr,
+                          LaunchTiming* timing = nullptr);
 
 /// Load a validated PE into `as`. On failure, the AS may hold
 /// partial mappings — caller must AddressSpaceRelease. Mirror
@@ -459,13 +459,49 @@ PeLoadResult PeLoadStream(const PeByteSource& src, const u8* hdr, u64 hdr_len, d
 /// `program_name`.
 PeLoadResult PeLoad(const u8* file, u64 file_len, duetos::mm::AddressSpace* as, const char* program_name,
                     u64 aslr_delta, const DllImage* preloaded_dlls = nullptr, u64 preloaded_dll_count = 0,
-                    const char* cmdline = nullptr, const char* guard_host_name = nullptr);
+                    const char* cmdline = nullptr, const char* guard_host_name = nullptr,
+                    PeIatMissTable* iat_misses = nullptr, LaunchTiming* timing = nullptr);
 
-/// Transfer any (IAT-slot-VA, function-name) pairs the loader
-/// staged for catch-all imports during the most recent PeLoad
-/// into `proc->win32_iat_misses`. Call once right after
-/// ProcessCreate. Idempotent: drains the staging buffer to empty.
-void PeLoadDrainIatMisses(duetos::core::Process* proc);
+/// IAT slots written since boot, and how many of those got a catch-all or
+/// no-op thunk. Relaxed counters; the launch summary prints the difference.
+struct PeBindTotals
+{
+    u64 slots;
+    u64 misses;
+};
+PeBindTotals PeBindTotalsRead();
+
+/// Digest of where every bound import slot of a mapped image points, as
+/// {slot RVA, target DLL name, target RVA}: independent of ASLR, so two boots
+/// of the same image set must print the same value. `file` is the whole image
+/// in kernel memory, `base` its mapped base. With `print_slots` each slot is
+/// also written to serial. Returns the number of slots visited.
+u32 PeDigestImportSlots(const u8* file, u64 file_len, duetos::mm::AddressSpace* as, u64 base, const DllImage* dlls,
+                        u64 dll_count, bool print_slots, u64* out_digest);
+
+/// The unresolved function imports of ONE PeLoad: (IAT-slot-VA, name) pairs
+/// for the runtime miss logger. The caller of PeLoad owns it (about 7 KiB, so
+/// from the heap, not the stack), passes it as `iat_misses`, and hands it to
+/// the new process with PeLoadDrainIatMisses. A load without a list keeps no
+/// misses. Sizes mirror Process::kWin32IatMissCap / kWin32IatMissNameMax.
+struct PeIatMissTable
+{
+    static constexpr u64 kCap = 128;
+    static constexpr u64 kNameMax = 48;
+    struct Entry
+    {
+        u64 slot_va;
+        char name[kNameMax]; // owned, NUL-terminated copy
+    };
+    Entry entries[kCap];
+    u64 count;
+    u64 dropped; // imports past kCap
+};
+
+/// Move the pairs that the PeLoad given `table` recorded into
+/// `proc->win32_iat_misses` and empty the table. Call once right after
+/// ProcessCreate. A null `table` leaves the process with no entries.
+void PeLoadDrainIatMisses(duetos::core::Process* proc, PeIatMissTable* table);
 
 /// Inspect a freshly mapped & relocated PE32+ DLL (`img`) during runtime
 /// `LoadLibrary` (`SYS_DLL_LOAD_FROM_PATH`) and, if it carries a non-empty

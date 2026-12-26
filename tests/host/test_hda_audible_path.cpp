@@ -11,16 +11,24 @@
 //   5. BDL layout, PCM ring accounting (underrun silence fill, capture
 //      overrun, volume/mute), integer sine generator, sink up-sampler.
 //
-// Covers (header-only, no kernel TU linked):
+//   6. Headphone plug / unplug while a stream is open: which pins the driver
+//      enables and mutes, through a scripted codec.
+//
+// Covers:
 //   - kernel/drivers/audio/hda_codec_graph.h
 //   - kernel/drivers/audio/hda_pcm.h (pure section)
+//   - kernel/drivers/audio/hda.cpp, hda_pcm.cpp (linked, section 6)
 
 #include "host_test_helper.h"
 
+#include "drivers/audio/audio.h"
+#include "drivers/audio/hda.h"
 #include "drivers/audio/hda_codec_graph.h"
+#include "drivers/audio/hda_hdmi.h"
 #include "drivers/audio/hda_pcm.h"
 
 #include <cmath>
+#include <cstring>
 
 using namespace duetos;
 using namespace duetos::drivers::audio::hda;
@@ -739,6 +747,217 @@ void TestSinkAdapter()
     EXPECT_EQ(out[3], static_cast<i16>(4));
 }
 
+// ---------------------------------------------------------------------------
+// Headphone plug / unplug on an open stream.
+// ---------------------------------------------------------------------------
+
+constexpr u8 kLinePin = 0x14u; // ALC887 rear line out, plugged
+constexpr u8 kHpPin = 0x1Bu;   // ALC887 front headphone jack
+
+constexpr u64 kMs = 1000ULL * 1000;
+
+struct JackCodec
+{
+    bool present[256];
+    u8 pin_ctl[256];
+    bool amp_muted[256];
+    u8 unsol[256];
+    u32 pin_ctl_writes;
+    u8 timeout_nid; // every SET_PIN_WIDGET_CONTROL on this pin times out
+};
+
+u32 JackTransport(void* ctx, u32 verb, bool* timed_out)
+{
+    auto* c = static_cast<JackCodec*>(ctx);
+    *timed_out = false;
+    const u8 nid = static_cast<u8>((verb >> 20) & 0xFFu);
+    const u32 v12 = (verb >> 8) & 0xFFFu;
+    const u8 payload = static_cast<u8>(verb & 0xFFu);
+    if (v12 == kHdaVerbGetPinSense)
+        return c->present[nid] ? kHdaPinSensePresentBit : 0u;
+    if (v12 == kHdaVerbSetPinWidgetControl)
+    {
+        if (nid == c->timeout_nid)
+        {
+            *timed_out = true;
+            return 0u;
+        }
+        c->pin_ctl[nid] = payload;
+        ++c->pin_ctl_writes;
+    }
+    else if (v12 == kHdaVerbSetUnsolEnable)
+    {
+        c->unsol[nid] = payload;
+    }
+    else if (((verb >> 16) & 0xFu) == 0x3u && (verb & 0x8000u) != 0u) // SET_AMP_GAIN_MUTE, output amp
+    {
+        c->amp_muted[nid] = (verb & 0x80u) != 0u;
+    }
+    return 0u;
+}
+
+bool Audible(const JackCodec& c, u8 pin)
+{
+    return (c.pin_ctl[pin] & kHdaPinCtlOutEnable) != 0u && !c.amp_muted[pin];
+}
+
+// HDA 1.0a 3.3.7: while GCTL bit 8 is clear the controller drops unsolicited
+// responses, so no jack or HDMI hot-plug event reaches the RIRB.
+constexpr u32 kGctlCrst = 1u << 0;
+constexpr u32 kGctlUnsol = 1u << 8;
+
+u32 MockGctl(const u8* mmio)
+{
+    u32 v = 0u;
+    std::memcpy(&v, mmio + 0x08, sizeof(v));
+    return v;
+}
+
+void SendJackEvent(u8 pin)
+{
+    EXPECT_TRUE(HdaHandleUnsolicitedResponse(static_cast<u32>(pin & kHdaUnsolTagMask) << 26, kHdaRirbExUnsolBit));
+}
+
+void TestHeadphoneSwitch()
+{
+    HdaPcmHostTestReset();
+    HdaHostTestReset();
+    static u8 mmio[4096] = {};
+    mmio[1] = 0x11u; // GCAP: one output, one input stream
+    duetos::drivers::audio::AudioControllerInfo ctrl{};
+    ctrl.vendor_id = 0x8086u;
+    ctrl.device_id = 0x2668u;
+    ctrl.kind = duetos::drivers::audio::AudioKind::Hda;
+    ctrl.mmio_phys = 0xFEBF0000ULL;
+    ctrl.mmio_size = sizeof(mmio);
+    ctrl.mmio_virt = mmio;
+
+    static JackCodec codec{};
+    codec.present[kLinePin] = true;
+    HdaHostTestEnableMockDma(true);
+    HdaSetVerbTransport(&JackTransport, &codec);
+    EXPECT_TRUE(BringUp(ctrl).has_value());
+    EXPECT_EQ(MockGctl(mmio), kGctlCrst | kGctlUnsol);
+    static HdaCodecGraph graph{};
+    EXPECT_TRUE(BuildAlc887(&graph));
+    HdaHostTestSetCodecGraph(0u, graph);
+    HdaHostTestSeedCodecAndJack(0u, 0x10EC0887u, 0x02u, kLinePin, 0x01014410u, true, true, 0x3Eu);
+    HdaHostTestSeedCodecAndJack(0u, 0x10EC0887u, 0x02u, kHpPin, 0x02214C20u, true, false, 0x373Eu);
+
+    HdaPcmConfig cfg{};
+    cfg.direction = StreamDirection::Output;
+    cfg.sample_rate = 48000u;
+    cfg.channels = 2u;
+    cfg.bits = 16u;
+    auto h = HdaPcmOpen(cfg);
+    EXPECT_TRUE(h.has_value());
+    if (!h.has_value())
+        return;
+    EXPECT_EQ(HdaPcmJackPollMs(h.value()), kHdaJackIdlePollMs);
+    EXPECT_TRUE(HdaPcmStart(h.value()).has_value());
+    EXPECT_EQ(HdaPcmJackPollMs(h.value()), kHdaJackPollMs);
+    EXPECT_TRUE(Audible(codec, kLinePin));
+    EXPECT_FALSE(Audible(codec, kHpPin));
+    // The jacks were asked to report changes.
+    EXPECT_EQ(codec.unsol[kHpPin], HdaEncodeUnsolEnable(true, kHpPin));
+    EXPECT_EQ(codec.unsol[kLinePin], HdaEncodeUnsolEnable(true, kLinePin));
+
+    // Plug the headphones in: sound moves there and the other pin goes quiet.
+    // A contact that bounces moves nothing until it holds for 200 ms.
+    u64 now = 10ULL * 1000 * 1000 * 1000;
+    EXPECT_FALSE(HdaPcmJackService(h.value(), now));
+    const u32 writes0 = codec.pin_ctl_writes;
+    codec.present[kHpPin] = true;
+    SendJackEvent(kHpPin);
+    EXPECT_FALSE(HdaPcmJackService(h.value(), now));
+    codec.present[kHpPin] = false;
+    SendJackEvent(kHpPin);
+    EXPECT_FALSE(HdaPcmJackService(h.value(), now += 100 * kMs));
+    EXPECT_FALSE(HdaPcmJackService(h.value(), now += 250 * kMs));
+    EXPECT_EQ(codec.pin_ctl_writes, writes0);
+    codec.present[kHpPin] = true;
+    SendJackEvent(kHpPin);
+    EXPECT_FALSE(HdaPcmJackService(h.value(), now += 100 * kMs));
+    EXPECT_TRUE(HdaPcmJackService(h.value(), now += 200 * kMs));
+    EXPECT_FALSE(HdaPcmJackService(h.value(), now += 200 * kMs));
+    EXPECT_TRUE(Audible(codec, kHpPin));
+    EXPECT_FALSE(Audible(codec, kLinePin));
+
+    // Pull them out of a codec that sends no events: the 2 s re-sense finds it.
+    codec.present[kHpPin] = false;
+    EXPECT_FALSE(HdaPcmJackService(h.value(), now += 200 * kMs));
+    EXPECT_FALSE(HdaPcmJackService(h.value(), now += 2000 * kMs));
+    EXPECT_TRUE(HdaPcmJackService(h.value(), now += 200 * kMs));
+    EXPECT_FALSE(Audible(codec, kHpPin));
+    EXPECT_TRUE(Audible(codec, kLinePin));
+
+    // The headphone pin stops answering: sound stays where it was, and the
+    // switch is not tried again on every pass.
+    codec.timeout_nid = kHpPin;
+    codec.present[kHpPin] = true;
+    SendJackEvent(kHpPin);
+    EXPECT_FALSE(HdaPcmJackService(h.value(), now += 200 * kMs));
+    EXPECT_FALSE(HdaPcmJackService(h.value(), now += 200 * kMs));
+    EXPECT_TRUE(Audible(codec, kLinePin));
+    EXPECT_FALSE(Audible(codec, kHpPin));
+    const u32 writes1 = codec.pin_ctl_writes;
+    EXPECT_FALSE(HdaPcmJackService(h.value(), now += 200 * kMs));
+    EXPECT_EQ(codec.pin_ctl_writes, writes1);
+    codec.timeout_nid = 0u;
+    EXPECT_TRUE(HdaPcmJackService(h.value(), now += kHdaJackRetryNs));
+    EXPECT_TRUE(Audible(codec, kHpPin));
+    EXPECT_FALSE(Audible(codec, kLinePin));
+
+    // Nothing plays: polled slowly, except while a switch waits to settle. A
+    // pin that does not answer is not a reason to poll fast.
+    EXPECT_TRUE(HdaPcmStop(h.value()).has_value());
+    EXPECT_FALSE(HdaPcmJackService(h.value(), now += 100 * kMs));
+    EXPECT_EQ(HdaPcmJackPollMs(h.value()), kHdaJackIdlePollMs);
+    codec.present[kHpPin] = false;
+    SendJackEvent(kHpPin);
+    EXPECT_FALSE(HdaPcmJackService(h.value(), now += 1000 * kMs));
+    EXPECT_EQ(HdaPcmJackPollMs(h.value()), kHdaJackPollMs);
+    EXPECT_TRUE(HdaPcmJackService(h.value(), now += kHdaJackPollMs * kMs));
+    EXPECT_TRUE(Audible(codec, kLinePin));
+    EXPECT_EQ(HdaPcmJackPollMs(h.value()), kHdaJackIdlePollMs);
+    codec.timeout_nid = kHpPin;
+    codec.present[kHpPin] = true;
+    SendJackEvent(kHpPin);
+    EXPECT_FALSE(HdaPcmJackService(h.value(), now += 1000 * kMs));
+    EXPECT_FALSE(HdaPcmJackService(h.value(), now += kHdaJackPollMs * kMs));
+    EXPECT_EQ(HdaPcmJackPollMs(h.value()), kHdaJackIdlePollMs);
+    EXPECT_EQ(HdaPcmJackPollMs(kHdaPcmInvalidHandle), kHdaJackIdlePollMs);
+
+    EXPECT_TRUE(HdaPcmClose(h.value()).has_value());
+    EXPECT_EQ(HdaPcmJackPollMs(h.value()), kHdaJackIdlePollMs);
+    Teardown();
+    EXPECT_EQ(MockGctl(mmio), 0u);
+    HdaSetVerbTransport(nullptr, nullptr);
+}
+
+// A controller whose CORB/RIRB never moves is driven through the immediate
+// command registers, and then nobody reads the RIRB: no events into it.
+void TestNoUnsolicitedInImmediateMode()
+{
+    HdaPcmHostTestReset();
+    HdaHostTestReset();
+    static u8 mmio[4096] = {};
+    mmio[1] = 0x11u;
+    mmio[9] = 0x01u; // firmware left GCTL bit 8 set
+    duetos::drivers::audio::AudioControllerInfo ctrl{};
+    ctrl.vendor_id = 0x8086u;
+    ctrl.device_id = 0x2668u;
+    ctrl.kind = duetos::drivers::audio::AudioKind::Hda;
+    ctrl.mmio_phys = 0xFEBF0000ULL;
+    ctrl.mmio_size = sizeof(mmio);
+    ctrl.mmio_virt = mmio;
+    HdaHostTestEnableMockDma(true);
+    EXPECT_TRUE(BringUp(ctrl).has_value());
+    EXPECT_EQ(MockGctl(mmio), kGctlCrst);
+    Teardown();
+    EXPECT_EQ(MockGctl(mmio), 0u);
+}
+
 } // namespace
 
 int main()
@@ -758,5 +977,7 @@ int main()
     TestCaptureOverrun();
     TestSineGenerator();
     TestSinkAdapter();
+    TestHeadphoneSwitch();
+    TestNoUnsolicitedInImmediateMode();
     return ::duetos_host_test::finish_main("hda_audible_path");
 }

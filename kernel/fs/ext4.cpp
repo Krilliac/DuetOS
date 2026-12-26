@@ -547,7 +547,7 @@ void WalkRootDir(Volume& v)
     {
         const Ext4DirEntry& e = v.root_dir_entries[i];
         arch::SerialWrite("[ext4]     ");
-        arch::SerialWrite(e.name);
+        arch::SerialWriteUntrusted(e.name); // whoever wrote the disk chose it
         arch::SerialWrite("  inode=");
         arch::SerialWriteHex(e.inode);
         arch::SerialWrite(" type=");
@@ -689,7 +689,7 @@ void ReadGroup0AndRootInode(Volume& v)
     arch::SerialWrite(" block_size=");
     arch::SerialWriteHex(v.block_size);
     arch::SerialWrite(" label=\"");
-    arch::SerialWrite(v.label);
+    arch::SerialWriteUntrusted(v.label);
     arch::SerialWrite("\"\n");
     arch::SerialWrite("[ext4]   blocks=");
     arch::SerialWriteHex(v.block_count);
@@ -783,10 +783,10 @@ bool Ext4IsWritable(const Volume& v)
     const u32 sector_size = drivers::storage::BlockDeviceSectorSize(v.block_handle);
     if (!ValidateExt4BlockGeometry(v.block_size, sector_size, v.inode_size, static_cast<u32>(sizeof(g_block_scratch))))
         return false;
-    if (v.blocks_per_group == 0u || v.inodes_per_group == 0u ||
-        v.block_count <= static_cast<u64>(v.first_data_block) + 1u)
-        return false;
-    return true;
+    const u64 device_blocks =
+        drivers::storage::BlockDeviceSectorCount(v.block_handle) / static_cast<u64>(v.block_size / sector_size);
+    return ValidateExt4GroupGeometry(v.block_size, v.blocks_per_group, v.inodes_per_group, v.first_data_block,
+                                     v.block_count, device_blocks);
 }
 
 bool Ext4MarkVolumeDuetosOwned(u8* sb_1024, u32 len, const char* label)

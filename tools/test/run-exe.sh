@@ -226,6 +226,9 @@ if [[ -n "${DUETOS_GUARD_ALLOW:-}" ]]; then
         fi
     done
 fi
+# The report below lists the per-DLL and per-import lines, which a normal boot
+# leaves out.
+CMDLINE_TOKENS+=("launch-trace=1")
 if [[ -n "${CALLER_EXTRA_CMDLINE}" ]]; then
     CMDLINE_TOKENS+=("${CALLER_EXTRA_CMDLINE}")
 fi
@@ -288,7 +291,7 @@ echo
 
 # --- Faults ---------------------------------------------------------------
 echo "--- faults (PANIC / TRIPLE / #GP / #PF / task-kill) ---"
-grep -nE 'PANIC|TRIPLE|#GP|#PF|task-kill|kernel oops' "${LOG}" || echo "  (none)"
+grep -nE '\[panic-precis|CPU EXCEPTION|DOUBLE FAULT|wild-kernel-rip|PANIC|TRIPLE|#GP|#PF|task-kill|kernel oops' "${LOG}" || echo "  (none)"
 echo
 
 # --- Verdict --------------------------------------------------------------

@@ -276,7 +276,12 @@ u64 FwLogTotalCount();
 // default-deny inbound default safely without breaking outbound-
 // initiated TCP connect / UDP request-reply.
 //
-// Capacity is fixed; eviction is LRU on full ring. TTLs:
+// Only a flow that this host opens gets an entry: not the reset
+// or SYN+ACK that answers a peer, nor a packet whose return
+// direction an ingress rule already decides (rules come first, so
+// the entry would never be read). Capacity is fixed; a full table
+// replaces expired and closed entries, then the least recently
+// used one that is not established, and established TCP last. TTLs:
 // kConntrackTtlTcp ≈ 5 minutes, kConntrackTtlUdp ≈ 60 seconds.
 // Both refresh on each matching packet.
 // -------------------------------------------------------------
@@ -364,8 +369,9 @@ Action FwEvaluatePacket(Direction dir, u8* ip_pkt, u64 ip_len, u32* matched_inde
 
 /// Promote the denial with the given 1-based `sequence` (as shown
 /// by `FwLogSnapshot` / `firewall log`) into a standing allow rule
-/// matching that exact 5-tuple. Returns false if the sequence has
-/// already been overwritten in the ring, or the rule table is full.
+/// for that host, protocol and port. Returns false if the sequence has
+/// already been overwritten in the ring, the packet was not ICMP, TCP or
+/// UDP over IPv4 (no rule names it exactly), or the rule table is full.
 /// On success `*out_index` receives the new rule's slot.
 bool FwExceptionFromDenial(u64 sequence, u32* out_index);
 

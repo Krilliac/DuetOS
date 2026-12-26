@@ -5,7 +5,8 @@
 // in a hosted test. Register the test with host_mm_world() in CMakeLists.txt:
 // it adds the kernel sources and forces mm_host_cpu_shim.h into every file.
 // Include this header in exactly one file, the test itself. It provides:
-//   - 1 GiB of fake RAM behind PhysToVirt / VirtToPhys (lazily committed),
+//   - 16 GiB of fake RAM behind PhysToVirt / VirtToPhys (lazily committed); above
+//     1 GiB only what the allocator's high map covers has an address,
 //   - a Multiboot2 memory map the test fills in (AddRam / AddRegion),
 //   - spinlocks that really exclude and really nest per "CPU" (host thread),
 //     with hooks after the outermost acquire, before the outermost release and
@@ -69,6 +70,7 @@ inline constexpr u64 kMiB = 1024 * kKiB;
 inline constexpr u64 kGiB = 1024 * kMiB;
 inline constexpr u64 kPage = 4096;
 inline constexpr u64 kKernelImageBytes = 16 * kMiB;
+inline constexpr u64 kFakeRamBytes = 16 * kGiB;
 
 struct HostPanic
 {
@@ -128,7 +130,8 @@ inline u8* RamBase()
 {
     static u8* base = []
     {
-        void* p = mmap(nullptr, kGiB, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+        void* p =
+            mmap(nullptr, kFakeRamBytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
         if (p == MAP_FAILED)
         {
             std::perror("mmap fake RAM");
@@ -372,7 +375,7 @@ inline u32 HostThreadTag()
 
 core::Result<IrqFlags> SpinLockTryAcquire(SpinLock& lock)
 {
-    if (__atomic_load_n(&lock.owner_cpu, __ATOMIC_ACQUIRE) == HostThreadTag())
+    if (lock.owner_cpu == HostThreadTag())
     {
         return core::Err{core::ErrorCode::Deadlock};
     }
@@ -380,7 +383,7 @@ core::Result<IrqFlags> SpinLockTryAcquire(SpinLock& lock)
     {
         return core::Err{core::ErrorCode::Busy};
     }
-    __atomic_store_n(&lock.owner_cpu, HostThreadTag(), __ATOMIC_RELEASE);
+    lock.owner_cpu = HostThreadTag();
     if (mm_world::t_on_acquire)
     {
         mm_world::t_on_acquire();
@@ -428,7 +431,7 @@ void SpinLockRelease(SpinLock& lock, IrqFlags)
     {
         mm_world::t_on_release();
     }
-    __atomic_store_n(&lock.owner_cpu, 0u, __ATOMIC_RELEASE);
+    lock.owner_cpu = kSpinLockNoOwner;
     __atomic_store_n(&lock.next_ticket, 0u, __ATOMIC_RELEASE);
     if (mm_world::t_once_released)
     {
@@ -442,7 +445,7 @@ namespace duetos::mm
 {
 void* PhysToVirt(PhysAddr phys)
 {
-    if (phys >= kDirectMapBytes)
+    if (phys >= kDirectMapBytes && (phys >= mm_world::kFakeRamBytes || !HighMapContains(FrameAllocatorHighRam(), phys)))
     {
         core::PanicWithValue("mm/page", "PhysToVirt called outside direct map", phys);
     }
@@ -451,7 +454,7 @@ void* PhysToVirt(PhysAddr phys)
 PhysAddr VirtToPhys(const void* virt)
 {
     const auto* p = static_cast<const u8*>(virt);
-    if (p < mm_world::RamBase() || p >= mm_world::RamBase() + kDirectMapBytes)
+    if (p < mm_world::RamBase() || p >= mm_world::RamBase() + mm_world::kFakeRamBytes)
     {
         core::Panic("mm/page", "VirtToPhys called outside direct map");
     }

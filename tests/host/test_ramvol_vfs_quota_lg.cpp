@@ -283,7 +283,7 @@ u64 RecordSandboxDenial(Cap)
 {
     return 0;
 }
-void RecordFsWrite(Process*, u64) {}
+void RecordFsChange(Process*, FsChange, u64) {}
 void RandomFillBytes(void* dst, u64 len)
 {
     std::memset(dst, 0, static_cast<std::size_t>(len));
@@ -441,6 +441,10 @@ core::Result<PhysAddr> AllocateFrame()
     g_next_frame += kPageSize;
     g_frames[pa] = std::make_unique<u8[]>(kPageSize);
     return PhysAddr{pa};
+}
+core::Result<PhysAddr> AllocateUserFrame()
+{
+    return AllocateFrame();
 }
 void FreeFrame(PhysAddr frame)
 {
@@ -776,15 +780,7 @@ const Volume* NtfsVolumeByHandle(u32)
 {
     return nullptr;
 }
-core::Result<void> NtfsReadMftRecord(const Volume&, u64, u8*)
-{
-    return core::Err{core::ErrorCode::IoError};
-}
-core::Result<void> NtfsResolveData(const Volume&, const u8*, DataLocation*)
-{
-    return core::Err{core::ErrorCode::NotFound};
-}
-core::Result<void> NtfsReadFile(const Volume&, const u8*, const DataLocation&, u64, void*, u64, u64*)
+core::Result<void> NtfsReadByReference(const Volume&, u64, u32, u64, void*, u64, u64*, u64*)
 {
     return core::Err{core::ErrorCode::IoError};
 }

@@ -372,13 +372,14 @@ __declspec(dllexport) NTSTATUS ZwQueryInformationToken(HANDLE TokenHandle, ULONG
  * Translates the requested privilege adjustments into kernel
  * CapSet operations. Mappings (kernel/subsystems/win32/token_syscall.h):
  *   SeIncreaseBasePriorityPrivilege (LUID 14) → kCapSchedPriority
- *   SeBackupPrivilege               (LUID 17) → kCapFsRead
- *   SeRestorePrivilege              (LUID 18) → kCapFsWrite
+ *   SeBackupPrivilege               (LUID 17) → a flag of its own
+ *   SeRestorePrivilege              (LUID 18) → a flag of its own
  *   SeDebugPrivilege                (LUID 20) → kCapDebug
  *
  * Enabling a privilege whose mapped cap isn't held requests a bounded
  * kernel broker lease. A refused/cancelled request returns
  * STATUS_NOT_ALL_ASSIGNED (0x00000106), an informational status.
+ * SeBackup / SeRestore switch without touching kCapFsRead / kCapFsWrite.
  * Disable clears live authority reversibly; SE_PRIVILEGE_REMOVED also
  * lowers the Process ceiling permanently. Privileges with no mapping
  * (SeShutdown, etc.) are silently accepted.
@@ -390,20 +391,46 @@ __declspec(dllexport) NTSTATUS NtAdjustPrivilegesToken(HANDLE TokenHandle, BOOL 
                                                        ULONG BufferLength, void* PreviousState, ULONG* ReturnLength)
 {
     (void)TokenHandle;
+    /* BufferLength is the size of PreviousState, not of NewState: the length
+     * of NewState follows from its own PrivilegeCount (4-byte count, 12 bytes
+     * per LUID_AND_ATTRIBUTES). Passing BufferLength for both refused the
+     * normal call with no PreviousState (BufferLength 0). */
+    long long new_len = 0;
+    long long new_ptr = 0;
+    if (!DisableAllPrivileges)
+    {
+        if (NewState == (void*)0)
+            return NTSTATUS_INVALID_PARAMETER;
+        /* PrivilegeCount is 32 bits wide whatever `unsigned long` is here. */
+        const unsigned int count = *(const unsigned int*)NewState;
+        if (count > 64u) /* same bound as advapi32; the kernel takes 32 */
+            return NTSTATUS_INVALID_PARAMETER;
+        new_len = 4LL + 12LL * (long long)count;
+        new_ptr = (long long)NewState;
+    }
+    const long long prev_cap = PreviousState != (void*)0 ? (long long)BufferLength : 0LL;
     long long rv;
-    __asm__ volatile(
-        "mov %[prev], %%r10\n\t"
-        "mov %[prev_len], %%r8\n\t"
-        "int $0x80"
-        : "=a"(rv)
-        : "a"((long long)169), /* SYS_TOKEN_ADJUST */
-          "D"((long long)(DisableAllPrivileges ? 1 : 0)), "S"((long long)NewState),
-          "d"((long long)BufferLength), [prev] "r"((long long)PreviousState), [prev_len] "r"((long long)BufferLength)
-        : "r10", "r8", "memory");
+    __asm__ volatile("mov %[prev], %%r10\n\t"
+                     "mov %[prev_len], %%r8\n\t"
+                     "int $0x80"
+                     : "=a"(rv)
+                     : "a"((long long)169), /* SYS_TOKEN_ADJUST */
+                       "D"((long long)(DisableAllPrivileges ? 1 : 0)), "S"(new_ptr),
+                       "d"(new_len), [prev] "r"((long long)PreviousState), [prev_len] "r"(prev_cap)
+                     : "r10", "r8", "memory");
+    /* What PreviousState holds or would need (52: the kernel's four mapped
+     * privileges for disable-all). -2: too small, nothing was changed. */
+    const ULONG prev_need = DisableAllPrivileges ? 52UL : (ULONG)new_len;
+    if (rv == -2)
+    {
+        if (ReturnLength != (ULONG*)0)
+            *ReturnLength = prev_need;
+        return (NTSTATUS)0xC0000023UL; /* STATUS_BUFFER_TOO_SMALL */
+    }
     if (rv < 0)
         return NTSTATUS_INVALID_PARAMETER;
     if (ReturnLength != (ULONG*)0)
-        *ReturnLength = BufferLength;
+        *ReturnLength = PreviousState != (void*)0 ? prev_need : 0UL;
     if (rv == 1)
         return (NTSTATUS)0x00000106UL; /* STATUS_NOT_ALL_ASSIGNED — info, not failure */
     return NTSTATUS_SUCCESS;

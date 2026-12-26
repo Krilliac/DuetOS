@@ -565,7 +565,40 @@ struct ElfLoadOptions
     const u8* interp_bytes = nullptr;
     u64 interp_len = 0;
     u64 interp_base = kElfInterpDefaultBase;
+    // What the security guard calls the image in its prompt, its log line,
+    // its event and its name deny list. nullptr: "(elf)" / "(elf-interp)".
+    const char* image_name = nullptr;
+    const char* interp_name = nullptr;
+    // Pages the address space can own once the image goes in, for ElfAdmit.
+    // Not set: the most that any address space can own.
+    u64 frame_budget = ~u64{0};
+    // The caller ran ElfAdmit on these very bytes and got Ok (execve does,
+    // while it still has its old image): ElfLoadEx does not ask again.
+    bool admitted = false;
 };
+
+/// Why ElfAdmit refused an image.
+enum class ElfAdmitStatus : u8
+{
+    Ok = 0,
+    InvalidImage,       // ElfValidate refused the file or its PT_INTERP image
+    WritableExecutable, // a PT_LOAD segment asks for W+X: never mapped (W^X)
+    LayoutRefused,      // a segment, the entry point or the stack has no place in the address space
+    TooLarge,           // more pages, stack included, than the address space may own
+    GuardRefused,       // the security guard said no (policy, prompt answer, timeout)
+};
+
+/// Everything that can refuse `file` (and `opts.interp_bytes`) for reasons of
+/// its own content, without an address space: format, W^X, the layout (segment
+/// spans, stack, entry points, dynamic linker over the program), the size
+/// against `opts.frame_budget`, then the security guard, which may prompt.
+/// Both images pass all the rest before the guard is asked about either. The
+/// layout depends on `opts.stack_pages`, `pie_base` and `interp_base`, so they
+/// must be the ones ElfLoadEx will get. A caller that cannot undo its
+/// preparations (execve) calls this first, with the budget its address space
+/// will have, and sets `opts.admitted`. What ElfLoadEx can still fail for
+/// afterwards is running out of memory: frames or the kernel heap.
+ElfAdmitStatus ElfAdmit(const u8* file, u64 file_len, const ElfLoadOptions& opts);
 
 struct ElfLoadResult
 {

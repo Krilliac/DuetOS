@@ -5,7 +5,9 @@
 #include "log/klog.h"
 #include "sched/sched.h"
 #include "security/auth.h"
+#include "shell/shell_depth.h"
 #include "shell/shell_internal.h"
+#include "time/timekeeper.h"
 
 /*
  * DRSH — shell channel.
@@ -79,6 +81,56 @@ bool FlushCapturedOutput(DrshTransport& t, DrshSession& s, u8 channel_id, char* 
 }
 
 } // namespace
+
+// What a remote command asks while it runs (DispatchStopHook): the server
+// stopping the session, or the connection reset or closed. A client's FIN
+// alone does not stop a command: it may have half-closed and still read.
+// The flag, the transport and the session outlive the command.
+struct RemoteStop
+{
+    const volatile bool* stop_requested;
+    DrshTransport* transport;
+    DrshSession* session; // null: never probe
+    u64 next_probe_ns;
+    u8 channel_id;
+};
+
+bool RemoteStopRequested(void* ctx)
+{
+    // A FIN is the same from a client that closed and from one that only
+    // half-closed. What tells them apart is data: a closed peer answers it
+    // with a reset (a loopback pair with a broken pipe), a half-closed one
+    // reads it. So once the FIN is in, an empty data frame goes out about
+    // once a second. The hook must not wait or print: the frame is handed
+    // over without blocking, and the answer is seen on a later call.
+    constexpr u64 kFinProbeIntervalNs = 1'000'000'000ULL;
+    auto* r = static_cast<RemoteStop*>(ctx);
+    if (r->stop_requested != nullptr && *r->stop_requested)
+    {
+        return true;
+    }
+    DrshTransport& t = *r->transport;
+    if (t.PeerClosed != nullptr && t.PeerClosed(t.ctx))
+    {
+        return true;
+    }
+    if (r->session == nullptr || t.PeerFinished == nullptr)
+    {
+        return false;
+    }
+    const u64 now = duetos::time::MonotonicNs();
+    if (now < r->next_probe_ns)
+    {
+        return false;
+    }
+    r->next_probe_ns = now + kFinProbeIntervalNs;
+    if (!t.PeerFinished(t.ctx))
+    {
+        return false;
+    }
+    (void)SendEmptyDataSoon(t, *r->session, r->channel_id);
+    return t.PeerClosed != nullptr && t.PeerClosed(t.ctx);
+}
 
 bool ShellChannelService(DrshTransport& t, DrshSession& s, u8 channel_id, volatile bool* stop_requested)
 {
@@ -181,6 +233,7 @@ bool ShellChannelService(DrshTransport& t, DrshSession& s, u8 channel_id, volati
         // session; unlock --auth-store refuses) see where it was typed. No
         // free binding: refuse rather than run it as local input.
         chunk_len = 0;
+        bool stoppable = true;
         const u64 task_id = duetos::sched::CurrentTaskId();
         const bool bound = duetos::core::AuthTaskChannelBind(task_id, duetos::core::AuthChannel::Remote);
         bool captured = false;
@@ -188,7 +241,15 @@ bool ShellChannelService(DrshTransport& t, DrshSession& s, u8 channel_id, volati
         {
             captured = duetos::drivers::video::ConsoleBeginCapture(chunk_buf, kShellChunkBytes, &chunk_len);
             if (captured)
-                duetos::core::shell::internal::Dispatch(line_buf);
+            {
+                RemoteStop remote{stop_requested, &t, &s, 0, channel_id};
+                const duetos::core::shell::internal::DispatchStopHook stop(&RemoteStopRequested, &remote);
+                stoppable = stop.Installed();
+                if (stoppable)
+                {
+                    duetos::core::shell::internal::Dispatch(line_buf);
+                }
+            }
             duetos::drivers::video::ConsoleEndCapture();
             duetos::core::AuthTaskChannelUnbind(task_id);
         }
@@ -199,6 +260,12 @@ bool ShellChannelService(DrshTransport& t, DrshSession& s, u8 channel_id, volati
         {
             const char busy[] = "drsh: console capture busy, command not run\n";
             if (!SendShellLine(t, s, channel_id, busy, sizeof(busy) - 1))
+                return false;
+        }
+        if (!stoppable)
+        {
+            const char full[] = "drsh: too many shell sessions, command not run\n";
+            if (!SendShellLine(t, s, channel_id, full, sizeof(full) - 1))
                 return false;
         }
         if (!FlushCapturedOutput(t, s, channel_id, chunk_buf, &chunk_len))

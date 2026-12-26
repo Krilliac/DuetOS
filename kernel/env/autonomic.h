@@ -58,7 +58,7 @@ enum class AutoRule : u8
 enum class AutoAction : u8
 {
     None = 0,
-    MemReclaim,        // KernelHeapDrainBins + FrameAllocatorDrainPools
+    MemReclaim,        // mm::ReclaimToHighWatermark
     FootprintTrim,     // FrameAllocatorDrainPools (shrink resident set)
     SecurityEscalate,  // SetGuardMode(Enforce) + PolicySet(Production)
     ForceHealthScan,   // RuntimeCheckerScan()

@@ -16,34 +16,32 @@
  * colour). Returns true on success so the caller skips the
  * fixed-function fallback.
  *
- * What this v1 hook supports:
+ * What this hook supports:
  *   - Graphics pipeline with one vertex shader + one fragment
  *     shader, both parsed into a Program by the v1 SPIR-V parser.
- *   - Vertex shader's Input layout: Location 0 carrying the
- *     position attribute (vec2 / vec3 — the first 2 components
- *     consumed; vec3.z fed to gl_Position via the shader's own
- *     mapping if the shader writes one). Subsequent Locations
- *     carry attribute data the shader picks up via OpLoad.
+ *   - Direct and indexed draws of triangle lists, strips and fans,
+ *     with primitive restart, a vertex offset and instances. Shaded
+ *     vertices are kept in a small cache for the draw.
+ *   - Vertex input from an explicit description (binding, stride,
+ *     input rate, offset, format per attribute), or without one the
+ *     canonical 16-byte-per-Location layout.
  *   - Vertex shader's Output layout: a Block (gl_PerVertex)
  *     whose member 0 is BuiltIn Position (vec4) — i.e. the
  *     standard glslang output — OR a bare vec4 Output decorated
- *     BuiltIn Position. Output is read from byte offset 0 of the
- *     Output variable backing.
+ *     BuiltIn Position.
  *   - Fragment shader's Output layout: a single Location 0 vec4
- *     RGBA written via OpStore. The components are clamped to
- *     [0, 1] and packed BGRA8 for the framebuffer.
+ *     RGBA written via OpStore.
+ *   - Culling, scissor, depth and stencil test, blending, write mask.
  *
- * Shape NOT supported (falls back to fixed-function):
- *   - Vertex strides other than the canonical layout
- *     `{vec2/vec3 pos; padding}` aligned to 8 bytes — UNLESS the
- *     caller attaches an explicit VkSetVertexInputDuet
- *     description, in which case multi-binding lookups + the
- *     declared (binding, offset, format) tuple drive each fetch.
- *   - Topologies other than TriangleList (the fixed-function
- *     path handles Strip / Fan / Lines / Points).
- *   - Anything that needs OpKill-as-write — discards are honoured
- *     by skipping the pixel; the pixel-painted counter advances
- *     only on actual writes.
+ * Two sets of conventions, chosen by RasterState::vulkan_rules:
+ *   - A pipeline with fixed state (every Vulkan program) gets the
+ *     viewport transform with 1/256 pixel steps, coverage at pixel
+ *     centres with the top-left rule, and depth in [0, 1].
+ *   - Without it: whole target, integer corners, edges inclusive,
+ *     z in [-1, 1]. In-kernel callers rely on these pictures.
+ *
+ * Shape NOT supported (falls back to fixed-function without fixed
+ * state; pipeline creation fails with it): points and lines.
  *
  * The hook is a true opt-in: the existing fixed-function path is
  * unchanged and remains the default for any pipeline that
@@ -114,137 +112,203 @@ struct VaryingDerivs
     u32 ddy[4];
 };
 
-// Run a vertex shader for one vertex. Reads the vertex's
-// per-attribute data from `vertex_buffer + vertex_index * stride`
-// according to the shader's Input Locations, then executes the
-// "main" entry point. Writes the gl_Position output components
-// into `pos_out[0..3]` (vec4). If `varying_out` is non-null,
-// also snapshots every Location-decorated Output the VS wrote
-// (up to `varying_cap` entries) so the rasterizer can interpolate
-// them per-pixel. When `pipe` carries an explicit vertex-input
-// description (via VkSetVertexInputDuet), each Input is fetched
-// at the (binding, offset) declared by the caller; otherwise the
-// canonical 16-byte-per-Location fallback layout applies.
-// Returns false if the shader can't be run.
-bool RunVertexShader(spirv::Program* vs, const u8* vb, u64 vb_size, u64 stride, u32 vertex_index, u32* pos_out,
-                     VaryingSnapshot* varying_out, u32 varying_cap, u32* varying_n_out, const PipelineRecord* pipe_rec,
-                     const RasterState& st_ref_for_attrs)
+// One vertex shader Input, resolved to memory once per draw. `base` points into
+// memory the submit has pinned; null when nothing is bound.
+struct VertexStream
 {
-    if (vs == nullptr || pos_out == nullptr)
-        return false;
-    const bool explicit_attrs = (pipe_rec != nullptr && pipe_rec->vertex_attribute_count > 0);
-    spirv::LocationVar vs_in_locs[kMaxVaryings]{};
-    const u32 vs_in_loc_count = spirv::EnumerateLocationVars(vs, spirv::StorageClass::Input, vs_in_locs, kMaxVaryings);
-    const u64 base = static_cast<u64>(vertex_index) * stride;
-    if (!explicit_attrs && vs_in_loc_count > 0)
-    {
-        if (vb == nullptr || stride > vb_size || base > vb_size - stride)
-            return false;
-    }
-    spirv::ResetIO(vs);
+    const u8* base;
+    u64 size; // bytes from `base` to the end of the buffer
+    u32 stride;
+    bool per_instance;
+    u32 location;
+    u32 offset;
+    u32 byte_size;
+    VkVertexFormatDuet format;
+};
 
-    if (explicit_attrs)
+struct VertexSource
+{
+    bool explicit_streams;
+    u32 stream_count;
+    VertexStream streams[kMaxVertexAttributes];
+    // Canonical layout without a description: Location N at byte 16 * N.
+    const u8* canonical;
+    u64 canonical_size;
+    bool default_w_is_one;
+};
+
+constexpr u64 kCanonicalStride = 16;
+
+void ResolveVertexSource(const RasterState& st, const PipelineRecord& pipe, VertexSource* out)
+{
+    *out = VertexSource{};
+    out->default_w_is_one = st.vulkan_rules;
+    const u64 owner = CurrentOwnerPid();
+    const auto resolve = [owner](VkBuffer buffer, u64 offset, const u8** base, u64* size)
     {
-        // Explicit description path: walk the attribute table and
-        // fetch each entry from its declared (binding, offset).
-        // Now honours multi-binding: each attribute can reference
-        // a different VkBuffer via its `binding` field; the
-        // per-binding slots in RasterState provide the buffe
-        // pointers.
-        (void)vb;
-        (void)vb_size;
-        for (u32 i = 0; i < pipe_rec->vertex_attribute_count; ++i)
-        {
-            const VkVertexAttributeDuet& a = pipe_rec->vertex_attributes[i];
-            u32 b_stride = static_cast<u32>(stride);
-            for (u32 b = 0; b < pipe_rec->vertex_binding_count; ++b)
-            {
-                if (pipe_rec->vertex_bindings[b].binding == a.binding)
-                {
-                    b_stride = pipe_rec->vertex_bindings[b].stride_bytes;
-                    break;
-                }
-            }
-            // Resolve the per-binding vertex buffer. Falls back to
-            // the legacy single-buffer path when the binding slot
-            // is unbound — that keeps single-binding callers
-            // working unchanged.
-            VkBuffer vb_handle = 0;
-            u64 vb_off = 0;
-            if (a.binding < RasterState::kMaxVbBindings)
-            {
-                vb_handle = st_ref_for_attrs.vb_per_binding[a.binding];
-                vb_off = st_ref_for_attrs.vb_offset_per_binding[a.binding];
-            }
-            if (vb_handle == 0)
-            {
-                vb_handle = st_ref_for_attrs.vertex_buffer;
-                vb_off = st_ref_for_attrs.vertex_offset;
-            }
-            if (vb_handle == 0 || !HandleInRange(vb_handle, kBufferBase))
-                continue;
-            BufferRecord brec{};
-            if (!SnapshotBufferRecord(vb_handle, CurrentOwnerPid(), &brec) || brec.backing == nullptr)
-                continue;
-            if (vb_off > brec.size)
-                continue;
-            const u8* buf_base = static_cast<const u8*>(brec.backing) + vb_off;
-            const u64 buf_size = brec.size - vb_off;
-            const u64 vbase = static_cast<u64>(vertex_index) * b_stride;
-            if (a.byte_size > buf_size || a.offset_bytes > buf_size - a.byte_size ||
-                vbase > buf_size - a.byte_size - a.offset_bytes)
-                continue;
-            const u64 off = vbase + a.offset_bytes;
-            (void)spirv::WriteInputLocation(vs, a.location, buf_base + off, a.byte_size);
-        }
+        BufferRecord rec{};
+        if (!SnapshotBufferRecord(buffer, owner, &rec) || rec.backing == nullptr || offset >= rec.size)
+            return;
+        *base = static_cast<const u8*>(rec.backing) + offset;
+        *size = rec.size - offset;
+    };
+    // A pipeline with fixed state said all there is about its vertex input: a
+    // Location without an attribute, or a binding without a buffer, reads nothing.
+    if (pipe.vertex_attribute_count == 0 && !st.vulkan_rules)
+    {
+        resolve(st.vertex_buffer, st.vertex_offset, &out->canonical, &out->canonical_size);
+        return;
     }
-    else if (vb != nullptr && vs_in_loc_count > 0)
+    out->explicit_streams = true;
+    for (u32 i = 0; i < pipe.vertex_attribute_count && i < kMaxVertexAttributes; ++i)
     {
-        // Fallback canonical layout: Location N at offset N * 16.
+        const VkVertexAttributeDuet& a = pipe.vertex_attributes[i];
+        VertexStream& s = out->streams[out->stream_count++];
+        s.stride = static_cast<u32>(kCanonicalStride);
+        s.location = a.location;
+        s.offset = a.offset_bytes;
+        s.byte_size = a.byte_size;
+        s.format = a.format;
+        for (u32 b = 0; b < pipe.vertex_binding_count; ++b)
+        {
+            if (pipe.vertex_bindings[b].binding == a.binding)
+            {
+                s.stride = pipe.vertex_bindings[b].stride_bytes;
+                s.per_instance = (pipe.vertex_bindings[b].per_instance != 0u);
+                break;
+            }
+        }
+        VkBuffer buffer = 0;
+        u64 offset = 0;
+        if (a.binding < RasterState::kMaxVbBindings)
+        {
+            buffer = st.vb_per_binding[a.binding];
+            offset = st.vb_offset_per_binding[a.binding];
+        }
+        if (buffer == 0 && !st.vulkan_rules) // single-buffer callers bind through the legacy slot
+        {
+            buffer = st.vertex_buffer;
+            offset = st.vertex_offset;
+        }
+        resolve(buffer, offset, &s.base, &s.size);
+    }
+}
+
+// One attribute of one vertex. An element that is not wholly inside its buffer
+// leaves the Input at its default.
+void FetchAttribute(spirv::Program* vs, const VertexStream& s, u32 vertex_index, u32 instance_index,
+                    bool default_w_is_one)
+{
+    if (default_w_is_one && s.format == VkVertexFormatDuet::Raw32 && s.byte_size < 16u)
+    {
+        // GAP: an integer vec4 fed by fewer components gets the bits of 1.0f in
+        // w, not 1 -- when a program is found that relies on it.
+        const u32 defaults[4] = {0u, 0u, 0u, kBit1};
+        (void)spirv::WriteInputLocation(vs, s.location, defaults, sizeof(defaults));
+    }
+    if (s.base == nullptr)
+        return;
+    const u64 start = static_cast<u64>(s.per_instance ? instance_index : vertex_index) * s.stride;
+    if (s.byte_size > s.size || s.offset > s.size - s.byte_size || start > s.size - s.byte_size - s.offset)
+        return;
+    const u8* p = s.base + start + s.offset;
+    if (s.format == VkVertexFormatDuet::Raw32)
+    {
+        (void)spirv::WriteInputLocation(vs, s.location, p, s.byte_size);
+        return;
+    }
+    u32 rgba[4]{};
+    UnpackPixelFormatToSf32(
+        s.format == VkVertexFormatDuet::Rgba8Unorm ? kVkFormatR8G8B8A8Unorm : kVkFormatB8G8R8A8Unorm, p, rgba);
+    (void)spirv::WriteInputLocation(vs, s.location, rgba, sizeof(rgba));
+}
+
+// A vertex after its shader ran.
+struct ShadedVertex
+{
+    bool valid;
+    u32 index;  // what gl_VertexIndex was
+    u32 pos[4]; // gl_Position, Sf32 bits
+    u32 vary_n;
+    VaryingSnapshot vary[kMaxVaryings];
+};
+
+void CopyShadedVertex(ShadedVertex* dst, const ShadedVertex& src)
+{
+    dst->valid = src.valid;
+    dst->index = src.index;
+    dst->vary_n = src.vary_n;
+    for (u32 i = 0; i < 4; ++i)
+        dst->pos[i] = src.pos[i];
+    for (u32 i = 0; i < src.vary_n; ++i)
+        dst->vary[i] = src.vary[i];
+}
+
+// Run the vertex shader for one vertex: fetch its Inputs, set gl_VertexIndex and
+// gl_InstanceIndex, execute "main", then take gl_Position and every
+// Location-decorated Output. Returns false if the shader can't be run.
+bool RunVertexShader(spirv::Program* vs, const VertexSource& src, u32 vertex_index, u32 instance_index,
+                     ShadedVertex* out)
+{
+    out->valid = false;
+    spirv::LocationVar locs[kMaxVaryings]{};
+    const u64 base = static_cast<u64>(vertex_index) * kCanonicalStride;
+    const u32 canonical_inputs =
+        src.explicit_streams ? 0u : spirv::EnumerateLocationVars(vs, spirv::StorageClass::Input, locs, kMaxVaryings);
+    if (canonical_inputs > 0 && (src.canonical == nullptr || kCanonicalStride > src.canonical_size ||
+                                 base > src.canonical_size - kCanonicalStride))
+        return false;
+    spirv::ResetIO(vs);
+    for (u32 i = 0; i < src.stream_count; ++i)
+        FetchAttribute(vs, src.streams[i], vertex_index, instance_index, src.default_w_is_one);
+    if (canonical_inputs > 0)
+    {
         for (u32 loc = 0; loc < 4; ++loc)
         {
             const u64 attr_off = static_cast<u64>(loc) * 16u;
-            if (16u > vb_size || base > vb_size - 16u || attr_off > vb_size - 16u - base)
+            if (attr_off > src.canonical_size - 16u - base)
                 break;
-            (void)spirv::WriteInputLocation(vs, loc, vb + base + attr_off, 16u);
+            (void)spirv::WriteInputLocation(vs, loc, src.canonical + base + attr_off, 16u);
         }
     }
-    // BuiltIn VertexIndex.
     (void)spirv::WriteInputBuiltin(vs, spirv::builtins::kVertexIndex, &vertex_index, sizeof(vertex_index));
+    (void)spirv::WriteInputBuiltin(vs, spirv::builtins::kInstanceIndex, &instance_index, sizeof(instance_index));
     if (!spirv::ExecuteEntryPoint(vs, "main"))
         return false;
-    if (!spirv::ReadOutputBuiltin(vs, spirv::builtins::kPosition, pos_out, 16u))
+    // The readers below copy only as much as the shader declared, which can be
+    // less than is used later, and `out` is heap memory that nobody cleared:
+    // what is missing must be zero, not what an earlier owner left there.
+    for (u32& bits : out->pos)
+        bits = 0u;
+    if (!spirv::ReadOutputBuiltin(vs, spirv::builtins::kPosition, out->pos, 16u))
     {
         // Fallback: read Location 0 in case the shader writes
         // position to a non-BuiltIn Output.
-        if (!spirv::ReadOutputLocation(vs, 0, pos_out, 16u))
+        if (!spirv::ReadOutputLocation(vs, 0, out->pos, 16u))
             return false;
     }
-    if (varying_out != nullptr && varying_n_out != nullptr)
+    out->vary_n = spirv::EnumerateLocationVars(vs, spirv::StorageClass::Output, locs, kMaxVaryings);
+    for (u32 i = 0; i < out->vary_n; ++i)
     {
-        spirv::LocationVar locs[kMaxVaryings]{};
-        const u32 n = spirv::EnumerateLocationVars(vs, spirv::StorageClass::Output, locs, kMaxVaryings);
-        const u32 nb = (n < varying_cap) ? n : varying_cap;
-        for (u32 i = 0; i < nb; ++i)
-        {
-            varying_out[i].location = locs[i].location;
-            varying_out[i].component_count =
-                (locs[i].component_count < kMaxVaryingComponents) ? locs[i].component_count : kMaxVaryingComponents;
-            const u32 byte_size = varying_out[i].component_count * 4u;
-            (void)spirv::ReadOutputLocation(vs, locs[i].location, varying_out[i].data, byte_size);
-        }
-        *varying_n_out = nb;
+        VaryingSnapshot& v = out->vary[i];
+        v = VaryingSnapshot{};
+        v.location = locs[i].location;
+        v.component_count =
+            (locs[i].component_count < kMaxVaryingComponents) ? locs[i].component_count : kMaxVaryingComponents;
+        (void)spirv::ReadOutputLocation(vs, v.location, v.data, v.component_count * 4u);
     }
+    out->index = vertex_index;
+    out->valid = true;
     return true;
 }
 
-// Run a fragment shader for one pixel. Sets gl_FragCoord then
+// Run a fragment shader for one pixel. Sets gl_FragCoord (Sf32 bits) then
 // executes the entry point; reads the Location 0 vec4 colour into
 // `color_bits_out[4]` (Sf32 RGBA). If `varyings` is non-null, writes
 // the interpolated values to each matching FS Input Location before
 // executing. `*killed_out` reports whether this invocation hit OpKill
 // (the colour is then zeroed and must not be written).
-bool RunFragmentShader(spirv::Program* fs, const u32 pixel_xy[2], const VaryingSnapshot* varyings, u32 varying_n,
+bool RunFragmentShader(spirv::Program* fs, const u32 frag_coord[4], const VaryingSnapshot* varyings, u32 varying_n,
                        const VaryingDerivs* derivs, u32 color_bits_out[4], bool* killed_out)
 {
     if (killed_out != nullptr)
@@ -252,10 +316,7 @@ bool RunFragmentShader(spirv::Program* fs, const u32 pixel_xy[2], const VaryingS
     if (fs == nullptr || color_bits_out == nullptr)
         return false;
     spirv::ResetIO(fs);
-    Sf32 fc[4] = {::duetos::core::Sf32FromU32(pixel_xy[0]), ::duetos::core::Sf32FromU32(pixel_xy[1]),
-                  ::duetos::core::Sf32Zero(), ::duetos::core::Sf32One()};
-    u32 fc_bits[4] = {Sf32ToBits(fc[0]), Sf32ToBits(fc[1]), Sf32ToBits(fc[2]), Sf32ToBits(fc[3])};
-    (void)spirv::WriteInputBuiltin(fs, spirv::builtins::kFragCoord, fc_bits, sizeof(fc_bits));
+    (void)spirv::WriteInputBuiltin(fs, spirv::builtins::kFragCoord, frag_coord, 16u);
     // Plumb interpolated varyings + finite-difference screen derivatives.
     for (u32 i = 0; i < varying_n; ++i)
     {
@@ -368,6 +429,91 @@ Sf32 BaryLerp(Sf32 a, Sf32 b, Sf32 c, Sf32 w0, Sf32 w1, Sf32 w2)
     return ::duetos::core::Sf32Add(::duetos::core::Sf32Add(t0, t1), t2);
 }
 
+inline i64 EdgeFn(i32 x0, i32 y0, i32 x1, i32 y1, i32 px, i32 py)
+{
+    return (static_cast<i64>(x1) - x0) * (static_cast<i64>(py) - y0) -
+           (static_cast<i64>(y1) - y0) * (static_cast<i64>(px) - x0);
+}
+
+// Largest magnitude of a triangle corner, in grid steps. Shader output can be
+// any float; at this size every product in EdgeFn stays below 2^60. A corner
+// this far away is moved, which bends the edge by less than a pixel on any
+// target we have.
+constexpr i32 kMaxCorner = 1 << 28;
+
+// How triangle corners and depths relate to pixels in one draw.
+struct RasterGrid
+{
+    i32 shift;     // grid steps per pixel, as a power of two
+    i32 centre;    // offset of the sample point inside a pixel, in grid steps
+    bool top_left; // a pixel on a shared edge belongs to one of the triangles
+    bool unit_z;   // depth is z * z_scale + z_offset in [0, 1]; else z in [-1, 1]
+    // Pixels a draw may touch (target, viewport, scissor), inclusive.
+    i32 min_x, min_y, max_x, max_y;
+    // NDC to grid steps.
+    Sf32 x_scale, x_offset, y_scale, y_offset;
+    Sf32 z_scale, z_offset;
+};
+
+inline i32 SamplePoint(const RasterGrid& g, i32 pixel)
+{
+    return pixel * (1 << g.shift) + g.centre;
+}
+
+// A corner-to-corner edge owns the pixels exactly on it when it is a top or left
+// edge. The bias makes "inside" mean w >= bias for a triangle of positive area
+// (clockwise on screen) and w <= -bias for a negative one.
+inline i64 EdgeBias(const RasterGrid& g, bool positive, i32 x0, i32 y0, i32 x1, i32 y1)
+{
+    if (!g.top_left)
+        return 0;
+    const i64 dx = positive ? static_cast<i64>(x1) - x0 : static_cast<i64>(x0) - x1;
+    const i64 dy = positive ? static_cast<i64>(y1) - y0 : static_cast<i64>(y0) - y1;
+    return (dy < 0 || (dy == 0 && dx > 0)) ? 0 : 1;
+}
+
+struct TriangleEdges
+{
+    i32 x[3], y[3];
+    bool positive;
+    i64 bias[3]; // edge i lies opposite corner i
+
+    void Weights(i32 sx, i32 sy, i64 w[3]) const
+    {
+        w[0] = EdgeFn(x[1], y[1], x[2], y[2], sx, sy);
+        w[1] = EdgeFn(x[2], y[2], x[0], y[0], sx, sy);
+        w[2] = EdgeFn(x[0], y[0], x[1], y[1], sx, sy);
+    }
+    bool Inside(const i64 w[3]) const
+    {
+        return positive ? (w[0] >= bias[0] && w[1] >= bias[1] && w[2] >= bias[2])
+                        : (w[0] <= -bias[0] && w[1] <= -bias[1] && w[2] <= -bias[2]);
+    }
+};
+
+inline bool OutsideUnitRange(Sf32 z)
+{
+    return !::duetos::core::Sf32GreaterOrEqual(z, ::duetos::core::Sf32Zero()) ||
+           !::duetos::core::Sf32LessOrEqual(z, ::duetos::core::Sf32One());
+}
+
+u16 EncodeDepthU16(const RasterGrid& g, Sf32 z)
+{
+    if (!g.unit_z)
+        return EncodeNdcDepthU16(z);
+    const Sf32 depth =
+        ::duetos::core::Sf32Clamp(::duetos::core::Sf32Add(::duetos::core::Sf32Mul(z, g.z_scale), g.z_offset),
+                                  ::duetos::core::Sf32Zero(), ::duetos::core::Sf32One());
+    return static_cast<u16>(::duetos::core::Sf32ToI32(::duetos::core::Sf32Add(
+        ::duetos::core::Sf32Mul(depth, ::duetos::core::Sf32FromU32(0xFFFFu)), Sf32FromBits(0x3F000000u))));
+}
+
+inline u32 FragCoordBits(const RasterGrid& g, i32 pixel)
+{
+    const Sf32 c = ::duetos::core::Sf32FromI32(pixel);
+    return Sf32ToBits(g.top_left ? ::duetos::core::Sf32Add(c, Sf32FromBits(0x3F000000u)) : c);
+}
+
 #if defined(__GNUC__) || defined(__clang__)
 #define DUET_VK_NOINLINE __attribute__((noinline))
 #elif defined(_MSC_VER)
@@ -376,18 +522,15 @@ Sf32 BaryLerp(Sf32 a, Sf32 b, Sf32 c, Sf32 w0, Sf32 w1, Sf32 w2)
 #define DUET_VK_NOINLINE
 #endif
 
-DUET_VK_NOINLINE void PaintTriangleQuad(i32 ax, i32 ay, i32 bx, i32 by, i32 cx, i32 cy, i32 minx, i32 miny, i32 maxx,
-                                        i32 maxy, i64 area2, bool ccw, spirv::Program* fs, const RasterState& st,
-                                        u32 fb_w, u32 fb_h, bool rt_scanout, u8* rt_backing, u32 rt_format, u32 rt_bpt,
+DUET_VK_NOINLINE void PaintTriangleQuad(const RasterGrid& grid, const TriangleEdges& tri, i32 minx, i32 miny, i32 maxx,
+                                        i32 maxy, i64 area2, spirv::Program* fs, const RasterState& st, u32 fb_w,
+                                        u32 fb_h, bool rt_scanout, u8* rt_backing, u32 rt_format, u32 rt_bpt,
                                         DepthSurface* dsurf, StencilSurface* ssurf, bool stencil_enabled,
                                         const vk_depth::StencilOpState& stencil_st,
                                         const VaryingSnapshot* varyings_per_vertex, u32 varying_n,
                                         const VaryingSnapshot* vdivw, bool persp, Sf32 inv_w0, Sf32 inv_w1, Sf32 inv_w2,
-                                        bool depth_test, Sf32 z0, Sf32 z1, Sf32 z2)
+                                        bool have_z, bool clip_z, bool depth_test, Sf32 z0, Sf32 z1, Sf32 z2)
 {
-    auto edge = [](i32 x0, i32 y0, i32 x1, i32 y1, i32 px, i32 py) -> i64
-    { return static_cast<i64>(x1 - x0) * (py - y0) - static_cast<i64>(y1 - y0) * (px - x0); };
-
     const Sf32 s_inv_area2 = ::duetos::core::Sf32Div(::duetos::core::Sf32One(), EdgeToSf32(area2));
     constexpr u64 kMaxPaintedPixels = 2097152;
     u64 painted = 0;
@@ -409,14 +552,14 @@ DUET_VK_NOINLINE void PaintTriangleQuad(i32 ax, i32 ay, i32 bx, i32 by, i32 cx, 
 
             for (u32 l = 0; l < 4u; ++l)
             {
-                lw0[l] = edge(bx, by, cx, cy, lpx[l], lpy[l]);
-                lw1[l] = edge(cx, cy, ax, ay, lpx[l], lpy[l]);
-                lw2[l] = edge(ax, ay, bx, by, lpx[l], lpy[l]);
+                i64 w[3];
+                tri.Weights(SamplePoint(grid, lpx[l]), SamplePoint(grid, lpy[l]), w);
+                lw0[l] = w[0];
+                lw1[l] = w[1];
+                lw2[l] = w[2];
                 if (lpx[l] < minx || lpx[l] > maxx || lpy[l] < miny || lpy[l] > maxy)
                     continue;
-                const bool in_ccw = (lw0[l] >= 0 && lw1[l] >= 0 && lw2[l] >= 0);
-                const bool in_cw = (lw0[l] <= 0 && lw1[l] <= 0 && lw2[l] <= 0);
-                if (ccw ? in_ccw : in_cw)
+                if (tri.Inside(w))
                 {
                     covered[l] = true;
                     any_covered = true;
@@ -440,11 +583,11 @@ DUET_VK_NOINLINE void PaintTriangleQuad(i32 ax, i32 ay, i32 bx, i32 by, i32 cx, 
                 const Sf32 bw1 = ::duetos::core::Sf32Mul(EdgeToSf32(lw1[l]), s_inv_area2);
                 const Sf32 bw2 = ::duetos::core::Sf32Mul(EdgeToSf32(lw2[l]), s_inv_area2);
 
-                const Sf32 fcx = ::duetos::core::Sf32FromI32(lpx[l]);
-                const Sf32 fcy = ::duetos::core::Sf32FromI32(lpy[l]);
-                const Sf32 fcz = depth_test ? BaryLerp(z0, z1, z2, bw0, bw1, bw2) : ::duetos::core::Sf32Zero();
-                quad_in[l].frag_coord[0] = Sf32ToBits(fcx);
-                quad_in[l].frag_coord[1] = Sf32ToBits(fcy);
+                const Sf32 fcz = have_z ? BaryLerp(z0, z1, z2, bw0, bw1, bw2) : ::duetos::core::Sf32Zero();
+                if (clip_z && covered[l] && OutsideUnitRange(fcz))
+                    covered[l] = false;
+                quad_in[l].frag_coord[0] = FragCoordBits(grid, lpx[l]);
+                quad_in[l].frag_coord[1] = FragCoordBits(grid, lpy[l]);
                 quad_in[l].frag_coord[2] = Sf32ToBits(fcz);
                 quad_in[l].frag_coord[3] = Sf32ToBits(::duetos::core::Sf32One());
 
@@ -478,7 +621,7 @@ DUET_VK_NOINLINE void PaintTriangleQuad(i32 ax, i32 ay, i32 bx, i32 by, i32 cx, 
                         }
                         else
                         {
-                            lane_z[l] = EncodeNdcDepthU16(fcz);
+                            lane_z[l] = EncodeDepthU16(grid, fcz);
                             const u64 zi = static_cast<u64>(uy) * dsurf->w + ux;
                             if (!DepthCompareOp(lane_z[l], dsurf->data[zi], st.depth_compare))
                             {
@@ -579,12 +722,12 @@ DUET_VK_NOINLINE void PaintTriangleQuad(i32 ax, i32 ay, i32 bx, i32 by, i32 cx, 
     }
 }
 
-// Convert a vec4 clip-space position into pixel coordinates by
-// applying the standard NDC -> viewport mapping. Returns false if
-// the position is degenerate (w == 0) or behind the eye. v1 uses
-// the full framebuffer as the viewport — no glViewport / scisso
-// shrinking yet on this path.
-bool ClipToPixel(const u32 pos_bits[4], u32 fb_w, u32 fb_h, i32* px_out, i32* py_out)
+// Convert a vec4 clip-space position into grid coordinates: perspective divide,
+// then the draw's viewport transform. Returns false if the position is
+// degenerate, or behind the eye when the draw follows the Vulkan rules.
+// GAP: a triangle that crosses the eye plane is dropped whole instead of being
+// cut at the near plane -- when a program shows large geometry around the camera.
+bool ClipToGrid(const RasterGrid& grid, const u32 pos_bits[4], i32* gx_out, i32* gy_out)
 {
     const Sf32 x = Sf32FromBits(pos_bits[0]);
     const Sf32 y = Sf32FromBits(pos_bits[1]);
@@ -593,19 +736,90 @@ bool ClipToPixel(const u32 pos_bits[4], u32 fb_w, u32 fb_h, i32* px_out, i32* py
         ::duetos::core::Sf32IsNaN(x) || ::duetos::core::Sf32IsInf(x) || ::duetos::core::Sf32IsNaN(y) ||
         ::duetos::core::Sf32IsInf(y))
         return false;
-    // NDC = clip / w.
-    const Sf32 ndc_x = ::duetos::core::Sf32Div(x, w);
-    const Sf32 ndc_y = ::duetos::core::Sf32Div(y, w);
-    // Vulkan viewport convention: ndc_x in [-1, 1] -> [0, fb_w],
-    // ndc_y in [-1, 1] (y-down) -> [0, fb_h].
-    const Sf32 half = ::duetos::core::Sf32FromBits(0x3F000000u); // 0.5
-    const Sf32 vx = ::duetos::core::Sf32Mul(::duetos::core::Sf32Add(ndc_x, ::duetos::core::Sf32One()),
-                                            ::duetos::core::Sf32Mul(::duetos::core::Sf32FromU32(fb_w), half));
-    const Sf32 vy = ::duetos::core::Sf32Mul(::duetos::core::Sf32Add(ndc_y, ::duetos::core::Sf32One()),
-                                            ::duetos::core::Sf32Mul(::duetos::core::Sf32FromU32(fb_h), half));
-    *px_out = ::duetos::core::Sf32ToI32(vx);
-    *py_out = ::duetos::core::Sf32ToI32(vy);
+    if (grid.unit_z && ::duetos::core::Sf32IsNegative(w))
+        return false;
+    const auto to_grid = [&grid](Sf32 ndc, Sf32 scale, Sf32 offset)
+    {
+        Sf32 v = ::duetos::core::Sf32Add(::duetos::core::Sf32Mul(ndc, scale), offset);
+        if (grid.top_left) // round to the nearest step; the other grid truncates
+            v = ::duetos::core::Sf32Floor(::duetos::core::Sf32Add(v, Sf32FromBits(0x3F000000u)));
+        const i32 i = ::duetos::core::Sf32ToI32(v);
+        return (i > kMaxCorner) ? kMaxCorner : (i < -kMaxCorner) ? -kMaxCorner : i;
+    };
+    *gx_out = to_grid(::duetos::core::Sf32Div(x, w), grid.x_scale, grid.x_offset);
+    *gy_out = to_grid(::duetos::core::Sf32Div(y, w), grid.y_scale, grid.y_offset);
     return true;
+}
+
+// First pixel whose centre is at or after `edge` (grid steps of 1/256 pixel).
+inline i32 FirstCentreFrom(i32 edge)
+{
+    return (edge + 127) >> 8;
+}
+
+// The grid of one draw. False when no pixel can be touched.
+bool SetUpGrid(const RasterState& st, u32 fb_w, u32 fb_h, RasterGrid* out)
+{
+    using ::duetos::core::Sf32Add;
+    using ::duetos::core::Sf32FromU32;
+    using ::duetos::core::Sf32Mul;
+    using ::duetos::core::Sf32Sub;
+    const Sf32 half = Sf32FromBits(0x3F000000u);
+    RasterGrid g{};
+    g.max_x = static_cast<i32>(fb_w) - 1;
+    g.max_y = static_cast<i32>(fb_h) - 1;
+    if (!st.vulkan_rules)
+    {
+        // ndc in [-1, 1] -> [0, extent], corners on whole pixels.
+        g.x_scale = g.x_offset = Sf32Mul(Sf32FromU32(fb_w), half);
+        g.y_scale = g.y_offset = Sf32Mul(Sf32FromU32(fb_h), half);
+        ClipBoxToScissor(st, &g.min_x, &g.min_y, &g.max_x, &g.max_y);
+        *out = g;
+        return g.min_x <= g.max_x && g.min_y <= g.max_y;
+    }
+    if (st.scissor_is_empty)
+        return false;
+    VkViewportBitsDuet vp{0u, 0u, Sf32ToBits(Sf32FromU32(fb_w)), Sf32ToBits(Sf32FromU32(fb_h)), 0u, kBit1};
+    if (st.has_viewport)
+    {
+        if (!ViewportDrawable(st.viewport))
+            return false;
+        vp = st.viewport;
+    }
+    g.shift = 8;
+    g.centre = 128;
+    g.top_left = true;
+    g.unit_z = true;
+    const Sf32 steps = Sf32FromU32(256u);
+    const auto axis = [&](u32 origin_bits, u32 extent_bits, Sf32* scale, Sf32* offset, i32* lo, i32* hi)
+    {
+        const Sf32 origin = Sf32Mul(Sf32FromBits(origin_bits), steps);
+        const Sf32 extent = Sf32Mul(Sf32FromBits(extent_bits), steps);
+        *scale = Sf32Mul(extent, half);
+        *offset = Sf32Add(origin, *scale);
+        // Clip space ends at the viewport's edges.
+        i32 a = ::duetos::core::Sf32ToI32(::duetos::core::Sf32Floor(Sf32Add(origin, half)));
+        i32 b = ::duetos::core::Sf32ToI32(::duetos::core::Sf32Floor(Sf32Add(Sf32Add(origin, extent), half)));
+        if (a > b)
+        {
+            const i32 t = a;
+            a = b;
+            b = t;
+        }
+        const i32 first = FirstCentreFrom(a);
+        const i32 last = FirstCentreFrom(b) - 1;
+        if (first > *lo)
+            *lo = first;
+        if (last < *hi)
+            *hi = last;
+    };
+    axis(vp.x, vp.width, &g.x_scale, &g.x_offset, &g.min_x, &g.max_x);
+    axis(vp.y, vp.height, &g.y_scale, &g.y_offset, &g.min_y, &g.max_y);
+    g.z_scale = Sf32Sub(Sf32FromBits(vp.max_depth), Sf32FromBits(vp.min_depth));
+    g.z_offset = Sf32FromBits(vp.min_depth);
+    ClipBoxToScissor(st, &g.min_x, &g.min_y, &g.max_x, &g.max_y);
+    *out = g;
+    return g.min_x <= g.max_x && g.min_y <= g.max_y;
 }
 
 // Paint one triangle by walking its bounding box and invoking
@@ -621,82 +835,60 @@ bool ClipToPixel(const u32 pos_bits[4], u32 fb_w, u32 fb_h, i32* px_out, i32* py
 // Output at that vertex. The per-pixel loop interpolates them
 // linearly via barycentric weights and hands the result to the
 // fragment shader as Input Location N.
-DUET_VK_NOINLINE void PaintTriangle(i32 ax, i32 ay, i32 bx, i32 by, i32 cx, i32 cy, spirv::Program* fs,
+DUET_VK_NOINLINE void PaintTriangle(const RasterGrid& grid, const i32 gx[3], const i32 gy[3], spirv::Program* fs,
                                     const RasterState& st, u32 fb_w, u32 fb_h, bool rt_scanout, u8* rt_backing,
                                     u32 rt_format, const VaryingSnapshot* varyings_per_vertex, u32 varying_n,
                                     const u32* inv_w_per_vertex_bits, const u32* z_per_vertex_bits)
 {
-    // Bounding box clipped to framebuffer extent and optional scissor.
-    i32 minx = ax;
-    if (bx < minx)
-        minx = bx;
-    if (cx < minx)
-        minx = cx;
-    i32 maxx = ax;
-    if (bx > maxx)
-        maxx = bx;
-    if (cx > maxx)
-        maxx = cx;
-    i32 miny = ay;
-    if (by < miny)
-        miny = by;
-    if (cy < miny)
-        miny = cy;
-    i32 maxy = ay;
-    if (by > maxy)
-        maxy = by;
-    if (cy > maxy)
-        maxy = cy;
-    if (minx < 0)
-        minx = 0;
-    if (miny < 0)
-        miny = 0;
-    if (maxx >= static_cast<i32>(fb_w))
-        maxx = static_cast<i32>(fb_w) - 1;
-    if (maxy >= static_cast<i32>(fb_h))
-        maxy = static_cast<i32>(fb_h) - 1;
-    if (st.has_scissor)
+    const i64 area2 = EdgeFn(gx[0], gy[0], gx[1], gy[1], gx[2], gy[2]);
+    if (area2 == 0 || TriangleCulled(area2, st))
+        return;
+    TriangleEdges tri{};
+    tri.positive = area2 > 0;
+    // Bounding box in pixels, cut to what the draw may touch. Rounding down may
+    // add a row or column; the edge test rejects those pixels.
+    i32 minx = grid.max_x;
+    i32 miny = grid.max_y;
+    i32 maxx = grid.min_x;
+    i32 maxy = grid.min_y;
+    for (u32 v = 0; v < 3; ++v)
     {
-        const i32 sx0 = st.scissor.offset.x;
-        const i32 sy0 = st.scissor.offset.y;
-        const i32 sx1 = sx0 + static_cast<i32>(st.scissor.extent.width) - 1;
-        const i32 sy1 = sy0 + static_cast<i32>(st.scissor.extent.height) - 1;
-        if (sx0 > minx)
-            minx = sx0;
-        if (sy0 > miny)
-            miny = sy0;
-        if (sx1 < maxx)
-            maxx = sx1;
-        if (sy1 < maxy)
-            maxy = sy1;
+        const u32 a = (v + 1u) % 3u;
+        const u32 b = (v + 2u) % 3u;
+        tri.x[v] = gx[v];
+        tri.y[v] = gy[v];
+        tri.bias[v] = EdgeBias(grid, tri.positive, gx[a], gy[a], gx[b], gy[b]);
+        const i32 px = gx[v] >> grid.shift;
+        const i32 py = gy[v] >> grid.shift;
+        minx = (px < minx) ? px : minx;
+        maxx = (px > maxx) ? px : maxx;
+        miny = (py < miny) ? py : miny;
+        maxy = (py > maxy) ? py : maxy;
     }
+    minx = (minx < grid.min_x) ? grid.min_x : minx;
+    miny = (miny < grid.min_y) ? grid.min_y : miny;
+    maxx = (maxx > grid.max_x) ? grid.max_x : maxx;
+    maxy = (maxy > grid.max_y) ? grid.max_y : maxy;
     if (maxx < minx || maxy < miny)
         return;
-
-    auto edge = [](i32 x0, i32 y0, i32 x1, i32 y1, i32 px, i32 py) -> i64
-    { return static_cast<i64>(x1 - x0) * (py - y0) - static_cast<i64>(y1 - y0) * (px - x0); };
-    const i64 area2 = edge(ax, ay, bx, by, cx, cy);
-    if (area2 == 0)
-        return;
-    const bool ccw = area2 > 0;
 
     // Hard cap: bound per-triangle CPU fragment shader work so a
     // pathological draw cannot wedge the kernel, while covering full
     // 1920x1080 (2,073,600 px) fullscreen triangles for 3D engines.
     constexpr u64 kMaxPaintedPixels = 2097152;
     u64 painted = 0;
-    u32 pixel_xy[2];
     const u32 rt_bpt = BytesPerTexelForFormat(rt_format);
 
     // Precompute the signed inverse of area2 as Sf32 plus signed barycentric
     // screen slopes db_dx / db_dy for OpDPdx / OpDPdy evaluation.
     const Sf32 s_inv_area2 = ::duetos::core::Sf32Div(::duetos::core::Sf32One(), EdgeToSf32(area2));
-    const Sf32 db0_dx = ::duetos::core::Sf32Mul(::duetos::core::Sf32FromI32(by - cy), s_inv_area2);
-    const Sf32 db1_dx = ::duetos::core::Sf32Mul(::duetos::core::Sf32FromI32(cy - ay), s_inv_area2);
-    const Sf32 db2_dx = ::duetos::core::Sf32Mul(::duetos::core::Sf32FromI32(ay - by), s_inv_area2);
-    const Sf32 db0_dy = ::duetos::core::Sf32Mul(::duetos::core::Sf32FromI32(cx - bx), s_inv_area2);
-    const Sf32 db1_dy = ::duetos::core::Sf32Mul(::duetos::core::Sf32FromI32(ax - cx), s_inv_area2);
-    const Sf32 db2_dy = ::duetos::core::Sf32Mul(::duetos::core::Sf32FromI32(bx - ax), s_inv_area2);
+    const auto slope = [&grid](i64 grid_delta) { return EdgeToSf32(grid_delta * (1 << grid.shift)); };
+    const Sf32 db0_dx = ::duetos::core::Sf32Mul(slope(static_cast<i64>(gy[1]) - gy[2]), s_inv_area2);
+    const Sf32 db1_dx = ::duetos::core::Sf32Mul(slope(static_cast<i64>(gy[2]) - gy[0]), s_inv_area2);
+    const Sf32 db2_dx = ::duetos::core::Sf32Mul(slope(static_cast<i64>(gy[0]) - gy[1]), s_inv_area2);
+    const Sf32 db0_dy = ::duetos::core::Sf32Mul(slope(static_cast<i64>(gx[2]) - gx[1]), s_inv_area2);
+    const Sf32 db1_dy = ::duetos::core::Sf32Mul(slope(static_cast<i64>(gx[0]) - gx[2]), s_inv_area2);
+    const Sf32 db2_dy = ::duetos::core::Sf32Mul(slope(static_cast<i64>(gx[1]) - gx[0]), s_inv_area2);
 
     // Per-pixel scratch for the interpolated varyings the FS reads.
     VaryingSnapshot interp[kMaxVaryings]{};
@@ -719,7 +911,7 @@ DUET_VK_NOINLINE void PaintTriangle(i32 ax, i32 ay, i32 bx, i32 by, i32 cx, i32 
                                               : DepthSurfaceLease{};
     DepthSurface* dsurf = depth_lease.Get();
     const bool depth_test = (dsurf != nullptr && dsurf->data != nullptr);
-    const bool is_front_face = (ccw == (st.front_face == 0u));
+    const bool is_front_face = (tri.positive == (st.front_face == 0u));
     const vk_depth::StencilOpState& stencil_st = is_front_face ? st.stencil_front : st.stencil_back;
     if (st.stencil_test && (static_cast<u32>(stencil_st.compare_op) > 7u ||
                             !vk_depth::IsValidStencilOp(static_cast<u32>(stencil_st.fail_op)) ||
@@ -733,11 +925,16 @@ DUET_VK_NOINLINE void PaintTriangle(i32 ax, i32 ay, i32 bx, i32 by, i32 cx, i32 
     if (st.stencil_test && !stencil_enabled)
         return;
     Sf32 z0{0}, z1{0}, z2{0};
-    if (depth_test)
+    // Clip space ends at z = 0 and z = w; only a triangle that reaches past one
+    // of them needs the test per pixel.
+    bool clip_z = false;
+    const bool have_z = z_per_vertex_bits != nullptr && (depth_test || grid.unit_z);
+    if (have_z)
     {
         z0 = Sf32FromBits(z_per_vertex_bits[0]);
         z1 = Sf32FromBits(z_per_vertex_bits[1]);
         z2 = Sf32FromBits(z_per_vertex_bits[2]);
+        clip_z = grid.unit_z && (OutsideUnitRange(z0) || OutsideUnitRange(z1) || OutsideUnitRange(z2));
     }
     Sf32 inv_w0{0}, inv_w1{0}, inv_w2{0};
     VaryingSnapshot vdivw[3 * kMaxVaryings]{};
@@ -768,9 +965,9 @@ DUET_VK_NOINLINE void PaintTriangle(i32 ax, i32 ay, i32 bx, i32 by, i32 cx, i32 
     // finite differences across neighbor pixels.
     if (fs->has_derivatives)
     {
-        PaintTriangleQuad(ax, ay, bx, by, cx, cy, minx, miny, maxx, maxy, area2, ccw, fs, st, fb_w, fb_h, rt_scanout,
-                          rt_backing, rt_format, rt_bpt, dsurf, ssurf, stencil_enabled, stencil_st, varyings_per_vertex,
-                          varying_n, vdivw, persp, inv_w0, inv_w1, inv_w2, depth_test, z0, z1, z2);
+        PaintTriangleQuad(grid, tri, minx, miny, maxx, maxy, area2, fs, st, fb_w, fb_h, rt_scanout, rt_backing,
+                          rt_format, rt_bpt, dsurf, ssurf, stencil_enabled, stencil_st, varyings_per_vertex, varying_n,
+                          vdivw, persp, inv_w0, inv_w1, inv_w2, have_z, clip_z, depth_test, z0, z1, z2);
         if (rt_scanout)
         {
             drivers::video::FramebufferAddDamage(static_cast<u32>(minx), static_cast<u32>(miny),
@@ -788,19 +985,17 @@ DUET_VK_NOINLINE void PaintTriangle(i32 ax, i32 ay, i32 bx, i32 by, i32 cx, i32 
             break;
         for (i32 px = minx; px <= maxx; ++px)
         {
-            const i64 w0 = edge(bx, by, cx, cy, px, py);
-            const i64 w1 = edge(cx, cy, ax, ay, px, py);
-            const i64 w2 = edge(ax, ay, bx, by, px, py);
-            const bool inside_ccw = (w0 >= 0 && w1 >= 0 && w2 >= 0);
-            const bool inside_cw = (w0 <= 0 && w1 <= 0 && w2 <= 0);
-            if (ccw ? !inside_ccw : !inside_cw)
+            i64 w[3];
+            tri.Weights(SamplePoint(grid, px), SamplePoint(grid, py), w);
+            if (!tri.Inside(w))
                 continue;
-            pixel_xy[0] = static_cast<u32>(px);
-            pixel_xy[1] = static_cast<u32>(py);
 
-            const Sf32 bw0 = ::duetos::core::Sf32Mul(EdgeToSf32(w0), s_inv_area2);
-            const Sf32 bw1 = ::duetos::core::Sf32Mul(EdgeToSf32(w1), s_inv_area2);
-            const Sf32 bw2 = ::duetos::core::Sf32Mul(EdgeToSf32(w2), s_inv_area2);
+            const Sf32 bw0 = ::duetos::core::Sf32Mul(EdgeToSf32(w[0]), s_inv_area2);
+            const Sf32 bw1 = ::duetos::core::Sf32Mul(EdgeToSf32(w[1]), s_inv_area2);
+            const Sf32 bw2 = ::duetos::core::Sf32Mul(EdgeToSf32(w[2]), s_inv_area2);
+            const Sf32 z_pix = have_z ? BaryLerp(z0, z1, z2, bw0, bw1, bw2) : ::duetos::core::Sf32Zero();
+            if (clip_z && OutsideUnitRange(z_pix))
+                continue;
 
             // Stencil test (runs before depth test per Vulkan spec).
             u8 stored_s = 0u;
@@ -827,8 +1022,7 @@ DUET_VK_NOINLINE void PaintTriangle(i32 ax, i32 ay, i32 bx, i32 by, i32 cx, i32 
             {
                 if (static_cast<u32>(px) >= dsurf->w || static_cast<u32>(py) >= dsurf->h)
                     continue;
-                const Sf32 z_pix = BaryLerp(z0, z1, z2, bw0, bw1, bw2);
-                z_new = EncodeNdcDepthU16(z_pix);
+                z_new = EncodeDepthU16(grid, z_pix);
                 zi = static_cast<u64>(py) * dsurf->w + static_cast<u64>(px);
                 if (!DepthCompareOp(z_new, dsurf->data[zi], st.depth_compare))
                 {
@@ -903,7 +1097,8 @@ DUET_VK_NOINLINE void PaintTriangle(i32 ax, i32 ay, i32 bx, i32 by, i32 cx, i32 
             }
             u32 color_bits[4]{};
             bool killed = false;
-            const bool ran = RunFragmentShader(fs, pixel_xy, interp, varying_n, derivs, color_bits, &killed);
+            const u32 frag_coord[4] = {FragCoordBits(grid, px), FragCoordBits(grid, py), 0u, kBit1};
+            const bool ran = RunFragmentShader(fs, frag_coord, interp, varying_n, derivs, color_bits, &killed);
             if (!ReplayWorkCharge(st.work, kReplayShaderRunWork + fs->last_run_work))
                 break;
             if (!ran)
@@ -982,31 +1177,80 @@ bool ResolveShaderRasterTarget(const RasterState& st, u32* w, u32* h, u8** backi
     return false;
 }
 
-bool ResolveVertexBuffer(const RasterState& st, const u8** base, u64* size)
-{
-    BufferRecord vb{};
-    if (!SnapshotBufferRecord(st.vertex_buffer, CurrentOwnerPid(), &vb) || vb.backing == nullptr)
-        return false;
-    if (st.vertex_offset >= vb.size)
-        return false;
-    const auto* p = static_cast<const u8*>(vb.backing) + st.vertex_offset;
-    *base = p;
-    *size = vb.size - st.vertex_offset;
-    return true;
-}
-
 } // namespace
 
 // --------------------------------------------------------------
 // Public surface used by the executor + the cmd-buffer replay.
 // --------------------------------------------------------------
 
+bool ViewportDrawable(const VkViewportBitsDuet& vp)
+{
+    using ::duetos::core::Sf32Abs;
+    using ::duetos::core::Sf32FromU32;
+    using ::duetos::core::Sf32GreaterThan;
+    using ::duetos::core::Sf32LessOrEqual;
+    using ::duetos::core::Sf32Zero;
+    // A NaN fails every comparison below, an infinity the upper bounds.
+    const Sf32 max_side = Sf32FromU32(16384u);
+    const Sf32 max_origin = Sf32FromU32(32768u);
+    const Sf32 height = Sf32Abs(Sf32FromBits(vp.height));
+    return Sf32LessOrEqual(Sf32Abs(Sf32FromBits(vp.x)), max_origin) &&
+           Sf32LessOrEqual(Sf32Abs(Sf32FromBits(vp.y)), max_origin) &&
+           Sf32GreaterThan(Sf32FromBits(vp.width), Sf32Zero()) && Sf32LessOrEqual(Sf32FromBits(vp.width), max_side) &&
+           Sf32GreaterThan(height, Sf32Zero()) && Sf32LessOrEqual(height, max_side) &&
+           !OutsideUnitRange(Sf32FromBits(vp.min_depth)) && !OutsideUnitRange(Sf32FromBits(vp.max_depth));
+}
+
+bool VertexFormatFromVulkan(u32 vk_format, VkVertexAttributeDuet* out)
+{
+    if (vk_format >= 98u && vk_format <= 109u) // R32 .. R32G32B32A32, UINT/SINT/SFLOAT
+    {
+        out->format = VkVertexFormatDuet::Raw32;
+        out->byte_size = ((vk_format - 98u) / 3u + 1u) * 4u;
+        return true;
+    }
+    if (vk_format == 37u || vk_format == 44u) // R8G8B8A8_UNORM, B8G8R8A8_UNORM
+    {
+        out->format = (vk_format == 37u) ? VkVertexFormatDuet::Rgba8Unorm : VkVertexFormatDuet::Bgra8Unorm;
+        out->byte_size = 4u;
+        return true;
+    }
+    return false;
+}
+
 namespace
 {
-bool ResolveImageRecordSnapshot(u64 resource_handle, ImageRecord* out)
+bool ResolveImageRecordLocked(u64 resource_handle, ImageRecord* out);
+
+// The image behind a VkImage or VkImageView handle. With `lookups` the answer of
+// the first call of a draw is kept for its other samples, found or not.
+bool ResolveImageRecordSnapshot(u64 resource_handle, ImageRecord* out, DrawLookups* lookups = nullptr)
 {
     if (out == nullptr || resource_handle == 0)
         return false;
+    if (lookups == nullptr)
+        return ResolveImageRecordLocked(resource_handle, out);
+    for (u32 i = 0; i < lookups->image_count; ++i)
+    {
+        if (lookups->images[i].handle == resource_handle)
+        {
+            *out = lookups->images[i].rec;
+            return lookups->images[i].live;
+        }
+    }
+    const bool live = ResolveImageRecordLocked(resource_handle, out);
+    if (lookups->image_count < DrawLookups::kSlots)
+    {
+        DrawLookups::ImageSlot& slot = lookups->images[lookups->image_count++];
+        slot.handle = resource_handle;
+        slot.live = live;
+        slot.rec = live ? *out : ImageRecord{};
+    }
+    return live;
+}
+
+bool ResolveImageRecordLocked(u64 resource_handle, ImageRecord* out)
+{
     const u64 caller = CurrentOwnerPid();
     const sync::IrqFlags flags = sync::SpinLockAcquire(g_vk_lock);
     VkImage img = 0;
@@ -1046,10 +1290,10 @@ bool ResolveImageRecordSnapshot(u64 resource_handle, ImageRecord* out)
 }
 } // namespace
 
-bool QueryImageSize(u64 resource_handle, u32* out_w, u32* out_h, u32* out_d)
+bool QueryImageSize(u64 resource_handle, u32* out_w, u32* out_h, u32* out_d, DrawLookups* lookups)
 {
     ImageRecord rec{};
-    if (!ResolveImageRecordSnapshot(resource_handle, &rec))
+    if (!ResolveImageRecordSnapshot(resource_handle, &rec, lookups))
         return false;
     if (out_w)
         *out_w = rec.extent.width;
@@ -1907,15 +2151,15 @@ void UnpackPixelFormatToSf32(u32 format, const u8* src, u32 out_rgba_sf32[4])
     }
 }
 
-void FetchTexel(u64 resource_handle, u32 x, u32 y, u32 out[4])
+void FetchTexel(u64 resource_handle, u32 x, u32 y, u32 out[4], DrawLookups* lookups)
 {
     out[0] = Sf32ToBits(::duetos::core::Sf32Zero());
     out[1] = Sf32ToBits(::duetos::core::Sf32Zero());
     out[2] = Sf32ToBits(::duetos::core::Sf32Zero());
     out[3] = Sf32ToBits(::duetos::core::Sf32One());
     ImageRecord rec{};
-    if (!ResolveImageRecordSnapshot(resource_handle, &rec) || rec.backing == nullptr || rec.extent.width == 0 ||
-        rec.extent.height == 0 || !IsRecognisedImageFormat(rec.format))
+    if (!ResolveImageRecordSnapshot(resource_handle, &rec, lookups) || rec.backing == nullptr ||
+        rec.extent.width == 0 || rec.extent.height == 0 || !IsRecognisedImageFormat(rec.format))
         return;
     if (x >= rec.extent.width || y >= rec.extent.height)
         return;
@@ -1925,11 +2169,11 @@ void FetchTexel(u64 resource_handle, u32 x, u32 y, u32 out[4])
     UnpackPixelFormatToSf32(rec.format, p, out);
 }
 
-void WriteTexel(u64 resource_handle, u32 x, u32 y, const u32 in[4])
+void WriteTexel(u64 resource_handle, u32 x, u32 y, const u32 in[4], DrawLookups* lookups)
 {
     ImageRecord rec{};
-    if (!ResolveImageRecordSnapshot(resource_handle, &rec) || rec.backing == nullptr || rec.extent.width == 0 ||
-        rec.extent.height == 0 || !IsRecognisedImageFormat(rec.format))
+    if (!ResolveImageRecordSnapshot(resource_handle, &rec, lookups) || rec.backing == nullptr ||
+        rec.extent.width == 0 || rec.extent.height == 0 || !IsRecognisedImageFormat(rec.format))
         return;
     if (x >= rec.extent.width || y >= rec.extent.height)
         return;
@@ -2042,7 +2286,7 @@ u32 WrapSamplerTexel(i32 c, u32 dim, SamplerAddressMode mode, bool* is_border)
 } // namespace
 
 bool SampleImageSf32(u64 resource_handle, u32 u_bits, u32 v_bits, u32 out_rgba_sf32[4], SamplerAddressMode mode_u,
-                     SamplerAddressMode mode_v, u8 filter)
+                     SamplerAddressMode mode_v, u8 filter, DrawLookups* lookups)
 {
     if (out_rgba_sf32 == nullptr)
         return false;
@@ -2052,7 +2296,7 @@ bool SampleImageSf32(u64 resource_handle, u32 u_bits, u32 v_bits, u32 out_rgba_s
     out_rgba_sf32[3] = Sf32ToBits(::duetos::core::Sf32One());
 
     ImageRecord rec{};
-    if (!ResolveImageRecordSnapshot(resource_handle, &rec))
+    if (!ResolveImageRecordSnapshot(resource_handle, &rec, lookups))
         return false;
     if (rec.backing == nullptr || rec.extent.width == 0 || rec.extent.height == 0 ||
         !IsRecognisedImageFormat(rec.format))
@@ -2339,7 +2583,191 @@ void ClearDescriptorSetsOnProgram(spirv::Program* prog)
 }
 } // namespace
 
-bool ShaderRasterizeDraw(const RasterState& st, u32 first_vertex, u32 vertex_count)
+namespace
+{
+
+// Where the vertices of a draw come from. `indices` is null for a direct draw.
+struct DrawCall
+{
+    const IndexSource* indices;
+    u32 first; // first vertex, or first index
+    u32 count;
+    i32 vertex_offset;
+    u32 instance_count;
+    u32 first_instance;
+};
+
+// Everything a draw needs that is too large for the kernel stack.
+constexpr u32 kVertexCacheSlots = 32;
+struct DrawScratch
+{
+    VertexSource source;
+    ShadedVertex cache[kVertexCacheSlots]; // slot = vertex index % slots, one instance
+    ShadedVertex corners[3];
+    VaryingSnapshot varyings[3 * kMaxVaryings];
+    DrawLookups lookups;
+};
+
+// For the length of one draw both shaders keep their executor scratch, and
+// inside a submit (whose pins keep image memory alive) also what they looked up.
+class DrawRuns
+{
+  public:
+    DrawRuns(spirv::Program* vs, spirv::Program* fs, DrawLookups* lookups) : m_vs(vs), m_fs(fs)
+    {
+        if (lookups != nullptr)
+        {
+            lookups->image_count = 0;
+            lookups->sampler_count = 0;
+        }
+        m_vs->draw_lookups = lookups;
+        m_fs->draw_lookups = lookups;
+        spirv::BeginRuns(m_vs);
+        spirv::BeginRuns(m_fs);
+    }
+    DrawRuns(const DrawRuns&) = delete;
+    DrawRuns& operator=(const DrawRuns&) = delete;
+    ~DrawRuns()
+    {
+        spirv::EndRuns(m_vs);
+        spirv::EndRuns(m_fs);
+        m_vs->draw_lookups = nullptr;
+        m_fs->draw_lookups = nullptr;
+    }
+
+  private:
+    spirv::Program* m_vs;
+    spirv::Program* m_fs;
+};
+
+struct DrawTarget
+{
+    u32 w;
+    u32 h;
+    u8* backing;
+    u32 format;
+    bool scanout;
+};
+
+void PaintShadedTriangle(const RasterState& st, const RasterGrid& grid, const DrawTarget& rt, spirv::Program* fs,
+                         const ShadedVertex& a, const ShadedVertex& b, const ShadedVertex& c, VaryingSnapshot* varyings)
+{
+    const ShadedVertex* const v[3] = {&a, &b, &c};
+    i32 gx[3];
+    i32 gy[3];
+    for (u32 i = 0; i < 3; ++i)
+    {
+        if (!ClipToGrid(grid, v[i]->pos, &gx[i], &gy[i]))
+            return;
+    }
+    // One shader made all three, so their Outputs have the same layout.
+    const u32 vary_n = a.vary_n;
+    for (u32 i = 0; i < 3; ++i)
+        for (u32 k = 0; k < vary_n; ++k)
+            varyings[i * vary_n + k] = v[i]->vary[k];
+    // 1/w for perspective-correct interpolation, z/w for the depth. A w that is
+    // not positive takes the affine path without a depth test.
+    u32 inv_w_bits[3]{};
+    u32 z_bits[3]{};
+    bool affine = false;
+    for (u32 i = 0; i < 3 && !affine; ++i)
+    {
+        const Sf32 w = Sf32FromBits(v[i]->pos[3]);
+        affine = ::duetos::core::Sf32IsNegative(w);
+        inv_w_bits[i] = Sf32ToBits(::duetos::core::Sf32Div(::duetos::core::Sf32One(), w));
+        z_bits[i] = Sf32ToBits(::duetos::core::Sf32Div(Sf32FromBits(v[i]->pos[2]), w));
+    }
+    PaintTriangle(grid, gx, gy, fs, st, rt.w, rt.h, rt.scanout, rt.backing, rt.format, varyings, vary_n,
+                  affine ? nullptr : inv_w_bits, affine ? nullptr : z_bits);
+}
+
+enum class DrawEnd : u8
+{
+    Done,
+    BudgetUsed, // the replay ends here
+    NoShader,   // the vertex shader does not run
+};
+
+// Assemble and paint one instance.
+DrawEnd DrawInstance(const RasterState& st, const RasterGrid& grid, const DrawTarget& rt, const DrawCall& call,
+                     spirv::Program* vs, spirv::Program* fs, DrawScratch* scratch, u32 instance_index)
+{
+    for (ShadedVertex& v : scratch->cache)
+        v.valid = false;
+    ShadedVertex* corner[3] = {&scratch->corners[0], &scratch->corners[1], &scratch->corners[2]};
+    const bool restart = st.primitive_restart && call.indices != nullptr;
+    const u32 restart_index = (call.indices != nullptr && call.indices->wide) ? 0xFFFFFFFFu : 0xFFFFu;
+    u32 n = 0; // corners of the current list, strip or fan
+    for (u32 i = 0; i < call.count; ++i)
+    {
+        if (!ReplayWorkCharge(st.work, kReplayPrimitiveWork))
+            return DrawEnd::BudgetUsed;
+        u32 vertex = call.first + i;
+        if (call.indices != nullptr)
+        {
+            u32 index = 0;
+            if (!FetchIndex(*call.indices, static_cast<u64>(call.first) + i, index))
+                return DrawEnd::Done;
+            if (restart && index == restart_index)
+            {
+                n = 0;
+                continue;
+            }
+            vertex = index + static_cast<u32>(call.vertex_offset); // modulo 2^32, as gl_VertexIndex
+        }
+        ShadedVertex& cached = scratch->cache[vertex % kVertexCacheSlots];
+        if (!cached.valid || cached.index != vertex)
+        {
+            const bool ran = RunVertexShader(vs, scratch->source, vertex, instance_index, &cached);
+            // The vertex count is the program's number and a shader need not read
+            // a buffer: only this charge ends such a draw early.
+            if (!ReplayWorkCharge(st.work, kReplayShaderRunWork + vs->last_run_work))
+                return DrawEnd::BudgetUsed;
+            if (!ran)
+                return DrawEnd::NoShader;
+        }
+        const u32 at = (n < 2u) ? n : 2u;
+        CopyShadedVertex(corner[at], cached);
+        ++n;
+        if (n < 3u)
+            continue;
+        if (!ReplayWorkCharge(st.work, kReplayTriangleWork))
+            return DrawEnd::BudgetUsed;
+        switch (st.topology)
+        {
+        case 4u: // strip: every second triangle turns, so that all face one way
+            if ((n & 1u) != 0u)
+                PaintShadedTriangle(st, grid, rt, fs, *corner[0], *corner[1], *corner[2], scratch->varyings);
+            else
+                PaintShadedTriangle(st, grid, rt, fs, *corner[0], *corner[2], *corner[1], scratch->varyings);
+            {
+                ShadedVertex* const oldest = corner[0];
+                corner[0] = corner[1];
+                corner[1] = corner[2];
+                corner[2] = oldest;
+            }
+            if (n == 4u) // 3 = even triangle, 4 = odd triangle, then again
+                n = 2u;
+            break;
+        case 5u: // fan around corner 0
+            PaintShadedTriangle(st, grid, rt, fs, *corner[1], *corner[2], *corner[0], scratch->varyings);
+            {
+                ShadedVertex* const spoke = corner[1];
+                corner[1] = corner[2];
+                corner[2] = spoke;
+            }
+            n = 2u;
+            break;
+        default:
+            PaintShadedTriangle(st, grid, rt, fs, *corner[0], *corner[1], *corner[2], scratch->varyings);
+            n = 0;
+            break;
+        }
+    }
+    return DrawEnd::Done;
+}
+
+bool ShaderRasterize(const RasterState& st, const DrawCall& call)
 {
     if (st.bound_pipeline == 0 || !PipelineHandleDecode(st.bound_pipeline, nullptr, nullptr))
     {
@@ -2405,128 +2833,62 @@ bool ShaderRasterizeDraw(const RasterState& st, u32 first_vertex, u32 vertex_cou
     // full descriptor-bind -> execute -> descriptor-clear lifecycle.
     ShaderExecLease shader_lease;
     shader_lease.AdoptPair(vs_slot, fs_slot);
-    const PipelineRecord* pipe_rec = &pipe_copy;
+
+    DrawTarget rt{};
+    if (!ResolveShaderRasterTarget(st, &rt.w, &rt.h, &rt.backing, &rt.format, &rt.scanout))
+        return false;
+    // Points and lines are left to the fixed-function path.
+    if (st.topology < 3u || st.topology > 5u || call.count < 3u)
+        return false;
+    RasterGrid grid{};
+    if (st.raster_discard || !SetUpGrid(st, rt.w, rt.h, &grid))
+        return true; // drawn: no pixel can change
+    auto* scratch = static_cast<DrawScratch*>(mm::KMalloc(sizeof(DrawScratch)));
+    if (scratch == nullptr)
+        return true; // out of memory: this draw is missing, nothing else is
+    ResolveVertexSource(st, pipe_copy, &scratch->source);
 
     BindDescriptorSetsToProgram(vs, dsr_copy, has_ds, caller);
     if (fs != vs)
         BindDescriptorSetsToProgram(fs, dsr_copy, has_ds, caller);
-    auto clear_desc_buffers = [&]()
+    DrawEnd end = DrawEnd::Done;
     {
-        ClearDescriptorSetsOnProgram(vs);
-        if (fs != vs)
-            ClearDescriptorSetsOnProgram(fs);
-    };
-    u32 fb_w = 0, fb_h = 0;
-    u8* rt_backing = nullptr;
-    u32 rt_format = kVkFormatB8G8R8A8Unorm;
-    bool rt_scanout = false;
-    if (!ResolveShaderRasterTarget(st, &fb_w, &fb_h, &rt_backing, &rt_format, &rt_scanout))
-    {
-        clear_desc_buffers();
+        const DrawRuns runs(vs, fs, (st.work != nullptr) ? &scratch->lookups : nullptr);
+        for (u32 i = 0; i < call.instance_count && end == DrawEnd::Done; ++i)
+            end = DrawInstance(st, grid, rt, call, vs, fs, scratch, call.first_instance + i);
+    }
+    ClearDescriptorSetsOnProgram(vs);
+    if (fs != vs)
+        ClearDescriptorSetsOnProgram(fs);
+    mm::KFree(scratch);
+
+    if (end == DrawEnd::NoShader)
         return false;
-    }
-    const u8* vb_base = nullptr;
-    u64 vb_size = 0;
-    (void)ResolveVertexBuffer(st, &vb_base, &vb_size);
-
-    // v1 vertex stride: 16 bytes per Location, one Location per
-    // vertex (caller's vertex buffer carries `position` only).
-    const u64 stride = 16;
-
-    // Triangle-list only for v1.
-    if (st.topology != 3 || vertex_count < 3)
-    {
-        clear_desc_buffers();
-        return false;
-    }
-    const u32 tri_count = vertex_count / 3u;
-
-    // Per-vertex varying snapshots: kMaxVaryings entries per
-    // vertex, 3 vertices per triangle.
-    VaryingSnapshot vary[3 * kMaxVaryings]{};
-    u32 vary_n[3] = {0, 0, 0};
-
-    for (u32 t = 0; t < tri_count; ++t)
-    {
-        // vertex_count is the program's number and a shader need not read a
-        // buffer: only the charge for each run ends this loop early.
-        u32 pos[3][4]{};
-        for (u32 v = 0; v < 3; ++v)
-        {
-            const bool ran = RunVertexShader(vs, vb_base, vb_size, stride, first_vertex + t * 3u + v, pos[v],
-                                             &vary[v * kMaxVaryings], kMaxVaryings, &vary_n[v], pipe_rec, st);
-            if (!ReplayWorkCharge(st.work, kReplayShaderRunWork + vs->last_run_work))
-            {
-                // The replay ends here; the fixed-function path must not take over.
-                clear_desc_buffers();
-                return true;
-            }
-            if (!ran)
-            {
-                clear_desc_buffers();
-                return false;
-            }
-        }
-        i32 px[3], py[3];
-        bool ok = true;
-        for (u32 v = 0; v < 3; ++v)
-            ok = ok && ClipToPixel(pos[v], fb_w, fb_h, &px[v], &py[v]);
-        if (!ok)
-            continue;
-        // The three vertices' VS Output sets ought to share the
-        // same Location layout (they came from the same VS). Use
-        // vertex 0's count as the authority — if vertex 1 or 2
-        // produced more, the extras get ignored; fewer is
-        // impossible because the VS is deterministic on the same
-        // shader.
-        const u32 vary_n_use = vary_n[0];
-
-        // Compact per-vertex varyings in place to stride `vary_n_use` so
-        // `PaintTriangle` indexes `vary[vert * vary_n_use + var]` without
-        // allocating a second stack array.
-        if (vary_n_use < kMaxVaryings)
-        {
-            for (u32 v = 1; v < 3; ++v)
-                for (u32 i = 0; i < vary_n_use; ++i)
-                    vary[v * vary_n_use + i] = vary[v * kMaxVaryings + i];
-        }
-        // Compute 1/w per vertex for perspective-correct
-        // interpolation. pos[v][3] is gl_Position.w from the VS.
-        // If any w is non-positive (orthographic projection o
-        // a degenerate output), skip the perspective path —
-        // affine interpolation handles those cases without
-        // introducing artefacts.
-        u32 inv_w_bits[3]{};
-        u32 z_bits[3]{};
-        bool ortho = false;
-        for (u32 v = 0; v < 3; ++v)
-        {
-            const Sf32 w = Sf32FromBits(pos[v][3]);
-            if (::duetos::core::Sf32IsZero(w) || ::duetos::core::Sf32IsNaN(w) || ::duetos::core::Sf32IsInf(w) ||
-                ::duetos::core::Sf32IsNegative(w))
-            {
-                ortho = true;
-                break;
-            }
-            inv_w_bits[v] = Sf32ToBits(::duetos::core::Sf32Div(::duetos::core::Sf32One(), w));
-            // Z/W gives the perspective-divided depth in NDC space.
-            // The depth-test path maps NDC [-1, 1] -> the software
-            // depth surface's [0, 0xFFFF] range.
-            z_bits[v] = Sf32ToBits(::duetos::core::Sf32Div(Sf32FromBits(pos[v][2]), w));
-        }
-        // Pass z only when perspective is valid — orthographic
-        // projections can layer Z later via the v0 raster's depth
-        // path when needed.
-        PaintTriangle(px[0], py[0], px[1], py[1], px[2], py[2], fs, st, fb_w, fb_h, rt_scanout, rt_backing, rt_format,
-                      vary, vary_n_use, ortho ? nullptr : inv_w_bits, ortho ? nullptr : z_bits);
-    }
-    clear_desc_buffers();
+    if (end == DrawEnd::Done)
     {
         const sync::IrqFlags flags = sync::SpinLockAcquire(g_vk_lock);
         ++g_shader_raster_draws_painted;
         sync::SpinLockRelease(g_vk_lock, flags);
     }
     return true;
+}
+
+} // namespace
+
+bool ShaderRasterizeDraw(const RasterState& st, u32 first_vertex, u32 vertex_count, u32 instance_count,
+                         u32 first_instance)
+{
+    return ShaderRasterize(st, DrawCall{nullptr, first_vertex, vertex_count, 0, instance_count, first_instance});
+}
+
+bool ShaderRasterizeDrawIndexed(const RasterState& st, u32 first_index, u32 index_count, i32 vertex_offset,
+                                u32 instance_count, u32 first_instance)
+{
+    IndexSource indices{};
+    if (!ResolveIndexBuffer(st, indices))
+        return false;
+    return ShaderRasterize(st, DrawCall{&indices, first_index, ClampDrawCount(first_index, index_count, indices.count),
+                                        vertex_offset, instance_count, first_instance});
 }
 
 bool ShaderDispatchCompute(const RasterState& st, u32 group_count_x, u32 group_count_y, u32 group_count_z)
@@ -2637,22 +2999,6 @@ bool ShaderDispatchCompute(const RasterState& st, u32 group_count_x, u32 group_c
     }
     clear_cs_buffers();
     return executed > 0;
-}
-
-bool ShaderRasterizeDrawIndexed(const RasterState& st, u32 first_index, u32 index_count, i32 vertex_offset)
-{
-    // v1 indexed-draw shader path: fall back to the fixed-function
-    // raster. The non-indexed path is what most hello-world
-    // shaders trigger; indexed adds vertex-cache management and
-    // re-fetch logic that's not worth landing without a real
-    // caller. Returning false here is the documented "no-op"
-    // signal — the replay walks back through the fixed-function
-    // rasterizer.
-    (void)st;
-    (void)first_index;
-    (void)index_count;
-    (void)vertex_offset;
-    return false;
 }
 
 } // namespace duetos::subsystems::graphics::internal

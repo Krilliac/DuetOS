@@ -231,6 +231,13 @@ The repository now has one shared Rust foundation **and actual Rust subsystem co
   `sizeof(Parser) == sizeof(DuetosVtParser)` + `sizeof(Callbacks)
   == sizeof(DuetosVtCallbacks)` pins the binary equivalence so a
   future drift on either side can't silently desync.
+  The parser state is memory the C++ side owns, and the kernel
+  builds this crate with overflow checks and `panic = "abort"`, so
+  no stored value may reach an index or arithmetic panic: counters
+  that do not belong together end the sequence with U+FFFD
+  (`no_stored_state_can_panic` walks every combination). Feed,
+  reset and init are still serialised by the caller: in
+  `kernel/apps/terminal.cpp` each takes the held `GridGuard`.
 - `/kernel/net/tls_rust/` (`duetos_tls`) parses TLS 1.2 record
   + handshake byte streams: the 5-byte record header, the
   4-byte handshake header, the ServerHello body (version +

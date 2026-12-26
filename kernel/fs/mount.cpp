@@ -3,6 +3,7 @@
 #include "core/panic.h"
 #include "drivers/storage/block.h"
 #include "fs/duetfs.h"
+#include "fs/duetfs_dir_page.h"
 #include "fs/exfat.h"
 #include "fs/ext4.h"
 #include "fs/fat32.h"
@@ -11,7 +12,6 @@
 #include "fs/tmpfs.h"
 #include "fs/vfs.h"
 #include "log/klog.h"
-#include "mm/kheap.h"
 #include "net/nfs.h"
 #include "net/smb2.h"
 #include "sync/spinlock.h"
@@ -305,51 +305,27 @@ MountId VfsMountForeignFat32ReadOnly(const char* mount_point, u32 block_handle, 
     {
         return kInvalidMountId;
     }
-    // A volume of the disk that was on this handle before does not count: the
-    // mount below takes a new slot then, which a failure has to give back.
-    const u32 live_generation = drivers::storage::BlockDeviceGeneration(block_handle);
-    bool already_mounted_ro = false;
-    for (u32 i = 1; i < fat32::kMaxVolumes; ++i)
-    {
-        const fat32::Volume* existing = fat32::Fat32Volume(i);
-        if (existing != nullptr &&
-            fat32::Fat32VolumeMatchesIdentity(existing, block_handle, live_generation,
-                                              fat32::Fat32VolumeMountIncarnation(existing)) &&
-            fat32::Fat32VolumeMountedReadOnly(existing)) // the slot the backend adopts
-        {
-            already_mounted_ro = true;
-            break;
-        }
-    }
+    // The backend counts who uses the volume, under its guard. This mount's
+    // claim goes back when it fails here; the volume stays while another mount
+    // of the same handle, made before or meanwhile, still has one.
     u32 vol_idx = 0;
-    if (!fat32::Fat32MountForeignReadOnly(block_handle, &vol_idx))
+    u64 incarnation = 0;
+    if (!fat32::Fat32MountForeignReadOnly(block_handle, &vol_idx, &incarnation))
     {
         return kInvalidMountId;
     }
     // Invariant: foreign FAT mounts must NEVER occupy slot 0.
     if (vol_idx == 0)
     {
-        if (!already_mounted_ro)
-        {
-            (void)fat32::Fat32ForgetVolumeAt(vol_idx);
-        }
         return kInvalidMountId;
     }
-    // A probe on another CPU may already have given the slot to another disk.
-    const fat32::Volume* const mounted = fat32::Fat32Volume(vol_idx);
-    const u64 incarnation = fat32::Fat32VolumeMountIncarnation(mounted);
-    if (!fat32::Fat32VolumeMatchesIdentity(mounted, block_handle, /*expected_block_gen=*/0u, incarnation))
-    {
-        return kInvalidMountId;
-    }
+    // Tied to the incarnation: refused if a probe on another CPU has given the
+    // slot to another disk since.
     const MountId id = MountPinnedImpl(mount_point, FsType::Fat32, vol_idx, /*expected_block_gen=*/0u, incarnation,
                                        /*force_read_only=*/true);
     if (id == kInvalidMountId)
     {
-        if (!already_mounted_ro)
-        {
-            (void)fat32::Fat32ForgetVolumeAt(vol_idx);
-        }
+        (void)fat32::Fat32ReleaseForeignVolume(vol_idx, incarnation);
         return kInvalidMountId;
     }
     if (out_volume_idx != nullptr)
@@ -369,48 +345,23 @@ MountId VfsMountForeignExfatReadOnly(const char* mount_point, u32 block_handle, 
     {
         return kInvalidMountId;
     }
-    // A volume of the disk that was on this handle before does not count: the
-    // mount below takes a new slot then, which a failure has to give back.
-    const u32 live_generation = drivers::storage::BlockDeviceGeneration(block_handle);
-    bool already_mounted_ro = false;
-    for (u32 i = 1u; i < exfat::kMaxVolumes; ++i)
-    {
-        exfat::VolumeInfo existing{};
-        if (exfat::ExfatVolumeInfo(i, 0u, &existing) && existing.block_handle == block_handle &&
-            existing.block_generation == live_generation && existing.read_only)
-        {
-            already_mounted_ro = true;
-            break;
-        }
-    }
+    // As for FAT32: a claim on the volume, given back when the mount fails.
     u32 vol_idx = 0;
-    if (!exfat::ExfatMountForeignReadOnly(block_handle, &vol_idx))
+    u64 epoch = 0;
+    if (!exfat::ExfatMountForeignReadOnly(block_handle, &vol_idx, &epoch))
     {
         return kInvalidMountId;
     }
     // Invariant: foreign exFAT mounts must NEVER occupy slot 0.
     if (vol_idx == 0)
     {
-        if (!already_mounted_ro)
-        {
-            (void)exfat::ExfatForgetVolumeAt(vol_idx);
-        }
         return kInvalidMountId;
     }
-    // An unmount on another CPU may already have given the slot away again.
-    exfat::VolumeInfo mounted{};
-    if (!exfat::ExfatVolumeInfo(vol_idx, 0u, &mounted) || mounted.block_handle != block_handle)
-    {
-        return kInvalidMountId;
-    }
-    const MountId id = MountPinnedImpl(mount_point, FsType::Exfat, vol_idx + 1u, /*expected_block_gen=*/0u,
-                                       mounted.epoch, /*force_read_only=*/true);
+    const MountId id = MountPinnedImpl(mount_point, FsType::Exfat, vol_idx + 1u, /*expected_block_gen=*/0u, epoch,
+                                       /*force_read_only=*/true);
     if (id == kInvalidMountId)
     {
-        if (!already_mounted_ro)
-        {
-            (void)exfat::ExfatForgetVolumeAt(vol_idx);
-        }
+        (void)exfat::ExfatReleaseForeignVolume(vol_idx, epoch);
         return kInvalidMountId;
     }
     if (out_volume_idx != nullptr)
@@ -1130,7 +1081,12 @@ bool DuetFsLookupFromNode(const void* root_node_ptr, const char* rel_path, u64 r
     u32 cur_mode = 0;
     bool cur_mode_known = false;
     const char* p = bounded;
-    duetfs::DirEntry batch[8];
+    const duetfs::DirPage page;
+    const duetfs::DirEntry* const batch = page.Entries();
+    if (batch == nullptr)
+    {
+        return false;
+    }
     while (*p != '\0')
     {
         char comp[kVfsNameMax + 1];
@@ -1154,11 +1110,10 @@ bool DuetFsLookupFromNode(const void* root_node_ptr, const char* rel_path, u64 r
 
         bool found = false;
         u32 start_idx = 0;
-        for (u32 iter = 0; iter < 512u && !found; ++iter)
+        while (!found)
         {
             usize got = 0;
-            if (duetfs_readdir(&dev, cur_id, start_idx, batch, sizeof(batch) / sizeof(batch[0]), &got) !=
-                duetfs::kStatusOk)
+            if (duetfs_readdir(&dev, cur_id, start_idx, page.Entries(), page.Capacity(), &got) != duetfs::kStatusOk)
             {
                 return false;
             }
@@ -1510,34 +1465,17 @@ constinit VfsBackendOps g_ext4_ops = {&Ext4Lookup, &Ext4LookupFromNode};
 
 // NTFS VFS lookup backend. Resolves `/` or multi-component paths via
 // `ntfs::NtfsLookupPath` (fresh read through MFT records + `$I30`
-// B-tree/INDX blocks) and snapshots `$DATA` size via `NtfsReadMftRecord`
-// + `NtfsResolveData` so lookups stay coherent immediately after scoped
+// B-tree/INDX blocks) and snapshots `$DATA` size via `NtfsReadByReference`
+// so lookups stay coherent immediately after scoped
 // NTFS writes (`fs/ntfs_write.cpp`) on DuetOS-owned volumes. Foreign
 // NTFS partitions remain strictly read-only (`NtfsVolumeIsWritable`).
 // Enforces the POSIX `kVfsNameMax` (255-byte) component cap at the VFS
 // mount boundary before delegating to the NTFS path walker.
-u64 ResolveNtfsNodeSize(const ntfs::Volume& v, u64 mft_reference)
+// 0 when the record is gone, holds another file or has no $DATA.
+u64 ResolveNtfsNodeSize(const ntfs::Volume& v, u64 mft_reference, u16 sequence)
 {
-    if (v.mft_record_size == 0 || v.mft_record_size > ntfs::kMaxMftRecordSize)
-    {
-        return 0;
-    }
-    auto* rec = static_cast<u8*>(mm::KMalloc(v.mft_record_size));
-    if (rec == nullptr)
-    {
-        return 0;
-    }
     u64 size = 0;
-    if (ntfs::NtfsReadMftRecord(v, mft_reference, rec))
-    {
-        ntfs::DataLocation data{};
-        if (ntfs::NtfsResolveData(v, rec, &data) && data.valid)
-        {
-            size = data.size_bytes;
-        }
-    }
-    mm::KFree(rec);
-    return size;
+    return ntfs::NtfsReadByReference(v, mft_reference, sequence, 0, nullptr, 0, nullptr, &size) ? size : 0;
 }
 
 bool NtfsLookup(u32 block_handle, const char* subpath, void* out_node)
@@ -1564,7 +1502,7 @@ bool NtfsLookup(u32 block_handle, const char* subpath, void* out_node)
         return false;
     }
 
-    const u64 size = entry.is_directory ? 0 : ResolveNtfsNodeSize(*v, entry.mft_reference);
+    const u64 size = entry.is_directory ? 0 : ResolveNtfsNodeSize(*v, entry.mft_reference, entry.sequence);
     *out = VfsNode{};
     out->backend = VfsBackend::Ntfs;
     out->ntfs_block_handle = block_handle;
@@ -1648,7 +1586,7 @@ bool NtfsLookupFromNode(const void* root_node_ptr, const char* rel_path, u64 rel
             return false;
         }
         ntfs::DirEntry entry{};
-        if (!ntfs::NtfsFindInDir(*v, cur_ref, comp, &entry))
+        if (!ntfs::NtfsFindInDir(*v, cur_ref, comp, &entry, cur_seq))
         {
             return false;
         }
@@ -1657,7 +1595,7 @@ bool NtfsLookupFromNode(const void* root_node_ptr, const char* rel_path, u64 rel
         cur_is_dir = entry.is_directory;
     }
 
-    const u64 size = cur_is_dir ? 0 : ResolveNtfsNodeSize(*v, cur_ref);
+    const u64 size = cur_is_dir ? 0 : ResolveNtfsNodeSize(*v, cur_ref, cur_seq);
     const u32 generation = root->expected_block_generation; // the start record is one of that disk
     *out = VfsNode{};
     out->backend = VfsBackend::Ntfs;

@@ -224,6 +224,7 @@ static DuetEtwState* adv_get_etw_state(void)
 #define ERROR_ACCESS_DENIED 5UL
 #define ERROR_REGISTRY_IO_FAILED 1016UL
 #define ERROR_KEY_DELETED 1018UL
+#define ERROR_GEN_FAILURE 31UL
 
 /* Narrow a registry key or value name. The kernel's names are ASCII, so a unit it
  * cannot carry, or a name that does not fit, is refused (0): masking or cutting would
@@ -284,7 +285,8 @@ static LSTATUS adv_ntstatus_to_win32(long long status, LSTATUS invalid_handle_er
         return ERROR_KEY_DELETED;
     if (st == 0xC000014Du) /* STATUS_REGISTRY_IO_FAILED: hive write failed */
         return ERROR_REGISTRY_IO_FAILED;
-    return ERROR_FILE_NOT_FOUND;
+    /* Never "not found": callers act on that answer. */
+    return ERROR_GEN_FAILURE;
 }
 
 #ifndef DUETOS_ADVAPI32_REG_HOST_TEST
@@ -1316,42 +1318,23 @@ __declspec(dllexport) BOOL AdjustTokenPrivileges(HANDLE token, BOOL disable_all,
                        "D"((long long)(disable_all ? 1 : 0)), "S"((long long)new_ptr), "d"((long long)new_len),
                        "r"(r10_prev_state), "r"(r8_prev_cap)
                      : "memory");
+    /* What PreviousState holds or would need: its header and one entry per
+     * privilege (the kernel reports its four mapped ones for disable-all). */
+    const DWORD prev_need = disable_all ? 52u : (DWORD)new_len;
     if (ret_len != (DWORD*)0)
-        *ret_len = (rv == 0 || rv == 1) ? (DWORD)prev_cap : 0u;
+        *ret_len = (prev_state && (rv == 0 || rv == 1 || rv == -2)) ? prev_need : 0u;
+    if (rv == -2)
+    {
+        /* PreviousState too small: the kernel changed nothing. */
+        adv_set_last_error(ERROR_INSUFFICIENT_BUFFER);
+        return 0;
+    }
     if (rv < 0)
     {
         adv_set_last_error(ERROR_NOT_SUPPORTED);
         return 0;
     }
-    /* Mirror privilege disable/removal into the process token snapshot. */
-    DuetTokenState* tok = adv_get_token_state();
-    if (disable_all)
-    {
-        tok->cap_mask &=
-            ~(DUET_CAP_BIT_DEBUG | DUET_CAP_BIT_FS_READ | DUET_CAP_BIT_FS_WRITE | DUET_CAP_BIT_SCHED_PRIORITY);
-        tok->integrity_rid = 0x1000u;
-    }
-    else if (new_state && new_len >= 4ULL)
-    {
-        const uint32_t cnt = duet_sec_rd32((const uint8_t*)new_state);
-        const uint8_t* p = (const uint8_t*)new_state + 4u;
-        for (uint32_t i = 0; i < cnt && 4ULL + (unsigned long long)(i + 1u) * 12ULL <= new_len; ++i)
-        {
-            const uint32_t luid_low = duet_sec_rd32(p + i * 12u);
-            const uint32_t attrs = duet_sec_rd32(p + i * 12u + 8u);
-            if (attrs == 0u || (attrs & DUET_SE_PRIVILEGE_REMOVED) != 0u)
-            {
-                if (luid_low == 14u)
-                    tok->cap_mask &= ~DUET_CAP_BIT_SCHED_PRIORITY;
-                else if (luid_low == 17u)
-                    tok->cap_mask &= ~DUET_CAP_BIT_FS_READ;
-                else if (luid_low == 18u)
-                    tok->cap_mask &= ~DUET_CAP_BIT_FS_WRITE;
-                else if (luid_low == 20u)
-                    tok->cap_mask &= ~DUET_CAP_BIT_DEBUG;
-            }
-        }
-    }
+    duet_sec_token_mirror_adjust(adv_get_token_state(), disable_all, new_state, (uint32_t)new_len);
     if (rv == 1)
         adv_set_last_error(1300UL /* ERROR_NOT_ALL_ASSIGNED */);
     return 1;

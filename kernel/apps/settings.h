@@ -2,6 +2,7 @@
 
 #include "apps/files_filter.h"
 #include "drivers/video/app_widgets/app_palette.h"
+#include "drivers/video/contrast.h"
 #include "drivers/video/blend_math.h"
 #include "drivers/video/widget.h"
 #include "util/types.h"
@@ -353,11 +354,10 @@ constexpr AppThemeSurface ResolveAppThemeSurface(duetos::u32 raw_client_rgb, due
                                                  duetos::u8 /*glass_alpha*/, bool aurora_wallpaper)
 {
     using duetos::drivers::video::BlendOver;
+    using duetos::drivers::video::ReadableTint;
     using duetos::drivers::video::app_widgets::AppLuma;
     using duetos::drivers::video::app_widgets::AppPalette;
     using duetos::drivers::video::app_widgets::AppPaletteMake;
-    using duetos::drivers::video::app_widgets::kAppInkDark;
-    using duetos::drivers::video::app_widgets::kAppInkLight;
 
     const AppPalette pal = AppPaletteMake(raw_client_rgb & 0x00FFFFFFU, taskbar_accent, accent_peer, aurora_wallpaper);
     const bool light = AppLuma(pal.body) > 128U;
@@ -369,7 +369,6 @@ constexpr AppThemeSurface ResolveAppThemeSurface(duetos::u32 raw_client_rgb, due
     s.fg = pal.aurora ? pal.ink : PickContrastingInk(pal.body, console_fg);
     s.fg_muted = pal.aurora ? pal.ink_2 : BlendOver(pal.body, s.fg, 184U);
     s.fg_dim = pal.aurora ? pal.ink_3 : BlendOver(pal.body, s.fg, 132U);
-    s.header_fg = PickContrastingInk(pal.body, pal.accent);
 
     s.ok_fg = light ? 0x000F7A38U : 0x0040E060U;
     s.warn_fg = light ? 0x009A5600U : 0x00F5B73AU;
@@ -383,8 +382,10 @@ constexpr AppThemeSurface ResolveAppThemeSurface(duetos::u32 raw_client_rgb, due
     s.surface_wash = pal.aurora ? pal.wash : BlendOver(pal.body, light ? 0x00091426U : 0x00FFFFFFU, 18U);
     s.surface_line = pal.aurora ? pal.line : BlendOver(pal.body, light ? 0x00091426U : 0x00FFFFFFU, 36U);
     s.sel_bg = pal.aurora ? pal.sel : BlendOver(pal.body, pal.accent, 52U);
-    s.sel_fg = (AbsLumaDiff(pal.accent, s.sel_bg) >= 64U) ? pal.accent
-                                                          : ((AppLuma(s.sel_bg) > 128U) ? kAppInkLight : kAppInkDark);
+    s.sel_fg = ReadableTint(pal.accent, s.sel_bg);
+    // Headings: the accent as text, on the body and on the panels laid over it.
+    // Several themes' accents are too weak for that (2.6:1 on Duet Light).
+    s.header_fg = ReadableTint(ReadableTint(ReadableTint(pal.accent, pal.body), s.surface_recess), s.surface_wash);
     s.toolbar_bg = pal.aurora ? pal.wash : (taskbar_bg & 0x00FFFFFFU);
     s.footer_bg = pal.aurora ? pal.wash : s.surface_recess;
     s.footer_fg = pal.aurora ? pal.ink_2 : s.fg_muted;

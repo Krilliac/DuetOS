@@ -38,8 +38,11 @@
 
 #include "core/menu_dispatch.h"
 
+#include "core/desktop_logout.h"
+
 #include "apps/browser.h"
 #include "apps/dbg.h"
+#include "apps/desktop_launch.h"
 #include "apps/devicemgr.h"
 #include "apps/files.h"
 #include "apps/firewall.h"
@@ -67,6 +70,7 @@
 #include "power/reboot.h"
 #include "proc/process.h"
 #include "proc/spawn.h"
+#include "proc/user_launch.h"
 #include "security/auth.h"
 #include "security/login.h"
 #include "util/types.h"
@@ -500,20 +504,9 @@ void DispatchMenuAction(duetos::u32 action, duetos::u32 ctx, duetos::u32 window_
         duetos::core::LoginLock();
         break;
     case 43: // LOG OUT
-    {
         SerialWrite("[ui] menu fire logout\n");
-        duetos::core::SessionRestoreSave();
-        // Desktop logout rule (LoginDesktopLogout): only a local-console
-        // session, only the one checked; a refusal is shown, nothing ends.
-        // GUI gate, never the stored (possibly stale Tty) mode.
-        const char* refusal =
-            duetos::core::DesktopLogoutRefusalText(duetos::core::LoginDesktopLogout(duetos::core::LoginMode::Gui));
-        if (refusal != nullptr)
-            duetos::drivers::video::NotifyShowKind(refusal, duetos::drivers::video::NotifyKind::Warning);
-        else
-            duetos::i18n::UiClearNarrationCaption();
+        duetos::core::DesktopLogoutRequest();
         break;
-    }
     // System shortcuts (50..59).
     case 50: // SCREENSHOT
         SerialWrite("[ui] menu fire screenshot\n");
@@ -641,8 +634,15 @@ void DispatchMenuAction(duetos::u32 action, duetos::u32 ctx, duetos::u32 window_
                     if (vol != nullptr && duetos::fs::fat32::Fat32LookupPath(vol, path_buf, &ent) &&
                         (ent.attributes & 0x10) == 0 && ent.size_bytes > 0 && ent.size_bytes <= max_bytes)
                     {
+                        // What the program may reach on disk: its own folder
+                        // and its data folder.
+                        const bool is_pe = sk == duetos::drivers::video::ShortcutKind::Pe;
+                        duetos::core::UserLaunchContext launch;
+                        duetos::apps::DesktopUserLaunchInit(
+                            &launch, is_pe ? duetos::core::UserLaunchImage::Pe : duetos::core::UserLaunchImage::Elf,
+                            path_buf, ent.mount_incarnation);
                         duetos::u64 pid = 0;
-                        if (sk == duetos::drivers::video::ShortcutKind::Pe)
+                        if (is_pe)
                         {
                             char cmdline_buf[256] = {};
                             duetos::u32 ci = 0;
@@ -658,8 +658,8 @@ void DispatchMenuAction(duetos::u32 action, duetos::u32 ctx, duetos::u32 window_
                             pid = duetos::core::SpawnPeFromFat32(
                                 launch_name, /*origin_volume=*/0, path_buf, ent.mount_incarnation,
                                 duetos::core::CapSetUserLaunch(), duetos::fs::RamfsSandboxRoot(), kAppsLaunchFrames,
-                                duetos::core::kTickBudgetTrusted, duetos::core::CapSetUserLaunch(), nullptr, nullptr,
-                                cmdline_buf);
+                                duetos::core::kTickBudgetTrusted, duetos::core::CapSetUserLaunch(),
+                                &duetos::core::UserLaunchPrepareChild, &launch, cmdline_buf);
                         }
                         else
                         {
@@ -672,7 +672,9 @@ void DispatchMenuAction(duetos::u32 action, duetos::u32 ctx, duetos::u32 window_
                                     pid = duetos::core::SpawnElfFile(
                                         launch_name, staging, static_cast<duetos::u64>(got),
                                         duetos::core::CapSetUserLaunch(), duetos::fs::RamfsSandboxRoot(),
-                                        kAppsLaunchFrames, duetos::core::kTickBudgetTrusted);
+                                        kAppsLaunchFrames, duetos::core::kTickBudgetTrusted,
+                                        duetos::core::CapSetUserLaunch(), &duetos::core::UserLaunchPrepareChild,
+                                        &launch);
                                 }
                                 duetos::mm::KFree(staging);
                             }

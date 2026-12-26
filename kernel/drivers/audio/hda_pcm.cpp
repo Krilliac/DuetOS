@@ -136,6 +136,16 @@ inline bool SpinDeadlineExpired(const SpinDeadline& d)
 #define KLOG_DEBUG_V(subsys, msg, val) KLOG_WARN_V(subsys, msg, val)
 #endif
 
+// Jack-follow state of one playback stream.
+struct JackFollow
+{
+    OutputPath want;      // better output seen, waiting out the debounce
+    u64 pending_since_ns; // valid while `pending`
+    u64 last_sense_ns;
+    u64 retry_at_ns; // after a failed switch
+    bool pending;
+};
+
 struct PcmStream
 {
     bool open;
@@ -154,6 +164,8 @@ struct PcmStream
     mm::DmaBuffer ring;
     HdaPcmRingState st;
     u64 ioc_base; // StreamIocCount at open, so stats report this stream's IOCs
+    u32 watched_jacks;
+    JackFollow jack; // g_pcm_lifecycle_mutex, not `lock`
     sync::SpinLock lock;
 };
 
@@ -367,6 +379,8 @@ u32 SampleDmaPosLocked(const PcmStream& s)
         routed = route.has_value();
     }
 
+    const u32 watched_jacks = cfg.direction == StreamDirection::Output ? HdaEnableJackEvents(*ac) : 0u;
+
     HdaPcmRingState init_st{};
     (void)HdaPcmRingInit(&init_st, ring_bytes, period_bytes, frame_bytes);
 
@@ -386,6 +400,8 @@ u32 SampleDmaPosLocked(const PcmStream& s)
         s.raw_ring_mode = cfg.raw_ring_mode;
         s.ioc_base = ioc_base;
         s.routed = routed;
+        s.watched_jacks = watched_jacks;
+        s.jack = {};
         s.running = false;
         s.open = true;
     }
@@ -532,7 +548,122 @@ u32 SampleDmaPosLocked(const PcmStream& s)
     return {};
 }
 
+bool SamePath(const OutputPath& a, const OutputPath& b)
+{
+    return a.codec == b.codec && a.dac_node == b.dac_node && a.pin_node == b.pin_node;
+}
+
+// Move an open playback stream to `next`. The new route is programmed first:
+// if a verb times out the old one is put back and the user still has sound.
+bool RerouteLocked(const AudioControllerInfo& ac, PcmStream& s, const OutputPath& cur, const OutputPath& next)
+{
+    StreamFormat fmt{};
+    fmt.channels = 2u; // the only layout HdaPcmOpenLocked accepts
+    fmt.bits_per_sample = 16u;
+    fmt.sample_rate = s.sample_rate;
+    const u16 fmt_word = StreamFormatWord(fmt);
+    if (!ConfigureOutputPath(ac, next.codec, next.dac_node, next.pin_node, s.stream_tag, fmt_word).has_value())
+    {
+        SilenceOutputPin(ac, next.codec, next.pin_node);
+        if (s.routed)
+            (void)ConfigureOutputPath(ac, cur.codec, cur.dac_node, cur.pin_node, s.stream_tag, fmt_word);
+        KLOG_WARN_V("drivers/audio/hda-pcm", "jack switch failed; output stays on pin", cur.pin_node);
+        return false;
+    }
+    if (s.routed)
+    {
+        SilenceOutputPin(ac, cur.codec, cur.pin_node);
+        if (cur.codec != next.codec || cur.dac_node != next.dac_node)
+            (void)CodecSetConverterStream(ac, cur.codec, cur.dac_node, /*stream_tag=*/0u, /*channel=*/0u);
+    }
+    {
+        sync::SpinLockGuard guard(s.lock);
+        s.codec = next.codec;
+        s.converter = next.dac_node;
+        s.pin = next.pin_node;
+        s.routed = true;
+    }
+    arch::SerialWrite("[hda-pcm] output moved from pin=");
+    arch::SerialWriteHex(cur.pin_node);
+    arch::SerialWrite(" to pin=");
+    arch::SerialWriteHex(next.pin_node);
+    arch::SerialWrite("\n");
+    return true;
+}
+
+bool HdaPcmJackServiceLocked(HdaPcmHandle h, u64 now_ns)
+{
+    const AudioControllerInfo* ac = ActiveController();
+    if (h >= kHdaPcmMaxStreams || ac == nullptr)
+        return false;
+    PcmStream& s = g_streams[h];
+    // open / codec / pin / routed only change under the lifecycle mutex, which
+    // this caller holds.
+    if (!s.open || s.dir != StreamDirection::Output || s.watched_jacks == 0u)
+        return false;
+
+    JackFollow& j = s.jack;
+    (void)HdaDrainUnsolicited();
+    const bool settle = j.pending && now_ns - j.pending_since_ns >= kHdaJackDebounceNs;
+    if (HdaTakeJackEvent() || settle || now_ns - j.last_sense_ns >= kHdaJackResenseNs)
+    {
+        RefreshJackSense(*ac);
+        j.last_sense_ns = now_ns;
+    }
+    else if (!j.pending)
+    {
+        return false; // nothing was read, so nothing can have changed
+    }
+
+    auto best = FindFirstOutputPath();
+    if (!best.has_value())
+        return false;
+    const OutputPath next = best.value();
+    OutputPath cur{};
+    cur.codec = s.codec;
+    cur.dac_node = s.converter;
+    cur.pin_node = s.pin;
+    if (s.routed && SamePath(cur, next))
+    {
+        j.pending = false;
+        return false;
+    }
+    if (!j.pending || !SamePath(j.want, next))
+    {
+        j.pending = true;
+        j.want = next;
+        j.pending_since_ns = now_ns;
+        j.retry_at_ns = 0u;
+        return false;
+    }
+    if (!settle || now_ns < j.retry_at_ns)
+        return false;
+    if (!RerouteLocked(*ac, s, cur, next))
+    {
+        j.retry_at_ns = now_ns + kHdaJackRetryNs;
+        return false;
+    }
+    j.pending = false;
+    return true;
+}
+
 } // namespace
+
+bool HdaPcmJackService(HdaPcmHandle h, u64 now_ns)
+{
+    PcmLifecycleLockGuard guard;
+    return HdaPcmJackServiceLocked(h, now_ns);
+}
+
+u32 HdaPcmJackPollMs(HdaPcmHandle h)
+{
+    PcmLifecycleLockGuard guard;
+    if (h >= kHdaPcmMaxStreams || !g_streams[h].open)
+        return kHdaJackIdlePollMs;
+    const PcmStream& s = g_streams[h];
+    const bool settling = s.jack.pending && s.jack.retry_at_ns == 0u;
+    return s.running || settling ? kHdaJackPollMs : kHdaJackIdlePollMs;
+}
 
 ::duetos::core::Result<HdaPcmHandle> HdaPcmOpen(const HdaPcmConfig& cfg)
 {
@@ -666,6 +797,7 @@ void HdaPcmService(HdaPcmHandle h)
         out.routed = s.routed;
         out.irq_driven = s.irq_driven;
         out.running = s.running;
+        out.watched_jacks = s.watched_jacks;
         ioc_base = s.ioc_base;
     }
     out.ioc_irqs = StreamIocCount(out.sd_idx) - ioc_base;

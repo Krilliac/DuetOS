@@ -98,7 +98,8 @@ bool TtfRasterSelfTest();
 /// `TtfChromeFontSet` at `pixel_height` tall. Each glyph rasterizes
 /// into an internal scratch coverage bitmap and is alpha-composited
 /// (src-over) into the active framebuffer surface using `fg` as the
-/// ink colour. The pen advances by the per-glyph advance width.
+/// ink colour. The pen advances by the per-glyph advance width plus the
+/// font's kerning for the pair (see `TtfMeasureString`).
 ///
 /// Returns false (without painting) if no chrome font is registered
 /// or `pixel_height` is 0; falls back to bitmap font in the chrome
@@ -135,24 +136,38 @@ bool TtfDrawString(u32 x, u32 y, const char* text, u32 fg, u32 pixel_height);
 /// match `TtfDrawString` exactly.
 bool TtfDrawStringFont(const TtfFont& font, u32 x, u32 y, const char* text, u32 fg, u32 pixel_height);
 
-/// Measure `text` at `pixel_height` tall using the per-glyph advance
-/// widths from the supplied font's `hmtx` table. This is the exact
-/// pen-advance sum a subsequent `TtfDrawString` will produce for the
-/// same string + size on the same font — no estimate, no kerning
-/// (TrueType `hmtx` advance already includes both side bearings).
+/// Half-open pixel rectangle [x0, x1) x [y0, y1) a clipped draw may touch.
+struct TtfClipRect
+{
+    i32 x0;
+    i32 y0;
+    i32 x1;
+    i32 y1;
+};
+
+/// `TtfDrawStringFont` that blends no pixel outside `clip`. Glyphs are
+/// positioned exactly as the unclipped draw positions them; rows and
+/// columns of coverage outside the rectangle are skipped. Same context and
+/// cache behaviour as `TtfDrawStringFont`.
+bool TtfDrawStringFontClipped(const TtfFont& font, u32 x, u32 y, const char* text, u32 fg, u32 pixel_height,
+                              const TtfClipRect& clip);
+
+/// Measure `text` at `pixel_height` tall: the pen position after the last
+/// glyph, rounded to a whole pixel. The pen adds each glyph's `hmtx`
+/// advance and the font's `kern` pair adjustment between neighbours in
+/// 1/64 px and is rounded once at the end, so a long run does not lose a
+/// fraction per glyph. `TtfDrawStringFont` walks the same pen and puts each
+/// glyph's ink at the pen plus its left side bearing, to a quarter pixel:
+/// a glyph drawn right after `text` sits within about half a pixel of
+/// where it would if drawn alone at x + this width (kerning across the
+/// join aside).
 ///
-/// Used by chrome_text.cpp's `ChromeTextMeasure` for the TTF path
-/// instead of the previous `chars * px * 0.55` Liberation-Sans
-/// estimate, so hit-rects and centring math line up with the
-/// rasterizer's actual pen advance for any font (including the
-/// bold companion via `font = TtfChromeBoldGet()`).
+/// Used by chrome_text.cpp's `ChromeTextMeasure` for the TTF path, so
+/// hit-rects and centring math line up with the rasterizer for any font
+/// (including the bold companion via `font = TtfChromeBoldGet()`).
 ///
-/// Returns 0 for nullptr / empty inputs or `pixel_height == 0`. On a
-/// per-glyph lookup miss (e.g. `hmtx` parse error on a codepoint not
-/// covered by the font), falls back to advancing one `em-width` for
-/// that glyph — same behaviour as `TtfDrawString` on a render-miss,
-/// so the measure stays in lock-step with paint even in degenerate
-/// cases.
+/// Returns 0 for nullptr / empty inputs or `pixel_height == 0`. A glyph
+/// without an `hmtx` entry advances one em in both measure and draw.
 u32 TtfMeasureString(const TtfFont& font, const char* text, u32 pixel_height);
 
 /// True iff a registered font (the chrome font, then the fallback chain in

@@ -8,7 +8,6 @@
 #include "drivers/video/app_widgets/app_label.h"
 #include "drivers/video/app_widgets/app_toolbar.h"
 #include "drivers/video/app_widgets/widget_group.h"
-#include "drivers/video/blend_math.h"
 #include "drivers/video/chrome_text.h"
 #include "drivers/video/framebuffer.h"
 #include "drivers/video/notify.h"
@@ -195,7 +194,6 @@ AppLabel& FwFooterLabel()
 
 void ApplyFirewallPalette()
 {
-    using duetos::drivers::video::BlendOver;
     using duetos::drivers::video::app_widgets::HasFlag;
     using duetos::drivers::video::app_widgets::WidgetStateFlags;
 
@@ -214,11 +212,9 @@ void ApplyFirewallPalette()
         btn->weight = active ? ChromeTextWeight::Bold : ChromeTextWeight::Regular;
         if (surf.aurora)
         {
-            u32 bg = active ? surf.sel_bg : surf.surface_recess;
-            if (hovered && !active)
-                bg = BlendOver(bg, surf.header_fg, 32U);
-            btn->bg_rgb = bg;
-            btn->fg_rgb = active ? surf.sel_fg : (hovered ? surf.fg : surf.fg_muted);
+            btn->bg_rgb = active ? surf.sel_bg : surf.surface_recess; // AppButton adds the hover wash
+            // Under the wash only the full ink reads, on the active tab too.
+            btn->fg_rgb = hovered ? surf.fg : (active ? surf.sel_fg : surf.fg_muted);
         }
         else
         {

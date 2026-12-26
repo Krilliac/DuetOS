@@ -12,6 +12,7 @@
 #include "drivers/video/app_widgets/widget_group.h"
 #include "drivers/video/blend_math.h"
 #include "drivers/video/chrome_text.h"
+#include "drivers/video/contrast.h"
 #include "drivers/video/framebuffer.h"
 #include "drivers/video/scrollbar.h"
 #include "drivers/video/theme.h"
@@ -222,7 +223,7 @@ void ApplyHelpPalette()
     const u32 bg = p.aurora ? p.body : th.role_client[static_cast<u32>(ThemeRole::Help)];
     const u32 fg = p.aurora ? p.ink : th.console_fg;
     const u32 dim = p.aurora ? p.ink_3 : th.banner_fg;
-    const u32 hdr_fg = p.aurora ? p.accent : dim;
+    const u32 hdr_fg = p.aurora ? duetos::drivers::video::ReadableTint(p.accent, p.wash) : dim;
 
     auto& toolbar = g_help.chain.head;
     toolbar.bg_rgb = p.aurora ? p.wash : 0U;
@@ -391,7 +392,7 @@ void PaintHelpContent(u32 cx, u32 cy, u32 cw, u32 ch)
     const u32 bg = p.aurora ? p.body : th.role_client[static_cast<u32>(ThemeRole::Help)];
     const u32 fg = p.aurora ? p.ink : th.console_fg;
     const u32 dim = p.aurora ? p.ink_3 : th.banner_fg;
-    const u32 sec_fg = p.aurora ? p.accent : dim;
+    const u32 sec_fg = p.aurora ? duetos::drivers::video::ReadableTint(p.accent, bg) : dim;
     FramebufferFillRect(cx, cy, cw, ch, bg);
 
     if (cw < 220 || ch < kRowH)

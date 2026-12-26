@@ -85,8 +85,8 @@ void AppTextCellRight(ChromeTextRole role, u32 x_right, u32 x_min, u32 y, u32 ro
 u32 AppPillWidth(const char* label);
 
 /// Paint the ABI pill: a rounded chip filled with `ink` at ~18 %
-/// over `bg`, the label in `ink` at Caption size. Vertically centred
-/// in the row band. The framebuffer has no per-pixel alpha, so the
+/// over `bg`, the label at Caption size in `ink`, darkened or lightened
+/// where that cannot be read on the chip. Vertically centred in the row band. The framebuffer has no per-pixel alpha, so the
 /// tint is resolved against `bg` up front — pass the row's *resolved*
 /// background (zebra wash / selection fill), not the client body.
 void AppPillDraw(u32 x, u32 y, u32 row_h, const char* label, u32 ink, u32 bg);

@@ -10,7 +10,9 @@
  *                  (virtio-blk, NVMe, AHCI, USB MSC, RAID, ...)
  *   ControllerOff  fat32-clean (mark FAT32 volumes clean and freeze them),
  *                  nvme-shn (CC.SHN normal shutdown), ahci-standby
- *                  (flush + STANDBY IMMEDIATE on power-off + port stop)
+ *                  (flush + STANDBY IMMEDIATE on power-off + port stop),
+ *                  tpm-clear (TPM2_Shutdown(CLEAR), only with a TPM),
+ *                  watchdog-off (only with watchdog=1)
  *
  * It also installs PowerFlushStorage as the S3 / S0ix pre-prepare flush.
  *
@@ -25,6 +27,8 @@
 #include "drivers/storage/ahci.h"
 #include "drivers/storage/block.h"
 #include "drivers/storage/nvme.h"
+#include "drivers/tpm/tpm.h"
+#include "drivers/watchdog/watchdog.h"
 #include "fs/fat32.h"
 #include "fs/quota_policy.h"
 #include "log/klog.h"
@@ -48,6 +52,11 @@ void QuotaSaveHook(ShutdownKind /*kind*/)
     // Usage is otherwise saved every few seconds by the quota flush task.
     if (!fs::quota::QuotaPolicyFlush())
         KLOG_WARN("power/shutdown", "disk quota usage not saved");
+}
+
+void WatchdogOffHook(ShutdownKind /*kind*/)
+{
+    drivers::watchdog::WatchdogDisarm();
 }
 
 void KlogPersistHook(ShutdownKind /*kind*/)
@@ -171,6 +180,11 @@ void PowerShutdownInit()
     PowerShutdownRegister("fat32-clean", ShutdownPhase::ControllerOff, &Fat32CleanHook);
     PowerShutdownRegister("nvme-shn", ShutdownPhase::ControllerOff, &drivers::storage::NvmeShutdownPrepare);
     PowerShutdownRegister("ahci-standby", ShutdownPhase::ControllerOff, &drivers::storage::AhciShutdownPrepare);
+    if (drivers::tpm::TpmPresent())
+        PowerShutdownRegister("tpm-clear", ShutdownPhase::ControllerOff, &drivers::tpm::TpmShutdownPrepare);
+    // Last: a machine that stops dead inside a hook above is still reset.
+    if (drivers::watchdog::WatchdogRequested())
+        PowerShutdownRegister("watchdog-off", ShutdownPhase::ControllerOff, &WatchdogOffHook);
 
     // S3 / S0ix entry flushes through the same Filesystem + BlockFlush
     // hooks before any participant prepare takes storage offline.

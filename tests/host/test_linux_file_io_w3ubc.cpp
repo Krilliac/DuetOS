@@ -264,7 +264,20 @@ u64 RecordSandboxDenial(Cap)
 {
     return 0;
 }
-void RecordFsWrite(Process*, u64) {}
+// What the mass-overwrite guard was told (proc/authorization_context.h FsChange).
+struct FsChanges
+{
+    u64 overwritten = 0;
+    u64 fresh = 0;
+    u64 files = 0;
+};
+FsChanges g_changes;
+void RecordFsChange(Process*, FsChange kind, u64 amount)
+{
+    (kind == FsChange::ExistingFile ? g_changes.files
+     : kind == FsChange::NewData    ? g_changes.fresh
+                                    : g_changes.overwritten) += amount;
+}
 void LogAWithValue(LogLevel, LogArea, const char*, const char*, u64, const char*, u32) {}
 namespace
 {
@@ -1650,8 +1663,45 @@ void TestWriteStampsMtime()
 
 } // namespace
 
+namespace
+{
+void ExpectChanges(const char* what, u64 overwritten, u64 fresh, u64 files)
+{
+    const core::FsChanges c = core::g_changes;
+    core::g_changes = {};
+    if (c.overwritten != overwritten || c.fresh != fresh || c.files != files)
+        std::printf("%s: overwritten %llu, new %llu, files %llu\n", what,
+                    static_cast<unsigned long long>(c.overwritten), static_cast<unsigned long long>(c.fresh),
+                    static_cast<unsigned long long>(c.files));
+    EXPECT_EQ(c.overwritten, overwritten);
+    EXPECT_EQ(c.fresh, fresh);
+    EXPECT_EQ(c.files, files);
+}
+
+// The descriptor says whether its file was empty at open; the write path and
+// copy_file_range tell the mass-overwrite guard which of the two it is.
+void TestGuardSeesFreshDescriptors()
+{
+    using P = core::Process;
+    for (const u8 flags : {u8{0}, P::kLinuxFdFlagFreshFile, u8(P::kLinuxFdFlagFreshFile | P::kLinuxFdFlagCloexec)})
+    {
+        const bool fresh = (flags & P::kLinuxFdFlagFreshFile) != 0;
+        Reset();
+        core::g_changes = {};
+        OpenRamVol(3, kORdwr);
+        g_fds[3].flags = flags;
+        EXPECT_EQ(DoWrite(3, Addr("abcd"), 4), 4);
+        EXPECT_EQ(DoWrite(3, Addr(""), 0), 0);
+        ExpectChanges("write", fresh ? 0 : 4, fresh ? 4 : 0, 0);
+        EXPECT_EQ(CopyRange({P::kLinuxFdBackingFat32, 0, 0}, {P::kLinuxFdBackingFat32, 0, 1, flags}), 4);
+        ExpectChanges("copy_file_range", fresh ? 0 : 4, fresh ? 4 : 0, 0);
+    }
+}
+} // namespace
+
 int main()
 {
+    TestGuardSeesFreshDescriptors();
     TestWriteToReadOnlyTierNeverReachesFat32();
     TestCopyFileRangeStaysOnItsVolume();
     TestWritePublishesModify();

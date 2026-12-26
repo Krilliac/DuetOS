@@ -64,6 +64,8 @@ PromiseData* DataOf(const JsValue& v)
     return static_cast<PromiseData*>(JsValueHostData(v, JsHostKind::Promise));
 }
 
+// PRECONDITION: `call` keeps values only in `ctx`, a promise or a queued job;
+// Settle, Enqueue and ArrSet tell the arena, so the turn's memory can be reused.
 JsFunction* NewHostFn(Interp& I, HostCall call, void* ctx)
 {
     JsFunction* fn = I.arena.New<JsFunction>();
@@ -72,6 +74,7 @@ JsFunction* NewHostFn(Interp& I, HostCall call, void* ctx)
     fn->nativeId = kNativeCallback;
     fn->nativeCall = call;
     fn->nativeCtx = ctx;
+    fn->hostNotes = true;
     fn->name = "";
     return fn;
 }
@@ -117,10 +120,11 @@ Result<void> Enqueue(Interp& I, const Microtask& job)
         m = I.arena.New<Microtask>();
         if (!m)
             return Err{ErrorCode::OutOfMemory};
+        I.arena.Pin(); // the node goes to the free list, which outlives the turn
     }
     *m = job;
     m->next = nullptr;
-    I.arena.Poison(); // DP-13: Interp state now retains JsValues
+    I.arena.RetainForTurn(); // DP-13: Interp state now retains JsValues, until the job has run
     if (I.mtTail)
         I.mtTail->next = m;
     else

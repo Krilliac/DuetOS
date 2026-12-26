@@ -43,6 +43,7 @@ bool g_if = true; // fake RFLAGS.IF
 std::string g_serial;
 int g_builds = 0;
 int g_panics = 0;
+int g_journal_writes = 0;
 } // namespace
 
 namespace duetos::arch
@@ -94,6 +95,7 @@ namespace duetos::diag
 {
 bool FixJournalPanicWriteToNvme()
 {
+    ++g_journal_writes;
     return true;
 }
 } // namespace duetos::diag
@@ -113,6 +115,7 @@ struct FakeDisk
     bool write_ok = true;
     bool busy = false;
     u64 last_bytes = 0;
+    u32 writes = 0;
 };
 FakeDisk g_nvme;
 FakeDisk g_ahci;
@@ -122,6 +125,7 @@ bool FakeWrite(FakeDisk& d, u64 len)
 {
     if (g_persist_hook != nullptr)
         g_persist_hook();
+    ++d.writes;
     d.last_bytes = d.write_ok ? len : 0;
     return d.write_ok;
 }
@@ -251,6 +255,7 @@ void Reset()
     g_serial.clear();
     g_builds = 0;
     g_panics = 0;
+    g_journal_writes = 0;
     g_nvme = FakeDisk{};
     g_ahci = FakeDisk{};
     g_persist_hook = nullptr;
@@ -414,6 +419,35 @@ void TestBusyDeviceIsSkipNotFail()
     md::DiskPersistSelfTest();
     EXPECT_TRUE(Has("disk-persist self-test FAIL (NVMe)"));
 }
+
+// The dump goes to the disk that has the crash-dump partition. A PC with
+// DuetOS on a SATA disk beside somebody else's NVMe disk lost every dump: the
+// NVMe disk was chosen because it was there. A disk without the partition is
+// never written, and the log says why, not "FAILED".
+void TestTheDumpGoesToTheDiskWithTheReservation()
+{
+    for (const u32 have : {0u, 1u, 2u, 3u}) // bit 0 NVMe, bit 1 AHCI
+    {
+        for (const u32 reserved : {0u, 1u, 2u, 3u}) // the same bits
+        {
+            Reset();
+            g_nvme.available = (have & 1u) != 0;
+            g_ahci.available = (have & 2u) != 0;
+            g_nvme.reserved_lba = (have & reserved & 1u) != 0 ? 0x1000 : 0;
+            g_ahci.reserved_lba = (have & reserved & 2u) != 0 ? 0x2000 : 0;
+            md::EmitMinidump(0x80u, 0u, 0u, 0u);
+            const bool nvme = g_nvme.reserved_lba != 0;
+            const bool ahci = !nvme && g_ahci.reserved_lba != 0;
+            EXPECT_EQ(g_nvme.writes, nvme ? 1u : 0u);
+            EXPECT_EQ(g_ahci.writes, ahci ? 1u : 0u);
+            EXPECT_EQ(g_journal_writes, nvme ? 1 : 0);
+            EXPECT_EQ(Has("disk persist OK (NVMe)"), nvme);
+            EXPECT_EQ(Has("disk persist OK (AHCI)"), ahci);
+            EXPECT_EQ(Has("disk persist SKIPPED (no DuetOS crash-dump partition)"), !nvme && !ahci && have != 0);
+            EXPECT_FALSE(Has("FAILED"));
+        }
+    }
+}
 } // namespace
 
 int main()
@@ -423,5 +457,6 @@ int main()
     TestSelfTestsInvalidateLastDump();
     TestSelfTestSkipsWhileDumpInProgress();
     TestBusyDeviceIsSkipNotFail();
+    TestTheDumpGoesToTheDiskWithTheReservation();
     return duetos_host_test::finish_main("minidump_panic_write_lg");
 }

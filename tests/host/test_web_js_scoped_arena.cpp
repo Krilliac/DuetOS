@@ -326,11 +326,38 @@ void TestMidCallPin()
 
 } // namespace
 
+// `s += x` statements append in place (JsOwnedStr in object.h). The text has to
+// survive the call and loop scopes the appends run in, a copy taken on the way
+// must keep its own text, and the total stays linear.
+void TestAppendInPlace()
+{
+    char src[1024];
+    std::snprintf(src, sizeof(src),
+                  "%svar s=''; function grow(i){ s += 'r' + i; s += ';'; } var i=0;"
+                  "while(i<300){ grow(i); pure(i); i=i+1; } %s s.length+':'+s.slice(0,8)+':'+s.slice(-5)",
+                  kPure, kChurn);
+    ExpectText("append from calls", src, "1390:r0;r1;r2:r299;");
+    std::snprintf(src, sizeof(src),
+                  "%svar s='', snaps=[]; function grow(i){ s += 'x'; if (i%%50===0) snaps.push(s); } var i=0;"
+                  "while(i<200){ grow(i); pure(i); i=i+1; } %s snaps.map(function(t){ return t.length }).join()",
+                  kPure, kChurn);
+    ExpectText("copies taken between appends", src, "1,51,101,151");
+    std::snprintf(src, sizeof(src),
+                  "%sfunction build(n){ var t=''; for (var j=0;j<n;j++) { t += j; t += ','; } return t; }"
+                  "var a=build(30), b=build(5); %s a.length+':'+b",
+                  kPure, kChurn);
+    ExpectText("a builder returns its text", src, "80:0,1,2,3,4,");
+    RunResult big = Run("var s=''; var i=0; while(i<2000){ s += 'abcdefghij'; i=i+1; } s.length");
+    CHECK(big.ok && core::StrEqual(big.text, "20000"));
+    CHECK(big.used < kArenaBytes * 3 / 4); // copying every time needs 20 MB
+}
+
 int main()
 {
     TestBounded();
     TestEscapes();
     TestMidCallPin();
+    TestAppendInPlace();
     if (g_failures)
     {
         std::fprintf(stderr, "test_web_js_scoped_arena: %d failure(s)\n", g_failures);

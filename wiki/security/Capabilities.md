@@ -15,7 +15,7 @@ grant ceiling. Every privileged syscall checks an effective snapshot:
 
 A denial by the central gate logs `SyscallDispatch: capability gate denied`
 with the syscall number and the pid, and returns `-EACCES`; the shell
-command `caplog` shows the missing cap. Handlers with their own check
+command `caplog` (admin line) shows the missing cap. Handlers with their own check
 return their own failure value (`SYS_WRITE` returns `-EACCES`,
 `SYS_FILE_OPEN` `-1`, `SYS_PROCESS_OPEN` 0). Some of them, such as these
 three, print `[sys] denied syscall=<NAME> pid=<P> cap=<NAME>`; others,
@@ -165,6 +165,18 @@ syscalls stay **dynamic** rows in `abi/native_syscalls.json` (no
   `[msgbox]` console line only for a holder. Without the cap the call still
   returns IDOK and counts no denial, because the box itself is drawn by
   `user32`.
+- **Win32 diagnostic dumps -> `kCapSerialConsole`.** The five dump
+  operations of `SYS_WIN32_CUSTOM` (flight, handles, quarantine,
+  contention, input replay) write many raw serial lines at the program's
+  request; without the cap they return -1, write nothing and count a
+  denial. `SetPolicy` logs at debug level instead of raw serial. The graph
+  that the deadlock detector prints needs the cap as well; without it the
+  program still learns of the deadlock and one debug line is logged. The dump
+  at process exit is the kernel's own and is not gated.
+- **System locale -> `kCapFsWrite`.** `NtSetDefaultLocale` and
+  `NtSetDefaultUILanguage` change one value for every process, so they
+  need what a registry write needs; a denial is
+  `STATUS_ACCESS_DENIED` and is counted.
 - **Linux socket fd data -> `kCapNet`.** The dispatcher gates every
   socket-family syscall number on `kCapNet`; `read` / `write` on a socket
   fd (and `readv` / `writev` / io_uring `READ` / `WRITE`, which run
@@ -222,7 +234,11 @@ Win32 has its own privilege model — `NtAdjustPrivilegesToken`,
 [Subsystem Isolation rule 2](../kernel/Subsystem-Isolation.md), token
 adjustment is a real translation into the kernel capability model:
 
-- disable clears durable and leased live bits but preserves the ceiling;
+- disable of SeDebug / SeIncreaseBasePriority clears durable and leased
+  live bits but preserves the ceiling;
+- SeBackup and SeRestore are flags of their own (`Process::win32_privileges_off`):
+  off and on again leave `kCapFsRead` / `kCapFsWrite` alone and never prompt.
+  "On" succeeds only while the process holds the file capability;
 - `SE_PRIVILEGE_REMOVED` clears the bit and permanently lowers the
   process ceiling;
 - enable of a missing mapped privilege routes through the broker and

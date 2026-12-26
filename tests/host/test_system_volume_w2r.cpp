@@ -554,23 +554,28 @@ void TestForeignForgetLeavesSystemSlot()
     EXPECT_TRUE(Fat32Probe(0u, &i0));
     EXPECT_EQ(i0, 0u);
     u32 k = 99u;
-    EXPECT_TRUE(Fat32MountForeignReadOnly(0u, &k));
+    u64 inc = 0;
+    EXPECT_TRUE(Fat32MountForeignReadOnly(0u, &k, &inc));
     EXPECT_TRUE(k >= 1u);
     const Volume* sys = Fat32Volume(0u);
     EXPECT_TRUE(sys != nullptr && !sys->read_only);
     EXPECT_TRUE(Fat32Volume(k) != nullptr && Fat32Volume(k)->read_only);
 
-    // The At-variant refuses slot 0 (RW), a free slot and an out-of-range index.
-    EXPECT_FALSE(Fat32ForgetVolumeAt(0u));
-    EXPECT_FALSE(Fat32ForgetVolumeAt(k + 1u));
-    EXPECT_FALSE(Fat32ForgetVolumeAt(1000u));
+    // The release refuses slot 0 (RW), a free slot, an out-of-range index and
+    // another mount's incarnation.
+    EXPECT_FALSE(Fat32ReleaseForeignVolume(0u, sys->mount_incarnation));
+    EXPECT_FALSE(Fat32ReleaseForeignVolume(k + 1u, inc));
+    EXPECT_FALSE(Fat32ReleaseForeignVolume(1000u, inc));
+    EXPECT_FALSE(Fat32ReleaseForeignVolume(k, inc + 1u));
+    EXPECT_FALSE(Fat32ReleaseForeignVolume(k, 0u));
+    EXPECT_TRUE(Fat32Volume(k) != nullptr);
     EXPECT_TRUE(Fat32Volume(0u) == sys);
 
-    EXPECT_TRUE(Fat32ForgetVolumeAt(k));
+    EXPECT_TRUE(Fat32ReleaseForeignVolume(k, inc));
     EXPECT_TRUE(Fat32Volume(k) == nullptr);
     EXPECT_TRUE(Fat32Volume(0u) == sys); // slot 0 intact
     EXPECT_TRUE(!sys->read_only && HandleOf(sys) == 0u);
-    EXPECT_FALSE(Fat32ForgetVolumeAt(k)); // already gone
+    EXPECT_FALSE(Fat32ReleaseForeignVolume(k, inc)); // already gone
     (void)Fat32Shutdown();
 }
 
@@ -590,12 +595,13 @@ void TestFrozenVolumeIsNotAForeignMount()
     (void)Fat32FreezeForShutdown();
     const Volume* own = Fat32Volume(i1);
     EXPECT_TRUE(own != nullptr && own->read_only);
-    EXPECT_FALSE(Fat32ForgetVolumeAt(i1));
+    EXPECT_FALSE(Fat32ReleaseForeignVolume(i1, own->mount_incarnation));
     EXPECT_TRUE(Fat32Volume(i1) == own);
     u32 k = 99u;
-    EXPECT_TRUE(Fat32MountForeignReadOnly(1u, &k));
+    u64 inc = 0;
+    EXPECT_TRUE(Fat32MountForeignReadOnly(1u, &k, &inc));
     EXPECT_TRUE(k != i1);
-    EXPECT_TRUE(Fat32ForgetVolumeAt(k));
+    EXPECT_TRUE(Fat32ReleaseForeignVolume(k, inc));
     u32 again = 99u;
     EXPECT_TRUE(Fat32Probe(1u, &again));
     EXPECT_EQ(again, i1);
@@ -819,6 +825,32 @@ void TestRecordedStickBesideLegacyInstall()
     Reboot({2, 0});
     EXPECT_TRUE(duetos::fs::SystemVolumeSelect() == SystemVolumeSelectResult::Ambiguous);
     EXPECT_TRUE(Fat32SystemVolume() == nullptr);
+    // What an install that failed on a second disk may leave there: the kernels
+    // and directories, but neither the note, a slot record nor its own install
+    // record. Each of the three takes the system volume away from the healthy
+    // install; test_installer_target_refused checks that the installer leaves none.
+    for (const char* left : {"/boot/duetos-kernel.elf", "/boot/.duetos-installed", "/boot/duetos-slot.cfg", "record"})
+    {
+        Reset();
+        Format(0);
+        Format(2);
+        const Volume* half = Probe(0);
+        if (std::strcmp(left, "record") == 0)
+            ForgeOwnRecord(half);
+        else
+        {
+            SystemFileWriteScope scope(half);
+            EXPECT_TRUE(Fat32MkdirAtPath(half, "/boot"));
+            EXPECT_EQ(Fat32CreateAtPath(half, left, kPayload, 3), 3);
+        }
+        ForgeOwnRecord(Probe(2)); // the healthy, recorded install
+        Reboot({2, 0});
+        const bool harmless = std::strcmp(left, "/boot/duetos-kernel.elf") == 0;
+        EXPECT_TRUE(duetos::fs::SystemVolumeSelect() ==
+                    (harmless ? SystemVolumeSelectResult::Selected : SystemVolumeSelectResult::Ambiguous));
+        EXPECT_TRUE((Fat32SystemVolume() != nullptr) == harmless);
+        EXPECT_TRUE((Fat32EspVolume() != nullptr) == harmless);
+    }
     // Legacy evidence on two disks and no record anywhere: none adopted.
     Reset();
     Format(0);

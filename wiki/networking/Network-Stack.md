@@ -367,6 +367,18 @@ See [Shell Commands](../reference/Shell-Commands.md) for the full list.
   delivery all run in that task, not in an interrupt. RX code still must
   not sleep, as a rule, because it takes IRQ-save spinlocks and would
   stall the ring.
+  The copy is the rule, not a convenience: drivers hand up their DMA
+  buffer, which the device can write to until the driver reuses it, and
+  the layers below read header fields more than once (firewall, checksum,
+  demux). `InjectRxInternal` therefore copies each frame once, after the
+  length checks, into a buffer on the RX task's stack (at most
+  `kEthFrameMaxBytes` = 1514 bytes of the 128 KiB stack) and every parser
+  reads only that copy; a driver need not copy again. Cost, measured as
+  one `memcpy` on a 2.1 GHz Xeon build host: 2 ns for a 64-byte frame and
+  17 ns for a 1514-byte one when the buffer is in cache, 16 ns and 200 ns
+  when it is not (the first reader of a cold buffer pays those misses in
+  any case). A full gigabit of 1514-byte frames (81,274 per second) costs
+  0.14 % to 1.6 % of one core. Jumbo frames are refused before the copy.
 - **Socket syscalls** (`SYS_SOCKET_OP`) run in the calling process's
   context. Blocking ops (`kSockOpConnect`, `kSockOpAccept`,
   `kSockOpRecvfrom`, `kSockOpResolveA`) park the thread on a wait queue;
@@ -401,6 +413,16 @@ See [Shell Commands](../reference/Shell-Commands.md) for the full list.
   monotonic transaction token, then revalidate both before committing a
   result. Interface teardown purges the exact ARP generation and clears
   matching protocol transactions before allowing a replacement binding.
+- A socket slot is free for reuse as soon as `g_sock_lock` is dropped, while
+  the close hooks (`SocketRegisterCloseHook`) run afterwards without a lock.
+  A hook therefore gets the slot number and the socket's generation, and state
+  kept per slot is dropped only when it was recorded for that generation:
+  `sock_iocp.cpp` stores the generation with each completion-port and event
+  binding (`SocketOwnedBy` reports it under the lock), so the close of an old
+  socket leaves the bindings of the socket that took its slot, and a
+  completion is posted only to a port bound by the socket that is there now.
+  The loopback and AF_UNIX connect paths check the listener's generation in
+  the same way after they dropped the lock.
 - Wildcard TCP/UDP sockets retain the selected interface index after their
   first route decision. Explicitly bound source addresses are matched to the
   owning interface before publication; static UDP sends resolve the real next
@@ -461,6 +483,49 @@ See [Shell Commands](../reference/Shell-Commands.md) for the full list.
   must repeat the chosen OFFER's server identifier and `yiaddr`; an unsolicited
   or cross-offer ACK is dropped. A NAK counts only from the server that was
   asked, or from any server while rebinding.
+- **IPv4-mapped IPv6 addresses** (`::ffff:a.b.c.d`, RFC 4291 2.5.5.2) are a
+  notation inside the host: an AF_INET6 socket uses them to name an IPv4 peer,
+  and such traffic travels as IPv4. `Ipv6HandleIncoming` drops an IPv6 packet
+  from the wire whose source or destination is mapped (RFC 4942 2.2), for every
+  next header. A sender can therefore not appear to a socket as an IPv4 host
+  that the IPv4 firewall rules never judged.
+- **Router Advertisements** are not authenticated, so `SlaacTable::ApplyRa`
+  (`net/ipv6_wire.cpp`) limits what one can take away. Lifetimes of an address
+  in use follow RFC 4862 5.5.3 (e): the valid lifetime is taken as advertised
+  when it is above two hours or extends what is left; otherwise it is cut to
+  two hours, or left alone when less than that remains. The preferred lifetime
+  is always taken, so a withdrawn prefix is deprecated at once: source
+  selection avoids a deprecated address while another one is preferred
+  (RFC 6724 rule 3 before rule 8) and still uses it when nothing else is left.
+  Among the good addresses, one on the destination's own prefix is taken for an
+  on-link peer; for everything else the address comes from a prefix that the
+  default router in use announced (rule 5.5), so traffic does not leave from a
+  prefix which that router would not route back. Of several such prefixes the
+  most recently announced one counts.
+  The table holds five addresses per interface. Any advertisement may fill the
+  first four places, and an address there stays until its valid lifetime ends.
+  The fifth place takes the first preferred prefix of a default router's
+  advertisement when none of the preferred prefixes in it is configured, so
+  that senders who came first cannot keep the network's own router out. Only
+  the address in that place can be replaced, by the next such advertisement;
+  a sender with router lifetime 0 replaces nothing. The claim goes by the
+  prefixes announced, not by the sender's address, which can be forged.
+  `NetStackUnbindInterface` forgets the addresses, the default router and the
+  neighbour cache of the interface (`Ipv6InterfaceReset`): what one network
+  announced is not used on the next. GAP: no RA-Guard or SEND. What a
+  host on the link can still do, with one or many source addresses:
+  - fill the free places with invented prefixes of unlimited lifetime. A router
+    heard after that gets one address, not one for each of its prefixes;
+  - take the fifth place again after every advertisement of a router whose only
+    address is there. That address goes and comes back, and connections on it
+    break. Addresses in the first four places are not affected;
+  - become the default router, deprecate addresses, or set the link MTU and the
+    DNS servers, until the real router advertises its own value again.
+
+  The fifth place also changes hands without an attacker when four other
+  addresses are live and two or more default routers have no other address in
+  the table: each of their advertisements then replaces the other's prefix.
+  Revisit with router preference (RFC 4191).
 
 ## Operator Surface
 
@@ -721,8 +786,9 @@ and transaction id.
   slots busy together and hold 7 of the 8 places on one query, so the kernel's own lookups
   (certificate revocation among them) always get in. When that share is used up, a further process
   lookup gets `Busy` instead of pushing one out. `NetDnsResolveA` (`net/dns_resolve.h`, behind
-  `kSockOpResolveA`) then tries again every tick for the rest of its 3 s and returns -EAGAIN after
-  that. The 3 s start once the policy has decided: with DoH or DoQ on, up to 5 s for a turn and then
+  `kSockOpResolveA`) then sleeps until some lookup is decided or given up (`NetDnsPlaceWait`; a
+  cancel signals too), looks again every 100 ms for a place that freed without an event, and
+  returns -EAGAIN when its 3 s are over. The 3 s start once the policy has decided: with DoH or DoQ on, up to 5 s for a turn and then
   the exchange itself come first (DoQ gives up on a silent server after 3 s, DoH on a connected one
   after 30 s), so a dead encrypted server with `fallback` still leaves the plain query its full
   wait, and an address found late is still returned. What is left: two processes that keep six

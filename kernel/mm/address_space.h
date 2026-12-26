@@ -330,6 +330,10 @@ struct AddressSpace
     // time and immutable — a process's policy can't be widened
     // after it starts running.
     u64 frame_budget;
+    // Pages the kernel holds for this process outside its address space
+    // (Direct2D targets). They count against frame_budget as mapped pages do.
+    // Protected by regions_lock.
+    u64 kernel_pages;
 
     // User-VM region table. The backing storage is HEAP-ALLOCATED and
     // grows on demand (kInitialRegionCapacity, doubling up to
@@ -762,6 +766,12 @@ u64 AddressSpaceNextPresentPage(const AddressSpace* as, u64 va, u64 hi);
 /// Pages the address space may still take before its frame budget is used up.
 u64 AddressSpaceFrameBudgetFree(const AddressSpace* as);
 
+/// [any thread, bounded/IRQ-safe] Pages that a new image may own once
+/// AddressSpaceClearUserMappings has emptied `as`: the frame budget less the
+/// pages the kernel holds for the process, which the clear leaves charged.
+/// 0 for a null `as`.
+u64 AddressSpaceNewImageBudget(const AddressSpace* as);
+
 /// Duplicate `parent`'s user mappings into a fresh AS. Allocates
 /// a new AS via AddressSpaceCreate(parent->frame_budget) and walks
 /// parent's regions ledger. Copy-on-write: each private page's frame is
@@ -950,6 +960,13 @@ inline u16 AddressSpaceUserPageCount(const AddressSpace* as)
     return as->region_count;
 }
 
+/// [any thread, bounded/IRQ-safe] Count `pages` of kernel memory held for this
+/// process against frame_budget. False, with nothing charged, if they do not
+/// fit beside its mapped pages. The caller gives the same number back while the
+/// process still holds `as`.
+bool AddressSpaceChargeKernelPages(AddressSpace* as, u64 pages);
+void AddressSpaceUnchargeKernelPages(AddressSpace* as, u64 pages);
+
 /// Currently-active AS on this CPU (nullptr = kernel AS / boot PML4).
 AddressSpace* AddressSpaceCurrent();
 
@@ -1073,6 +1090,18 @@ u64 AddressSpaceUnmapOwnedRange(AddressSpace* as, u64 lo, u64 hi, u64* jit_pages
 /// `MAP_FIXED` / `MREMAP_FIXED` to compute net cgroup `memory.max` admission
 /// before clearing the destination range.
 u64 AddressSpaceCountOwnedNonFilePages(const AddressSpace* as, u64 lo, u64 hi);
+
+/// The same count beside its counterpart: owned, unreserved pages in
+/// `[lo, hi)` outside any file VMA (`non_file`, what cgroup memory was charged
+/// for) and inside one (`file`, resident pages of file mappings). Both kinds
+/// sit in the region ledger and so in the frame budget; a `MAP_FIXED`
+/// replacement unmaps both, which frees `non_file + file` of the budget.
+struct OwnedPageCounts
+{
+    u64 non_file = 0;
+    u64 file = 0;
+};
+OwnedPageCounts AddressSpaceCountOwnedPages(const AddressSpace* as, u64 lo, u64 hi);
 
 /// Revoke every present user PTE in `as` belonging to file VMAs backed by
 /// `file` whose file page index is `>= first_past_eof_page` (called by

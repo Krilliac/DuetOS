@@ -1,6 +1,7 @@
 #pragma once
 
 #include "loader/dll_loader.h"
+#include "mm/reclaim.h"
 #include "util/types.h"
 
 namespace duetos::mm
@@ -125,6 +126,11 @@ struct DllSet
     u64 cap;
     DllBaseRange exe{};                // the EXE image, which no DLL may overlap; empty if unknown
     SxsLoadFailure* failure = nullptr; // written when a DLL was read but not loaded; valid after a 0 return
+    /// True for a DLL the caller maps itself after the folder was searched: a
+    /// built-in one. An import of such a name is never read from the folder,
+    /// and `/LIB` cannot replace it. Null when no name is taken.
+    bool (*built_in)(const char* dll_name, const void* ctx) = nullptr;
+    const void* built_in_ctx = nullptr;
 };
 
 /// How deep a side-by-side dependency chain may go: the .exe is
@@ -149,10 +155,29 @@ inline constexpr u64 kSxsMaxDllBytes = 64ull * 1024 * 1024;
 /// Total bytes this module will hold in its refcounted LRU file cache.
 /// When a new load would exceed the budget (or all cache slots are
 /// full), unreferenced (`ref_count == 0`) entries are evicted in LRU
-/// order before refusing the load. Bounded to 80 MiB inside the 128 MiB
-/// (`kKernelHeapMinLimitBytes`) every machine's heap may reach, so boot
-/// state plus a concurrent ~24 MiB `peexec_buf` read stay under the limit.
-inline constexpr u64 kSxsCacheBudgetBytes = 80ull * 1024 * 1024;
+/// order before refusing the load. Five eighths of what the kernel heap may
+/// reach (`mm::KernelHeapLimitBytes`): 80 MiB inside the 128 MiB of the
+/// smallest machine, so boot state plus a concurrent ~24 MiB `peexec_buf` read
+/// stay under the limit, up to 320 MiB from 2 GiB of memory on.
+inline constexpr u64 kSxsCacheMinBudgetBytes = 80ull * 1024 * 1024;
+inline constexpr u64 kSxsCacheMaxBudgetBytes = 320ull * 1024 * 1024;
+constexpr u64 SxsCacheBudgetBytes(u64 heap_limit)
+{
+    const u64 budget = heap_limit / 8 * 5;
+    if (budget < kSxsCacheMinBudgetBytes)
+        return kSxsCacheMinBudgetBytes;
+    return budget < kSxsCacheMaxBudgetBytes ? budget : kSxsCacheMaxBudgetBytes;
+}
+
+/// What one process may hold of that cache, in files and in bytes. A file in use
+/// cannot be taken back, so a fifth of the bytes always stays for the others.
+/// 64 MiB (the largest single DLL) on the smallest machine, 80 MiB from 640 MiB
+/// of memory on, at most 256 MiB.
+inline constexpr u32 kSxsProcessFiles = 48;
+constexpr u64 SxsProcessBytes(u64 heap_limit)
+{
+    return SxsCacheBudgetBytes(heap_limit) / 5 * 4;
+}
 
 /// Derive the search directory from the path an image was read
 /// from. `image_path` is a FAT32 path with either shape the
@@ -166,11 +191,12 @@ bool SxsSourceFromPath(u32 volume, const char* image_path, SxsSource* out);
 /// append it to `set`. Returns the DLL's base VA, or 0 on any miss
 /// or refusal (not found, too large, guard denied, malformed,
 /// set full). Idempotent: a DLL already present in `set` under
-/// that name returns its existing base without re-reading it.
+/// that name returns its existing base without re-reading it. A DLL
+/// that is being unloaded does not count as present.
 u64 SxsLoadNamed(const SxsSource& src, const char* dll_name, duetos::mm::AddressSpace* as, const DllSet& set);
 
 /// Satisfy `image`'s imports from the source directory, recursively.
-/// For each imported DLL name not already in `set`, tries
+/// For each imported DLL name neither in `set` nor built in, tries
 /// `SxsLoadNamed`; on success, recurses into the newly loaded DLL's
 /// own imports. Returns the number of DLLs loaded.
 ///
@@ -195,15 +221,17 @@ u64 SxsCacheBytes();
 /// Active entries currently held by the SxS file cache.
 u32 SxsCacheEntryCount();
 
-/// Decrement the refcount for a previously cached SxS DLL buffer.
+/// Decrement the refcount for a previously cached SxS DLL buffer. Images a
+/// load handed out are released by core::DllUnload / ProcessReleaseDllImages.
 /// Safe to call with pointers not owned by the SxS cache (no-op).
 /// Entries whose refcount reaches zero become eligible for LRU eviction.
 void SxsCacheRelease(const u8* bytes);
 
-/// Evict all currently unreferenced (`ref_count == 0`) entries from the
-/// SxS file cache, freeing their backing buffers and returning the number
-/// of entries evicted.
-u32 SxsCacheEvictUnused();
+/// Shrinker for mm/reclaim: bytes held by entries no process has mapped, and
+/// the call that frees them, least recently used first, until `request.bytes`
+/// are free. Returns the bytes freed. Entries in use are never touched.
+u64 SxsCacheUnusedBytes();
+u64 SxsCacheEvictUnused(const mm::ReclaimRequest& request);
 
 /// Derive the plain DOS 8.3 short name for `name` (e.g. "UnityPlayer.dll"
 /// -> "UNITYPLA.DLL").

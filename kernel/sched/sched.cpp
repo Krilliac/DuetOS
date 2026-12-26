@@ -6002,6 +6002,12 @@ void RecordExitedTaskCpuTicksLocked(const Task* task)
     // Leaving critnest > 0 across the post-switch onto a different
     // task would silently disable preemption forever on this CPU.
     KASSERT_WITH_VALUE(cpu::CriticalNesting() == 0, "sched", "SchedExit with critnest != 0", cpu::CriticalNesting());
+    // Give up the user mutexes this thread still holds before its handle is
+    // signalled below: who waited for the thread may ask for one of them next,
+    // and must not have to wait for the reaper. Interrupts are still on, because
+    // the callbacks wake waiters and can free the last reference to a mutex. The
+    // reaper detaches the ledger again and finds it empty.
+    (void)SchedAbandonOwnedByTask(Current());
     arch::Cli();
     Task* self = Current();
     // Precondition: SchedExit runs in a dispatched task's context, so
@@ -9451,6 +9457,7 @@ void EmitTask(const Task* t, SchedEnumCb cb, void* cookie, bool is_running)
     info.priority = static_cast<u8>(t->priority);
     info.is_running = is_running;
     info.has_process = (t->process != nullptr);
+    info.desktop_turn = (t->process != nullptr) ? t->process->desktop_turn : 0;
     // ABI flavour of the owning image, read off the Process rather
     // than guessed from the name. `pe_image_base` is recorded by
     // SpawnPeFile after PeLoad and is zero for every non-PE process,
@@ -10086,6 +10093,7 @@ core::ErrorCode SchedSnapshotTasksStopped(SchedTaskInfo* out, u32 capacity, u32*
             info.ticks_run = t->ticks_run;
             info.wakeups = t->wakeups;
             info.owner_pid = t->process != nullptr ? t->process->pid : 0;
+            info.desktop_turn = t->process != nullptr ? t->process->desktop_turn : 0;
             info.state = static_cast<u8>(t->state);
             info.priority = static_cast<u8>(t->priority);
             info.is_running = __atomic_load_n(&t->on_cpu, __ATOMIC_ACQUIRE) != 0;

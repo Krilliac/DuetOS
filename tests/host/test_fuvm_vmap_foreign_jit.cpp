@@ -70,6 +70,10 @@ core::Result<PhysAddr> AllocateFrame()
     g_m.next_frame += kPageSize;
     return f;
 }
+core::Result<PhysAddr> AllocateUserFrame()
+{
+    return AllocateFrame();
+}
 
 void FreeFrame(PhysAddr) {}
 

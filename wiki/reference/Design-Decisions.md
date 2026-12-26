@@ -10880,7 +10880,8 @@ writes. The installer/DuetFS registration + a runtime soak gate the default
 flip (Roadmap).
 
 **Detail.** The self-test snapshots the registry count and rolls back only its
-own appended test regions (`TruncateOwnedRegions(snap)`), so it no longer
+own appended test regions (since 2026-12-21 by serial, `BlockOwnedRegionRollback`;
+see the b1-install disk installer entry), so it no longer
 clobbers the production registrations that now precede it. Region table bumped
 16 → 32 (two entries per partition volume + RAM devices + headroom).
 
@@ -16401,7 +16402,7 @@ A slot owned when the reprogram runs aborts the re-init; its ownership is never 
 
 The JS engine allocates from one bump arena with no garbage collector, so before DP-13 every closure call's Env, arguments and temporaries stayed allocated until the eval ended. About 3,000 calls exhausted a 256 KiB tab arena. Each closure call on the iterative `Call` frame path now runs in an arena scope (`kernel/web/js/arena.h`). The scope is rewound on return only when the arena can show that no pointer into it survives:
 - **Write barrier:** `Arena::NoteMutation` in the `object.cpp` container primitives and the few direct writers. A store into a container older than the scope keeps the scope.
-- **Host code:** `Arena::Poison` at host callbacks and host property hooks keeps this scope and every enclosing one.
+- **Host code:** `Arena::Poison` at host callbacks and host property hooks keeps this scope and every enclosing one. Since 2026-12-23 a callback or host kind can opt out (`JsFunction::hostNotes`, `HostKindNotes`) and note what it keeps itself; the DOM binding does, and one timer callback or event dispatch is a turn (`Arena::TurnBegin`) that is released when nothing was kept. Poisoning at every DOM call had made each tick and click permanent, which ended page scripting after some hundreds of them. See [Web Engine](../kernel/Web-Engine.md#js-arena-call-scopes-dp-13).
 - **Pinned allocations:** `Arena::Pin` on the frame stack, the argument stack and the RegExp scratch. A release never rewinds below the pin watermark.
 - **Results:** a returned object, function or symbol anywhere in the scope's range `[mark, Used())` keeps the scope, even below the pin watermark. A pin taken partway through a call can leave a result below the pin while the property tables and strings written into it afterwards sit above it. A first review cycle caught exactly that use-after-free in a check that only looked at the releasable range. A returned string is moved down to the new top. An abrupt exit keeps the scope.
 
@@ -17163,7 +17164,7 @@ Rejected:
 - Hand-maintaining a second font table. `tools/build/gen-duet-term-font.py` derives it from `font8x8.cpp` and a host test compares all 256 codes with `Font8x8Lookup`.
 - Replacing the kernel `Terminal` app now. `duet-term` has no launcher entry, no signals and no selection yet (Roadmap, Terminal emulator); it is started on demand and the built-in terminal stays the default.
 - Posting `Ctrl+C` to a ring-3 window as `WM_CHAR` `0x03`. Every other Ctrl chord arrives as the plain character with `VK_CONTROL` down in `SYS_WIN_GET_KEYSTATE` (`KbdReaderTask` posts `WM_CHAR` only for `0x20..0x7E`, Enter and Backspace); one chord with a different encoding would be a special case in every client. `Ctrl+C` now takes the same path (fix cycle 1: the ring-3 branch of the chord used to end in the chord's `continue`, which dropped the key).
-- Starting `duet-term` from the console `usershell` (a `/bin/duet-term` ramfs node). The shell starts programs with `DUET_SPAWN_FLAG_LEAST_PRIV`, which leaves `kCapSerialConsole`, `kCapFsRead`, `kCapFsWrite` and `kCapSpawnThread` (`ApplyLeastPrivilegeIfRequested`); the terminal also needs `kCapInput` for modifier state and the clipboard. Widening what the shell hands out is a privilege decision, not a launcher. `svc start duet-term` in an administrator kernel shell stays the start path until the launcher entry on the Roadmap.
+- Starting `duet-term` from the console `usershell` (a `/bin/duet-term` ramfs node). The shell starts programs with `DUET_SPAWN_FLAG_LEAST_PRIV`, which leaves `kCapSerialConsole`, `kCapFsRead`, `kCapFsWrite` and `kCapSpawnThread` (`ApplyLeastPrivilegeIfRequested`); the terminal also needs `kCapInput` for modifier state and the clipboard (superseded 2026-12-21: the program in front needs no capability for either, see "Key state and clipboard"; the other missing capabilities still rule this out). Widening what the shell hands out is a privilege decision, not a launcher. `svc start duet-term` in an administrator kernel shell stays the start path until the launcher entry on the Roadmap.
 
 ### CI guards are invoked explicitly and pinned by a wiring contract (2026-12-19, fleet B1)
 `check-workflow-contexts.py`, `vmm-parser-vectors.py`, `test-gpt-image-lfn.py`, `check-smoke-line-atomicity.py`, the hosted Rust tests (`cargo-host-test.sh`), the Rust 802.11 cargo-fuzz harness and duet-pkg had no CI caller. `check-workflow-contexts.py` now runs in its own `.github/workflows/workflow-lint.yml` and is not a `build.yml` job (the Rejected list says why). `build.yml` runs each of the rest in a named job (`ci-guards`, `rust-host-tests`, `pkg-host-tests`, `fuzz`). `tools/test/test-ci-guard-wiring-contract.py` fails if a job in either workflow drops its invocations, a `build.yml` guard job leaves the publish gates, or a guard job sets `continue-on-error`. The split verdict-write check runs as a ratchet (`--gate --max-verdict N`, N = the count on main) because converting every site is a separate userland change.
@@ -17364,7 +17365,7 @@ Rejected:
 
 **CI builds every preset flag.** `tools/test/test-ci-preset-coverage-contract.py` fails when any (cache variable, value) set by a CMake preset is compiled by no preset a workflow names. The flavor matrix gained `x86_64-debug-ubsan-trap`, `x86_64-debug-san` and `x86_64-release-karl` (build and bringup smoke) plus `x86_64-debug-redteam` and `x86_64-debug-conv` (build only). `DUETOS_KARL_SEED` is `github.run_id` at job scope, so a red KARL run is reproducible. Rejected: a weekly-only schedule for flavor coverage (a flag compiled weekly can sit broken for six days of PRs).
 
-**Rolling publish waits for aarch64, fuzz and the flavor matrix.** Owner decision 16: `publish-rolling` and `pre-publish-lifetime-snapshot` need `build-aarch64`, `fuzz` and `build-flavor-matrix` as well as the earlier gates. The brief recommended leaving fuzz out because a fixed 90 s libFuzzer budget can find pre-existing bugs nondeterministically; the owner decision includes it, so it is gated. `gfx-clean-smoke` is not gated until it has green main runs. Pinned by `tools/test/test-publish-rolling-gate-contract.py`.
+**Rolling publish waits for aarch64, fuzz and the flavor matrix.** Owner decision 16: `publish-rolling` and `pre-publish-lifetime-snapshot` need `build-aarch64`, `fuzz` and `build-flavor-matrix` as well as the earlier gates. The brief recommended leaving fuzz out because a fixed 90 s libFuzzer budget can find pre-existing bugs nondeterministically; the owner decision includes it, so it is gated. `gfx-clean-smoke` was not gated until it had green main runs (gated on 2026-12-23, see that entry). Pinned by `tools/test/test-publish-rolling-gate-contract.py`.
 
 **diff-boot-smoke is blocking on the QEMU rows (owner decision 16).** The matrix did not converge on main for three reasons, all fixed in `filter_canonical` of `tools/test/diff-boot-smoke.sh`: values that legitimately differ between healthy configs (`phase=... t=... dur=...ms|cyc(pre-clock)`, `heap_used/heap_free/frames_free`, `stack canary randomized (source=rdseed|tsc-mixed)`), the legacy-only `[boot] DuetOS kernel reached long mode.` line, and COM1 lines torn by another CPU (`[smoke] sched stats at entry:` / `entered SleepAndExit` followed by a klog stamp). A real divergence is still a changed, missing or extra sentinel. Evidence on Node1: the old filter diverged A vs B and A vs C (rc 2, run `b2-db1`); the new filter converges A-C. An advisory row (Bochs D) no longer feeds the rc=3 skip mapping, so a missing Bochs cannot turn the matrix into a skip. `DUETOS_DIFF_PROFILE_SCRIPT` / `DUETOS_DIFF_BOCHS_SCRIPT` replace the row runners, and `tools/test/test-diff-boot-smoke-rc.py` pins the rc mapping with stubs (Bochs fail or diff gives 0, QEMU row failure 1, QEMU A/B diff 2, QEMU skip 3). The job dropped `continue-on-error`; any non-zero verdict is `exit 1` (a skip is a failure there, the job installs every prerequisite). Rejected: keeping the job advisory until Bochs logs (a Bochs fix is not needed for the QEMU rows to gate), and normalising whole sentinel families away (that would hide real divergences). Bochs row D stays advisory; its exit row is in the Roadmap. `clang-tidy` stays advisory.
 
@@ -18188,7 +18189,7 @@ Rejected:
 
 ### Web engine: native Promise and a microtask queue, drained by the embedder (2026-12-20, L22-web-engine)
 
-`Promise` is a native object (`JsHostKind::Promise`, `kernel/web/js/promise.cpp`), not a JS prelude: an AST node costs about 170 bytes against a 256 KiB tab arena, so a prelude would not fit. Settling a promise turns its reactions into `Microtask` nodes on a FIFO owned by `Interp` (at most 4096 queued, drained nodes go to a free list). The embedder drains the queue at a checkpoint: the end of `JsEval`, the end of `JsDomContextRunScript` (so also `JsRunOnDocument`), after EVERY timer callback in `JsDomContextRunTimers` (the HTML microtask checkpoint) and after each host event dispatch. Each drained job costs one step from `Interp::stepBudget`, so a self-requeueing chain ends with Timeout and keeps its remaining jobs for the next checkpoint. Enqueue calls `Arena::Poison()` and reaction or value writes call `NoteMutation`, so DP-13 call scopes never rewind live promise state.
+`Promise` is a native object (`JsHostKind::Promise`, `kernel/web/js/promise.cpp`), not a JS prelude: an AST node costs about 170 bytes against a 256 KiB tab arena, so a prelude would not fit. Settling a promise turns its reactions into `Microtask` nodes on a FIFO owned by `Interp` (at most 4096 queued, drained nodes go to a free list). The embedder drains the queue at a checkpoint: the end of `JsEval`, the end of `JsDomContextRunScript` (so also `JsRunOnDocument`), after EVERY timer callback in `JsDomContextRunTimers` (the HTML microtask checkpoint) and after each host event dispatch. Each drained job costs one step from `Interp::stepBudget`, so a self-requeueing chain ends with Timeout and keeps its remaining jobs for the next checkpoint. Enqueue calls `Arena::RetainForTurn()` (`Poison()` outside a host turn) and reaction or value writes call `NoteMutation`, so DP-13 call scopes never rewind live promise state.
 
 Rejected:
 - A JS prelude implementing Promise: too large for the tab arena.
@@ -21005,3 +21006,910 @@ Ruled out:
   pass while the login gate is up.
 - Letting the GUI fuzzer keep the new right: `gui-fuzz=` boots call
   `AuthRestrictPowerToAdmin`, so a random click cannot end the run.
+
+## 2026-12-23: shell commands read whole files through one streaming reader or refuse
+
+`sha256sum /disk/0/BIG.TXT` printed the digest of the first 512 bytes and
+exited 0: every path FAT32 volume 0 did not know went into a 512-byte stack
+buffer. `VfsStreamNode` / `ShellStreamFile` now stream any mount to a sink;
+a command that needs the body in one piece loads it onto the heap
+(`ShellFileBody`, 256 KiB; `cmp` 4 MiB), one that keeps a line table takes
+4096 lines. Past a limit, or on a failed read, the command says so and sets
+`$?`. A builtin pipe carries 256 KiB: the capture buffer and the private
+tmpfs file are heap blocks (public `/tmp` files keep their 512-byte static
+slots), and more output is refused. A script may hold 16 control blocks open
+per invocation chain, `source`d scripts included, checked before its first
+line: each block recurses the interpreter on a 128 KiB stack.
+
+Ruled out:
+
+- Clamped reads. Only `motd`, `truncate` (tmpfs) and `cp` (asks for one byte
+  more than it takes) may still use `ReadFileToBuf`.
+- Sizing a buffer from the size a file system claims: a three-byte file can
+  claim 2^50.
+- A per-script block limit: eight nested `source` levels would multiply it.
+- Judging a claimed file size by the superblock: it comes from the same
+  untrusted volume. The device's sector count is the limit.
+- Trying FAT32 volume 0 first for every command: `source` runs
+  `/etc/profile` at boot, and a disk must not be able to supply it.
+- Ending a drsh command on the client's FIN: a half-closed client still reads,
+  so the command's result would be lost. Only a reset or a connection closed in
+  both directions stops it (`SocketConnectionGone`).
+
+## 2026-12-24: kernel core and Linux ABI hardening (lane v-cve-linux)
+
+- **A zeroed `SpinLock` is unowned.** `owner_cpu` is stored as CPU number + 1
+  (`SpinLockOwner`), because the owner decides `Deadlock` / panic and a ticket
+  is taken before the owner is written. Ruled out: a default member
+  initialiser `= 0xFFFFFFFF`. It does nothing for objects that are memset or
+  cast from zeroed storage (`Process`, `KEvent`), and every canonical-zero
+  check would have had to learn a second "empty" pattern.
+- **A spawned child joins its creator's cgroup in `kernel/proc/spawn.cpp`**
+  (`SpawnPublishPrimaryTask`), through `proc/cgroup` and not through the Linux
+  cgroup layer: `spawn.cpp` may not include a subsystem. The price is that a
+  refused native spawn is not counted in `pids.events`.
+- **`cgroup.procs` re-checks the target's lifecycle after the attach** instead
+  of holding the target's `vm_transaction_lock` across it
+  (`ScopedProcessRuntimeAccess`): same result, no sleeping mutex under the
+  write path, no self-deadlock question when a process attaches itself.
+- **One lock (`g_tree_lock`) ties a cgroup's table slot to its sidecar state.**
+  Ruled out for now: a creation generation on `CgroupNode` checked at every
+  use of `g_ext_states[]`; it needs the table lock inside `g_ext_lock` at about
+  fifteen sites. A removal count per slot, under `g_tree_lock`, is enough for
+  the one caller that drops the lock between check and store (`io.max`).
+- **`clone` / `clone3` refuse what they do not implement**, including
+  `CLONE_PIDFD` and `CLONE_CLEAR_SIGHAND`, which the audit item did not name:
+  a dropped flag is a promise the caller believes. `CLONE_PARENT` and
+  `CLONE_PTRACE` too. `CLONE_IO`, `CLONE_UNTRACED` and `CLONE_DETACHED` are
+  accepted without effect: the caller loses nothing by it. `clone3` refuses
+  `CLONE_DETACHED`, as Linux does.
+- **`ElfAdmit` is the one place that refuses an ELF for its content**, and
+  both `execve` paths call it before their point of no return. Ruled out:
+  a W+X value in `ElfStatus` (validation would then depend on policy) and
+  asking the guard twice (two prompts for one program). The layout (segment
+  span, stack, entry points, linker over the program) is part of it since
+  2026-12-24: `PlanElfLayout` decides it once, for `ElfAdmit` and `ElfLoadEx`.
+  Its price: the caller must fix `stack_pages` and the bases before it asks.
+  The frame budget is part of it too (`TooLarge`, `-ENOMEM`). Shared pages are
+  counted once in one pass over the segments, which is exact in the ascending
+  order that ELF demands; out of order it can only count too many. Ruled out:
+  sorting the headers first, which needs a heap block for up to 65535 of them.
+- **The fs write-rate guard is about destroyed files, not about speed.** It
+  killed every copy, unpack or download above 16 MiB in a second. A window now
+  trips on overwritten bytes above its cap (as before), or on all bytes above
+  its cap once more than 8 existing files (`kAuthorizationFsExistingFileCap`)
+  were deleted, replaced, cut or opened for in-place writing in it. Where
+  writes were counted already, the byte totals that trip are the old ones, so
+  no program is killed for them that was not before; Win32 writes to DuetFS and
+  RamVol, which nobody counted, now are. Given up: the attack on 8 files or
+  fewer per window. The file is judged at open (`kLinuxFdFlagFreshFile`,
+  `GuardState`) by its size and not by who created it: `CreateFileW` closes the
+  handle that made the file and opens a second one, which the first version
+  took for an old file. So a program that sizes its new file first and then
+  fills it counts as new data. An existing file counts once per handle, not
+  once per cut: nine cuts of one log used up the limit. Ruled
+  out: exempting new files alone ("write an encrypted copy, unlink the
+  original" would pass); charging deletes by bytes (kills `rm`, and `mv` and
+  `gzip` of one large file); a file count without bytes (kills `rm -r`);
+  raising the caps (a fast disk meets any number); counting only deletes (a few
+  bytes written into each original ruin it as well).
+
+## 2026-12-24: Direct3D colours round at 0.49, D3D9 draws on the shared rasterizer (w-d3d)
+
+`dxr_pack_rgba` and `dx_bb_clear_rgba` cut a colour to its byte. A flat
+255 came out as 254 wherever interpolation landed a hair below 1 (599 of
+4,096 pixels in the host test), and a clear of 32/255 gave 31. Both now add
+0.49 before the cut (`dxr_unorm8`). Direct3D 9 draws went through integer
+rasterizers of their own, without depth, clipping or textures; they now go
+through `dxr_raster_shader_tri`, moved half a pixel, because Direct3D 9
+puts pixel centres at whole numbers.
+
+Ruled out:
+
+- Rounding at 0.5. A colour half way between two steps (0.5 is 127.5) would
+  then flicker between them from pixel to pixel. 0.49 stays inside the 0.6
+  of a step that Direct3D allows, and gives a step and a half-step the same
+  byte whichever side of it the last bit fell on.
+- Different rounding for clears and draws: a clear and a quad of one colour
+  would show a seam. That holds for clears on the Vulkan tape too
+  (`ctx_ClearRenderTargetView`, `vkCmdClearColorImage`).
+- A second D3D9 rasterizer with depth and textures: one triangle loop has
+  one fill rule and one set of bugs.
+- Drawing D3D9 without the half-pixel offset: pretransformed (`XYZRHW`)
+  rectangles would lose their first row and column or gain one.
+- Dropping a shader whose decoded form does not fit the heap, with creation
+  reported as a success: the draw then shows something else. It runs from
+  its bytecode, or creation returns `E_OUTOFMEMORY`.
+
+## 2026-12-23: an NTFS file is a record plus its sequence, checked where it is used (v-cve-fs)
+
+Record numbers and clusters are reused first-fit. A handle to a deleted file
+read the next file's clusters, a write could land in the file that took the
+record, and a stale directory entry made a delete free another file. Every
+access from outside the driver now names record and sequence, and the driver
+compares them under the lock of that access: `NtfsReadByReference` for reads,
+`expected_sequence` on write and truncate, the entry's sequence in delete,
+rename and directory lookups. A delete gives the record its next sequence.
+See [NTFS](../filesystem/NTFS.md#references-and-reuse).
+
+Ruled out:
+
+- Checking the sequence in the caller and then calling the driver with the
+  record number: the check and the access are two lock holds.
+- `NtfsReadMftRecord` + `NtfsResolveData` + `NtfsReadFile` outside the driver,
+  for the same reason. They stay for the driver, the fuzzer and tests.
+- Treating sequence 0 as "do not check" on a writable volume. Only
+  `kAnySequence` (not a u16) skips the check, and only driver-internal
+  callers pass it.
+- Deferring the delete until the last handle closes: no route keeps a count
+  of open NTFS handles, and the new sequence makes the handle fail instead.
+- Counting links in this change. A file with more than one name is refused
+  by delete and rename until link counting exists.
+- Taking a bound for a walk under a driver lock from the image alone (NTFS
+  total sectors, ext4 group count): the device's size is the limit.
+- Small `duetfs_readdir` pages as the normal case. Each call validates the
+  whole directory, so walkers ask for `kReaddirMaxEntries`, or make one call
+  when they keep only the first entries. `DirPage` goes smaller only when the
+  heap has no block of that size.
+
+### Disk installer: embedded kernel in release images, typed confirmation, own task (2026-12-21, b1-install)
+
+- Every `x86_64-release*` preset embeds the stage-1 kernel (`DUETOS_INSTALLER_KERNEL_EMBED=ON`). The ISO grows by about 24 MB; without it the published image could only produce a disk that does not start.
+- `Install()` refuses before the first write: no kernel or loader, unsuitable disk, disk in use, disk or session changed since the confirmation. The rules live in the pure header `fs/installer_plan.h`, so the list a person sees and the check that guards the write are the same function.
+- "Started from install media" is stated by the ISO's menu (`install-media=1`), never inferred. Any other boot counts as one from an installed disk, and every disk that could hold the running system is refused with no override. From the ISO an old install on a disk is only `Mounted`, and `--replace` is the opt-in.
+- The ISO's own disk is recognised by its volume id `DUETOS_INSTALL` and needs `--replace-media`. A disk where that check, or the read of its first sectors, fails is refused with no override: a read error must not turn the install stick into an ordinary target.
+- Progress and rest come from the lowest loop that does the work: `Fat32FormatForGeneration` calls back after every write, a copy after every chunk. Reporting between the steps left the formats of a 500 GB disk silent for a minute.
+- The erase is confirmed by typing `ERASE <disk name>`, checked against the input channel, console session and auth generation that asked.
+- The install runs on its own task, which binds itself to the asking line's input channel. The write grant and `CallerMaySpendInstallGrant` are unchanged.
+- An install takes `/esp` and `/system` over only from an earlier install of the same session, known by its `mount_seq`; any other mount there refuses the install before the first write. An open FAT32 volume makes its disk "in use" without a mount point.
+- Owned-write regions carry a registration serial, and `BlockOwnedRegionRollback(mark, handle)` removes by serial and device. The table reuses freed slots, so cutting it back to an earlier length left the disk of a failed install on the allow-list. The mark is taken, and rolled back, inside the storage-pass hold: a row that another pass added for the same disk while the install waited is not the install's.
+- Every copy an install promises must arrive, or the install fails and the slot record is not written. The disk of an unfinished install stays installable for the session by its block generation, not by what is on it.
+- Slot record, install note and install records are written last, in this order, and a failed install deletes them. The selection rule stays strict instead: an unrecorded volume with install files beside a recorded one still selects nothing, because a real install that predates records looks the same as a failed one.
+- The shell's `mount -t` table knows a mount by its `mount_seq` and drops rows whose mount is gone. The installer does not call into the shell for this: a hook would tie the file system layer to one front end.
+
+Rejected:
+- Taking a missing `slot=` as "started from install media": the installed menu's legacy entry has none, and GRUB falls back to that entry by itself.
+- Trusting the selected system volume alone: with two installs attached nothing is selected.
+- Reading the kernel back from the boot ISO instead of embedding it: needs an ISO9660 reader and a trusted way to tell which medium was booted.
+- A y/N prompt: one stray key would erase a disk.
+- "Installed" with a line for each missing copy: the missing one may be the fallback that the next failed boot needs, and a disk that drops a file after three retries will drop more.
+- Closing the first disk's volumes when a second install moves the mount points: one of them may be the selected system volume, which holds the session's settings.
+- A blocking prompt that reads keys inside the command: the shell line is shared by the keyboard, COM1 and drsh, and the desktop would stop.
+- Letting the worker inherit authority without a channel binding: an unbound task counts as local keyboard input, so a COM1 line would gain the keyboard's rights.
+
+## 2026-12-23: a drsh client that left is found by sending it data (v-small-kernel)
+
+A client's FIN is the same for a close and a half-close, so a command from a
+client that closed used to hold the shell channel until `drshd stop`
+(FL-1223-drsh-fin). Once the FIN is in and a command is still running, the
+stop hook hands the transport one empty `CHANNEL_DATA` frame about once a
+second; the peer's reset (or a loopback pair's broken pipe) ends the command.
+
+Ruled out:
+
+- TCP keep-alive probes after the FIN: a system whose program closed the
+  socket still acknowledges a keep-alive for as long as it keeps the orphaned
+  connection (60 s by default on Linux) and resets only real data.
+- A new frame type or a server Ping: existing clients treat anything but
+  `CHANNEL_DATA` on the shell channel as a protocol error while they wait for
+  a result, and a half-closed client could not answer a Ping.
+- Sending the frame with the blocking `WriteAll`: the hook runs inside the
+  command, possibly under a file system guard, and may not wait. `WriteSoon`
+  takes spinlocks only and keeps at most one frame the socket had no room for.
+- Probing a client that sent no FIN: an interactive client would see frames it
+  never saw before; a vanished one is the business of SO_KEEPALIVE.
+
+## 2026-12-24: small kernel repairs from review part 2 (v-small-kernel)
+
+- **QUOTA.DAT that could not be read is not written over.** A failed directory
+  read (or content read) at boot is logged and remembered; saves are refused
+  until one walk of the directory, read to its end, shows no such file. Ruled
+  out: a lookup next to a walk (with intermittent errors the lookup fails, the
+  walk works, and a file that is there counts as absent); treating a failed lookup as "no quota set" (the next `quota set` then
+  replaced the other mounts' limits), and loading the file later into a
+  running policy (it would overwrite what an administrator set meanwhile).
+- **The backend counts who uses a foreign volume.** Every successful
+  `Fat32MountForeignReadOnly` / `ExfatMountForeignReadOnly` is one claim,
+  counted under the backend's own guard; a mount that fails later and
+  `mount -u` give one back (`Fat32ReleaseForeignVolume` /
+  `ExfatReleaseForeignVolume`, tied to the volume's incarnation), and the last
+  one forgets the volume. They replace `Fat32ForgetVolumeAt` /
+  `ExfatForgetVolumeAt`. Ruled out: a scan in `fs/mount.cpp` before the call,
+  which a disk swap or a second mount of the handle overtakes; an "adopted or
+  new" answer from the backend, because a second mount can adopt the slot
+  after that answer and lost its volume when the first one failed; counting
+  mount-table entries at unmount, which misses a mount that has its volume but
+  no entry yet.
+- **MAP_FIXED credits everything its clear frees.** The frame-budget check of
+  an anonymous mmap counts the anonymous pages and the resident file-mapping
+  pages of the target (`AddressSpaceCountOwnedPages`); cgroup memory is still
+  credited for the anonymous ones only, since file pages were never charged.
+- **A DNS lookup without a place sleeps on the DNS event.** A query signals
+  only when it ended somebody's lookup (it pushed one out, or others had
+  joined it). Ruled out: a signal with every refusal; two waiters then wake
+  each other without a pause. Also ruled out: reading the event sequence
+  before the refused query, whose own signal would then end the sleep at once.
+
+### Laptop power, headphone jack, TPM shutdown and chipset watchdog (2026-12-21, b1-power-audio)
+
+- **UI reads never run ACPI methods:** `PowerSnapshotRead` copies the last sample; env-monitor is the only periodic sampler, and shell commands ask for a fresh one with `PowerSnapshotRefresh`.
+- **Headphone switch programs the new pin first:** the old pin is muted only after every required verb on the new route was answered, so a codec that stops answering leaves the sound where it was. A 2 s re-sense covers codecs without unsolicited events.
+- **TPM allow-list gained `TPM2_Shutdown`, CLEAR only:** `CommandBytesAllowed` checks the whole 12-byte command. `TPM_SU_STATE` stays refused because no resume path restores the PCRs. The command runs on its own thread and the power-off waits at most 1 s for it.
+- **Watchdog is opt-in; a panic holds it for the dump and then lets it run (2026-12-24):** every ending of the panic path calls `WatchdogPanicDone`, which starts one full countdown, so a kernel that panics, or notices its own hang and panics, is reset 64 s after its dump and an A/B slot falls back. `panic_wait=gdb` keeps the hold. This replaces "a panic is not reset" of 2026-12-21. The panic screen's endless wait for a key is therefore a step of its own (`BsodWaitForKey`) after all of these; inside `BsodRender` it hid them on every machine with a screen.
+- **A panic has one owner (2026-12-24):** the CPU that wins the compare-exchange in `PanicInProgressMark` dumps; every other CPU that panics or faults halts. Only the owner may call the dump finished, so `WatchdogPanicDone` asks `PanicOwnedByThisCpu`, also where a fault, a double fault, a wild RIP or an NMI cuts the dump short. Releasing from any CPU would put a 64 s limit on the owner's dump.
+- **The panic screen's key is a key that goes down after two seconds (2026-12-24):** with interrupts off, a key hit during the dump waits in the controller, and a held one repeats. Emptying the controller once was rejected: it does not stop the repeats. Code before the key wait must return on a machine that is still there (`TestExitSignal`, `PanicWaitForDebugger`).
+- **`khungtask` says the machine is alive, the tick interrupt reloads (2026-12-24):** the report must come from a task that cannot block, so not from the heartbeat. While that report is at most 1500 ticks old the timer interrupt reloads the timer every 16 ticks. Counting both in ticks takes the tick rate out of the margin: a starved VM whose ticks come 20 times late is not reset. `watchdog:max_reload_gap_ms` shows the longest gap.
+- **The watchdog's state says "off" only while the timer is certainly stopped (2026-12-23):** a panic or a debugger stop in the middle of a start or a stop still holds it.
+- **One way from a power button to a power-off (2026-12-23):** `PowerButtonPressed` serves the fixed and the `PNP0C0C` button, asks for no session and ends in `KernelHalt`. A press during a sleep transition belongs to the wake, and so does one within 3 s of env-monitor's first pass after it; a press that was waiting when the sleep ended is dropped (2026-12-24: the press is judged by when it happened, not by when it is drained).
+
+Rejected:
+- Sampling the battery from the taskbar with a time limit: the first compose after the limit would still run AML under the compositor lock.
+- Polling the TPM with a shorter transport timeout instead of a thread: another task may hold the TPM lock, and the TIS waits are shared with commands that need seconds.
+- Petting the watchdog from the timer interrupt without a condition: a machine whose threads are all stuck would still look alive. Hence the limit on the age of `khungtask`'s report.
+- A longer countdown instead (the TCO allows 613 s a stage): every real hang would wait as long, and the margin would still depend on the tick rate.
+- Leaving a panicked machine halted because "the dump matters more than the restart": the dump is out when the panic ends, and the NMI watchdog turns most hangs into a panic well before 64 s, so the chipset timer would hardly ever fire.
+- A hook table so that `arch/` and `diag/` need not include the driver's header for the hold, the tick and the panic ending: it puts writable function pointers on the panic and tick paths, and `traps.cpp` already includes `drivers/iommu/vtd.h`.
+- Petting it at the end of each heartbeat, "after its checks ran": the heartbeat reads block devices without a time limit, so one wedged USB stick would reset a working machine, and a slow first beat could do the same during a long boot.
+- Telling a wake press from a shutdown press by the Notify value alone (`0x02` against `0x80`): firmware does not keep to it.
+
+### msi.dll installs per user, with the caller's rights, or not at all (2026-12-21, c-msi)
+
+- **Decision:** `msi.dll` is ordinary user-mode code over `kernel32` / `advapi32`. It plans the whole package first and refuses it if any part is machine-wide, has a side effect it does not implement, or leaves the user's profile. `ProgramFilesFolder` maps to `AppData\Local\Programs`. It never overwrites an existing file, registry value or `Uninstall` entry; the product code is the package's own claim, so only an entry carrying msi.dll's `LocalPackage` mark counts as its own. That holds because no package may write below the `Uninstall` key, not even into its own entry; an uninstall removes the entry whole, with what the program added to it. Tables are checked against an allow-list, and a formatted text may only use properties the package defines. The cached package and `Uninstall` entry are written first and committed last.
+- **Why:** the database and cabinet are hostile input, and a half-applied package is worse than a refused one. Never overwriting means rollback and uninstall can only delete the product's own files and values, with nothing to save and restore across a crash. A deny-list of tables, or of the properties Windows sets at run time, misses the ones nobody thought of.
+- **Rules out:** an installer syscall or a wider launch profile for `msiexec`; running custom actions; `HKLM` or `Program Files` installs without an elevation path; skipping unsupported tables and reporting success.
+- **Revisit when:** the elevation broker can grant a launched installer write access, or a wanted package needs one of the refused tables.
+- **Addendum (2026-12-23, c-msi):** every "does it exist" callback of `MsiHost` answers there / not there / could not look, and only "file not found" is "not there". The installer deletes and writes nothing on "could not look". This rules out a lookup that returns a truth value: a full handle table read as "not installed" and the cached package of an installed product was deleted.
+
+### Key state and clipboard: foreground program, not a capability at launch (2026-12-21, b1-win32-gui-basics)
+
+`SYS_WIN_GET_KEYSTATE`, `SYS_WIN_CLIP_SET_TEXT` and `SYS_WIN_CLIP_GET_TEXT` left the static `kCapInput` table. The handlers (`CallerMayUseInputLocked`, `ForegroundInputAllowed`) serve a `kCapInput` holder, or the process that owns the active window; both the decision and the read happen under one hold of the compositor lock, under which the active window changes. Key state also reads 0 while any of the shell's or the kernel's own surfaces has the keyboard (`OverlayKeyboardOwner`, the one list, which the keyboard reader uses too), and for everyone during login and the secure screen (the key is sampled before that check, so a gate that closes in between hides it). A refusal returns 0 and is not a sandbox denial.
+
+The clipboard keeps two forms: the ASCII text with its history ring for kernel apps (`widget.cpp`) and the full UTF-8 text a Win32 program stored (`clipboard_utf8.h`, 32 KiB), wiped by every other clipboard change. A reader therefore gets line breaks and control bytes, and a reader that feeds a shell filters them itself: `duet-term` drops them (`filter_paste`), as the kernel Terminal does.
+
+The polled key table forgets every held key (`WindowInputReleaseAllKeys`) whenever the login gate, the secure screen or an elevation prompt reads the keyboard, because their key releases never reach the tracker. The image guard's prompt hands such releases back itself. The `WM_KEYUP` a window is owed is the business of `WindowHeldKeys` (m-overlays, above).
+
+Rejected:
+- A second table in `widget.cpp` for the window that got a press, and a second list of overlays: this lane had both until it met `WindowHeldKeys` and `OverlayKeyboardOwner` on main.
+- Filtering control bytes in the clipboard syscall for `duet-term`'s sake: an editor needs the line breaks it copied.
+- Granting `kCapInput` to launched programs: it also opens raw stdin, gamepad, cursor warping and foreground stealing, and a background program could log keys.
+- Counting a background read as a sandbox denial: games poll `GetAsyncKeyState` every frame and would be killed for losing focus.
+- New syscall numbers for Unicode text: ASCII is a subset of UTF-8, so 83 / 84 carry it without a second entry point.
+- Serving `kCapInput` holders behind the login gate so that the bare-metal `clipboard_smoke` row passes: the row waits for the sign-in and then reports SKIP, which the battery counts as skipped. A PASS for checks that never ran was rejected too.
+
+### DirectX structures: one layout header, checked against the SDK (2026-12-21, b1-win32-gui-basics)
+
+`userland/libs/dx_sdk_layout.h` holds the x64 layouts the d3d9, d3d12 and ddraw DLLs share with programs. The smoke programs include the mingw-w64 SDK headers and assert field by field that the two agree.
+
+Rejected:
+- Byte offsets in the DLL and the same offsets in the demos: both were wrong together and every check passed.
+- Including the mingw-w64 headers in the DLLs: they are built freestanding with clang for the MSVC target and have no Windows SDK on the include path.
+
+### Task dialog: refuse what cannot be shown (2026-12-21, b1-win32-gui-basics)
+
+`TaskDialog` waits for the user without a limit and returns `E_FAIL` when the prompt could not be shown. `TaskDialogIndirect` returns `E_NOTIMPL` for custom or radio buttons and for a config with a callback, which could veto a button. Rejected: a default answer, or a timeout like `MessageBox` has for headless smokes. A program reads either as consent the user never gave.
+
+## 2026-12-23: CI installs packages through one script, without recommendations
+
+Jobs ran into their 30 minute limit while a runner's mirror delivered 80 to
+160 kB/s. `tools/build/ci-apt-install.sh` replaces 24 copies of the apt loop; see
+the Packages entry in [Build System](../tooling/Build-System.md).
+
+Ruled out:
+
+- Raising the job limits: the download was the fault, and a limit that fits a
+  slow mirror hides a job that hangs.
+- `gcc-mingw-w64-x86-64` and `-i686`: they add the posix-threads compilers
+  (98 MB). The alternatives system picks the win32 one with or without them, so
+  the fixtures are built by the same compiler as before.
+- A cache of the `.deb` files: it would share the 10 GB of the repository's
+  cache with ccache. Take it up if 157 MB is still too much for a bad mirror.
+
+## 2026-12-23: The rolling publish waits for the gfx clean-frame smoke
+
+`gfx-clean-smoke` is in the `needs:` of `publish-rolling` and
+`pre-publish-lifetime-snapshot`. The entry "Rolling publish waits for aarch64,
+fuzz and the flavor matrix" left it out until it had green main runs; it passed
+in all ten main runs that have it (13 executions with the re-runs of other
+jobs), which was the condition of the Roadmap item.
+
+Ruled out:
+
+- Gating the tool smokes and the installer smoke too: `env-powerbtn-smoke.sh`
+  failed in two of those ten runs and passed on a re-run.
+
+### GDI+ draws through one layer per call (2026-12-21, g-win-draw)
+
+- **Decision:** `gdiplus.dll` sends opaque rectangles, ellipses and lines on a window to the kernel as shapes. Everything else (translucent colours, polygons, paths, pictures) is painted into one buffer of the touched rectangle, blended once over the pixels read back from the target, and written with one blit. A picture larger than the window's blit pool is flattened with the window's content and presented as its surface. `SYS_GDI_BITBLT_DC` therefore accepts the caller's own window as source; it reads the window's display list, never the screen.
+- **Why:** a window keeps 256 drawing commands and 64 Ki pixels. One command per scan line used that up with a single circle, and the oldest drawing vanished.
+- A call that cannot draw returns an error status. `uxtheme.dll` likewise says that no theme is active, instead of returning a handle whose drawing calls paint nothing: programs then draw their classic controls.
+
+Rejected:
+- Alpha in the kernel's shape commands: it needs a new system call number for something the DLL can do with the existing blits.
+- Reading the screen for the backdrop: it would show other windows to the program.
+
+### Direct2D outlines: one kernel command, not many lines (2026-12-22, g-win-draw)
+
+- **Decision:** `DrawEllipse` and `DrawRoundedRectangle` send one `DrawRoundedRect` command (wire kind 7). The kernel measures each pixel's distance to the edge and skips the hole in the middle. Only a shape turned by an odd angle is still sent as lines, with enough of them to stay within a quarter pixel of the curve.
+- **Why:** 12 lines to an ellipse were up to 7 pixels inside a circle of radius 200, and one line per corner cut across the round corners of the filled shape below.
+
+Rejected:
+- Enough lines for every shape: neighbouring lines overlap at their round ends, so a translucent outline would be blended two or three times and show as beads, and a large ellipse would take several batches.
+- Filling the outer shape and then the inner one: there is no colour that restores what was below.
+
+### Direct2D text: outlines filled in place, no shared rasteriser (2026-12-22, g-win-draw)
+
+- **Decision:** `d2d_glyph.cpp` reads glyph outlines from the registered chrome fonts and fills them straight into the target with exact area coverage. Its work space belongs to the target. `DrawText`, `MeasureText` and `HitTestText` all take their advances from the font.
+- **Why:** the 5x7 table on proportional advances of 3 pixels lost the stems of `i` and `l`, depending on the fraction of a pixel a letter starts at.
+
+Rejected:
+- `ttf_raster.cpp` and its glyph cache: their buffers are shared and need `CompositorLock()`, so a program that draws text would stall the desktop. They also place glyphs on whole pixels only and stop at 128 pixels.
+- A glyph cache per target: a small letter costs a few microseconds to fill, and the cache would be charged to every target.
+- Raising `kWinMaxPresentBytes` for 3840x2160: each present would take two 32 MiB blocks from a kernel heap that can be 128 MiB. `EndDraw` reports the refused frame instead.
+
+### Direct2D target pixels: whole pages, under a quota (2026-12-21, g-win-draw)
+
+- **Decision:** `d2d_syscall.cpp` takes each target's pixels from the frame allocator when it is created, up to 3840x2160, after charging them to the owner's slot quota and to its frame budget (`AddressSpace::kernel_pages`). Each target has its own lock and its own command buffers; the lock on the table is never held while pixels are drawn, copied or freed. This replaces the static slab of four 256x256 targets and its 256 KiB copy buffer, and with them the two entries above on slab shares and placement; the per-owner half and the system reserve stay, as counts.
+- **Why:** every window larger than 256x256 was drawn by the DLL's fallback (5x7 font, no rounded corners, no anti-aliasing), and 1.25 MiB of kernel memory was held on systems that never use Direct2D.
+
+Rejected:
+- `KMalloc` for the pixels: two targets take half of a small machine's 128 MiB kernel heap, and nothing charges them to the process.
+- One lock for all targets, given up between commands: a single text command can cover the target 256 times, and a process that exits would still queue behind every other program's drawing.
+- A larger static slab: 63 MiB of BSS for a feature most boots do not use.
+- Mapping the target into the process: the kernel draws into it while the program could change its pixels, and the mapping must outlive every handle error path. Reading back the changed rectangle is enough.
+
+### RAM above 1 GiB gets a second map and one opt-in allocator call (2026-12-21, b1-high-memory)
+
+Everything above the 1 GiB boot map was unusable. High RAM now has its own map in one PML4 slot, and only `AllocateUserFrame()` returns it. All other callers keep getting low frames.
+
+Rejected:
+- Making `AllocateFrame()` return any frame: page tables, kernel stacks and drivers all call it, and one missed driver would hand a 32-bit device a truncated address. An opt-in call fails safe: a caller nobody converted keeps working.
+- Moving the whole direct map to the new slot: every low address in the kernel image, boot code and drivers would change for no gain.
+- Mapping partly usable 2 MiB pieces with 4 KiB pages: it would recover about 4 MiB on a PC, at the price of page tables to build and a third leaf size to test.
+- One sharer-count table sized for all RAM: it costs 1 MiB of low memory per GiB at boot, though most frames are never shared.
+
+### Reclaim runs before an allocation fails, never inside a lock (2026-12-21, b1-high-memory)
+
+Unused DLL copies and clean file pages stayed in memory while program loads failed. `mm/reclaim` now drops them when free memory is low, and once more at the point where a user page would be refused.
+
+Rejected:
+- Calling the caches from inside `AllocateFrame()` or `KMalloc()`: both are called under spinlocks and from interrupts, and the page cache has a sleeping lock.
+- Reclaiming on the falling edge only, as the autonomic rule did: one pass may not free enough, and nothing ran again until memory had recovered by itself.
+- Writing dirty pages back to free them: the write itself needs memory and can fail. They become clean through the normal flush and can go then.
+- Dropping the wallpaper that is on the screen: the next frame would build it again at once.
+- Stopping when enough bytes were freed: they may sit in a heap run that is still partly used, so no frame comes free while clean file pages could still go. The caller's own need is asked again after every cache.
+- Releasing a DLL's file copy when the load ends: `DllUnload`, `GetProcAddress` and crash dumps read headers and exports from it for as long as the image is loaded.
+
+### Launched apps reach the disk through path grants, not caps or a new root (2026-12-21, b1-data-isolation)
+
+- **Decision:** an app started from Files, Start or `peexec` keeps `CapSetUserLaunch()` and the sandbox root.
+  `proc/user_launch` adds a two-entry table of FAT32 folders (own folder read-only, `/APPDATA/<id>` read and
+  write), checked where the VFS maps a process path. The data folder is named by SHA-256 of account and
+  program path.
+- **Why:** programs could not open the files beside them or save a setting. The mapping functions are the one
+  place all file syscalls pass, so a new route cannot forget the check.
+- **Rules out:** giving launched apps `kCapFsWrite` with a deny list, and checking grants per syscall.
+- **Folders in `/APPS`:** the path alone does not tell a file from a neighbour's folder, so the mapping looks the
+  entry up and refuses everything but a regular file (2026-12-22).
+- **Unlink is for files:** the FAT32 driver itself refuses a directory, not only the callers. Launched apps can now
+  reach it, and unlinking a full folder lost the clusters of what was in it.
+
+Rejected:
+- A FAT32 folder as the process root (`ProcessSetVfsRoot`): one root cannot hold two folders, and `X:\` and `/disk/0` would change meaning.
+- Grants on DuetFS or the RAM volume: DuetFS has symlinks, so a prefix there does not bound what a path reaches.
+- Granting the program's folder wherever it is: an installer in `DOWNLOAD` would read every other download, a program in the root everything.
+- Naming the data folder after the program: two programs called `SETUP.EXE` would share one.
+- A user switch that only clears the previous user's Notes: HexView, ImageView and Quick Look hold file content too. Every app that does needs a row in `kDesktopScrubHooks`; `tools/test/test-app-scrub-hook-contract.py` checks it.
+
+### One UI metrics table, derived colour roles, kerned fractional text, one scrollbar, splash without a band (2026-12-21, b1-type-chrome)
+
+- **Sizes come from `UiMetrics()` (`ui_metrics.h`), two constexpr rows picked by the live framebuffer width** (step 1 from 1600 px). `ChromeTextRoleHeight` reads its TrueType sizes there through `UiTextMetrics()`, which stays on the step-0 row (13 / 11 px) on every screen while `kUiTextFollowsStep` is false; the 14 / 12 px sizes are in the table and switch on with that one constant. Bitmap themes keep the 8x8 cell.
+- **Colour roles are functions of the `Theme`, not new palette columns.** Muted, disabled, `border_strong`, state washes, accent fill and on-accent are computed (`UiMutedInk`, `UiStateWash`, ...). The one stored addition is `Theme::accent_text`, set on the four themes whose accent is below 4.5:1 on their surface; 0 means "reuse the accent".
+- **Text is centred on the capital band** (`ChromeTextCenterY`), and `AppLabel` / `AppButton` clip to their bounds (`ChromeTextDrawClippedTo`). On the 8x8 path both behave as before.
+- **The text pen is 26.6 fixed point with `kern` format-0 pairs, and a glyph's ink goes at the pen plus its left side bearing on a quarter-pixel grid.** The rasteriser makes up to four bitmaps per glyph (one per horizontal phase) and `GlyphCacheKey` carries the phase. A glyph that cannot be rendered now takes its `hmtx` advance in the draw as it always did in the measure.
+- **Scrollbars: one painter, no track, pill thumb** in ink at alpha 128 on TrueType themes, minimum length from the metrics table; bitmap themes keep the slab pixel for pixel.
+- **App muted ink is `#8D99A7` / `#525E6B`** (4.5:1 or better on every client fill and on the wash, recess and selection surfaces over it; the first pair, `#8A96A4` / `#5C6876`, was 4.40:1 on a selected row of Duet and 3.95 to 4.4:1 on the light themes' washes and selected rows), and High Contrast gets its own `AppPalette` row (`high_contrast`, every text level at least 7:1).
+- **The splash repaints the wallpaper instead of clearing with a flat rectangle**, draws the Duet mark with arcs (no SVG set, no font needed), a per-phase progress bar and a caption in the theme's muted ink; `SplashDismiss` leaves the bare wallpaper.
+
+Rejected:
+- Storing every role as a `Theme` field: twelve tables times eight roles to keep in step by hand, when all but `accent_text` follow from ink, surface and accent by a blend.
+- An in-kernel WCAG contrast function to pick inks at run time: it needs the sRGB transfer curve (floating point or a 256-entry table) for a choice the theme tables already fix; the ratios are recomputed in host tests instead.
+- Picking `on_accent` by best contrast instead of the direction's luma rule (above 140 is dark): Violet would get dark text at 4.56:1 instead of white at 4.23:1, but the direction sets Violet and Blue filled buttons in bold white; kept as written.
+- Applying the step-1 text sizes now: tried live at 1920x1080, 14 px body text ran the lines of About, Settings and System Monitor into each other (their 12 px line pitch is their own), the stats pill over the last dock button and the dock clock's time over its date. The dock, the clock and the gadget cards now measure their text; the apps are restyled by their own lanes, and the sizes switch on after that.
+- Whole-pixel glyph placement (round the fractional pen per glyph, one bitmap per glyph): shipped first to keep the glyph cache small, and looked wrong in review. The bitmap went at the pen, so the left side bearing was dropped and both bearings fell to the glyph's right, and rounding added half a pixel either way: at 11 and 13 px one word showed gaps of 1 and 3 px ("DI SK", "APP S", "Tue sday", the clock's "06: 35"). Four phases cost up to four cache entries per glyph and size; the cache is first in, first out and bounded as before.
+- Reading `GPOS` for kerning: 76 KB of lookups against a 5 KB `kern` table that holds the same Latin pairs for these two faces.
+- Changing `ScrollbarThumbH`'s 6 px floor on every theme: the bitmap themes are meant to stay pixel-identical.
+- Showing the mark from the SVG set (`WallpaperSvgInit`): the set is initialised after the first splash frames and lives in `wallpaper.cpp`; four arcs draw the same mark from the first frame.
+- Giving the splash its own save-under buffer to restore pixels: `WallpaperPaint` already repaints the backdrop in about 2 ms and allocates nothing.
+
+### The wallpaper is built off the compositor lock, and freed when unused (2026-12-21, b1-glass-wallpaper)
+
+- **Decision:** a `wallpaper-build` task renders the Aurora picture and its blurred copy in bands on the system work pool, and takes the compositor lock only to publish. A compose never renders them; it shows the previous picture until the new one is there. Both are freed 3 s after the last compose that used them.
+- **Decision:** the blurred copy is built when a painter first asks for it, not with every picture.
+- **Decision:** the blur's vertical pass runs row by row over strips that fit the existing line scratch, not over a ring of rows.
+- **Why:** a theme change rendered both pictures inside the compose and froze input for that long; a plain theme kept two screen images of memory for nothing.
+- **Rules out:** work items that take the compositor lock (the submitter of a `ParallelRows` job may hold it), and using a cached picture without `BlurredReady()` / `PictureShown()`.
+
+Rejected:
+- Freeing at once on a theme change: switching through the themes in Settings would allocate and render on every step.
+- A 272 KiB ring buffer for the vertical blur: permanent memory for the same speed.
+
+### The desktop shows one System card and no text on the wallpaper (2026-12-21, b1-glass-wallpaper)
+
+- **Decision:** the gadget column is the clock and one System card (Processor, Memory, Up). Live / sleeping / blocked task counts, context switches and per-ABI process counts are for Task Manager and the shell.
+- **Decision:** no wallpaper paints text, and the topo rings on Amber are tinted from its accent.
+- **Decision:** `FormatUptime` spells its units ("3 h 12 min").
+- **Rules out:** a card with a fixed height; it follows its rows.
+
+### Review findings of joined lanes (2026-12-24, tidy-1)
+
+- **A data folder ends with its account's turn at the desktop.** Every launch grant records an epoch, and
+  `AuthLoginOn` advances it when a Local session opens for another account than the last Local one; an older
+  write grant matches nothing from then on. Rejected: advancing it where the desktop state is rebound
+  (`BindDesktopToSession`), because after `su` that runs only at the next use of Notes, Calendar or the browser,
+  so the old programs wrote on until then and the new user's own first programs lost their folder at it. Also
+  rejected: ending the programs (unsaved work is lost; that is the owner's choice), walking the process list to
+  strip grants (tables are read without a lock because they never change), and bringing the grant back when the
+  account returns (the program ran on the other user's screen in between). A refused write is an ordinary error
+  and no sandbox denial, because repeated denials kill the program.
+- **Accent text keeps its hue.** `ReadableTint` (`contrast.h`) moves an accent toward black or white until it reads
+  at 4.5:1 on the fill it stands on; headings, selected tabs, ABI pills and the dock's labels use it. One stored
+  `accent_text` per theme cannot do it: a light theme has dark clients and a dark one a cream client.
+  `Theme::accent_text` stays for icons, scrollbars and the Files sidebar. This replaces the 2026-12-21 rejection of
+  a contrast function in the kernel, which `contrast.h` had already overtaken.
+- **On the 8x8 path a clipped label ends at its last whole cell.** It used to run over the next key ("Both behave as
+  before", 2026-12-21, no longer holds).
+- **A change between light and dark shows the new picture's base colours at once**, not the old wallpaper, and the
+  picture goes on screen before its blurred copy is built. Rules out holding four screen images at a time.
+- **The high map keeps the 16 largest runs of RAM**, not the first 16. Rejected: a longer table, because
+  `HighMapContains` runs on every address translation.
+- **Direct2D has no pixel budget per batch.** A command looks at each pixel of its clip once at most, so a batch of
+  62 commands is bounded by 62 fills, and it can be stopped every 64K pixels. A bound in terms of the pixels drawn
+  does not exist: a wide stroke can look at millions and draw none. Letters whose layout position is saturated are
+  left out rather than drawn on top of each other.
+- **A boot log without a whole flavor banner fails the smoke** in all three drivers (`tools/test/boot-flavor.sh`).
+  Rejected: treating it as a build without self-tests, which switched their signatures off.
+
+### Loader and Win32 security fixes from the re-audit (2026-12-23, v-cve-win32)
+
+Nine findings of the security re-audit in the PE loader and the Win32
+subsystem, each with a host test that failed first. The owning pages have
+the detail (PE-Loader, Capabilities, RBAC-and-Elevation,
+Win32-Surface-Status); this entry records what the fixes rule out.
+
+- **Forwarder lookups have a budget** (`4 * images + 64` export lookups for
+  one import, all levels together). Ruled out: stopping at the first image
+  of a module name below the top level (a dead forwarder in a side-by-side
+  DLL would hide a good export behind it, which resolves today), and raising
+  or lowering the depth limit, which bounds the length of a chain and not
+  the number of chains.
+- **The list of unresolved imports belongs to one `PeLoad`**, allocated by
+  the spawner. Ruled out: a lock from reset to drain (it would serialise
+  every spawn, and a spawn that fails between the two would have to know
+  that it holds it).
+- **`DllUnload` gives the image's file back to the side-by-side cache**, on
+  every way out, and teardown and the spawner cover the images that never
+  pass through it. Ruled out: a "cache-backed" flag on `DllImage` (the cache
+  already answers by pointer, and a flag is one more thing to copy wrong).
+  One reference per image, released exactly once: a second release would
+  take another process's reference, since entries are shared.
+- **A cached DLL file is served only while it still is the file on the
+  volume**: named by mount, directory slot and slot generation, and retired by
+  a report from the FAT32 driver when the bytes change. Ruled out: trusting a
+  warm copy until eviction; comparing write times (the driver never updates
+  them, so a rewrite of equal size was served from the old copy without
+  limit); a content counter per file in the driver's slot table (it would grow
+  with every file ever written). The price is one directory lookup per load
+  and one short lock per file change.
+- **One process may use 48 files and four fifths of the bytes of that cache**
+  (128 files in all; five eighths of the kernel heap's limit, 80 to 320 MiB),
+  counted from the images it has loaded. The share is 64 MiB on a machine with
+  up to 512 MiB of memory and 80 MiB or more from 640 MiB on, so only on a
+  smaller machine is a program with 64 to 80 MiB of side-by-side DLLs refused
+  some that used to load. Ruled out: an owner per entry (entries are shared, so
+  there is none), a larger table alone (one process may map 96 images), and
+  lending the whole cache to the only user (a file in use cannot be taken back,
+  so the next program would be refused everything until the first one ends).
+- **An export lookup skips at most 64 unreadable names.** Ruled out: the full
+  scan of the table that one bad name used to cause.
+- **Setting the system locale needs `kCapFsWrite`; the Win32 diagnostic
+  dumps need `kCapSerialConsole`.** Ruled out: a rate limit instead of the
+  capability (the console is not the program's to write to at any rate).
+- **`TrackPopupMenu` waits cancellably.** Ruled out: cancelling from the
+  process-exit path, which runs only after the waiting thread is gone.
+- **`SYS_TOKEN_ADJUST` validates and writes PreviousState before the first
+  change**, from one snapshot, and has a distinct "too small" code (-2).
+  Ruled out: undoing the changes after a failed copy (an elevation prompt
+  cannot be undone). PreviousState therefore reports every listed privilege
+  as it was before the call, also when a LUID is listed twice.
+
+SeBackupPrivilege and SeRestorePrivilege were left mapped to `kCapFsRead` /
+`kCapFsWrite` here; the owner decided on 2026-12-24 (OD-31, below).
+
+## 2026-12-23: network re-audit: one copy at ingress, mapped addresses stay inside the host, tracking only where it decides
+
+Ten findings of the security re-audit in `kernel/net` (lane v-cve-net). The
+choices that bind later work:
+
+- **A received frame is copied once, in `InjectRxInternal`, and only the copy
+  is parsed.** Drivers hand up DMA memory that the device can still write; the
+  stack reads header fields more than once. Cost and stack use are in
+  [Network Stack](../networking/Network-Stack.md) (Threading & Locking, RX).
+  The copy is placed at the end of its buffer so that sanitizer builds still
+  see a read past the frame.
+- **An IPv4-mapped IPv6 address is never accepted from the wire** (RFC 4291
+  2.5.5.2, RFC 4942 2.2). It is a socket-level notation; dual-stack sockets
+  reach IPv4 peers over IPv4.
+- **Connection tracking records a flow only where the table can decide its
+  return traffic**: not for answers to a peer (reset, SYN+ACK), not where an
+  ingress rule already decides. A full table gives up closed and half-open
+  entries before established ones.
+- **Router Advertisements follow RFC 4862 5.5.3 (e)**, and no advertisement
+  removes one of the first four SLAAC addresses before its valid lifetime ends.
+  A fifth place, for a default router of whose preferred prefixes none is
+  configured, is the only one that is ever taken over. The source address comes
+  from the prefix that the router in use announced last (RFC 6724 rule 5.5).
+  The table is emptied at unbind.
+- **A socket close hook gets the generation of the socket that closed.**
+  Per-slot state of other subsystems must be recorded with a generation and
+  dropped only on a match.
+- **A logged denial is promoted only when a rule can name exactly that
+  packet** (IPv4 ICMP, TCP or UDP).
+- **802.11 fragments are refused** until there is reassembly.
+
+Ruled out:
+
+- Copying in each driver: five drivers today, and the next one would forget.
+- Judging a mapped source by the IPv4 rules and delivering it: the packet did
+  not come over IPv4, and the peer can use a plain IPv6 address for the same
+  traffic; the mapped form only serves to pass for another host.
+- Keeping the both-mapped ingress branch: the socket layer sends to a mapped
+  peer over IPv4, so nothing of ours expects such a packet from the wire.
+- Skipping only resets and SYN+ACK in the tracking table: the data segments of
+  an accepted connection would still take a slot each.
+- Removing a SLAAC address on a zero valid lifetime, as before: any on-link
+  host could then take the host's address away with one packet.
+- A SLAAC table that the first sender owns, or one that the latest sender
+  owns: either lets one advertisement keep the network's router out. RA-Guard
+  and SEND are not implemented (GAP in the Network Stack page).
+- Taking over a place among the first four, for a router that holds few or no
+  entries: the address dropped is in use, and RFC 4862 5.5.3 (e) lets an
+  unauthenticated advertisement shorten a lifetime to two hours, not to zero.
+- Choosing deprecated addresses as victims first: one advertisement can
+  deprecate every address, and many source addresses then remove them all.
+- Counting what a router already holds by its source address: one forged
+  advertisement would use up the real router's claim for as long as it likes.
+- Clearing per-slot bindings by slot number in the close hook, with a lock
+  order that keeps the slot from being reused: the hooks run unlocked on
+  purpose (they release kernel objects).
+- Promoting an `any` denial to an `any` rule: it would open TCP and UDP from
+  that host on the strength of one unrelated packet.
+
+## 2026-12-24: a Vulkan pipeline hands its fixed state to the kernel in one block (w-gl-vk)
+
+`vkCreateGraphicsPipelines` read four fields of its create info, so depth
+test, culling, blending, topology, viewport and vertex formats of a Vulkan
+program were lost with `VK_SUCCESS`. `vulkan-1.dll` now translates the create
+info into `VkPipelineStateDuet` and sends it with `kVkOpSetPipelineState`;
+binding the pipeline applies it, and its draws follow the Vulkan rules
+(viewport transform, pixel centres with the top-left rule, depth range). The
+block starts with its own size and only grows at the end. Details:
+[Vulkan ICD](../subsystems/Vulkan-ICD.md), "Pipeline fixed state".
+
+Ruled out:
+
+- One op per state (topology, cull mode, ...) recorded into the command tape
+  by the DLL at bind time: the pipeline bound last must decide, a secondary
+  buffer would need the same expansion, and each op is one more number.
+- Accepting state the rasterizer cannot draw. Wire frame, depth bias, several
+  samples, logic ops and the like fail the creation: a program can react to
+  an error, not to a wrong picture.
+- Float arithmetic on the viewport in the kernel: the six floats travel as
+  their bits and go through the soft-float helpers of the rasterizer.
+- New op numbers for what replaces an op that only `vulkan-1.dll` called. The
+  kernel and the two callers of `SYS_VK_CALL` ship in one image, and
+  `tools/test/vulkan-vk-abi.py` wants every op called: op 81 was reused for
+  the state block (the old block fails the size check), the block of op 74
+  grew at its end, the viewport half of op 76 takes a pointer. Numbers never
+  move. `kVkOpCmdDrawInstanced` (84) is new because `dx_vk.h` still sends
+  `kVkOpCmdDraw` with three arguments.
+- Falling back to the fixed-function rasterizer for such a pipeline: it reads
+  vertices as 8-byte pixel records, which a Vulkan program's are not.
+
+## 2026-12-24: who has an OpenGL context (w-gl-vk)
+
+The current context was one variable per process, so a loader thread
+redirected the drawing of the main thread. Now the handle of a thread's
+current context is in its TEB, and the context names the TEB that has it: only
+both together count, because the kernel copies the main thread's TEB for every
+new thread and uses the page of an ended thread again. While a context is
+current, its thread holds a kernel mutex of it. The code is
+`userland/libs/common/duet_gl_thread.h`, for both DLLs.
+
+Ruled out:
+
+- `TlsAlloc`: `TlsGetValue` is a system call, and `glVertex3f` asks for the
+  current context every time.
+- The owner's thread id alone, checked when another thread wants the context: a
+  thread that ends without `wglMakeCurrent(NULL, NULL)` would keep it for ever.
+  Nothing tells the DLL (stub DLLs have no `DllMain`, and a thread procedure
+  that returns sends no detach call), and asking the kernel whether a thread
+  lives needs `kCapDebug`. The kernel gives up a mutex when its owner ends.
+- The TEB field Windows uses on x64 (`glContext`, 0x1248): the kernel maps one
+  page of the TEB. The slot is the first entry of `glDispatchTable` (0x9F0),
+  which Windows also leaves to OpenGL. On i386 it is `glContext` (0xBF0).
+- One lock per object: a draw reads a program, buffers and textures. One
+  reader-writer lock per DLL, shared for draws, is never nested.
+
+## 2026-12-24: OpenGL 1.1 calls that both DLLs share are one source (w-gl-vk)
+
+`opengl32` and `opengl32_32` each lacked about 250 of the 336 functions of
+OpenGL 1.1, and not the same ones. What is the same code in both is now in
+`userland/libs/common/duet_gl11*.h`, included at the end of each DLL: it calls
+the DLL's own exported functions, so a type variant or a display list behaves
+like the plain call. A contract test holds the API list and compares both DLLs
+with it.
+
+Ruled out:
+
+- Generating the exports from a table at build time: the functions would not be
+  found by a text search, and `check-dll-def-exports.py` could not check them.
+- One OpenGL DLL source for both ABIs: the two rasterizers and object models
+  differ, and merging them is a change of its own.
+- Recording a display list as a copy of the call's arguments only: a program may
+  free its arrays and texels as soon as the call returns.
+- Playing a list with the object lock held: the commands of a list take that
+  lock themselves. A list being played is kept by a reference count.
+
+### One pass per program launch (2026-12-21, b1-launch-time)
+
+- **DLL set:** the import-driven DLL set is used on every machine, not only under a hypervisor. The essential rows are always mapped. `dll-preload=full` restores the old behaviour for comparison.
+- **Run-time loads:** `LoadLibrary` follows imports and forwarders with the same function as the launch (`MapNeededBuiltinDlls`) and maps the missing built-in DLLs before it binds. All images of one call are staged, bound and then published together. A needed built-in DLL that cannot be mapped fails the call. A DLL that is being unloaded counts as absent everywhere (lookup, dependency closure, binder), so a load from a `DLL_PROCESS_DETACH` handler maps a fresh copy. Host tests: `dll_preload_policy`, `sxs_dll`; boot test: `ring3-sxs-plugin`.
+- **Built-in DLLs at run time come from the kernel's table, not from `/lib` in the caller's namespace.** A program started by the user has the sandbox root, which has no `/lib`, so it could not reach a DLL its own launch had left out. The launch maps the same bytes into the same process when something imports them, so this grants nothing new. The table follows the process's bitness; `/lib` holds 64-bit images only. `kCapFsRead` and the Exploit Guard rule still apply.
+- **A built-in DLL comes before a file of its name** in the program's folder and in `/LIB`, for every importer. The trim had made this depend on who imports: the EXE got the built-in DLL, a DLL beside it got the file. It was the rule on real hardware while every launch mapped the whole table. Ruled out: the folder first, as on Windows. The essential DLLs are mapped before the folder is searched, so that order would hold for some DLLs only. Exceptions (Steamworks, aliases, paths): [PE Loader](../subsystems/PE-Loader.md#where-a-dll-can-come-from). Host tests: `sxs_dll`, `dll_preload_policy`; boot tests: `ring3-sxs`, `ring3-sxs-plugin`.
+- **32-bit rows are all essential** except the opt-in Steamworks one, because the 32-bit `LoadLibrary` only finds mapped DLLs.
+- **Binding:** import slots are bound once, after the complete DLL set is mapped, so a slot never holds an interim target.
+- **Admission of a streamed EXE:** policy judges the digest of the bytes that were mapped, after the last byte and before the process is published. A refusal drops the address space.
+- **Digest cache:** only images inside the kernel's own `.rodata` are cached, keyed by address and size.
+- **Serial output:** success lines per DLL and per import are off by default, on under smoke profiles and with `launch-trace=1`.
+
+Rejected:
+- Requiring that no built-in DLL imports a non-essential one, with a check over the built DLLs: side-by-side plugins import them anyway, so the run-time path has to follow imports in any case.
+- Adding `/lib` to the sandbox root: it would widen the file namespace of every sandboxed process to solve a loader question.
+- Hashing the file first and mapping it in a second read: twice the I/O, and the file can change in between.
+- Caching digests of files by path or modification time: a later write could reuse an old verdict.
+- Demoting the lines to debug level only: debug kernels print that level, so the cost stays.
+- Skipping crash lines in log tools by a word such as "expected": it hides real panics. Only complete known lines are skipped.
+
+## 2026-12-23: page scripts compute binary64 in integer code (w-js-lang)
+
+- **Decision:** a JavaScript Number is an IEEE-754 binary64 computed by
+  `kernel/util/soft_double.{h,cpp}` (`Sf64`), which uses general registers
+  only. `JsValue` keeps integers up to 2^53 as `i64` (a fast path, one stored
+  form per number) and everything else as `Sf64`.
+- **Why:** numbers were a 32-bit soft float: `'' + 0.05` printed `0.049999`,
+  `1e10` printed `2147483647` and `Math.floor(Date.now() / 1000)` was off by
+  about two minutes. ECMA-262 defines every Number as a binary64.
+- **Cost:** an add or multiply is some tens of integer instructions; decimal
+  text of a fraction and the elementary functions are charged to the step
+  budget as 4 steps (`kNumberTextItems`, `kElementaryFnItems`). The slowest
+  call (text that needs exact big-number work) uses about 2 KiB of stack.
+- **Proof:** `tests/host/test_soft_double.cpp` compares every operation bit for
+  bit with the host's `double` over random and edge operands,
+  `tests/host/test_web_js_numbers.cpp` holds the ECMAScript vectors, and
+  `Sf64SelfTest` runs one vector per operation at boot with the kernel's flags.
+
+Ruled out:
+
+- Hardware `double` between `KernelSimdBegin` and `KernelSimdEnd`: a section
+  turns preemption off and may only call the routines of `kernel_simd.S`, while
+  a script runs for up to its whole step budget and calls into the DOM, the
+  arena and the network. Number code would have to enter a section per
+  operation (about 0.6 us each, more than the integer code costs).
+- Dropping `-mgeneral-regs-only` for `kernel/web/js`: already ruled out for
+  the kernel (2026-12-21, c-simd); the compiler could then use vector registers
+  in any inlined code.
+- Keeping binary32 with better printing (the first half of the backlog item):
+  it cannot fix a quotient or `toFixed` of a large price, because the bits are
+  already lost in the value.
+- An 80-bit or 128-bit intermediate type: results must be those of binary64,
+  and double rounding would change the last bit.
+- Revisit when: a profile shows number code as the cost of a real page, or the
+  scheduler saves vector state for kernel threads.
+
+## 2026-12-24: Date text is ECMA-262's, in UTC and en-US; Date.parse reads what the engine prints (w-js-lang)
+
+- **Decision:** `String(date)` is `Fri Mar 07 2025 15:04:05 GMT+0000
+  (Coordinated Universal Time)` and `toUTCString()` is `Fri, 07 Mar 2025
+  15:04:05 GMT`; before, both were the ISO form. `Date.parse` reads ISO 8601,
+  both forms above, month-name dates in any order and `m/d/yyyy`
+  (`kernel/web/js/date_text.h`). Text it does not know gives an invalid Date,
+  never 1 January 1970.
+- **Why:** `new Date(other)` and `new Date('March 7, 2025')` gave the epoch, so
+  `isNaN(d)` checks passed on garbage, and a cookie's
+  `expires=` + `d.toUTCString()` was not an HTTP date.
+
+Ruled out:
+
+- Imitating the legacy guesses of one browser (`'March 7'` is the year 2001
+  in V8, `'1:60'` is two o'clock): ECMA-262 leaves them open and pages do not
+  rely on them. Such text is an invalid Date.
+- Keeping the ISO form for `toString`: `Date.parse(d.toString())` worked, but
+  pages show that text to people and cut it by position.
+- A time-zone table and locales: one zone and one locale until something needs
+  more (GAP in `date_text.h`).
+
+## 2026-12-24: generators and async functions move their frames off the shared stack (w-js-lang)
+
+- **Decision:** a `function*` or `async` body is a coroutine
+  (`kernel/web/js/coroutine.h`). While it runs it uses the interpreter's one
+  frame stack and one argument stack like any call. At `yield` / `await` its
+  frames and half-collected call arguments are copied into a block the
+  coroutine owns, and copied back by `next()` or by the promise reaction.
+  `await v` is `PromiseSubscribe(v)`; `generator.return()` unwinds the body
+  with a private value that runs `finally` blocks and that no `catch` sees.
+- **Why:** a script that contained `async`, `await` or `function*` anywhere
+  was refused as a whole, so the unrelated menu code in the same file did not
+  run either. Most current sites ship such code.
+- **Memory rule (DP-13):** a suspended body holds pointers that no open call
+  scope recorded. A suspend therefore counts as a mutation of the coroutine
+  (`Arena::NoteMutation(co)`), after the loop scopes of the copied frames were
+  closed with `ScopeAbandon`. A caller scope that began after the generator was
+  made is kept; a function that makes, drains and drops a generator is released
+  as before. The cost: a loop in the body that suspends keeps each pass; the
+  page arena is the bound, and `OutOfMemory` ends the script.
+- **Iteration:** `for-of`, spread and destructuring resume a generator directly
+  when its `next` is the built-in one, without a `{ value, done }` object.
+- **Proof:** `tests/host/test_web_js_coroutines.cpp` (built with
+  `DUETOS_JS_ARENA_POISON_RELEASE`, so released memory is overwritten), with
+  V8's results as the expected text.
+
+Ruled out:
+
+- A native stack per coroutine: kernel stacks are a scarce fixed pool, and a
+  hostile page could hold thousands of suspended bodies.
+- Rewriting each body into a state machine in the parser: every statement
+  kind (try/finally, labelled loops, destructuring) would need a second
+  lowering; the interpreter already keeps all state in explicit frames.
+- A cap on what may be pending at a `yield`: `f(...list, yield)` is legal at any
+  length. The move is charged to the step budget by the byte instead; free, one
+  script could hold the desktop for a minute.
+- A count limit on live coroutines: without a collector a generator that is
+  dropped half way would count for ever, and pages drop them routinely.
+- Deferring the first run of an async body to a microtask to avoid native
+  re-entry: ECMA-262 runs it up to the first `await` synchronously and pages
+  depend on that order. Nesting is bounded by `kMaxNativeReentry` instead.
+- Revisit when: a page needs async generators or `for await`, or arena
+  growth around long generator loops shows up on a real page.
+
+## 2026-12-24: an event handler is a listener slot, compiled on the first event (w-js-lang)
+
+- **Decision:** `el.onclick = f` and `onclick="..."` share the listener table:
+  one `Listener` marked `handler` per node and type, whose function is replaced
+  in place. `DispatchEvent` compiles the attributes on the event's path before
+  it walks (`CompileHandlersOnPath`). Code that wants to skip an event nobody
+  listens for must call that first, or it skips the attributes.
+- **Why:** order among listeners, `stopPropagation` and the table's cap then
+  need no second path. Most pages carry handlers that never run; compiling at
+  parse time would spend the 256 KiB script arena on them.
+
+Ruled out:
+
+- A second table for handlers: dispatch would have to merge two orders.
+- Compiling when the page is parsed (see above).
+
+## 2026-12-24: `s += x` appends in place only while the variable is the string's sole reference
+
+Lane w-js-core, backlog item js-string-append-quadratic. Building markup with
+`html += row` cost quadratic memory in the collector-less JS arena. A
+`name += expr` statement now appends behind the variable's text while
+`JsString::owned` says that the variable's slot is the only reference
+(`EnvAppendString`, `kernel/web/js/object.cpp`); reading the variable ends
+that. See "Building a string with `+=`" in [Web Engine](../kernel/Web-Engine.md).
+
+Ruled out:
+
+- Letting two string headers share one buffer (append behind the left operand
+  whenever it ends at the buffer's used end). The shorter header loses its NUL
+  terminator, and `JsString::data` is read as a C string in many places: DOM
+  attribute names, error messages, and the privileged binding's path
+  arguments, which would then see a longer path than the script holds.
+- A rope or a lazily flattened string: every reader of `data` would have to
+  flatten first, in files of several lanes.
+- Reference counts on strings: `JsValue` is copied bitwise everywhere.
+
+## 2026-12-24: Map and Set are native, with prototypes built on first use
+
+Lane w-js-core, backlog item js-map-set-missing. `Map`, `Set`, `WeakMap` and
+`WeakSet` are one native hash table (`kernel/web/js/collections.cpp`), not a
+script prelude. See "Map and Set" in [Web Engine](../kernel/Web-Engine.md).
+
+Ruled out:
+
+- Installing the four prototypes with the other builtins: about 8 KiB of every
+  tab's 256 KiB script memory for methods most pages never call. Only the four
+  constructors are installed; `CollectionPrototype` builds the rest on demand.
+  A further builtin with many methods should do the same.
+- Replacing the table on `clear()` and when it fills, with forwarding numbers
+  for the iterators under way (the first version): a page that empties a map on
+  every timer tick was out of script memory after 400 ticks. Entries carry an
+  insertion number instead, so they can move in place.
+- Hashing strings by their bytes: two encodings of one UTF-16 text compare
+  equal (`EqualWtf8Bytes`), so the hash walks UTF-16 units.
+
+## 2026-12-24: a RegExp search without an answer is an error, not a miss (w-js-core)
+
+A pattern that ran out of saved positions or of steps, or a matcher that got no
+memory, used to report "no match". A page's own filter then lets through what
+it did not find. The first two are a catchable `RangeError` now, the third
+`OutOfMemory`. A repeated single character needs one saved position in all, and
+a repeated group none where its other branch fails at once, so ordinary
+patterns do not get there.
+
+Ruled out:
+
+- Dropping the start position and trying the next one: an earlier start could
+  still match, so the result can be a later and shorter match.
+- A larger saved-position stack: it already takes 78 KB of a tab's 256 KB
+  script memory. A position stores only the capture slots its pattern has.
+- Leaving the per-call step cap a miss, so that `(a+)+b` on a long text does not
+  end scripts (the first version): `/a*b|<script>/` reaches the cap at 1,000
+  characters, and a page's filter passed what stood behind them.
+
+## 2026-12-24: a user's programs end with the user's turn at the desktop (OD-30, owner-choices)
+
+- **Programs are ended when the desktop goes to nobody or to another account**:
+  LOG OUT, shell `logout` on the console's own line, another account at the
+  local console, deletion of the account. First WM_CLOSE to their windows, after
+  5 seconds the normal process kill. Children too. How it works:
+  [Auth and Login](../security/Auth-and-Login.md#programs-at-a-user-switch).
+- **A lock keeps them**, also the locks that end the session behind the screen
+  (Ctrl+Alt+K, the Aero menu's Lock), and so does the switch-user chord on a
+  locked screen: anybody can press that one, and it must not cost the absent
+  user's work. They end when another account does sign in.
+- **COM1 and drsh logins do not count**, and programs started on those lines
+  are not the desktop's. A sign-in at the desktop's own gate counts, whichever
+  line typed it, because the gate hands the desktop over.
+- **LOG OUT asks when programs are open.** There was no such box before.
+- **The turn is a number of its own**, not the write grants' epoch: the epoch
+  must not move at a LOG OUT, or a program could not save while it closes. The
+  epoch stays the barrier when another account comes in.
+- **A program carries the number, the scheduler checks it once**, when its
+  first task is published. One pass over the process list after the switch then
+  finds every program there is to end.
+
+Ruled out:
+
+- Asking the next user, or keeping the programs hidden until their user
+  returns: both keep one account's programs running under another's session.
+- Ending them inside `AuthLoginOn` or the gate: a program that ignores the
+  close request would hold up the sign-in, and auth holds a spinlock there.
+- Ending everything that is not a service by a list of names: a list goes
+  stale, and a missing entry ends a system program.
+- Tagging by session generation: a role change or a COM1 login moves it.
+- Ending the turn inside `AuthLogout`: the keyboard's lock uses it.
+
+## 2026-12-24: backup and restore privileges beside the file capabilities (OD-31, owner-choices)
+
+- **SeBackupPrivilege and SeRestorePrivilege are flags of their own on the
+  token** (`Process::win32_privileges_off`). On Windows they let a backup
+  program past a file's access check; ordinary file access goes on without
+  them. The documented enable, work, disable pattern and
+  `DisableAllPrivileges` therefore leave `kCapFsRead` / `kCapFsWrite` alone.
+- **Switching on never adds authority.** It succeeds only while the process
+  holds the file capability; otherwise the call reports "not all assigned" and
+  raises no prompt. A capability that the process never had, dropped, or lost
+  with a lease does not come back.
+- **`SE_PRIVILEGE_REMOVED` still drops the file capability for good**, as it
+  does for the other mapped privileges.
+- **No access check reads the flags.** They are what PreviousState and
+  `GetTokenInformation` report. A child process starts with both on.
+
+Ruled out:
+
+- Keeping the mapping to the file capabilities: a program that followed the
+  Windows documentation could open no file afterwards.
+- An elevation prompt when a program without `kCapFsWrite` enables SeRestore:
+  any program could raise a password prompt that way, and it asked for more
+  than the privilege means.
+- Letting the flags bypass access checks as on Windows: nothing here checks
+  files by ACL, so there is nothing to bypass.

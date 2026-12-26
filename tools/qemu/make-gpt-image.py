@@ -11,6 +11,10 @@
 #                  post-GPT probe has a well-known string to assert.
 #   last-33..    : (not written) backup GPT header + entries.
 #
+# DUETOS_IMAGE_CRASHDUMP=1 shortens the data partition by 4 MiB and adds the
+# crash-dump partition there that an installed disk has. Without one the
+# kernel writes no crash dump to a disk.
+#
 # CRCs are IEEE 802.3 (the Python `zlib.crc32` default), which matches
 # what the kernel's `fs/gpt::Crc32` computes.
 #
@@ -39,7 +43,13 @@ SECTOR = 512
 IMAGE_MB = int(os.environ.get("DUETOS_IMAGE_MB", "16"))
 TOTAL_SECTORS = (IMAGE_MB * 1024 * 1024) // SECTOR
 FIRST_LBA = 2048       # 1 MiB alignment, the conventional start
-LAST_LBA = TOTAL_SECTORS - 34  # leave room for backup GPT (33 sectors)
+LAST_USABLE_LBA = TOTAL_SECTORS - 34  # leave room for backup GPT (33 sectors)
+# kCrashDumpSectors (kernel/fs/installer.h) and kDuetCrashDumpTypeGuid
+# (kernel/fs/gpt.h).
+CRASHDUMP_SECTORS = 8192 if os.environ.get("DUETOS_IMAGE_CRASHDUMP") == "1" else 0
+CRASHDUMP_TYPE = uuid.UUID("44554554-4F53-4352-4153-485F44554D50")
+CRASHDUMP_GUID = uuid.UUID("12345678-1234-5678-9ABC-DEF012345679")
+LAST_LBA = LAST_USABLE_LBA - CRASHDUMP_SECTORS
 
 # Stable GUIDs so diffs stay deterministic across rebuilds.
 DISK_GUID = uuid.UUID("AABBCCDD-EEFF-1122-3344-556677889900")
@@ -823,17 +833,25 @@ def build_pmbr() -> bytearray:
     return sec
 
 
+def build_entry(type_guid: uuid.UUID, guid: uuid.UUID, first: int, last: int, name: str) -> bytearray:
+    entry = bytearray(128)
+    entry[0:16] = type_guid.bytes_le
+    entry[16:32] = guid.bytes_le
+    struct.pack_into("<Q", entry, 32, first)
+    struct.pack_into("<Q", entry, 40, last)
+    struct.pack_into("<Q", entry, 48, 0)            # attrs
+    name_utf16 = name.encode("utf-16-le")
+    entry[56:56 + len(name_utf16)] = name_utf16
+    return entry
+
+
 def build_entries() -> bytearray:
     entries = bytearray(128 * 128)
-    entry = bytearray(128)
-    entry[0:16] = PART_TYPE.bytes_le
-    entry[16:32] = PART_GUID.bytes_le
-    struct.pack_into("<Q", entry, 32, FIRST_LBA)
-    struct.pack_into("<Q", entry, 40, LAST_LBA)
-    struct.pack_into("<Q", entry, 48, 0)            # attrs
-    name_utf16 = "DUETOS-TEST".encode("utf-16-le")
-    entry[56:56 + len(name_utf16)] = name_utf16
-    entries[0:128] = entry
+    entries[0:128] = build_entry(PART_TYPE, PART_GUID, FIRST_LBA, LAST_LBA, "DUETOS-TEST")
+    if CRASHDUMP_SECTORS:
+        entries[128:256] = build_entry(
+            CRASHDUMP_TYPE, CRASHDUMP_GUID, LAST_LBA + 1, LAST_USABLE_LBA, "DuetOS CrashDump"
+        )
     return entries
 
 

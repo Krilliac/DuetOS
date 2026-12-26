@@ -55,7 +55,18 @@ inline u64 g_steps = 0; // page-table questions and unmap calls
 inline u64 g_step_limit = 1'000'000;
 inline u64 g_allocated = 0;
 inline i64 g_charged_bytes = 0;
-inline std::vector<std::array<u64, 2>> g_file_vmas; // [lo, hi) of file mappings, no page faulted in
+// [lo, hi) of file mappings. A page of g_pages inside one is a resident page
+// of that mapping: in the ledger and the frame budget like any other, but not
+// an anonymous page.
+inline std::vector<std::array<u64, 2>> g_file_vmas;
+
+inline bool InFileVma(u64 va)
+{
+    for (const auto& vma : g_file_vmas)
+        if (va >= vma[0] && va < vma[1])
+            return true;
+    return false;
+}
 inline u64 g_seal_lo = 0;
 inline u64 g_seal_hi = 0;
 
@@ -117,6 +128,7 @@ namespace duetos::core
 {
 void LogAWithValue(LogLevel, LogArea, const char*, const char*, u64, const char*, u32) {}
 void LogA(LogLevel, LogArea, const char*, const char*, const char*, u32) {}
+void LogWithValue(LogLevel, const char*, const char*, u64, const char*, u32) {}
 bool ProcessHasCap(const Process*, Cap)
 {
     return false;
@@ -154,6 +166,10 @@ core::Result<PhysAddr> AllocateFrame()
     g_frames[g_next_frame] = NewData(0);
     return g_next_frame;
 }
+core::Result<PhysAddr> AllocateUserFrame()
+{
+    return AllocateFrame();
+}
 void FreeFrame(PhysAddr frame)
 {
     g_frames.erase(frame);
@@ -178,9 +194,23 @@ u64 AddressSpaceLastFileVmaPage(const AddressSpace*, u64, u64)
 {
     return kNoPage;
 }
-i64 AddressSpaceUnmapFileRange(AddressSpace*, u64, u64)
+// Unmaps the resident pages of file mappings in [lo, hi) and drops the
+// mappings that lie in it (the tests replace whole mappings).
+i64 AddressSpaceUnmapFileRange(AddressSpace*, u64 lo, u64 hi)
 {
-    return 0;
+    i64 unmapped = 0;
+    for (auto it = g_pages.lower_bound(lo); it != g_pages.end() && it->first < hi;)
+    {
+        if (!InFileVma(it->first))
+        {
+            ++it;
+            continue;
+        }
+        it = g_pages.erase(it);
+        ++unmapped;
+    }
+    std::erase_if(g_file_vmas, [lo, hi](const std::array<u64, 2>& vma) { return vma[0] >= lo && vma[1] <= hi; });
+    return unmapped;
 }
 u64 AddressSpaceFileVmaEnd(const AddressSpace*, u64 va)
 {
@@ -249,8 +279,18 @@ u64 AddressSpaceCountOwnedNonFilePages(const AddressSpace*, u64 lo, u64 hi)
 {
     u64 n = 0;
     for (auto it = g_pages.lower_bound(lo); it != g_pages.end() && it->first < hi; ++it)
-        n += it->second.borrowed ? 0 : 1;
+        n += it->second.borrowed || InFileVma(it->first) ? 0 : 1;
     return n;
+}
+OwnedPageCounts AddressSpaceCountOwnedPages(const AddressSpace*, u64 lo, u64 hi)
+{
+    OwnedPageCounts counts{};
+    for (auto it = g_pages.lower_bound(lo); it != g_pages.end() && it->first < hi; ++it)
+    {
+        if (!it->second.borrowed)
+            ++(InFileVma(it->first) ? counts.file : counts.non_file);
+    }
+    return counts;
 }
 bool AddressSpaceTrySnapshotUserRegionSummary(const AddressSpace*, AddressSpaceUserRegionSummary* out)
 {
@@ -296,12 +336,15 @@ bool AddressSpaceReleaseUserReservation(AddressSpace*, const AddressSpaceReserva
 bool CopyToUser(void* dst, const void* src, u64 len)
 {
     const u64 va = reinterpret_cast<u64>(dst);
-    for (u64 i = 0; i < len; ++i)
+    for (u64 done = 0; done < len;)
     {
-        const auto it = g_pages.find((va + i) & ~u64{4095});
+        const u64 at = (va + done) & 4095;
+        const u64 part = len - done < 4096 - at ? len - done : 4096 - at;
+        const auto it = g_pages.find(va + done - at);
         if (it == g_pages.end())
             return false;
-        (*it->second.data)[(va + i) & 4095] = static_cast<const u8*>(src)[i];
+        std::memcpy(it->second.data->data() + at, static_cast<const u8*>(src) + done, part);
+        done += part;
     }
     return true;
 }

@@ -79,6 +79,10 @@ core::Result<PhysAddr> AllocateFrame()
     g_frames[phys] = std::calloc(1, kPageSize);
     return PhysAddr{phys};
 }
+core::Result<PhysAddr> AllocateUserFrame()
+{
+    return AllocateFrame();
+}
 void FreeFrame(PhysAddr frame)
 {
     if (g_pool_lock_held)

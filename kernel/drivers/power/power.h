@@ -24,10 +24,13 @@
  *     (`kernel/acpi/ec.cpp`) backing any EmbeddedControl
  *     FieldUnits those methods read. `backend_is_stub` is cleared
  *     whenever live data is present and re-polled each
- *     `PowerSnapshotRead`; if ACPI was unavailable at boot,
- *     `PowerSnapshotRead` / `PowerPolicyEvaluate` perform a
+ *     `PowerSnapshotRefresh`; if ACPI was unavailable at boot,
+ *     `PowerSnapshotRefresh` / `PowerPolicyEvaluate` perform a
  *     rate-limited periodic EC + ACPI re-probe and transition out
  *     of stub mode once live AML answers.
+ *   - UI code reads the published snapshot (`PowerSnapshotRead`),
+ *     which never runs AML. The `env-monitor` task refreshes it
+ *     every poll period (about 2 s) and on every power event.
  *   - On firmware with no power AML (QEMU) we fall back to the
  *     SMBIOS chassis heuristic for battery *presence* only.
  *   - MSR thermal reading (from arch::ThermalRead) folded in
@@ -36,9 +39,6 @@
  * Not in scope (still):
  *   - SMBus master driver — some PSUs expose smart-battery data
  *     over SMBus.
- *   - Power *events* (button / lid-close interrupts) — needs ACPI
- *     GPE / `_Qxx` SCI dispatch (lid *state* is already read via
- *     `_LID`).
  *   - S3/S0ix suspend-to-RAM wake plumbing.
  *   - Per-vendor register backlight (the ACPI `_BCM` path is
  *     handled by `kernel/acpi/acpi_power.cpp`).
@@ -109,12 +109,22 @@ void PowerInit();
 /// can cleanly re-initialize snapshot and policy hysteresis state.
 ::duetos::core::Result<void> PowerShutdown();
 
-/// Refresh the snapshot (re-read thermal MSRs + live ACPI battery/AC/lid)
-/// and evaluate the thermal + battery hysteresis policy. Returns a copy.
+/// Copy of the last published snapshot: a leaf spinlock and a copy, no AML,
+/// no MSR read. Any context, including a compose pass.
 PowerSnapshot PowerSnapshotRead();
 
-/// Evaluate thermal/battery policy now and return the transition evaluation.
+/// Take a full sample (thermal MSRs + live ACPI battery/AC/lid, usually slow
+/// embedded-controller port I/O), run the hysteresis policy and publish the
+/// result. Process context only, never under CompositorLock.
+PowerSnapshot PowerSnapshotRefresh();
+
+/// Same sample as `PowerSnapshotRefresh`, returning the band transitions.
+/// `env-monitor` calls it once per pass.
 PolicyEvaluation PowerPolicyEvaluate();
+
+/// Number of full samples taken since boot. It must follow the poll period,
+/// not the frame rate.
+u64 PowerRefreshCount();
 
 const char* AcStateName(AcState s);
 const char* BatteryStateName(BatteryState s);

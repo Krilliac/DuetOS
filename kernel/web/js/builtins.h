@@ -178,4 +178,25 @@ Result<JsValue> GetMemberImpl(Interp& I, const JsValue& obj, const char* key, u3
 // for free functions). Implemented in builtins.cpp.
 Result<JsValue> CallNative(Interp& I, u16 nativeId, const JsValue& recv, const JsValue* args, u32 argc);
 
+// Date.prototype.toString and the other text forms, see builtins.cpp.
+inline constexpr u16 kExtDateTextFirst = 0x80F0u;
+
+// Number and Math functions outside the enum above, in one range with
+// kMathFloor .. kNumToString (number.cpp).
+inline constexpr u16 kExtNumberFirst = 0x80E0u;
+inline constexpr u16 kExtNumToPrecision = 0x80E0u;
+inline constexpr u16 kExtNumToExponential = 0x80E1u;
+inline constexpr u16 kExtNumIsInteger = 0x80E2u;
+inline constexpr u16 kExtNumIsSafeInteger = 0x80E3u;
+inline constexpr u16 kExtNumIsFinite = 0x80E4u;
+inline constexpr u16 kExtNumIsNaN = 0x80E5u;
+inline constexpr u16 kExtMathHypot = 0x80E6u;
+inline constexpr u16 kExtMathTrunc = 0x80E7u;
+inline constexpr u16 kExtMathSign = 0x80E8u;
+inline constexpr u16 kExtMathLog2 = 0x80E9u;
+inline constexpr u16 kExtMathLog10 = 0x80EAu;
+inline constexpr u16 kExtMathCbrt = 0x80EBu;
+inline constexpr u16 kExtNumberLast = kExtMathCbrt;
+Result<JsValue> CallNumberNative(Interp& I, u16 id, const JsValue& recv, const JsValue* args, u32 argc);
+
 } // namespace duetos::web::js

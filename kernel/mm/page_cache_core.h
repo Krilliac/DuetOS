@@ -244,6 +244,13 @@ constexpr void CoreTouch(Core& c, u32 s)
         c.slots[s].last_use = ++c.tick;
 }
 
+/// True for a used slot that is clean, not under writeback, and whose frame
+/// `is_mapped(frame)` reports as unmapped.
+template <typename IsMapped> constexpr bool CoreIsEvictable(const Slot& s, IsMapped is_mapped)
+{
+    return s.file_id != 0 && s.dirty == 0 && s.writeback == 0 && !is_mapped(s.frame);
+}
+
 /// Least-recently-used slot that is clean, not under writeback, and whose
 /// frame `is_mapped(frame)` reports as unmapped. kNone when none qualifies.
 template <typename IsMapped> constexpr u32 CorePickVictim(const Core& c, IsMapped is_mapped)
@@ -252,7 +259,7 @@ template <typename IsMapped> constexpr u32 CorePickVictim(const Core& c, IsMappe
     for (u32 i = 0; i < c.capacity; ++i)
     {
         const Slot& s = c.slots[i];
-        if (s.file_id == 0 || s.dirty != 0 || s.writeback != 0 || is_mapped(s.frame))
+        if (!CoreIsEvictable(s, is_mapped))
             continue;
         if (best == kNone || s.last_use < c.slots[best].last_use)
             best = i;
@@ -284,8 +291,7 @@ template <typename IsMapped> constexpr u32 CorePickVictimWindowed(Core& c, IsMap
     {
         const Slot& s = c.slots[pos];
         ++examined;
-        if (s.file_id != 0 && s.dirty == 0 && s.writeback == 0 && !is_mapped(s.frame) &&
-            (best == kNone || s.last_use < c.slots[best].last_use))
+        if (CoreIsEvictable(s, is_mapped) && (best == kNone || s.last_use < c.slots[best].last_use))
             best = pos;
         pos = (pos + 1u == c.capacity) ? 0u : pos + 1u;
         if (best != kNone && examined >= window)

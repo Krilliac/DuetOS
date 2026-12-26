@@ -19,7 +19,7 @@ WHY
          a gloss band with square ends, 1 px outline icons. The island
          must take a rounded shadow, a gloss clipped to its outline, and
          the shared 2 px icon set.
-      4. "FPS" in the dock and the Kernel gadget showed 0.4 to 7 (the
+      4. "FPS" in the dock and the desktop gadget showed 0.4 to 7 (the
          desktop repaints on change) and read as a broken machine. Neither
          may show a frame rate.
       5. The wallpaper's hex-dump band ran under the desktop icons and read
@@ -202,11 +202,19 @@ def main() -> int:
     for path in sorted((ROOT / "kernel/drivers/video").glob("*.cpp")):
         rel = path.relative_to(ROOT).as_posix()
         need(re.search(r"\b(?:SystemMemory|KernelHeap)StatsRead\(", code(rel)) is None, f"{rel}: walks the kernel heap while painting")
-    need("FormatUptime(" in gadgets, "desktop_gadgets.cpp: the Kernel gadget shows no uptime")
+    need("FormatUptime(" in gadgets, "desktop_gadgets.cpp: the System gadget shows no uptime")
 
     # --- 5. wallpaper hex band -------------------------------------------
     need("PaintHexBand" not in aurora and "Font8x8Lookup" not in aurora, "wallpaper_aurora.cpp: the hex-dump band is painted again")
-    need(aurora.count("PaintGrid(w, h, pal);") == 2, "wallpaper_aurora.cpp: the grid layer calls moved (check ran on nothing)")
+    need(aurora.count("PaintGrid(px, w, h, y0, y1, pal);") == 1, "wallpaper_aurora.cpp: the grid layer calls moved (check ran on nothing)")
+
+    # The wallpaper carries no text (fixed build and count strings ran behind
+    # the icons of Duet Classic), and Amber's rings are amber.
+    wallpaper = code("kernel/drivers/video/wallpaper.cpp")
+    need("ChromeTextDraw" not in wallpaper and "FramebufferDrawString" not in wallpaper, "wallpaper.cpp: the wallpaper draws text")
+    amber = wallpaper.partition("case ThemeId::Amber:")[2].partition("break;")[0]
+    need("SvgRender(g_svg_topo" in amber, "wallpaper.cpp: no Amber rings found (check ran on nothing)")
+    need("AmberRingTint(" in amber, "wallpaper.cpp: Amber's rings keep the asset's blue-grey stroke")
 
     # --- 6. review findings ----------------------------------------------
     widget = code("kernel/drivers/video/widget.cpp")

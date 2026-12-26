@@ -99,7 +99,10 @@ pub struct DuetosVtParser {
 
 // ---------------------------------------------------------------------------
 // Parser logic. Every function takes `&mut DuetosVtParser` and
-// operates on bounds-checked slices internally.
+// operates on bounds-checked slices internally. The state is memory that C++
+// owns, and the kernel builds with overflow checks and panic = "abort": no
+// stored value may lead to an index or an arithmetic panic. The caller still
+// has to serialise feed and reset (GridGuard in kernel/apps/terminal.cpp).
 // ---------------------------------------------------------------------------
 
 fn is_executable_c0(b: u8) -> bool {
@@ -251,19 +254,23 @@ fn feed_utf8_byte(p: &mut DuetosVtParser, b: u8) -> bool {
         return feed_utf8_byte(p, b);
     }
 
-    let idx = (p.utf8_seq_len - p.utf8_bytes_remaining) as usize;
-    if idx < 4 {
-        p.utf8_buf[idx] = b;
+    // Counters that do not belong together (place 0 is the lead byte's, 4 and
+    // up do not exist) end the sequence like any other broken one.
+    let idx = usize::from(p.utf8_seq_len.wrapping_sub(p.utf8_bytes_remaining));
+    match p.utf8_buf.get_mut(idx) {
+        Some(slot) if idx != 0 => *slot = b,
+        _ => {
+            emit_replacement_and_reset(p);
+            return true;
+        }
     }
-    p.utf8_bytes_remaining -= 1;
+    p.utf8_bytes_remaining = p.utf8_bytes_remaining.saturating_sub(1);
 
     if p.utf8_bytes_remaining == 0 {
-        let len = p.utf8_seq_len as usize;
-        let cp = if len <= 4 {
-            utf8_decode_complete(&p.utf8_buf[..len])
-        } else {
-            UNICODE_REPLACEMENT
-        };
+        let cp = p
+            .utf8_buf
+            .get(..usize::from(p.utf8_seq_len))
+            .map_or(UNICODE_REPLACEMENT, utf8_decode_complete);
         emit_print(p, cp);
         reset_utf8(p);
     }
@@ -283,13 +290,13 @@ fn param_add_digit(p: &mut DuetosVtParser, digit: u8) {
 }
 
 fn param_commit(p: &mut DuetosVtParser) {
-    if p.nparams as usize >= MAX_PARAMS {
+    let Some(slot) = p.params.get_mut(p.nparams as usize) else {
+        p.nparams = MAX_PARAMS as u32; // the callback reads that many
         p.overflow_params = true;
         return;
-    }
-    let idx = p.nparams as usize;
-    p.params[idx] = p.current_param as u16;
-    p.nparams += 1;
+    };
+    *slot = p.current_param as u16;
+    p.nparams = p.nparams.saturating_add(1);
     p.current_param = 0;
     p.current_param_set = false;
 }
@@ -320,38 +327,29 @@ fn dispatch_osc(p: &mut DuetosVtParser) {
     }
     // Parse leading numeric command up to the first ';'.
     let mut cmd: u32 = 0;
-    let mut cmd_set = false;
-    let mut i: u32 = 0;
-    while i < p.osc_len {
-        let c = p.osc_buf[i as usize] as u8;
-        if c.is_ascii_digit() {
-            // Up to MAX_OSC_LEN digits come from the program: more than a u32 holds.
-            cmd = cmd.saturating_mul(10).saturating_add(u32::from(c - b'0'));
-            cmd_set = true;
-            i += 1;
-        } else {
+    let mut text = &p.osc_buf[..(p.osc_len as usize).min(MAX_OSC_LEN)];
+    while let Some((&c, rest)) = text.split_first() {
+        let c = c as u8;
+        if !c.is_ascii_digit() {
+            // Skip ';' if present.
+            if c == b';' {
+                text = rest;
+            }
             break;
         }
+        // Up to MAX_OSC_LEN digits come from the program: more than a u32 holds.
+        cmd = cmd.saturating_mul(10).saturating_add(u32::from(c & 0x0F));
+        text = rest;
     }
-    // Skip ';' if present.
-    if i < p.osc_len && p.osc_buf[i as usize] as u8 == b';' {
-        i += 1;
-    }
-    if !cmd_set {
-        cmd = 0;
-    }
-    // The str slice is contained inside p.osc_buf and valid for
-    // (osc_len - i) bytes; calling extern "C" fn is safe.
-    let start = i as usize;
-    let len_remaining = p.osc_len - i;
-    osc_cb(p.cb.cookie, cmd, p.osc_buf[start..].as_ptr(), len_remaining);
+    // `text` lies inside p.osc_buf; calling extern "C" fn is safe.
+    osc_cb(p.cb.cookie, cmd, text.as_ptr(), text.len() as u32);
     reset_osc(p);
 }
 
 fn osc_append(p: &mut DuetosVtParser, b: u8) {
-    if (p.osc_len as usize) < MAX_OSC_LEN {
-        p.osc_buf[p.osc_len as usize] = b as i8;
-        p.osc_len += 1;
+    if let Some(slot) = p.osc_buf.get_mut(p.osc_len as usize) {
+        *slot = b as i8;
+        p.osc_len = p.osc_len.saturating_add(1);
     } else {
         p.osc_truncated = true;
     }
@@ -450,7 +448,7 @@ fn feed_csi_param(p: &mut DuetosVtParser, b: u8) {
         return;
     }
     if b.is_ascii_digit() {
-        param_add_digit(p, b - b'0');
+        param_add_digit(p, b & 0x0F);
         return;
     }
     if b == b';' {
@@ -820,5 +818,60 @@ mod tests {
         assert_eq!(*cap.prints.borrow(), vec![b'f' as u32, b'o' as u32, b'o' as u32]);
         assert_eq!(cap.csi_calls.borrow().len(), 0);
         assert_eq!(cap.osc_calls.borrow().len(), 0);
+    }
+
+    // Greatest parameter count any `csi_count` call was given.
+    static MAX_NPARAMS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+    extern "C" fn csi_count(_: *mut core::ffi::c_void, _: i8, _: i8, _: *const u16, nparams: u32) {
+        MAX_NPARAMS.fetch_max(nparams, core::sync::atomic::Ordering::Relaxed);
+    }
+
+    extern "C" fn drop_print(_: *mut core::ffi::c_void, _: u32) {}
+    extern "C" fn drop_osc(_: *mut core::ffi::c_void, _: u32, _: *const i8, _: u32) {}
+
+    #[test]
+    fn no_stored_state_can_panic() {
+        // The state is plain memory that C++ owns. A reset that lands between
+        // two steps of a feed leaves counters that do not belong together, and
+        // a panic here would stop the kernel: every combination is absorbed.
+        let bytes = [
+            0x07u8, 0x1B, b'\\', b';', b'5', b'm', b'A', 0x80, 0xBF, 0xC3, 0xE2, 0xF0, 0xFF,
+        ];
+        let mut p = unsafe { core::mem::zeroed::<DuetosVtParser>() };
+        p.cb.print = Some(drop_print);
+        p.cb.csi = Some(csi_count);
+        p.cb.osc = Some(drop_osc);
+        for seq_len in 0..=255u8 {
+            for remaining in 0..=255u8 {
+                for b in bytes {
+                    p.state = STATE_GROUND;
+                    p.utf8_seq_len = seq_len;
+                    p.utf8_bytes_remaining = remaining;
+                    feed_one_byte(&mut p, b);
+                    feed_one_byte(&mut p, 0x80);
+                }
+            }
+        }
+        for state in 0..=255u8 {
+            for count in [0, 1, 15, 16, 17, 255, 256, 257, u32::MAX] {
+                for b in bytes {
+                    for set in [false, true] {
+                        reset_utf8(&mut p);
+                        p.state = state;
+                        p.nparams = count;
+                        p.osc_len = count;
+                        p.osc_buf = [b'9' as i8; MAX_OSC_LEN];
+                        p.current_param = count;
+                        p.current_param_set = set;
+                        p.overflow_params = false;
+                        feed_one_byte(&mut p, b);
+                        feed_one_byte(&mut p, b);
+                    }
+                }
+            }
+        }
+        // The C++ side reads that many parameters.
+        assert!(MAX_NPARAMS.load(core::sync::atomic::Ordering::Relaxed) <= MAX_PARAMS as u32);
     }
 }

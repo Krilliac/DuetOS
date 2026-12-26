@@ -350,6 +350,10 @@ void WindowMinimize(WindowHandle h);
 /// maximized flag without restoring the snapshot).
 void WindowMaximize(WindowHandle h);
 
+/// The screen area a maximized window fills: the framebuffer minus the
+/// taskbar and the top strip. Caller holds the compositor lock.
+void WindowWorkArea(u32* left, u32* top, u32* right, u32* bottom);
+
 /// Restore the window to its pre-maximize bounds. No-op if the
 /// window isn't currently maximized.
 void WindowRestore(WindowHandle h);
@@ -724,6 +728,11 @@ u32 WindowReapByTask(u64 pid, u64 tid);
 /// pid == 0 (would close every kernel-owned boot window).
 u32 WindowReapByOwner(u64 pid);
 
+/// Ask the program `pid` to close: WM_CLOSE to each of its top-level windows,
+/// hidden ones too (a minimised window is one), as the title bar's button does.
+/// Returns how many took it; 0 for pid 0. Takes the compositor lock.
+u32 WindowPostCloseByOwner(u64 pid);
+
 void WindowMessageIdentitySelfTest();
 bool WindowMessageIdentitySelfTestPassed();
 
@@ -1030,9 +1039,22 @@ constexpr u32 kWindowVkStateSize = 256;
 /// only with keys we don't otherwise expose.
 void WindowInputTrackKey(u16 code, bool down);
 
+/// Forget every held key. The kbd reader calls this when something other than
+/// its own loop took the keys (login gate, secure screen, elevation prompt):
+/// the releases never reached WindowInputTrackKey, and a key must not read as
+/// held afterwards. A key still held counts again on its next press or repeat.
+/// The WM_KEYUP a window is owed is WindowHeldKeys' business. Kbd-reader task
+/// only, like WindowInputTrackKey.
+void WindowInputReleaseAllKeys();
+
 /// True iff `code` is currently down. Always false for codes
 /// outside the tracked range.
 bool WindowKeyIsDown(u16 code);
+
+/// True iff `code` is down and was pressed while an overlay had the keyboard
+/// (OverlayKeyboardOwner). When the overlay closes over the held key, the
+/// program that is then in front must not read it.
+bool WindowKeyIsOverlays(u16 code);
 
 /// Cache of the last KeyEvent modifier bitmask. The kbd reader
 /// publishes after every event so peripheral consumers (mouse-
@@ -1093,7 +1115,8 @@ constexpr u32 kWindowClipboardHistoryDepth = 8;
 /// `kWindowClipboardMax` ASCII bytes (non-ASCII stored as '?').
 /// A null pointer clears the clipboard. The previous value is
 /// pushed onto the history ring (deduped — setting the same text
-/// twice in a row leaves the ring unchanged).
+/// twice in a row leaves the ring unchanged). Any earlier UTF-8 copy
+/// (clipboard_utf8.h) is dropped.
 /// The clipboard remembers which line wrote it: Local only when the caller
 /// is dispatching the local console's input (CurrentDesktopInputSource).
 /// Caller holds the compositor lock.
@@ -1119,6 +1142,9 @@ void WindowClipboardClear();
 /// including NUL). Returns the stored length (bytes without
 /// NUL), always ≤ cap - 1 once the call returns.
 u32 WindowClipboardGetText(char* dst, u32 cap);
+
+/// Length of the current clipboard text, without the NUL.
+u32 WindowClipboardLength();
 
 /// History-ring depth, in entries. The ring stores up to
 /// `kWindowClipboardHistoryDepth` previous clipboard payloads
@@ -1436,8 +1462,12 @@ void CompositorLock();
 void CompositorUnlock();
 /// Take the lock only if it is free, for a caller that must not block.
 /// Release it with CompositorUnlock.
-bool CompositorTryLock();
+[[nodiscard]] bool CompositorTryLock();
 bool CompositorHeldByCurrentTask();
+/// CompositorUnlock without the work it does for others after dropping the lock
+/// (heap frees, waking message and redraw waiters, sound cues): that stays queued for the
+/// next CompositorUnlock. For a caller in the middle of a memory allocation.
+void CompositorUnlockOnly();
 
 // ---------------------------------------------------------------
 // Display mode — desktop (windows + taskbar + cursor) vs TTY

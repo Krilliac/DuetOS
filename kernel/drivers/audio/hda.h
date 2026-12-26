@@ -615,8 +615,17 @@ u64 IrqCount();
 u64 StreamIocCount(u8 sd_idx);
 
 /// Process unsolicited responses queued by the RIRB reader (HDMI/DP
-/// hot-plug, jack sense). Task context only. Returns the number processed.
+/// hot-plug, jack sense), including those that arrived since the last verb.
+/// Task context only. Returns the number processed.
 u32 HdaDrainUnsolicited();
+
+/// Ask every analog output pin with presence detect (headphone, line-out,
+/// speaker jacks) to report plug changes. Returns how many pins are watched.
+u32 HdaEnableJackEvents(const AudioControllerInfo& a);
+/// True once per batch of jack events drained by HdaDrainUnsolicited.
+bool HdaTakeJackEvent();
+/// Mute a pin's output amplifier and switch the pin off.
+void SilenceOutputPin(const AudioControllerInfo& a, u8 codec, u8 pin_node);
 
 /// Verb-encoder self-test — exercises EncodeVerb (12+8 form) and
 /// EncodeVerb16 (4+16 form) against canonical inputs and asserts

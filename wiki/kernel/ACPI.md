@@ -297,8 +297,11 @@ where memory safety matters more than C++ ergonomics. See [Rust Subsystems](../t
   (`_Exx`, the EC GPE) keeps its status (a new edge fires the SCI again
   instead of being dropped) and only a level GPE (`_Lxx`) is cleared
   before unmasking (`AcpiSciGpeBlockReenable`, ACPI 6.5 §5.6.4).
-- **EC power routing.** env-monitor installs `AcpiPowerInstallEcRouting`
-  (default kernel callbacks) right after `AcpiSciInit`; the boot log shows
+- **EC power routing.** env-monitor calls `PowerActionsInstall`
+  (`kernel/env/power_actions.cpp`) right after `AcpiSciInit`. It registers
+  the `AcpiPowerInstallEcRouting` callbacks and one `AcpiNotifyAddHandler`
+  consumer; see [Power Management](../drivers/Power-Management.md#laptop-power-events).
+  The boot log shows
   `[acpi/power] EC _Qxx power routing installed`.
 
 ## Capability Gates

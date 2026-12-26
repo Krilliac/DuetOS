@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 '''Seed corpus for tests/fuzz/fuzz_quic.cpp.
 
-Byte 0 of every seed selects the harness entry point (mode = b % 6,
-knobs = b // 6), matching fuzz_quic.cpp. The Initial seeds use the
+Byte 0 of every seed selects the harness entry point (mode = b % 8,
+knobs = b // 8), matching fuzz_quic.cpp. The Initial seeds use the
 RFC 9001 Appendix A.2 client header and DCID 8394c8f03e515708 and are
 protected with the stdlib-only AES-128-GCM below, so the fuzzer starts
-past the AEAD tag check. The crypto is self-checked against FIPS-197,
+past the AEAD tag check; the mode-6 seeds do the same for Handshake and
+1-RTT packets under the harness's fixed keys. The crypto is self-checked against FIPS-197,
 the GCM spec test cases 1-2 and the RFC 9001 A.1 client keys; no seed
 is written if any check fails.
 
@@ -131,20 +132,30 @@ def initial_keys(dcid, label):
             hkdf_expand_label(secret, b'quic hp', 16))
 
 
-def protect_initial(dcid, pn, plaintext, keys):
+def protect(header, pn, plaintext, keys):
+    '''Seal `header` + 4-byte packet number; the low bits of byte 0 say so.'''
     key, iv, hp = keys
-    pn_bytes = pn.to_bytes(4, 'big')
-    length = len(pn_bytes) + len(plaintext) + 16
-    header = (bytes([0xC3]) + (1).to_bytes(4, 'big') + bytes([len(dcid)]) + dcid + bytes([0, 0])
-              + (0x4000 | length).to_bytes(2, 'big') + pn_bytes)
+    header += pn.to_bytes(4, 'big')
     pn_offset = len(header) - 4
     nonce = bytes(a ^ b for a, b in zip(iv, pn.to_bytes(12, 'big')))
     packet = bytearray(header + aes_gcm_seal(key, nonce, header, plaintext))
     mask = aes_encrypt_block(expand_key(hp), bytes(packet[pn_offset + 4:pn_offset + 20]))
-    packet[0] ^= mask[0] & 0x0F
+    packet[0] ^= mask[0] & (0x0F if packet[0] & 0x80 else 0x1F)
     for i in range(4):
         packet[pn_offset + i] ^= mask[1 + i]
     return bytes(packet), header
+
+
+def protect_initial(dcid, pn, plaintext, keys):
+    header = (bytes([0xC3]) + (1).to_bytes(4, 'big') + bytes([len(dcid)]) + dcid + bytes([0, 0])
+              + (0x4000 | (len(plaintext) + 20)).to_bytes(2, 'big'))
+    return protect(header, pn, plaintext, keys)
+
+
+# The fixed keys and connection ids of fuzz_quic.cpp modes 6 and 7.
+FIXED_KEYS = (bytes(range(0x10, 0x20)), bytes(range(0x30, 0x3C)), bytes(range(0x50, 0x60)))
+FIXED_DCID = bytes(range(0xD0, 0xD8))
+HANDSHAKE, SHORT, INITIAL = 0, 1, 2
 
 
 def varint(v):
@@ -182,16 +193,16 @@ def build_seeds():
     pn_offset = len(header) - 4
     seeds += [
         ('initial-a2-protected', 0, packet),
-        ('initial-a2-server-keys', 6, packet),
+        ('initial-a2-server-keys', 8 * 1, packet),
         ('initial-a2-unprotected', 0, header + plaintext + bytes(16)),
         ('initial-a2-sample-short', 0, packet[:pn_offset + 19]),
         ('initial-a2-sample-exact', 0, packet[:pn_offset + 20]),
     ]
     # Mode 0 with bit 7 clear: QuicParseShortHeader (1-RTT). Byte 0 of the
     # mode-0 payload is the header byte (fixed bit set, spin/key-phase 0,
-    # 2-byte packet number); the DCID length knob is data[0] / 6.
+    # 2-byte packet number); the DCID length knob is data[0] / 8.
     seeds += [
-        ('short-header-dcid8', 0 + 6 * 8, bytes([0x41]) + bytes(range(1, 9)) + bytes(range(0x20, 0x30))),
+        ('short-header-dcid8', 0 + 8 * 8, bytes([0x41]) + bytes(range(1, 9)) + bytes(range(0x20, 0x30))),
         ('short-header-dcid0', 0, bytes([0x40]) + bytes(range(0x20, 0x30))),
     ]
     # Mode 1: one seed per RFC 9000 s.19 frame type, plus all of them chained.
@@ -234,6 +245,47 @@ def build_seeds():
     for hexval in ('c2197c5eff14e88c', '9d7f3e7d', '7bbd', '25', '4025'):
         seeds.append(('varint-' + hexval, 5, bytes.fromhex(hexval)))
     seeds.append(('pn-a3', 5, (0xA82F30EA).to_bytes(8, 'big') + (0x9B32).to_bytes(4, 'big') + bytes([1])))
+    # Mode 6: packets as a peer sends them, [dcid len][u16 largest pn][packet].
+    # sample-short ends one byte before the header protection sample does.
+    crypto_frame = dict(frames)['crypto']
+    long_head = bytes([0xE3]) + (1).to_bytes(4, 'big') + bytes([8]) + FIXED_DCID + bytes([4]) + b'peer'
+    handshake, head = protect(long_head + (0x4000 | (len(crypto_frame) + 20)).to_bytes(2, 'big'), 7, crypto_frame,
+                              FIXED_KEYS)
+    hs_pn = len(head) - 4
+    # Opens under the same keys, but is not the kind of packet that was asked for.
+    initial, _ = protect(bytes([0xC3]) + long_head[1:] + bytes([0, 0x40, len(crypto_frame) + 20]), 7, crypto_frame,
+                         FIXED_KEYS)
+    one_rtt, head = protect(bytes([0x43]) + FIXED_DCID, 9, dict(frames)['stream-off-len-fin'], FIXED_KEYS)
+    prefix = bytes([8, 6, 0])
+    raw_hs, raw_short = 6 + 8 * HANDSHAKE, 6 + 8 * SHORT
+    seeds += [
+        ('handshake-protected', raw_hs, prefix + handshake),
+        ('handshake-coalesced', raw_hs, prefix + handshake + one_rtt),
+        ('handshake-is-initial', raw_hs, prefix + initial),
+        ('initial-is-handshake', 6 + 8 * INITIAL, prefix + handshake),
+        ('handshake-truncated', raw_hs, prefix + handshake[:-1]),
+        ('handshake-length-19', raw_hs, prefix + handshake[:hs_pn - 2] + bytes([0x40, 19]) + handshake[hs_pn:hs_pn + 19]),
+        ('short-protected', raw_short, prefix + one_rtt),
+        ('short-sample-short', raw_short, prefix + one_rtt[:len(head) - 4 + 19]),
+        ('short-dcid-21', raw_short, bytes([21, 6, 0]) + one_rtt),
+    ]
+    # Mode 7: [shape][dcid len][scid len][delta][u64 pn][u16 position][mask][frames].
+    chained = b''.join(body for _, body in frames)
+    for name, kind in (('handshake', HANDSHAKE), ('short', SHORT), ('initial', INITIAL)):
+        def sealed(shape, delta, pn, position, mask, body, kind=kind):
+            return (7 + 8 * kind, bytes([shape, 8, 4, delta]) + pn.to_bytes(8, 'little')
+                    + position.to_bytes(2, 'little') + bytes([mask]) + body)
+        seeds += [
+            ('sealed-' + name, *sealed(0x03, 1, 7, 0, 0, chained)),
+            ('sealed-' + name + '-reserved', *sealed(0x05, 1, 7, 0, 0, crypto_frame)),
+            ('sealed-' + name + '-tampered', *sealed(0x01, 1, 7, 30, 0x01, crypto_frame)),
+        ]
+    # A 1-byte packet number across its 256 boundary, and the last one there is.
+    seeds += [
+        ('sealed-pn-wrap', 7 + 8 * SHORT, bytes([0x10, 20, 0, 126]) + (0x141).to_bytes(8, 'little') + bytes(3) + chained),
+        ('sealed-pn-last', 7 + 8 * HANDSHAKE, bytes([0x00, 0, 20, 1]) + ((1 << 62) - 1).to_bytes(8, 'little') + bytes(3)
+         + chained),
+    ]
     return seeds
 
 

@@ -1,10 +1,9 @@
 /*
  * DuetOS — kernel shell: filesystem I/O helpers.
  *
- * Sibling TU of shell.cpp. Houses the read-only file-to-buffer
- * + line-slicing helpers shared by every command that processes
- * file content (cat, sort, uniq, head, tail, wc, hexdump, stat,
- * tac, nl, checksum, source, exec, readelf, ...).
+ * Sibling TU of shell.cpp. Houses the read-only file readers (by
+ * path: streaming or whole onto the heap) and the line-slicing
+ * helpers shared by every command that processes file content.
  *
  * Hoisted out of shell.cpp so the next round of command bucket
  * extractions has a public surface to share.
@@ -12,6 +11,7 @@
 
 #include "shell/shell_internal.h"
 
+#include "crypto/wipe.h"
 #include "drivers/video/console.h"
 #include "fs/duetfs.h"
 #include "fs/exfat.h"
@@ -23,18 +23,19 @@
 #include "fs/ramfs.h"
 #include "fs/tmpfs.h"
 #include "fs/vfs.h"
+#include "mm/kheap.h"
 
 namespace duetos::core::shell::internal
 {
 
-// Read a tmpfs/ramfs file into a stack scratch buffer. Resolves
-// either tmpfs (/tmp/<leaf>) or the read-only ramfs. Returns
-// the number of bytes copied (up to `cap`) or u32 max on miss.
-// Never dereferences a nullptr out buffer.
+// Read the start of a file into a small fixed buffer: tmpfs (/tmp/<leaf>)
+// or any mount but RamVol. Returns the number of bytes copied (up to `cap`)
+// or u32 max on a miss or a failed read. Never dereferences a nullptr out
+// buffer.
 //
-// A file longer than `cap` is clamped silently. A caller that must
-// not act on a truncated body (CmdCp) passes `cap = limit + 1` and
-// treats a return above `limit` as "too large".
+// A file longer than `cap` is clamped silently, so only the callers named in
+// shell_internal.h may use this. CmdCp passes `cap = limit + 1` and treats a
+// return above `limit` as "too large".
 u32 ReadFileToBuf(const char* path, char* buf, u32 cap)
 {
     if (path == nullptr || buf == nullptr || cap == 0)
@@ -50,10 +51,9 @@ u32 ReadFileToBuf(const char* path, char* buf, u32 cap)
         }
         return n;
     }
-    // Everything else resolves through the one cross-mount path so
-    // the line-processing commands (head/tail/grep/wc/sort/uniq/
-    // stat/...) reach the same volumes `cat` does — ramfs, FAT32
-    // disks at /disk/<idx> (and the /fat alias), and DuetFS.
+    // Everything else resolves through the one cross-mount path, so this
+    // reaches the same volumes `cat` does — ramfs, FAT32 disks at
+    // /disk/<idx> (and the /fat alias), and DuetFS.
     char alias_buf[256];
     const char* rpath = DiskAliasPath(path, alias_buf, sizeof(alias_buf));
     const duetos::fs::VfsNode v = duetos::fs::VfsResolve(duetos::fs::RamfsTrustedRoot(), rpath, sizeof(alias_buf));
@@ -98,7 +98,8 @@ u32 ReadFileToBuf(const char* path, char* buf, u32 cap)
                 return c->used < c->cap; // stop streaming once full
             },
             &ctx);
-        if (!ok && ctx.used == 0)
+        // A failed read, or a chain that ends before the size, is not the file.
+        if (!ok || (ctx.used < ctx.cap && ctx.used < v.fat32_entry.size_bytes))
         {
             return static_cast<u32>(-1);
         }
@@ -130,27 +131,13 @@ u32 ReadFileToBuf(const char* path, char* buf, u32 cap)
     }
     if (v.backend == VfsBackend::Ntfs)
     {
-        // NTFS read-only: re-read the MFT record for the snapshotted
-        // reference, apply the USA fixup, resolve $DATA, then stream the
-        // body into `buf` clamped to `cap`.
+        // NTFS: read the file the snapshotted reference names into `buf`,
+        // clamped to `cap`.
         namespace ntfs = duetos::fs::ntfs;
         const ntfs::Volume* vol = ntfs::NtfsVolumeByHandle(v.ntfs_block_handle);
-        if (vol == nullptr || vol->mft_record_size > ntfs::kMaxMftRecordSize)
-        {
-            return static_cast<u32>(-1);
-        }
-        duetos::u8 rec[ntfs::kMaxMftRecordSize];
-        if (!ntfs::NtfsReadMftRecord(*vol, v.ntfs_mft_reference, rec))
-        {
-            return static_cast<u32>(-1);
-        }
-        ntfs::DataLocation data{};
-        if (!ntfs::NtfsResolveData(*vol, rec, &data) || !data.valid)
-        {
-            return static_cast<u32>(-1);
-        }
         duetos::u64 got = 0;
-        if (!ntfs::NtfsReadFile(*vol, rec, data, 0, buf, cap, &got) ||
+        if (vol == nullptr ||
+            !ntfs::NtfsReadByReference(*vol, v.ntfs_mft_reference, v.ntfs_sequence, 0, buf, cap, &got) ||
             vol->block_generation != v.expected_block_generation)
         {
             return static_cast<u32>(-1);
@@ -185,7 +172,7 @@ u32 ReadFileToBuf(const char* path, char* buf, u32 cap)
         const u32 st = df::duetfs_read_file(&dev, v.duetfs_node_id, used, buf + used, cap - used, &got);
         if (st != df::kStatusOk)
         {
-            return used > 0 ? used : static_cast<u32>(-1);
+            return static_cast<u32>(-1);
         }
         if (got == 0)
         {
@@ -217,6 +204,280 @@ bool ShellStreamFat32(const duetos::fs::fat32::Volume* v, const duetos::fs::fat3
         &s);
     *stopped = s.stopped;
     return ok || s.stopped;
+}
+
+ShellReadStatus ShellStreamFat32File(const duetos::fs::fat32::Volume* v, const duetos::fs::fat32::DirEntry* e,
+                                     ShellSinkFn sink, void* ctx)
+{
+    struct Count
+    {
+        ShellSinkFn sink;
+        void* ctx;
+        u64 got;
+        bool refused;
+    };
+    Count c{sink, ctx, 0, false};
+    bool stopped = false;
+    const bool ok = ShellStreamFat32(
+        v, e,
+        [](const u8* data, u64 len, void* cx) -> bool
+        {
+            auto* s = static_cast<Count*>(cx);
+            s->got += len;
+            s->refused = !s->sink(data, len, s->ctx);
+            return !s->refused;
+        },
+        &c, &stopped);
+    if (stopped)
+    {
+        return ShellReadStatus::Stopped;
+    }
+    // A chain that ends before the entry's size streams "successfully".
+    if (!ok || (!c.refused && c.got < e->size_bytes))
+    {
+        return ShellReadStatus::IoError;
+    }
+    return ShellReadStatus::Ok;
+}
+
+ShellReadStatus ShellStreamFile(const char* path, ShellSinkFn sink, void* ctx, ShellLookup lookup)
+{
+    if (path == nullptr)
+    {
+        return ShellReadStatus::NotFound;
+    }
+    if (const char* tmp_leaf = TmpLeaf(path); tmp_leaf != nullptr && *tmp_leaf != '\0')
+    {
+        // In pieces: a pipe file can be large. A public file fits one piece.
+        // One replaced or removed between two pieces is an error, never a
+        // mix of two bodies.
+        char piece[duetos::fs::kTmpFsContentMax];
+        const duetos::crypto::ScopeWipe wipe_piece{piece, sizeof(piece)};
+        u64 generation = 0;
+        for (u32 offset = 0;;)
+        {
+            u32 len = 0;
+            if (!duetos::fs::TmpFsReadAt(tmp_leaf, offset, piece, sizeof(piece), &len, &generation))
+            {
+                return generation == 0 ? ShellReadStatus::NotFound : ShellReadStatus::IoError;
+            }
+            if (ShellStopRequested())
+            {
+                return ShellReadStatus::Stopped;
+            }
+            if (len == 0 || !sink(reinterpret_cast<const u8*>(piece), len, ctx))
+            {
+                return ShellReadStatus::Ok;
+            }
+            offset += len;
+        }
+    }
+    bool root_directory = false;
+    if (lookup == ShellLookup::Fat32RootDir)
+    {
+        const auto* vol = duetos::fs::fat32::Fat32Volume(0);
+        duetos::fs::fat32::DirEntry ent;
+        if (vol != nullptr && duetos::fs::fat32::Fat32LookupPath(vol, path, &ent))
+        {
+            if ((ent.attributes & 0x10) == 0)
+            {
+                return ShellStreamFat32File(vol, &ent, sink, ctx);
+            }
+            root_directory = true;
+        }
+    }
+    char alias_buf[256];
+    const char* rpath = DiskAliasPath(path, alias_buf, sizeof(alias_buf));
+    const duetos::fs::VfsNode n = duetos::fs::VfsResolve(duetos::fs::RamfsTrustedRoot(), rpath, sizeof(alias_buf));
+    if (!duetos::fs::VfsNodeIsValid(n))
+    {
+        return root_directory ? ShellReadStatus::IsDirectory : ShellReadStatus::NotFound;
+    }
+    if (!duetos::fs::VfsNodeIsFile(n))
+    {
+        return ShellReadStatus::IsDirectory;
+    }
+    return VfsStreamNode(n, sink, ctx);
+}
+
+void ShellReportRead(const char* cmd, const char* path, ShellReadStatus status)
+{
+    const char* why = nullptr;
+    switch (status)
+    {
+    case ShellReadStatus::Ok:
+    case ShellReadStatus::Stopped:
+        return;
+    case ShellReadStatus::NotFound:
+        why = ": NO SUCH FILE: ";
+        break;
+    case ShellReadStatus::IsDirectory:
+        why = ": IS A DIRECTORY: ";
+        break;
+    case ShellReadStatus::IoError:
+        why = ": I/O ERROR: ";
+        break;
+    case ShellReadStatus::TooBigForDevice:
+        why = ": FILE CLAIMS MORE THAN ITS DEVICE HOLDS: ";
+        break;
+    }
+    ShellSetExit(1);
+    duetos::drivers::video::ConsoleWrite(cmd);
+    duetos::drivers::video::ConsoleWrite(why);
+    duetos::drivers::video::ConsoleWriteln(path);
+}
+
+ShellFileBody::~ShellFileBody()
+{
+    if (m_data != nullptr)
+    {
+        duetos::crypto::VolatileZero(m_data, m_capacity);
+        duetos::mm::KFree(m_data);
+    }
+}
+
+ShellAppend ShellFileBody::Append(const u8* data, u64 len, u32 max)
+{
+    if (m_size > max || len > max - m_size)
+    {
+        return ShellAppend::TooLarge;
+    }
+    const u32 need = m_size + static_cast<u32>(len);
+    if (m_data == nullptr || need > m_capacity)
+    {
+        u32 capacity = m_capacity != 0 ? m_capacity : 4096u;
+        while (capacity < need)
+        {
+            capacity = capacity > max / 2u ? max : capacity * 2u;
+        }
+        auto* grown = static_cast<u8*>(duetos::mm::KMalloc(capacity));
+        if (grown == nullptr)
+        {
+            return ShellAppend::NoMemory;
+        }
+        for (u32 i = 0; i < m_size; ++i)
+        {
+            grown[i] = m_data[i];
+        }
+        if (m_data != nullptr)
+        {
+            duetos::crypto::VolatileZero(m_data, m_capacity);
+            duetos::mm::KFree(m_data);
+        }
+        m_data = grown;
+        m_capacity = capacity;
+    }
+    for (u64 i = 0; i < len; ++i)
+    {
+        m_data[m_size + i] = data[i];
+    }
+    m_size = need;
+    return ShellAppend::Ok;
+}
+
+bool ShellFileBody::Load(const char* cmd, const char* path, u32 max, ShellLookup lookup)
+{
+    struct Ctx
+    {
+        ShellFileBody* body;
+        u32 max;
+        ShellAppend result;
+    };
+    Clear();
+    Ctx ctx{this, max, Append(nullptr, 0, max)}; // an empty file has a buffer too
+    ShellReadStatus status = ShellReadStatus::Ok;
+    if (ctx.result == ShellAppend::Ok)
+    {
+        status = ShellStreamFile(
+            path,
+            [](const u8* data, u64 len, void* cx) -> bool
+            {
+                auto* c = static_cast<Ctx*>(cx);
+                c->result = c->body->Append(data, len, c->max);
+                return c->result == ShellAppend::Ok;
+            },
+            &ctx, lookup);
+    }
+    if (status != ShellReadStatus::Ok)
+    {
+        ShellReportRead(cmd, path, status);
+        return false;
+    }
+    if (ctx.result == ShellAppend::Ok)
+    {
+        return true;
+    }
+    ShellSetExit(1);
+    duetos::drivers::video::ConsoleWrite(cmd);
+    if (ctx.result == ShellAppend::TooLarge)
+    {
+        duetos::drivers::video::ConsoleWrite(": FILE TOO LARGE (MAX ");
+        WriteU64Dec(max);
+        duetos::drivers::video::ConsoleWrite(" BYTES): ");
+    }
+    else
+    {
+        duetos::drivers::video::ConsoleWrite(": OUT OF MEMORY: ");
+    }
+    duetos::drivers::video::ConsoleWriteln(path);
+    return false;
+}
+
+bool ShellPrintBytes(const char* text, u32 n)
+{
+    for (u32 i = 0; i < n; ++i)
+    {
+        if (i % 512u == 0 && ShellStopRequested())
+        {
+            return false;
+        }
+        duetos::drivers::video::ConsoleWriteChar(text[i]);
+    }
+    return true;
+}
+
+ShellLineTable::~ShellLineTable()
+{
+    if (m_offs != nullptr)
+    {
+        duetos::mm::KFree(m_offs);
+    }
+}
+
+bool ShellLineTable::Build(const char* cmd, const char* path, const char* text, u32 n)
+{
+    u32 lines = 0;
+    for (u32 i = 0; i < n; ++i)
+    {
+        lines += text[i] == '\n' ? 1u : 0u;
+    }
+    lines += (n > 0 && text[n - 1] != '\n') ? 1u : 0u;
+    // One entry more: SliceLines also gives the empty line after a final '\n'.
+    const u32 cap = lines + 1u;
+    if (lines <= kShellMaxLines)
+    {
+        m_offs = static_cast<u32*>(duetos::mm::KMalloc(u64{cap} * 2u * sizeof(u32)));
+        if (m_offs != nullptr)
+        {
+            m_lens = m_offs + cap;
+            m_count = SliceLines(text, n, m_offs, m_lens, cap);
+            return true;
+        }
+    }
+    ShellSetExit(1);
+    duetos::drivers::video::ConsoleWrite(cmd);
+    if (lines > kShellMaxLines)
+    {
+        duetos::drivers::video::ConsoleWrite(": TOO MANY LINES (MAX ");
+        WriteU64Dec(kShellMaxLines);
+        duetos::drivers::video::ConsoleWrite("): ");
+    }
+    else
+    {
+        duetos::drivers::video::ConsoleWrite(": OUT OF MEMORY: ");
+    }
+    duetos::drivers::video::ConsoleWriteln(path);
+    return false;
 }
 
 // Walk `scratch[0..n)` and populate `offs`/`lens` with one

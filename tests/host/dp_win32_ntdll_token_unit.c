@@ -15,3 +15,16 @@ unsigned int dp_ntdll_path_call(int which, void* object_attributes)
         return (unsigned int)NtOpenFile(&h, 0, object_attributes, (void*)0, 0, 0);
     return (unsigned int)NtQueryAttributesFile(object_attributes, info);
 }
+
+/* NtAdjustPrivilegesToken as a program calls it. */
+unsigned int dp_ntdll_adjust_privileges(int disable_all, void* new_state, unsigned long buffer_length,
+                                        void* previous_state, unsigned long* return_length)
+{
+    ULONG got = return_length != (unsigned long*)0 ? (ULONG)*return_length : 0;
+    const unsigned int st =
+        (unsigned int)NtAdjustPrivilegesToken((HANDLE)0, disable_all, new_state, (ULONG)buffer_length, previous_state,
+                                              return_length != (unsigned long*)0 ? &got : (ULONG*)0);
+    if (return_length != (unsigned long*)0)
+        *return_length = (unsigned long)got;
+    return st;
+}

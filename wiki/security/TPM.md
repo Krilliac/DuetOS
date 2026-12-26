@@ -91,6 +91,7 @@ even locally.
 | Presence detection | REAL | Distinguishes absent, present-but-unstartable, and working |
 | ACPI TPM2 table | REAL | Read for the Start Method (and the CRB control area); FIFO (2, 6) and CRB MMIO (7) accepted, ACPI-start CRB variants (8, 11) and anything else stand down |
 | `TPM2_Startup` | REAL | Handles the already-started-by-firmware case |
+| `TPM2_Shutdown` | REAL | `CLEAR` only: the transport refuses `TPM_SU_STATE` and every other argument. Sent once on a reboot or power-off, by a `ControllerOff` hook that runs after the disks (`TpmShutdownPrepare`), on its own thread; the hook waits at most 1 s, then the power-off goes on. No other command reaches the chip after it succeeds. Boot prints `[tpm] last shutdown orderly=yes` or `=no` from `TPMA_STARTUP_CLEAR` |
 | `TPM2_GetRandom` | REAL | Mixed into the kernel entropy pool at boot |
 | `TPM2_PCR_Read` | REAL | One PCR per call, SHA-256 bank |
 | `TPM2_PCR_Extend` | REAL | Password auth area |
@@ -342,6 +343,17 @@ It fails loudly if `swtpm` is missing rather than booting without a TPM,
 because a silent fallback would make an absent-TPM run masquerade as a
 TPM run and turn the self-test into a false green.
 
+From 0.8 swtpm sends `TPM2_Shutdown` itself when it stops. `run.sh` turns that
+off, so the orderly bit shows what the kernel did.
+
+`tools/test/tpm-shutdown-smoke.sh` boots three times on one TPM state: a
+power-off, a boot that must read `orderly=yes` and is then cut off, and a boot
+that must read `orderly=no`. It passes with swtpm 0.7.3 (2026-12-24); no
+physical TPM has run it. On a host without swtpm,
+`tpm-shutdown-smoke.sh standin` does the same with `tools/test/tpm-standin.py`.
+That checks the kernel's side only. It adds a chip that never answers
+`TPM2_Shutdown`: the power-off must go on.
+
 Expected on a good boot:
 
 ```
@@ -372,7 +384,9 @@ busy, DA lockout, Index taken) prints `[tpm-nv-selftest] self-test SKIP
 (<reason>)` plus a WARN; any other failure prints `FAIL`, a WARN, and
 fires `kBootSelftestFail` with value `0x4E5600 | step`.
 
-Hosted tests: `tpm_wire` (marshalling and the allow-list), `tpm_seal_marshal`
+Hosted tests: `tpm_wire` (marshalling and the allow-list),
+`power_shutdown` (the time limit on `TPM2_Shutdown`, with a chip that never
+answers), `tpm_seal_marshal`
 (seal/unseal wire encodings, bounds/overflow rejection, software PCR
 policy digest derivation, and permanent identity-op refusal),
 `tpm_nv_w2t` (NV golden command bytes, counter Name, truncated /

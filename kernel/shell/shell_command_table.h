@@ -303,7 +303,7 @@ inline constexpr ShellCommandInfo kCommandSet[] = {
      "bp ALONE LISTS EVERY FORM"},
     {"breakpoint", ShellHelpGroup::KDebug, "breakpoint LIST | SET|HW [--SUSPEND] HEX-ADDR ..", "ALIAS OF BP", nullptr},
     {"login", ShellHelpGroup::Accounts, "login USER PASSWORD", "LOG IN NON-INTERACTIVELY", nullptr},
-    {"logout", ShellHelpGroup::Accounts, "logout", "END SESSION + REOPEN LOGIN GATE", nullptr},
+    {"logout", ShellHelpGroup::Accounts, "logout", "CLOSE YOUR PROGRAMS, END SESSION", nullptr},
     {"passwd", ShellHelpGroup::Accounts, "passwd OLD_PW NEW_PW", "CHANGE OWN PASSWORD",
      "passwd USER NEW_PW --force   ADMIN FORCE-RESET"},
     {"useradd", ShellHelpGroup::Accounts, "useradd NAME PASSWORD [ROLE]", "CREATE ACCOUNT (ADMIN ONLY)", nullptr},
@@ -365,7 +365,13 @@ inline constexpr ShellCommandInfo kCommandSet[] = {
      "$?   EXIT CODE OF THE LAST DISPATCHED COMMAND"},
     {"mkfs", ShellHelpGroup::Storage, "mkfs HANDLE-HEX ERASE", "LAY DOWN A FRESH FAT32 VOLUME; DESTRUCTIVE (ADMIN)", nullptr},
     {"mkfs.duetfs", ShellHelpGroup::Storage, "mkfs.duetfs HANDLE-HEX ERASE", "LAY DOWN A FRESH DUETFS IMAGE; DESTRUCTIVE (ADMIN)", nullptr},
-    {"install", ShellHelpGroup::Storage, "install HANDLE-HEX INSTALL [--duetfs]", "PARTITION + STAGE ESP & SYSTEM DISK (ADMIN)", nullptr},
+    {"install", ShellHelpGroup::Storage, "install [DISK] [INSTALL] [flags]", "INSTALL DUETOS ON A DISK; ASKS WHICH ONE (ADMIN)",
+     "install                LIST DISKS, CHOOSE ONE, CONFIRM WITH ERASE NAME\n"
+     "install DISK INSTALL   NO QUESTIONS, FOR SCRIPTS (NAME OR HEX HANDLE)\n"
+     "--replace              ERASE A DISK WHOSE VOLUMES ARE IN USE\n"
+     "--replace-media        ERASE THE DUETOS INSTALL STICK ITSELF\n"
+     "--duetfs               DUETFS SYSTEM PARTITION INSTEAD OF FAT32\n"
+     "--layout-only          PARTITIONS ONLY IF THIS BUILD HAS NO KERNEL"},
     {"lastdump", ShellHelpGroup::KDebug, "lastdump", "STATUS OF THE LAST-BUILT MINIDUMP", nullptr},
     {"loadtest", ShellHelpGroup::KDebug, "loadtest [status | spin|cpu|mem ..]", "STRESS CPU/HEAP TO TEST STABILITY (help LISTS FORMS)", nullptr},
     {"stress", ShellHelpGroup::KDebug, "stress [status | spin|cpu|mem ..]", "ALIAS OF LOADTEST", nullptr},

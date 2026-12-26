@@ -53,7 +53,7 @@ Unverified on silicon: no emulator models such a device. Host tests
 | File (`kernel/drivers/`) | Job |
 |---|---|
 | `input/i2c_hid_acpi.cpp` | Finds `PNP0C50` / `ACPI0C50` devices: `_STA`, address and controller from `_CRS`, descriptor register from `_DSM` |
-| `pci/smbus_i2c.cpp` (`DwI2cMaster`) | Polled DesignWare I2C master with an address allow-list ([Hardware Safety](../security/Hardware-Safety.md)) |
+| `pci/smbus_i2c.cpp` (`DwI2cMaster`) | Polled DesignWare I2C master with an address allow-list ([Hardware Safety](../security/Hardware-Safety.md)). Each polling pass tells the caller how long the bus needs alone; while a device holds the clock that is as long again as the bus has stood still, whether or not the whole transfer fits the FIFO, so the task sleeps instead of spinning |
 | `input/i2c_hid.cpp` | Descriptor, power on, reset, report descriptor, finger-report mode, input reports |
 | `input/touchpad_pointer.cpp` | Gesture actions and the pad's button to mouse packets; not tied to a bus |
 | `input/i2c_hid_task.cpp` | The `i2c-touchpad` task: opens the controller, polls every 10 ms in use and every 40 ms when idle, parks for suspend. The loop itself is `I2cHidTouchpad::Run` |
@@ -165,6 +165,14 @@ or the layout changed while it was down. Each keyboard (PS/2, USB boot and
 NKRO, Bluetooth, virtio-input) remembers it in a `HeldKeys` table
 (`held_keys.h`). A PS/2 or virtio key that repeats as another character
 releases the first one before it presses the next.
+
+What a Windows program reads as held (`GetAsyncKeyState`,
+`SYS_WIN_GET_KEYSTATE`) is a bitmap that the keyboard reader keeps
+(`WindowInputTrackKey`). It answers only the program in front, and not while an
+overlay has the keyboard. A key that was pressed into an overlay (the launcher,
+the quake shell) stays the overlay's until it is released, also when the overlay
+closes first; a program with `kCapInput` sees it. The sign-in gate, the secure
+screen and the elevation prompt clear the bitmap.
 
 A keyboard that is unplugged, or whose controller is reset, with keys down
 cannot report their release. Its driver sends it, once per key: USB in the
@@ -428,7 +436,14 @@ mouse-reader in `kernel/core/boot_tasks.cpp` post `WM_KEYDOWN` /
 variants and sets lParam bit 29) plus `WM_MOUSEMOVE` (0x0200) /
 `WM_LBUTTONDOWN` (0x0201) / `WM_LBUTTONUP` (0x0202) /
 `WM_LBUTTONDBLCLK` (0x0203) / `WM_MOUSEWHEEL` (0x020A) to the
-focused PE, with client-coordinate lParam packing. The mouse
+focused PE, with client-coordinate lParam packing. A key release is
+posted only to the window that got the press (`WindowHeldKeys`; to no
+window once that one is closed), and no key press is posted while an
+overlay has the keyboard (`OverlayKeyboardOwner`). When an overlay opens
+or a sign-in, secure or prompt screen takes the keyboard, the window
+gets `WM_KEYUP` for every key it still holds. A click or Alt+Tab posts
+no `WM_KILLFOCUS` or `WM_ACTIVATE`; the old window still gets the
+release. The mouse
 route consults `WindowGetCapture()` first so a `SetCapture`d
 window keeps receiving events after the cursor leaves.
 `SetForegroundWindow` plumbs through `SetActiveWindow` →

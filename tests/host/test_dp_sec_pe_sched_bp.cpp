@@ -24,6 +24,7 @@
 #include "loader/pe_exports.h"
 #include "loader/pe_loader.h"
 #include "loader/image_patch.h"
+#include "loader/loader_trace.h"
 #include "log/klog.h"
 #include "mm/address_space.h"
 #include "mm/frame_allocator.h"
@@ -117,6 +118,11 @@ Process* CurrentProcess()
 }
 } // namespace duetos::core
 
+namespace duetos::loader
+{
+void SxsCacheRelease(const u8*) {} // the images here are not from the side-by-side cache
+} // namespace duetos::loader
+
 namespace duetos::debug
 {
 void ProbeFire(ProbeId, u64, u64) {}
@@ -170,6 +176,10 @@ core::Result<PhysAddr> AllocateFrame()
     g_frames[pa] = std::make_unique<u8[]>(kPageSize);
     std::memset(g_frames[pa].get(), 0, kPageSize);
     return PhysAddr{pa};
+}
+core::Result<PhysAddr> AllocateUserFrame()
+{
+    return AllocateFrame();
 }
 void FreeFrame(PhysAddr pa)
 {
@@ -338,8 +348,9 @@ struct LoaderUnwindGuard
         return true;
     }
 };
+#include "dp_sec_pe_resolve_budget.inc"
 bool TryResolveViaPreloadedDllsByOrdinalImpl(const char* dll_name, u32 ordinal, const DllImage* dlls, u64 count,
-                                             u32 depth, u64* out_va);
+                                             u32 depth, ForwarderBudget& budget, u64* out_va);
 
 #include "dp_sec_pe_resolve_name.inc"
 #include "dp_sec_pe_resolve_ord.inc"
@@ -736,8 +747,9 @@ void TestGmS2600ExportRvaBounds()
     EXPECT_EQ(core::DllResolveExport(img, "EvilExport"), 0ULL);
     EXPECT_EQ(core::DllResolveOrdinal(img, 1), 0ULL);
     u64 resolved = 0xDEAD;
-    EXPECT_FALSE(core::TryResolveViaPreloadedDllsImpl("evil.dll", "EvilExport", &img, 1, 0, &resolved));
-    EXPECT_FALSE(core::TryResolveViaPreloadedDllsByOrdinalImpl("evil.dll", 1, &img, 1, 0, &resolved));
+    core::ForwarderBudget budget{64, false}; // lookups one resolve may make
+    EXPECT_FALSE(core::TryResolveViaPreloadedDllsImpl("evil.dll", "EvilExport", &img, 1, 0, budget, &resolved));
+    EXPECT_FALSE(core::TryResolveViaPreloadedDllsByOrdinalImpl("evil.dll", 1, &img, 1, 0, budget, &resolved));
 
     // Control: valid in-image RVA 0x1100 resolves cleanly across all 3 layers.
     std::vector<u8> good = BuildCraftedExportDll(kImgSize, 0x1100);
@@ -749,7 +761,7 @@ void TestGmS2600ExportRvaBounds()
     img.exports = good_exp;
     EXPECT_EQ(core::DllResolveExport(img, "EvilExport"), 0x180001100ULL);
     EXPECT_EQ(core::DllResolveOrdinal(img, 1), 0x180001100ULL);
-    EXPECT_TRUE(core::TryResolveViaPreloadedDllsImpl("evil.dll", "EvilExport", &img, 1, 0, &resolved));
+    EXPECT_TRUE(core::TryResolveViaPreloadedDllsImpl("evil.dll", "EvilExport", &img, 1, 0, budget, &resolved));
     EXPECT_EQ(resolved, 0x180001100ULL);
 }
 

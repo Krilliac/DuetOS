@@ -141,6 +141,20 @@ def main():
     # Boundary: oversize wTotalLength (rejected by the > 1024 cap).
     open(os.path.join(out, "total_over_cap.bin"), "wb").write(cfg_header(1025) + cfg)
 
+    # Bulk-IN transfers for the deframer: two records back to back, one
+    # with a data offset past the header, one whose length wraps a u32.
+    frame = bytes(range(60))
+
+    def packet(data, off=36, total=None):
+        body = b"\x00" * (off - 36) + data
+        size = 44 + len(body) if total is None else total
+        return struct.pack("<11I", 1, size, off, len(data), 0, 0, 0, 0, 0, 0, 0) + body
+
+    open(os.path.join(out, "rx_two_records.bin"), "wb").write(packet(frame) + packet(frame, off=40))
+    open(os.path.join(out, "rx_len_wrap.bin"), "wb").write(packet(frame) + packet(frame, total=0xFFFFFFF0))
+    open(os.path.join(out, "rx_off_edge.bin"), "wb").write(struct.pack(
+        "<11I", 1, 104, 96, 14, 0, 0, 0, 0, 0, 0, 0) + frame)
+
     # Runt / empty.
     open(os.path.join(out, "empty.bin"), "wb").write(b"")
     open(os.path.join(out, "runt.bin"), "wb").write(b"\x09\x02")

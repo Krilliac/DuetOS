@@ -17,6 +17,8 @@ struct Slot
     u64 owner; // 0 = free; otherwise the owning task's ShellChainKey()
     u32 refs;  // live DispatchChain frames of the owner (owner-only)
     DispatchDepths depths;
+    ShellStopHookFn stop_hook; // owner-only, like stop_ctx
+    void* stop_ctx;
 };
 
 namespace
@@ -51,7 +53,9 @@ DispatchChain::DispatchChain() : m_slot(nullptr)
         if (__atomic_compare_exchange_n(&s.owner, &expected, key, /*weak=*/false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
         {
             s.refs = 1;
-            s.depths = DispatchDepths{0, 0, 0};
+            s.depths = DispatchDepths{0, 0, 0, 0};
+            s.stop_hook = nullptr;
+            s.stop_ctx = nullptr;
             m_slot = &s;
             return;
         }
@@ -73,12 +77,43 @@ DispatchDepths& DispatchChain::Depths()
 
 u32 DispatchChain::Nesting() const
 {
-    return m_slot->refs;
+    return m_slot->refs - (m_slot->stop_hook != nullptr ? 1u : 0u);
 }
 
 u32 DispatchChain::Index() const
 {
     return static_cast<u32>(m_slot - g_slots);
+}
+
+DispatchStopHook::DispatchStopHook(ShellStopHookFn hook, void* ctx)
+{
+    if (m_chain.m_slot != nullptr)
+    {
+        m_chain.m_slot->stop_hook = hook;
+        m_chain.m_slot->stop_ctx = ctx;
+    }
+}
+
+DispatchStopHook::~DispatchStopHook()
+{
+    if (m_chain.m_slot != nullptr)
+    {
+        m_chain.m_slot->stop_hook = nullptr;
+        m_chain.m_slot->stop_ctx = nullptr;
+    }
+}
+
+bool ShellChainStopRequested()
+{
+    const u64 key = ShellChainKey();
+    for (const Slot& s : g_slots)
+    {
+        if (LoadOwner(s) == key)
+        {
+            return s.stop_hook != nullptr && s.stop_hook(s.stop_ctx);
+        }
+    }
+    return false;
 }
 
 u32 DispatchChainSlotsInUse()

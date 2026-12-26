@@ -239,6 +239,10 @@ core::Result<PhysAddr> AllocateFrame()
     g_m.frames[paddr].fill(0xA5); // non-zero so the handler's zero-fill is observable
     return paddr;
 }
+core::Result<PhysAddr> AllocateUserFrame()
+{
+    return AllocateFrame();
+}
 
 void FreeFrame(PhysAddr frame)
 {

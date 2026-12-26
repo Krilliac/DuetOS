@@ -308,7 +308,7 @@ class ProcessAuthorityWiringContract(unittest.TestCase):
             r"u64\s+ProcessTicksUsedSnapshot": "ProcessInspectAuthorization",
             r"u64\s+ProcessSandboxDenialCountSnapshot": "ProcessInspectAuthorization",
             r"u64\s+RecordSandboxDenial": "AuthorizationRecordDenial",
-            r"i32\s+RecordFsWriteCheckLevel": "AuthorizationRecordFsWrite",
+            r"i32\s+RecordFsChangeCheckLevel": "AuthorizationRecordFsWrite",
         }
         for signature, call in required_calls.items():
             with self.subTest(signature=signature):

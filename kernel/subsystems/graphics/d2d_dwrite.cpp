@@ -458,6 +458,14 @@ D2D_NOINLINE bool SelfTestRoundedRectAndStroke()
     {
         return false;
     }
+    // Its outline, 2 wide, leaves the centre and the corner of the box alone.
+    const D2dBrush edge = D2dBrush::MakeSolid(MakeArgb(255u, 250u, 0u, 0u));
+    if (!D2dDrawRoundedRect(rt, FxFromInt(8), FxFromInt(8), FxFromInt(32), FxFromInt(24), FxFromInt(8), FxFromInt(8),
+                            edge, FxFromInt(2)) ||
+        view.pixels[static_cast<usize>(8u) * kSelfTestStride + 24u] != MakeArgb(255u, 250u, 0u, 0u))
+    {
+        return false;
+    }
     // Center pixel must be filled; outer corner of bounding box must stay black.
     if (view.pixels[static_cast<usize>(20u) * kSelfTestStride + 24u] != MakeArgb(255u, 0u, 220u, 120u))
     {
@@ -540,13 +548,45 @@ bool D2dRenderTarget::Init(D2dSurfaceView view) noexcept
         clip.depth = 0u;
         clip.root_bounds = D2dRect{0, 0, 0, 0};
         pixels_blended = 0u;
+        pixels_visited = 0u;
+        next_stop_check = 0u;
+        touched = D2dRect{0, 0, 0, 0};
+        should_stop = nullptr;
         return false;
     }
     surface = view;
     clip.depth = 0u;
     clip.root_bounds = D2dRect{0, 0, static_cast<i32>(view.width), static_cast<i32>(view.height)};
     pixels_blended = 0u;
+    pixels_visited = 0u;
+    next_stop_check = 0u;
+    touched = D2dRect{0, 0, 0, 0};
+    should_stop = nullptr;
     return true;
+}
+
+bool D2dRenderTarget::Visit(u32 count) noexcept
+{
+    pixels_visited += count;
+    if (pixels_visited < next_stop_check)
+    {
+        return true;
+    }
+    next_stop_check = pixels_visited + kPixelsPerStopCheck;
+    return !Stopped();
+}
+
+void D2dRenderTarget::Touch(D2dRect r) noexcept
+{
+    if (touched.IsEmpty())
+    {
+        touched = r;
+        return;
+    }
+    touched.left = (r.left < touched.left) ? r.left : touched.left;
+    touched.top = (r.top < touched.top) ? r.top : touched.top;
+    touched.right = (r.right > touched.right) ? r.right : touched.right;
+    touched.bottom = (r.bottom > touched.bottom) ? r.bottom : touched.bottom;
 }
 
 void D2dRenderTarget::Clear(u32 argb) noexcept
@@ -560,6 +600,7 @@ void D2dRenderTarget::Clear(u32 argb) noexcept
     {
         return;
     }
+    Touch(c);
     for (i32 y = c.top; y < c.bottom; ++y)
     {
         u32* row = surface.pixels + static_cast<usize>(static_cast<u32>(y)) * static_cast<usize>(surface.stride_px);
@@ -624,6 +665,10 @@ void D2dRenderTarget::BlendPixel(i32 x, i32 y, u32 argb, u8 coverage) noexcept
                       static_cast<usize>(static_cast<u32>(x));
     surface.pixels[idx] = BlendSrcOver(surface.pixels[idx], argb, coverage);
     ++pixels_blended;
+    if (x < touched.left || x >= touched.right || y < touched.top || y >= touched.bottom)
+    {
+        Touch(D2dRect{x, y, x + 1, y + 1});
+    }
 }
 
 bool D2dPushClipRect(D2dRenderTarget& rt, D2dRect rect) noexcept
@@ -1117,6 +1162,10 @@ bool D2dFillPolyline(D2dRenderTarget& rt, const D2dPolyline& poly, const D2dBrus
             {
                 x_end = clip.right;
             }
+            if (!rt.Visit((x_begin < x_end) ? static_cast<u32>(x_end - x_begin) : 0u))
+            {
+                return false;
+            }
             for (i32 x = x_begin; x < x_end; ++x)
             {
                 const u32 col = D2dSampleBrush(brush, FxAdd(FxFromInt(x), kFxHalf), sy);
@@ -1179,6 +1228,10 @@ bool D2dFillRect(D2dRenderTarget& rt, Fx16_16 x, Fx16_16 y, Fx16_16 w, Fx16_16 h
 
     for (i32 py = y_begin; py < y_end; ++py)
     {
+        if (!rt.Visit((x_begin < x_end) ? static_cast<u32>(x_end - x_begin) : 0u))
+        {
+            return false;
+        }
         const Fx16_16 sy = FxAdd(FxFromInt(py), kFxHalf);
         for (i32 px = x_begin; px < x_end; ++px)
         {
@@ -1188,6 +1241,175 @@ bool D2dFillRect(D2dRenderTarget& rt, Fx16_16 x, Fx16_16 y, Fx16_16 w, Fx16_16 h
     }
     return true;
 }
+
+namespace
+{
+
+// Distance from the point (qx, qy) to the ellipse with radii (rx, ry) around the
+// origin, both coordinates > 0; negative inside. Exact for a circle. Otherwise
+// first order (the ellipse equation over its slope), which is good near the edge;
+// further inside it is limited by the way straight up and straight across.
+// GAP: the estimate holds while the stroke is narrow against the curve, and its error grows with the shape. Every
+// filled shape, and an outline up to 3:1 with a stroke up to half its small radius, is off by at most 1.5 pixels or
+// 3 % of the small radius, whichever is more (host test gwd_d2d_cost: 4.3 pixels at 450x150 with a stroke of 75). A
+// flatter ellipse or a wider stroke is off at the tips: 350x30 by 2 pixels at a stroke of 7.5, by 7 at 30, by 19 at 90
+// -- revisit when a program draws one.
+Fx16_16 EllipseDistance(Fx16_16 qx, Fx16_16 qy, Fx16_16 rx, Fx16_16 ry) noexcept
+{
+    if (rx == ry)
+    {
+        return FxSub(FxHypot(qx, qy), rx);
+    }
+    const Fx16_16 min_r = FxMinVal(rx, ry);
+    const Fx16_16 nx = FxDiv(qx, rx);
+    const Fx16_16 ny = FxDiv(qy, ry);
+    const Fx16_16 len = FxHypot(nx, ny);
+    const Fx16_16 slope = FxHypot(FxMul(nx, FxDiv(min_r, rx)), FxMul(ny, FxDiv(min_r, ry)));
+    const Fx16_16 dist = (slope == kFxZero) ? -min_r : FxMul(FxMul(FxSub(len, kFxOne), min_r), FxDiv(len, slope));
+    if (len >= kFxOne)
+    {
+        return dist;
+    }
+    const auto edge = [](Fx16_16 r, Fx16_16 n) noexcept
+    {
+        const i64 one = static_cast<i64>(kFxOne);
+        const i64 n64 = static_cast<i64>(n);
+        return FxMul(r, static_cast<Fx16_16>(ISqrt64(static_cast<u64>(one * one - n64 * n64))));
+    };
+    return FxMaxVal(dist, FxMaxVal(FxSub(qy, edge(ry, nx)), FxSub(qx, edge(rx, ny))));
+}
+
+struct PixelSpan
+{
+    i32 begin;
+    i32 end;
+};
+
+// The pixels of [limit.begin, limit.end) whose centres lie in [from, to] (16.16).
+PixelSpan PixelsBetween(i64 from, i64 to, PixelSpan limit) noexcept
+{
+    const i64 half = static_cast<i64>(kFxHalf);
+    const i64 one = static_cast<i64>(kFxOne);
+    const i64 first = (from - half + one - 1) >> kFxShift; // rounds up
+    const i64 past = ((to - half) >> kFxShift) + 1;
+    const i64 begin = (first > limit.begin) ? first : limit.begin;
+    const i64 end = (past < limit.end) ? past : limit.end;
+    return (begin < end) ? PixelSpan{static_cast<i32>(begin), static_cast<i32>(end)}
+                         : PixelSpan{limit.begin, limit.begin};
+}
+
+struct RoundedBox
+{
+    i64 cx; // 16.16 like the rest, but it can lie past the range of Fx16_16
+    i64 cy;
+    Fx16_16 inner_hx; // from the centre to where the corners begin
+    Fx16_16 inner_hy;
+    Fx16_16 rx;
+    Fx16_16 ry;
+};
+
+// How far a rounded box reaches sideways from its centre line, `qy` below the
+// start of its corner. Not less than the true value if `up`, else not more.
+// Negative when the box does not reach this row.
+i64 ReachOfRow(const RoundedBox& box, i64 qy, bool up) noexcept
+{
+    const i64 rx = box.rx;
+    const i64 ry = box.ry;
+    if (qy > ry)
+    {
+        return -1;
+    }
+    if (qy <= 0)
+    {
+        return box.inner_hx + rx;
+    }
+    // Every factor is below 2^31, and qy <= ry, so nothing overflows.
+    const i64 root = static_cast<i64>(ISqrt64(static_cast<u64>((ry - qy) * (ry + qy))));
+    return box.inner_hx + (up ? rx * (root + 1) / ry + 1 : rx * root / ry);
+}
+
+// Fills the box, or draws its outline. Only pixels near the edge need the
+// distance to it: a point `margin` away from the shape has no part of it within
+// `margin` above or below, and a point that deep inside has the shape all around.
+// That makes the usual shape cost its edge. It is no bound in terms of what is
+// drawn: a corner row spans as far as the curve runs in `2 * margin` rows, so a
+// wide stroke can look at many pixels and draw few. What always holds is that
+// every pixel of the clip is looked at once at most, as when it is filled.
+bool RasterRoundedBox(D2dRenderTarget& rt, const RoundedBox& box, const D2dBrush& brush, bool filled,
+                      Fx16_16 half_stroke) noexcept
+{
+    const D2dRect clip = rt.CurrentClip();
+    // Half a pixel of smoothing, and four units for the rounding of the distance.
+    const i64 margin = static_cast<i64>(half_stroke) + kFxHalf + 4;
+    const i64 half_h = static_cast<i64>(box.inner_hy) + box.ry + margin;
+    const PixelSpan rows = PixelsBetween(box.cy - half_h, box.cy + half_h, PixelSpan{clip.top, clip.bottom});
+    const PixelSpan columns{clip.left, clip.right};
+    const i64 cx = box.cx;
+
+    for (i32 py_i = rows.begin; py_i < rows.end; ++py_i)
+    {
+        const Fx16_16 py = FxAdd(FxFromInt(py_i), kFxHalf);
+        const Fx16_16 qy = FxClamp64(Abs64(static_cast<i64>(py) - box.cy) - box.inner_hy);
+
+        const i64 far = ReachOfRow(box, static_cast<i64>(qy) - margin, true);
+        if (far < 0)
+        {
+            continue;
+        }
+        const PixelSpan outer = PixelsBetween(cx - far - margin, cx + far + margin, columns);
+        const i64 near = ReachOfRow(box, static_cast<i64>(qy) + margin, false) - margin;
+        const PixelSpan inner = (near >= 0) ? PixelsBetween(cx - near, cx + near, columns) : PixelSpan{0, 0};
+        const i32 skipped = filled ? 0 : inner.end - inner.begin;
+        if (!rt.Visit(static_cast<u32>(outer.end - outer.begin - skipped)))
+        {
+            return false;
+        }
+
+        for (i32 px_i = outer.begin; px_i < outer.end; ++px_i)
+        {
+            u8 cov = 255u;
+            const Fx16_16 px = FxAdd(FxFromInt(px_i), kFxHalf);
+            if (px_i < inner.begin || px_i >= inner.end)
+            {
+                const Fx16_16 qx = FxClamp64(Abs64(static_cast<i64>(px) - box.cx) - box.inner_hx);
+                const Fx16_16 dist = (qx > kFxZero && qy > kFxZero) ? EllipseDistance(qx, qy, box.rx, box.ry)
+                                                                    : FxMaxVal(FxSub(qx, box.rx), FxSub(qy, box.ry));
+                const u8 upto = SdfToCoverage(FxSub(dist, half_stroke));
+                const u8 hole = filled ? static_cast<u8>(0u) : SdfToCoverage(FxAdd(dist, half_stroke));
+                cov = (upto > hole) ? static_cast<u8>(upto - hole) : static_cast<u8>(0u);
+            }
+            else if (!filled)
+            {
+                px_i = inner.end - 1;
+                continue;
+            }
+            if (cov > 0u)
+            {
+                rt.BlendPixel(px_i, py_i, D2dSampleBrush(brush, px, py), cov);
+            }
+        }
+    }
+    return true;
+}
+
+RoundedBox MakeRoundedBox(Fx16_16 x, Fx16_16 y, Fx16_16 w, Fx16_16 h, Fx16_16 rx, Fx16_16 ry) noexcept
+{
+    const Fx16_16 half_w = w / 2;
+    const Fx16_16 half_h = h / 2;
+    Fx16_16 crx = FxClamp(rx, kFxZero, half_w);
+    Fx16_16 cry = FxClamp(ry, kFxZero, half_h);
+    // A corner of a larger box under half a pixel is square: nobody can see it,
+    // and the slope of an ellipse that thin is out of range.
+    if (crx == kFxZero || cry == kFxZero || (crx < kFxHalf && crx < half_w) || (cry < kFxHalf && cry < half_h))
+    {
+        crx = kFxZero;
+        cry = kFxZero;
+    }
+    return RoundedBox{
+        static_cast<i64>(x) + half_w, static_cast<i64>(y) + half_h, FxSub(half_w, crx), FxSub(half_h, cry), crx, cry};
+}
+
+} // namespace
 
 bool D2dFillRoundedRect(D2dRenderTarget& rt, Fx16_16 x, Fx16_16 y, Fx16_16 w, Fx16_16 h, Fx16_16 rx, Fx16_16 ry,
                         const D2dBrush& brush) noexcept
@@ -1200,92 +1422,26 @@ bool D2dFillRoundedRect(D2dRenderTarget& rt, Fx16_16 x, Fx16_16 y, Fx16_16 w, Fx
     {
         return true;
     }
-    const D2dRect clip = rt.CurrentClip();
-    if (clip.IsEmpty())
-    {
-        return true;
-    }
-
-    const Fx16_16 half_w = w / 2;
-    const Fx16_16 half_h = h / 2;
-    const Fx16_16 crx = FxClamp(rx, kFxZero, half_w);
-    const Fx16_16 cry = FxClamp(ry, kFxZero, half_h);
-    if (crx == kFxZero || cry == kFxZero)
+    const RoundedBox box = MakeRoundedBox(x, y, w, h, rx, ry);
+    if (box.rx == kFxZero)
     {
         return D2dFillRect(rt, x, y, w, h, brush);
     }
+    return RasterRoundedBox(rt, box, brush, true, kFxZero);
+}
 
-    const Fx16_16 cx = FxAdd(x, half_w);
-    const Fx16_16 cy = FxAdd(y, half_h);
-    const Fx16_16 inner_hx = FxSub(half_w, crx);
-    const Fx16_16 inner_hy = FxSub(half_h, cry);
-
-    i32 x_begin = FxFloorToInt(FxSub(x, kFxOne));
-    i32 x_end = FxCeilToInt(FxAdd(FxAdd(x, w), kFxOne));
-    i32 y_begin = FxFloorToInt(FxSub(y, kFxOne));
-    i32 y_end = FxCeilToInt(FxAdd(FxAdd(y, h), kFxOne));
-    if (x_begin < clip.left)
+bool D2dDrawRoundedRect(D2dRenderTarget& rt, Fx16_16 x, Fx16_16 y, Fx16_16 w, Fx16_16 h, Fx16_16 rx, Fx16_16 ry,
+                        const D2dBrush& brush, Fx16_16 stroke_width) noexcept
+{
+    if (!rt.surface.IsValid())
     {
-        x_begin = clip.left;
+        return false;
     }
-    if (x_end > clip.right)
+    if (w <= kFxZero || h <= kFxZero || stroke_width <= kFxZero)
     {
-        x_end = clip.right;
+        return true;
     }
-    if (y_begin < clip.top)
-    {
-        y_begin = clip.top;
-    }
-    if (y_end > clip.bottom)
-    {
-        y_end = clip.bottom;
-    }
-
-    const Fx16_16 min_r = (crx < cry) ? crx : cry;
-
-    for (i32 py_i = y_begin; py_i < y_end; ++py_i)
-    {
-        const Fx16_16 py = FxAdd(FxFromInt(py_i), kFxHalf);
-        const Fx16_16 qy = FxSub(FxAbs(FxSub(py, cy)), inner_hy);
-
-        for (i32 px_i = x_begin; px_i < x_end; ++px_i)
-        {
-            const Fx16_16 px = FxAdd(FxFromInt(px_i), kFxHalf);
-            const Fx16_16 qx = FxSub(FxAbs(FxSub(px, cx)), inner_hx);
-
-            u8 cov = 0u;
-            if (qx <= kFxZero && qy <= kFxZero)
-            {
-                cov = 255u;
-            }
-            else if (qx <= kFxZero)
-            {
-                cov = SdfToCoverage(FxSub(qy, cry));
-            }
-            else if (qy <= kFxZero)
-            {
-                cov = SdfToCoverage(FxSub(qx, crx));
-            }
-            else if (crx == cry)
-            {
-                cov = SdfToCoverage(FxSub(FxHypot(qx, qy), crx));
-            }
-            else
-            {
-                const Fx16_16 nx = FxDiv(qx, crx);
-                const Fx16_16 ny = FxDiv(qy, cry);
-                const Fx16_16 sd = FxMul(FxSub(FxHypot(nx, ny), kFxOne), min_r);
-                cov = SdfToCoverage(sd);
-            }
-
-            if (cov > 0u)
-            {
-                const u32 col = D2dSampleBrush(brush, px, py);
-                rt.BlendPixel(px_i, py_i, col, cov);
-            }
-        }
-    }
-    return true;
+    return RasterRoundedBox(rt, MakeRoundedBox(x, y, w, h, rx, ry), brush, false, stroke_width / 2);
 }
 
 bool D2dDrawLineWu(D2dRenderTarget& rt, Fx16_16 x0, Fx16_16 y0, Fx16_16 x1, Fx16_16 y1, const D2dBrush& brush) noexcept
@@ -1413,10 +1569,36 @@ bool D2dDrawLine(D2dRenderTarget& rt, Fx16_16 x0, Fx16_16 y0, Fx16_16 x1, Fx16_1
     const i64 vx_full = static_cast<i64>(x1) - static_cast<i64>(x0);
     const i64 vy_full = static_cast<i64>(y1) - static_cast<i64>(y0);
 
+    // Where the line is at height y, held to its ends. Off by at most five units.
+    const auto x_at = [&](i64 y) noexcept
+    {
+        constexpr u32 kShareShift = 30u;
+        i64 from_start = y - y0;
+        from_start = (vy_full > 0) ? ((from_start < 0)         ? 0
+                                      : (from_start > vy_full) ? vy_full
+                                                               : from_start)
+                                   : ((from_start > 0)         ? 0
+                                      : (from_start < vy_full) ? vy_full
+                                                               : from_start);
+        const i64 share = (from_start * (1LL << kShareShift)) / vy_full;
+        return static_cast<i64>(x0) + (vx_full * share) / (1LL << kShareShift);
+    };
+    const PixelSpan columns{x_begin, (x_end > x_begin) ? x_end : x_begin};
+    const i64 margin = static_cast<i64>(hw) + kFxHalf + 8;
+
     for (i32 py_i = y_begin; py_i < y_end; ++py_i)
     {
         const Fx16_16 py = FxAdd(FxFromInt(py_i), kFxHalf);
-        for (i32 px_i = x_begin; px_i < x_end; ++px_i)
+        // The row can only touch the piece of the line that passes `margin` above or below it.
+        const i64 upper = (vy_full == 0) ? static_cast<i64>(x0) : x_at(static_cast<i64>(py) - margin);
+        const i64 lower = (vy_full == 0) ? static_cast<i64>(x1) : x_at(static_cast<i64>(py) + margin);
+        const PixelSpan span = PixelsBetween(((upper < lower) ? upper : lower) - margin,
+                                             ((upper > lower) ? upper : lower) + margin, columns);
+        if (!rt.Visit(static_cast<u32>(span.end - span.begin)))
+        {
+            return false;
+        }
+        for (i32 px_i = span.begin; px_i < span.end; ++px_i)
         {
             const Fx16_16 px = FxAdd(FxFromInt(px_i), kFxHalf);
 
@@ -1537,6 +1719,10 @@ Fx16_16 DWriteFontMetrics::GlyphAdvance(u8 ch) const noexcept
     {
         return default_advance;
     }
+    if (has_high_advances)
+    {
+        return high_advances[ch - kDWriteAsciiTableSize];
+    }
     // Latin-1 Supplement (0xA0..0xFF): narrow punctuation vs normal accented letters.
     if (ch == 0xA1u || ch == 0xB7u || ch == 0xB4u || ch == 0xCCu || ch == 0xCDu || ch == 0xCEu || ch == 0xCFu ||
         ch == 0xECu || ch == 0xEDu || ch == 0xEEu || ch == 0xEFu)
@@ -1572,6 +1758,7 @@ void DWriteInitMonospaceMetrics(DWriteFontMetrics& out, Fx16_16 em_size) noexcep
     out.line_gap = FxMul(em, FxFromRatio(2, 16));
     out.default_advance = em / 2;
     out.monospace = true;
+    out.has_high_advances = false;
     out.kerning_pair_count = 0u;
 
     for (u32 i = 0u; i < kDWriteAsciiTableSize; ++i)
@@ -1592,6 +1779,7 @@ void DWriteInitProportionalMetrics(DWriteFontMetrics& out, Fx16_16 em_size) noex
     out.line_gap = FxMul(em, FxFromRatio(2, 16));
     out.default_advance = FxMul(em, FxFromRatio(9, 16));
     out.monospace = false;
+    out.has_high_advances = false;
 
     const Fx16_16 w_space = FxMul(em, FxFromRatio(5, 16));
     const Fx16_16 w_narrow = FxMul(em, FxFromRatio(4, 16));

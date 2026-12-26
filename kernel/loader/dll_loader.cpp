@@ -2,14 +2,17 @@
 
 #include "arch/x86_64/serial.h"
 #include "core/panic.h"
+#include "loader/loader_trace.h"
 #include "log/klog.h"
 #include "loader/image_patch.h"
 #include "loader/pe_reloc_block.h"
+#include "loader/sxs_dll.h"
 #include "mm/address_space.h"
 #include "mm/frame_allocator.h"
 #include "mm/page.h"
 #include "mm/paging.h"
 #include "mm/uaccess_bounds.h"
+#include "util/defer.h"
 
 namespace duetos::core
 {
@@ -259,7 +262,9 @@ bool ParseHeaders(const u8* file, u64 file_len, DllHeaders& out)
     out.opt_header_size = LeU16(fh + 16);
     out.characteristics = LeU16(fh + kFileHeaderCharacteristics);
     out.opt_base = u64(e_lfanew) + 4 + kFileHeaderSize;
-    if (out.opt_base > file_len || out.opt_header_size > file_len - out.opt_base)
+    // "< 2": with the optional header at the very end of the file and a
+    // declared size of 0 or 1 the magic below would be read past the buffer.
+    if (out.opt_base > file_len || out.opt_header_size > file_len - out.opt_base || out.opt_header_size < 2)
         return false;
     const u8* opt = file + out.opt_base;
     const u16 opt_magic = LeU16(opt);
@@ -390,7 +395,7 @@ bool MapHeadersPage(const u8* file, u64 sizeof_headers, u64 base_va, DllMappingT
         return false;
     for (u64 page_va = start; page_va < end; page_va += kPageSize)
     {
-        const PhysAddr frame = AllocateFrame().value_or(kNullFrame);
+        const PhysAddr frame = AllocateUserFrame().value_or(kNullFrame);
         if (frame == kNullFrame)
             return false;
         auto* direct = static_cast<u8*>(PhysToVirt(frame));
@@ -443,7 +448,7 @@ bool MapSection(const u8* file, const u8* sec, u64 base_va, u64 image_size, DllM
     {
         // This page is still private frame-builder state. It becomes visible
         // only through this section's exact range receipt below.
-        const PhysAddr frame = AllocateFrame().value_or(kNullFrame);
+        const PhysAddr frame = AllocateUserFrame().value_or(kNullFrame);
         if (frame == kNullFrame)
             return false;
         auto* frame_direct = static_cast<u8*>(PhysToVirt(frame));
@@ -568,7 +573,8 @@ bool ApplyRelocations(const u8* file, u64 file_len, const DllHeaders& h, duetos:
     }
     if (walk.status != PeRelocWalkStatus::Ok)
         return false; // entry rejected; the lambda logged why
-    KLOG_DEBUG_V("loader/dll", "relocs applied", applied);
+    if (g_loader_trace)
+        KLOG_DEBUG_V("loader/dll", "relocs applied", applied);
     return true;
 }
 
@@ -696,8 +702,11 @@ DllLoadResult DllLoad(const u8* file, u64 file_len, duetos::mm::AddressSpace* as
     // console (thousands of lines per boot). The wedge investigator
     // turns on debug-level logging to see these; a clean boot stays
     // quiet. Failure legs below stay loud (WARN/ERROR).
-    KLOG_DEBUG_V("loader/dll", "DLL load BEGIN base_va", base_va);
-    KLOG_DEBUG_V("loader/dll", "DLL sections+chars; sections", static_cast<u64>(h.section_count));
+    if (g_loader_trace)
+    {
+        KLOG_DEBUG_V("loader/dll", "DLL load BEGIN base_va", base_va);
+        KLOG_DEBUG_V("loader/dll", "DLL sections+chars; sections", static_cast<u64>(h.section_count));
+    }
 
     if (!MapHeadersPage(file, h.sizeof_headers, base_va, mapping))
     {
@@ -752,12 +761,15 @@ DllLoadResult DllLoad(const u8* file, u64 file_len, duetos::mm::AddressSpace* as
         r.image.exports = exp;
     r.status = DllLoadStatus::Ok;
 
-    KLOG_DEBUG_V("loader/dll", "DLL load OK entry_rva", static_cast<u64>(h.entry_rva));
+    if (g_loader_trace)
+        KLOG_DEBUG_V("loader/dll", "DLL load OK entry_rva", static_cast<u64>(h.entry_rva));
     return r;
 }
 
 bool DllUnload(duetos::mm::AddressSpace* as, const DllImage& img)
 {
+    // The headers are read again below, so the file bytes go last.
+    DUETOS_DEFER(loader::SxsCacheRelease(img.file));
     if (as == nullptr || img.base_va == 0 || img.size == 0 || (img.base_va & kPageMask) != 0)
     {
         return false;

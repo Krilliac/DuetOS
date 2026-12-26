@@ -48,19 +48,6 @@ Remaining scalability/portability follow-ons:
   out of `arch::TimerInit` into `time::TimerConfigure(hz)` once an ARM64 /
   generic-timer backend justifies the abstraction.
 
-### RAM above 1 GiB (MEM-02)
-
-Only the first 1 GiB of physical memory can be handed out, because the boot
-direct map (`kDirectMapBytes`, `kernel/mm/page.h`) ends there. A 4 GiB machine
-reports 4091 MiB fitted and 1023 MiB usable. What the full map has to change:
-
-- `g_alloc_ceiling_frames` (`kernel/mm/frame_allocator.cpp`) is the only cap in
-  the allocator; `TotalFrames()` and `InstalledFrames()` then agree by themselves.
-- `g_heap_pages` and `InsidePool` (`kernel/mm/kheap.cpp`) are sized by
-  `kDirectMapBytes`. The heap limit follows `TotalFrames()`.
-- Heap memory is used for DMA through `VirtToPhys`; devices limited to 32-bit
-  addresses need a zone for heap growth once frames above 4 GiB exist.
-
 ### Win32 system information — memory figures from `NtQuerySystemInformation`
 
 `userland/libs/ntdll/ntdll_info.c`: `SystemBasicInformation` reports 0 physical
@@ -112,8 +99,10 @@ cleaned (see [Logging and Tracing](../kernel/Logging-And-Tracing.md)).
 
 - **Residual:** direct `SerialWrite` lines elsewhere still print names and paths
   as they come, for example in `loader/pe_loader.cpp` (DLL and function names),
-  `syscall/syscall.cpp` and `fs/file_route.cpp` (paths) and the file systems'
-  directory listings. Move them to `SerialWriteUntrusted` and add a contract
+  `fs/file_route.cpp` (paths), `syscall/syscall.cpp` (the DLL name in the
+  `[dll-load]` lines and the undecoded import name; its 14 caller-path lines
+  are done, `test_native_fs_path_syscalls`) and the file systems' directory
+  listings. Move them to `SerialWriteUntrusted` and add a contract
   test that names the files it covers.
 
 ### Real KASAN
@@ -145,9 +134,10 @@ landed.)
   enforcing on any extension).
 - **Class L — IPv6 reassembly.** Every fragment length/offset
   comparison uses `len > end - off` form (never `end - len`).
-- **Class K — FS write paths.** Re-audit when ext4 write / NTFS
-  directory parsing / any write-remount path lands. (Ownership-gated ext4/NTFS
-  write paths are now live, so this re-audit is due.)
+- **Class K — FS write paths.** NTFS and ext4 were re-audited on
+  2026-12-23 ([Linux CVE Audit](../security/Linux-CVE-Audit.md), class K).
+  Still due: exFAT writes, and NTFS link counting before a volume written
+  by another system may be mounted writable.
 - **Class V — programmable kernel filters.** Do **not** adopt an
   unprivileged-JIT BPF-equivalent; gate any programmable filter
   behind a capability or a formally-verified interpreter.
@@ -517,8 +507,8 @@ call sites remain in `kernel/`).
 
 - **Still gated:** HLSL bytecode already runs on the userland DXBC SM4/SM5
   register-machine VM (`userland/libs/dx_dxbc_vm.h`, used by d3d11/d3d12/
-  `dx_raster`; on the D3D11 and D3D12 VM paths texture sampling and the
-  Z-buffer are live, D3D9 has neither and runs no app shaders); remaining is a
+  `dx_raster`; texture sampling and the Z-buffer are live for D3D9, D3D11
+  and D3D12, and D3D9 runs no app shaders); remaining is a
   DXBC->SPIR-V transpiler so
   draws use the now-live in-kernel SPIR-V interpreter (see
   [Vulkan ICD](../subsystems/Vulkan-ICD.md)) plus coverage of unsupported
@@ -540,6 +530,47 @@ call sites remain in `kernel/`).
   follow-on. D3D9/11/12 COM vtables + shared software rasterizer
   + DXGI swap-chain present into compositor windows landed; the
   software back end remains for WARP/SOFTWARE + fallback.)
+
+### DXGI swap chain — size 0 takes the window's
+
+- **Problem:** `Width` or `Height` 0 in a swap chain description means "the
+  size of the window". `swap_chain_alloc` (`dxgi.c`) and `d3d11_swap_alloc`
+  (`d3d11.c`) make it 640x480, so the program draws into a corner. DXGI also
+  writes the size it took into the description, and the output rectangle and
+  mode list are fixed at 1280x720.
+- **Approach:** one helper in `dx_shared.h` that asks `dx_win_get_rect`, as
+  `d3d11sc_ResizeBuffers` does, with 640x480 only without a window; the output
+  description and mode list from the real screen size.
+- **Test first:** `dx_win_get_rect` returns 1280x800; a 0x0 swap chain through
+  each DLL reports 1280x800. The wave 16, 24 and 25 host tests replace
+  `dx_shared.h` with their own copy, which needs the helper too.
+
+### D3D11 / DXGI atomic reference counts
+
+- **Problem:** `AddRef` and `Release` are plain `++` and `--` in `d3d11.c`,
+  `dxgi.c`, `d2d1.c` and `dwrite.c`, and the method tables are filled behind a
+  plain flag. `ID3D11Device` is free-threaded: two threads that create and
+  release views of one texture can lose a count, and its pixels are freed
+  under a live view. Found by reading, not reproduced.
+- **Approach:** move `d12ref_inc` / `d12ref_dec` and `d12once_enter` /
+  `d12once_leave` from `d3d12.c` to `dx_shared.h` and use them in every COM
+  object of these DLLs.
+- **Test first:** as `test_d3d12_refcount_threads`, under the thread
+  sanitizer: two threads create and release views of one texture; its count
+  is 1 at the end.
+
+### Software rasterizer — one core, whole bounding boxes
+
+- **Problem:** `dxr_raster_clipped_shader_tri` (`dx_raster.h`) visits every
+  pixel of a triangle's bounding box, computes three edge values from the
+  vertices each time, and runs on the thread that called Draw.
+- **Approach:** first the start and end of each row with edge values stepped by
+  addition, same top-left rule; then bands of rows for helper threads with
+  their own shader state, one thread when the draw is small or a thread cannot
+  be created.
+- **Test first:** a counter: a 512x512 triangle that covers half its box looks
+  at no more than 1.1 times the pixels it covers (about 2.0 today). 2,000
+  random triangles give the same buffer with 1 and 4 workers.
 
 ### Windowing — modal dialogs, common controls
 
@@ -655,9 +686,11 @@ fault→fix→re-run loop, `tools/test/run-exe.sh` + `peexec=`, using the
    presenting with `SYS_GDI_BITBLT` (the target game's path). 64-bit
    `OPENGL32` (`opengl32.c`) exposes GL 1.1-3.3 state on a software
    rasterizer presenting with `VkOp_PresentClient`; `glCompileShader` reports
-   success but GLSL is neither compiled nor run. Remaining: GL > 1.1 for
-   32-bit, GLSL execution, the in-kernel Vulkan ICD path, and verification
-   that the target game actually renders.
+   success but GLSL is neither compiled nor run. Both export all of GL 1.1.
+   Remaining: GL > 1.1 for 32-bit, the GL 1.1 calls marked STUB in
+   `userland/libs/common/duet_gl11_stubs.h` (lighting, attribute stacks and
+   bitmaps first), GLSL execution, the in-kernel Vulkan ICD path, and
+   verification that the target game actually renders.
 4. **WSOCK32 / WININET** (realm/login networking) and **FMOD** audio —
    later rungs once it renders. (`ws2_32` — `wsock32` is aliased to it —
    `wininet` and `winmm` 32-bit DLLs landed; `wsock32`-only exports such as
@@ -793,16 +826,12 @@ and [RBAC and Elevation](../security/RBAC-and-Elevation.md).)
 
 ### Disk installer — real-hardware boot verification
 
-- **Residual:** boot an installed disk on real UEFI hardware.
-  The orchestration layer (`install <handle> INSTALL [--duetfs]`
-  → GPT with ESP / system / crash-dump partitions, FAT32 or
-  DuetFS system partition, GRUB stub, real `BOOTX64.EFI` stamped
-  to the spec-mandated removable path, opt-in kernel-ELF embed
-  via `DUETOS_INSTALLER_KERNEL_EMBED`) is all in tree and the
-  layout math runs a boot self-test every boot. The installed `grub.cfg`
-  carries the GRUB 2.12 EFI heap-headroom line and the video setup, and a
-  failed partition step rolls its partitions back
-  ([Boot Slots](../filesystem/Boot-Slots.md)).
+- **Residual:** boot an installed disk on real UEFI hardware. In QEMU + OVMF
+  `tools/test/installer-uefi-boot-smoke.sh` installs from the published
+  `x86_64-release` kernel and boots the disk alone to its login gate.
+- **Residual:** `Fat32AppendAtPath` walks the whole cluster chain on every
+  call and writes one cluster per command, so the three kernel copies take over
+  a minute in a VM. An append cursor would cut most of it.
 
 ### System updater — production signing ops & bare-metal A/B soak (residual)
 
@@ -919,10 +948,10 @@ not done.
   Win32-Surface-Status flip from STUB to REAL.
 - **Depends on:** SEH/unwind (landed); nothing else.
 
-### Large registry payloads, and `msi.dll` for real installers
+### Large registry payloads, and installer launch rights
 
 - **Status:** sidecar value store grown to 512 slots with per-spawn-tree
-  quota; large payloads, >64 dynamic keys and MSI remain.
+  quota; large payloads and >64 dynamic keys remain.
 - **Today:** runtime value writes land in a **bounded growable 512-slot**
   sidecar store (32-slot static inline chunk + up to 15 on-demand `KMalloc`
   chunks, **128-value per-spawn-tree quota** `kSidecarValuesPerProcess`);
@@ -932,22 +961,18 @@ not done.
   `STATUS_INSUFFICIENT_RESOURCES`
   ([Win32 Registry](../subsystems/Win32-Registry.md); implementation
   `kernel/subsystems/win32/registry.cpp`, `registry_hive.cpp`, reached through
-  `userland/libs/advapi32/advapi32.c`). There is no `msi` directory under
-  `userland/libs/` and no `msiexec`. (backlog: `win32-subsystem:registry-volatile-no-fat`)
+  `userland/libs/advapi32/advapi32.c`). [`msi.dll`](../subsystems/Windows-Installer.md) installs simple per-user
+  packages, but `peexec` / Files launches hold no `kCapFsWrite`, so `msiexec`
+  started by a user ends in "access denied". (backlog: `win32-subsystem:registry-volatile-no-fat`)
 - **Scope:** (1) scale dynamic keys past 64 with hashed path lookup and a
   byte-level quota, raise the 256-byte payload cap (installers write long
   `REG_MULTI_SZ` / blobs), and keep the persisted hive format versioned;
-  (2) `msi.dll` + `msiexec.exe` implementing the installer-visible
-  `MsiOpenDatabase`, `MsiInstallProduct`, `MsiEnumProducts` family over a
-  table/cabinet reader, with file writes going through `SYS_FILE_WRITE`
-  (cap-gated, per the subsystem-isolation rules).
+  (2) an owner decision on how a user grants an installer write access
+  (elevation broker prompt, not a wider default launch profile).
 - **Acceptance:** a host test inserting >1000 keys and >256-byte payloads
-  then reading all back and surviving a hive save/load; a boot smoke that
-  installs a small `.msi` fixture and finds its files and `Uninstall`
-  registry key.
-- **Depends on:** remaining registry scale work before `msi.dll`; the
-  [RBAC + elevation broker](#rbac--elevation-broker--v1-follow-ups) for
-  per-machine installs.
+  then reading all back and surviving a hive save/load; `msiexec /i` from the
+  shell installs a package after the user approves it.
+- **Depends on:** the [RBAC + elevation broker](#rbac--elevation-broker--v1-follow-ups).
 
 ### Native Linux gcc / clang on DuetOS (self-hosting)
 
@@ -1183,8 +1208,9 @@ and fibers have all landed — see [PE Loader](../subsystems/PE-Loader.md),
     the path intact.
 - **D3D9:** large back catalogue; simpler than 11/12.
 - **D3D11 completeness** and **D3D12** beyond the current thunk layer.
-- **DirectWrite / Direct2D (residual):** outline TrueType glyph rasterization
-  and GPU-accelerated D2D layers (`SYS_D2D_CALL = 237` software rasterizer +
+- **DirectWrite / Direct2D (residual):** GPU-accelerated D2D layers, and text
+  outside Windows-1252 or in a face other than the regular chrome font
+  (`SYS_D2D_CALL = 237` software rasterizer, outline glyphs +
   shaping/line-break/hit-test core landed).
 - **Vulkan ICD completeness (HW/real-GPU gap):** real GPU command-ring
   submission (per-RT depth, multi-format 0..7, compute barriers/atomics, and
@@ -1232,13 +1258,12 @@ and fibers have all landed — see [PE Loader](../subsystems/PE-Loader.md),
   default-deny (veto any PCI function no participant claims). PROOF:
   `s3-cycle-smoke.sh` with the veto removed still resumes, and the device
   works after wake.
-- **TPM2_Shutdown(CLEAR) on reboot / power-off:** no shutdown hook sends
-  it, so every reboot and halt counts as a disorderly shutdown for the
-  TPM's dictionary-attack accounting. Needs `kCcShutdown` on the
-  `tpm_wire.h` allow-list and a `ControllerOff` hook in
-  `power/shutdown_hooks.cpp`. PROOF: a swtpm QEMU boot whose
-  `[shutdown] prepare done` is preceded by a successful TPM2_Shutdown
-  response.
+- **Chipset watchdog, default and coverage:** `watchdog=1` works on QEMU's
+  i6300ESB and q35 TCO. Remaining: a soak that reads `watchdog:max_reload_gap_ms`,
+  then on by default for A/B update boots; arming before the heartbeat
+  starts; a bounded hold for the TCO while a panic writes its dump; the SMI
+  handlers of real firmware; the TCO of Intel chipsets after ICH9 and AMD's
+  SP5100 TCO. See [Hardware Watchdog](../drivers/Watchdog.md).
 - **CPU power management — silicon proof and defaults:** P-state selection
   (`cpufreq=tune`), HWP / CPPC with an energy preference (`cpufreq=auto`) and
   C1 / C1E / C6 idle selection with wake by store are in tree. Remaining: a
@@ -1249,9 +1274,10 @@ and fibers have all landed — see [PE Loader](../subsystems/PE-Loader.md),
   longer than 10 ms.
 - **Full-disk encryption (residual):** block-layer FDE volume integration
   (kernel CRB/AES-256-GCM policy tier landed in `tpm_crb_fde.{h,cpp}`).
-- **Measured boot (residual):** nothing has run against a physical TPM/swtpm,
-  and the TPM owner auth is empty, so another OS can undefine NV `0x018D0E02`
-  (the baseline epoch counter). The cmdline `tpm.baseline=seal` no longer
+- **Measured boot (residual):** the sealed baseline has not run against swtpm,
+  and nothing has run against a physical TPM, `TPM2_Shutdown(CLEAR)` at
+  power-off included (that one passes on swtpm). The TPM owner auth is empty,
+  so another OS can undefine NV `0x018D0E02` (the baseline epoch counter). The cmdline `tpm.baseline=seal` no longer
   re-provisions over an existing counter; the re-seal is `tpm baseline reseal
   confirm` (admin, local console, password retyped on the hardware keyboard).
 - **Secure Boot chain verification.**
@@ -1282,7 +1308,7 @@ TRIM/discard, multi-namespace NVMe, software RAID, `fs_watch`, SMB2/3 client,
 disk quotas, and NFSv3 client have all landed — see owning pages under
 `wiki/filesystem/` and `wiki/networking/`.)
 
-- **Disk quota coverage.** Quotas work on FAT32 and RamVol, per uid ([VFS](../filesystem/VFS.md#disk-quotas)). Open: per-account limits (today a limit has an effect on uid 0 only, the system services: programs a user starts run as 65534 and see no mounted volume); DuetFS create / unlink hooks; per-file owners so refunds reach the right user and usage can be recounted (`GAP:` in `kernel/fs/quota_policy.h`).
+- **Disk quota coverage.** Quotas work on FAT32 and RamVol, per uid ([VFS](../filesystem/VFS.md#disk-quotas)). Open: per-account limits (today a limit has an effect on uid 0, the system services, and on uid 65534, where it caps the data folders of all programs that users start, whichever account started them); DuetFS create / unlink hooks; per-file owners so refunds reach the right user and usage can be recounted (`GAP:` in `kernel/fs/quota_policy.h`).
 - **Folder rename through the Linux and Win32 calls on FAT32.** Files renames and moves folders in place (`Fat32RenameDirAtPath`), but `rename(2)` and `MoveFile` on a FAT32 folder are refused: those callers check two paths, not the canary / persistence rules for every entry inside (`trash::DirMove` does). Give them that walk first.
 - **Folder copies lose times and attributes; bounds.** A Files folder copy carries no timestamps or attribute bits (`GAP:` in `trash.cpp` above `TreeWork`), and copy / delete refuse trees deeper than 16 levels or folders with 128 or more entries. ImageView cannot open images from memory (RAM / DuetFS / Trash images open in HexView).
 - **Notes save off the compositor lock.** `notes_persist.cpp` `SaveConfirmed` / `NotesSave` make FAT32 calls under the compositor lock, and those wait for the volume without a bound; while the Files worker holds the volume for a folder-tree copy / move / delete, Ctrl+S in Notes freezes every window until the job ends. Run the save on a worker like the Files job (or take a short bounded volume hold, which needs the save path's serial lines moved out of the hold); a single-file Files copy / move is also screened before the volume hold, not under it (`files.cpp` `TrashJobWorker`).
@@ -1449,10 +1475,6 @@ lock; batch those writes first.
 
 - The QEMU rows A-C of `tools/test/diff-boot-smoke.sh` gate the job. The Bochs row D (`bochs-smoke.sh`) is advisory because the kernel cannot finish a boot there. The start-up faults are fixed (2026-12-22: Bochs 2.7 in CI exited on an unknown `$TERM`; 2.8 also aborted without a sound card), and the kernel now runs until `AcpiInit`, which panics with "no ACPI RSDP tag": SeaBIOS as packaged by Ubuntu provides no ACPI tables under Bochs. Of the ROMs in Ubuntu's `bochsbios` 2.8, `BIOS-bochs-latest` triple-faults before GRUB and `BIOS-bochs-legacy` stops at GRUB's graphics mode. Find a ROM that boots and provides ACPI, and shorten the run (the debug kernel needs about 6 minutes to reach `AcpiInit`; the row is cut after `DUETOS_BOCHS_TIMEOUT`, 90 s), then flip row D to `advisory=0` in the `ROWS` table and in `tools/test/test-diff-boot-gate-contract.py`. Exit: row D rc=0 with a canonical set equal to rows A-C on 10 consecutive main runs. Delete this item.
 
-### CI: gate publish-rolling on gfx-clean-smoke (added 2026-12-19)
-
-- Add `gfx-clean-smoke` to `needs:` of `publish-rolling` and `pre-publish-lifetime-snapshot` in `.github/workflows/build.yml`, and to the expected set in `tools/test/test-publish-rolling-gate-contract.py`. Exit: the job is green on 10 consecutive main runs (it has none yet). The smoke needs `autologin=1` and so runs the debug kernel; when owner decision 2 lands the release-kernel smokes stay unaffected. Delete this item.
-
 ### Integer-UBSan: latent `i-- > 0` loops (added 2026-12-19)
 
 - `for (u32 i = n; i-- > 0;)` wraps `i` once when the loop finishes, which the `-fsanitize=integer` family reports. The bringup boot of `x86_64-debug-san` is clean (gated by `tools/check-ubsan-reports.py`); these sites run only in other profiles or on rare paths and are not yet rewritten as `for (u32 r = n; r > 0; --r) { const u32 i = r - 1; ... }`: `kernel/crypto/bigint.cpp`, `kernel/fs/fat32_write.cpp`, `kernel/fs/installer_rollback.h`, `kernel/fs/system_volume.cpp`, `kernel/mm/slab.cpp`, `kernel/net/bluetooth/smp_crypto.cpp`, `kernel/subsystems/win32/registry.cpp` (find them with `git grep -nE '[a-z]+-- > 0u?;' -- kernel`), and the `ipc`/`sysv_ipc`/`sock_iocp`/`thread_syscall` deadline helpers that still spell `static_cast<i64>(now - deadline) >= 0` (use `util::CounterReached` from `kernel/util/wrap_arith.h`). Exit: a multi-profile `x86_64-debug-san` sweep reports zero. Delete this item.
@@ -1478,6 +1500,13 @@ lock; batch those writes first.
 ### ResourceDomain frame + tick charging
 
 - Spawn budgets are clamped per process (`ProcessDeriveSpawnBudgets`), so a spawn tree's aggregate frames and ticks still grow with fan-out. Charge frames and ticks to the spawn-tree ResourceDomain (touches `AddressSpaceMapUserPage` and the scheduler tick charge). `// GAP:` in `kernel/proc/process.cpp` and `kernel/syscall/syscall.cpp`.
+
+### Mass-overwrite guard: ask before the kill, and count a process tree
+
+- New files no longer trip the guard ([Attack Simulation](../security/Attack-Simulation.md#mass-overwrite-guard--canary-wall)). It still kills ordinary work that looks the same as an attack: moving more than 8 files to another volume at over 16 MiB/s, and rewriting or appending to one existing large file that fast (a disk image, a database, a resumed download). Two more need no old content over the cap, only new bytes above it in the same window: copying or unpacking over more than 8 existing files (`O_TRUNC`, `CREATE_ALWAYS`), and deleting more than 8 of the program's own temporary files (an unlink counts whoever made the file). Pause the program and ask the signed-in admin; kill when nobody can answer.
+- The windows belong to one process. A program that writes the copies in one process and deletes the originals in another is not caught, and one that forks a child per 16 MiB never was. Charge the spawn tree's ResourceDomain.
+- A handle counts its file once. A cut through a Linux descriptor that was opened for writing in an earlier window, or inherited from the process that opened it, is not counted in the window (or process) where it happens; at most 16 descriptors per process. Win32 handles have the same gap (`GuardState::ExistingCounted` outlives the window, `kWin32HandleCap` is 16): write one byte through each handle, wait for the next window, cut every file to nothing, which is not counted again and turns the handle `Fresh`, and write the new content as new data. A count per distinct file and window would close both.
+- Bytes stored through a shared file mapping (`linux_file_mmap.cpp`) are not counted; opening the file for writing is.
 
 ### Cgroup tree mutation by kCapDebug holders
 

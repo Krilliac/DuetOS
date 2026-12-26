@@ -91,7 +91,7 @@ bool CaptureArrayWithFloat(u32 prefix_len, u32* out_len)
     js::JsString* s = js::MakeString(arena, text.data(), prefix_len);
     js::JsObject* arr = js::ObjNew(arena, true);
     if (s == nullptr || arr == nullptr || !js::ArrPush(arr, arena, js::JsValue::Str(s)) ||
-        !js::ArrPush(arr, arena, js::JsValue::Float(core::Sf32FromBits(0x3FC00000u)))) // 1.5
+        !js::ArrPush(arr, arena, js::JsValue::Float(core::Sf64{0x3FF8000000000000ULL}))) // 1.5
         return false;
     return priv::CaptureFsWritePayload(js::JsValue::Obj(arr), buf.data(), out_len);
 }

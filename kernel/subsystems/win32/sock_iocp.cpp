@@ -46,6 +46,7 @@ struct SockIocpSlot
 {
     bool bound;
     u64 owner_pid;
+    u64 generation; // the incarnation of the socket slot that was bound
     ipc::IocpPort* port;
     u64 completion_key;
 };
@@ -54,6 +55,7 @@ struct SockEventSlot
 {
     bool bound;
     u64 owner_pid;
+    u64 generation; // the incarnation of the socket slot that was bound
     ipc::KEvent* event;
     u64 event_handle;
     u32 fd_mask;
@@ -121,7 +123,7 @@ bool SlotOwnerMatchesProcess(const core::Process* proc, u64 slot_owner_pid)
     return (proc->pid != 0) ? (slot_owner_pid == proc->pid) : (slot_owner_pid == 0);
 }
 
-bool SocketOwnedByProcess(const core::Process* proc, u32 sock_idx)
+bool SocketOwnedByProcess(const core::Process* proc, u32 sock_idx, u64* out_generation = nullptr)
 {
     if (proc == nullptr || sock_idx >= net::kSocketPoolCap)
     {
@@ -130,7 +132,7 @@ bool SocketOwnedByProcess(const core::Process* proc, u32 sock_idx)
     // Single g_sock_lock check: rejects dead/closing slots and prevents any
     // userland process (pid != 0) from binding or posting to kernel-owned
     // sockets (owner_pid == 0, e.g. DRSH).
-    return net::SocketOwnedBy(sock_idx, proc->pid);
+    return net::SocketOwnedBy(sock_idx, proc->pid, out_generation);
 }
 
 void ReleaseDetachedIocp(ipc::IocpPort* port)
@@ -164,7 +166,7 @@ void SockIocpEnsureHooksRegistered()
     __atomic_store_n(&g_hooks_registered, true, __ATOMIC_RELEASE);
 }
 
-void SockIocpOnSocketClose(u32 sock_idx)
+void SockIocpOnSocketClose(u32 sock_idx, u64 generation)
 {
     if (sock_idx >= net::kSocketPoolCap)
     {
@@ -173,13 +175,14 @@ void SockIocpOnSocketClose(u32 sock_idx)
     ipc::IocpPort* old_port = nullptr;
     ipc::KEvent* old_event = nullptr;
     {
+        // The slot may have a new socket by now, whose bindings stay.
         sync::SpinLockGuard guard(g_sock_iocp_lock);
-        if (g_iocp_assoc[sock_idx].bound)
+        if (g_iocp_assoc[sock_idx].bound && g_iocp_assoc[sock_idx].generation == generation)
         {
             old_port = g_iocp_assoc[sock_idx].port;
             g_iocp_assoc[sock_idx] = SockIocpSlot{};
         }
-        if (g_event_assoc[sock_idx].bound)
+        if (g_event_assoc[sock_idx].bound && g_event_assoc[sock_idx].generation == generation)
         {
             old_event = g_event_assoc[sock_idx].event;
             g_event_assoc[sock_idx] = SockEventSlot{};
@@ -264,7 +267,8 @@ i64 SockIocpBindEvent(core::Process* proc, u32 sock_idx, u64 event_handle, u64 e
         sync::SpinLockGuard guard(g_sock_iocp_lock);
         // Re-verify exact socket liveness and PID ownership under lock to close
         // close-and-reallocate TOCTOU races across processes.
-        if (SocketOwnedByProcess(proc, sock_idx))
+        u64 generation = 0;
+        if (SocketOwnedByProcess(proc, sock_idx, &generation))
         {
             // Acquire the transient readiness-probe reference BEFORE publishing
             // and releasing `g_sock_iocp_lock` so a concurrent unbind/close on
@@ -276,6 +280,7 @@ i64 SockIocpBindEvent(core::Process* proc, u32 sock_idx, u64 event_handle, u64 e
             }
             g_event_assoc[sock_idx].bound = true;
             g_event_assoc[sock_idx].owner_pid = proc->pid;
+            g_event_assoc[sock_idx].generation = generation;
             g_event_assoc[sock_idx].event = new_event;
             g_event_assoc[sock_idx].event_handle = event_handle;
             g_event_assoc[sock_idx].fd_mask = mask;
@@ -362,6 +367,7 @@ i64 SockIocpWaitEvents(core::Process* proc, u64 user_handles_va, u64 count, bool
         u32 event_index;
         u32 sock_idx;
         u32 fd_mask;
+        u64 generation;
     };
     WatchedSock watched[net::kSocketPoolCap] = {};
 
@@ -389,6 +395,7 @@ i64 SockIocpWaitEvents(core::Process* proc, u64 user_handles_va, u64 count, bool
                         watched[watched_count].event_index = i;
                         watched[watched_count].sock_idx = s;
                         watched[watched_count].fd_mask = slot.fd_mask;
+                        watched[watched_count].generation = slot.generation;
                         ++watched_count;
                         break;
                     }
@@ -403,7 +410,10 @@ i64 SockIocpWaitEvents(core::Process* proc, u64 user_handles_va, u64 count, bool
             const u32 sidx = watched[w].sock_idx;
             const u32 mask = watched[w].fd_mask;
             const u32 ready = net::SocketPollEvents(sidx) & mask;
-            if (ready != 0)
+            // Asked after the poll: if the slot still holds the socket that was bound, the readiness was that socket's
+            // and not that of a later one in the same slot.
+            u64 generation = 0;
+            if (ready != 0 && SocketOwnedByProcess(proc, sidx, &generation) && generation == watched[w].generation)
             {
                 ipc::KEventSet(events[watched[w].event_index]);
             }
@@ -533,7 +543,8 @@ i64 SockIocpBindIocp(core::Process* proc, u32 sock_idx, u64 iocp_handle, u64 com
         sync::SpinLockGuard guard(g_sock_iocp_lock);
         // Re-verify exact socket liveness and PID ownership under lock to close
         // close-and-reallocate TOCTOU races across processes.
-        if (SocketOwnedByProcess(proc, sock_idx))
+        u64 generation = 0;
+        if (SocketOwnedByProcess(proc, sock_idx, &generation))
         {
             if (g_iocp_assoc[sock_idx].bound)
             {
@@ -541,6 +552,7 @@ i64 SockIocpBindIocp(core::Process* proc, u32 sock_idx, u64 iocp_handle, u64 com
             }
             g_iocp_assoc[sock_idx].bound = true;
             g_iocp_assoc[sock_idx].owner_pid = proc->pid;
+            g_iocp_assoc[sock_idx].generation = generation;
             g_iocp_assoc[sock_idx].port = port;
             g_iocp_assoc[sock_idx].completion_key = completion_key;
             committed = true;
@@ -585,8 +597,10 @@ i64 SockIocpCompleteIocp(core::Process* proc, u32 sock_idx, u64 bytes_transferre
     {
         sync::SpinLockGuard guard(g_sock_iocp_lock);
         const SockIocpSlot& slot = g_iocp_assoc[sock_idx];
+        // A closed socket's port, not yet detached, is not the port of the socket that took its slot.
+        u64 generation = 0;
         if (slot.bound && slot.port != nullptr && SlotOwnerMatchesProcess(proc, slot.owner_pid) &&
-            SocketOwnedByProcess(proc, sock_idx))
+            SocketOwnedByProcess(proc, sock_idx, &generation) && slot.generation == generation)
         {
             if (ipc::KObjectAcquire(&slot.port->base))
             {

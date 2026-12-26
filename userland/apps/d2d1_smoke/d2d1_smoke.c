@@ -6,10 +6,70 @@
  *   ID2D1HwndRenderTarget::BeginDraw / Clear / FillRectangle / EndDraw
  */
 #include "smoke_common.h"
+#include "smoke_pixels.h"
 
 extern long D2D1CreateFactory(UINT type, const GUID* riid, const void* options, void** out);
 
 static const GUID kIidFactory = {0x06152247, 0x6f50, 0x465a, {0x92, 0x45, 0x11, 0x8b, 0xfd, 0x3b, 0x60, 0x07}};
+
+/* A window larger than 256 x 256 is drawn by the kernel, from memory charged to
+ * this process: the corner of a rounded rectangle stays clear, while the DLL's
+ * own painter, its fallback, makes it square. */
+static void DrawOnLargeWindow(void* factory)
+{
+    typedef long (*PFN_Create)(void*, const void*, const void*, void**);
+    typedef void (*PFN_One)(void*);
+    typedef void (*PFN_Two)(void*, const void*);
+    typedef void (*PFN_Fill)(void*, const void*, void*);
+    typedef void (*PFN_Draw)(void*, const void*, void*, float, void*);
+    typedef long (*PFN_End)(void*, void*, void*);
+    typedef unsigned long (*PFN_Release)(void*);
+
+    HWND hwnd = CreateWindowExA(0, "STATIC", "Direct2D", WS_POPUP | WS_VISIBLE, 40, 40, 640, 480, NULL, NULL,
+                                GetModuleHandleA(NULL), NULL);
+    BYTE rt_props[28] = {0};
+    BYTE hwnd_props[24] = {0};
+    void* rt = NULL;
+    void* brush = NULL;
+    void* white_brush = NULL;
+    *(HWND*)(hwnd_props + 0) = hwnd;
+    *(UINT*)(hwnd_props + 8) = 640;
+    *(UINT*)(hwnd_props + 12) = 480;
+    long hr = hwnd ? ((PFN_Create)(*(void***)factory)[14])(factory, rt_props, hwnd_props, &rt) : -1;
+    SmokeCheck("[d2d1_smoke] 640x480 render target  = ", (hr == 0 && rt), "PASS\r\n", "FAIL\r\n");
+    if (rt)
+    {
+        void** vt = *(void***)rt;
+        const float red[4] = {1.0f, 0.0f, 0.0f, 1.0f};
+        const float white[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+        const float rounded[6] = {100.0f, 100.0f, 500.0f, 400.0f, 40.0f, 40.0f};
+        const float circle[4] = {300.0f, 250.0f, 80.0f, 80.0f};
+        (void)((PFN_Create)vt[8])(rt, red, NULL, &brush);
+        (void)((PFN_Create)vt[8])(rt, white, NULL, &white_brush);
+        ((PFN_One)vt[48])(rt);                                   /* BeginDraw */
+        ((PFN_Two)vt[47])(rt, white);                            /* Clear */
+        ((PFN_Fill)vt[19])(rt, rounded, brush);                  /* FillRoundedRectangle */
+        ((PFN_Draw)vt[20])(rt, circle, white_brush, 6.0f, NULL); /* DrawEllipse */
+        hr = ((PFN_End)vt[49])(rt, NULL, NULL);
+        SmokeCheck("[d2d1_smoke] 640x480 EndDraw        = ", hr == 0, "PASS\r\n", "FAIL\r\n");
+        SmokeCheck("[d2d1_smoke] rounded rect centre    = ", SmokeNear(SmokePixelOf((HDC)hwnd, 300, 250), 255, 0, 0),
+                   "PASS\r\n", "FAIL\r\n");
+        SmokeCheck("[d2d1_smoke] rounded rect corner    = ",
+                   SmokeNear(SmokePixelOf((HDC)hwnd, 104, 104), 255, 255, 255), "PASS\r\n", "FAIL\r\n");
+        /* Down right at 45 degrees, where an outline of a few straight lines stays inside. */
+        SmokeCheck("[d2d1_smoke] circle outline is round = ",
+                   SmokeNear(SmokePixelOf((HDC)hwnd, 357, 307), 255, 255, 255) &&
+                       SmokeNear(SmokePixelOf((HDC)hwnd, 345, 295), 255, 0, 0),
+                   "PASS\r\n", "FAIL\r\n");
+        if (white_brush)
+            ((PFN_Release)(*(void***)white_brush)[2])(white_brush);
+        if (brush)
+            ((PFN_Release)(*(void***)brush)[2])(brush);
+        ((PFN_Release)vt[2])(rt);
+    }
+    if (hwnd)
+        DestroyWindow(hwnd);
+}
 
 void __cdecl mainCRTStartup(void)
 {
@@ -17,8 +77,7 @@ void __cdecl mainCRTStartup(void)
 
     void* factory = NULL;
     long hr = D2D1CreateFactory(0 /*SINGLE_THREADED*/, &kIidFactory, NULL, &factory);
-    SmokeOut("[d2d1_smoke] D2D1CreateFactory       = ");
-    SmokeExpect((hr == 0 && factory), "PASS\r\n", "FAIL\r\n");
+    SmokeCheck("[d2d1_smoke] D2D1CreateFactory       = ", (hr == 0 && factory), "PASS\r\n", "FAIL\r\n");
     if (!factory)
     {
         SmokeAbort("ring3-d2d1-smoke", "createfactory");
@@ -46,8 +105,7 @@ void __cdecl mainCRTStartup(void)
     void* rt = NULL;
     typedef long (*PFN_CRT)(void*, const void*, const void*, void**);
     hr = ((PFN_CRT)f_vt[14])(factory, rt_props, hwnd_props, &rt);
-    SmokeOut("[d2d1_smoke] CreateHwndRenderTarget = ");
-    SmokeExpect((hr == 0 && rt), "PASS\r\n", "FAIL\r\n");
+    SmokeCheck("[d2d1_smoke] CreateHwndRenderTarget = ", (hr == 0 && rt), "PASS\r\n", "FAIL\r\n");
 
     if (rt)
     {
@@ -59,8 +117,7 @@ void __cdecl mainCRTStartup(void)
         void* brush = NULL;
         typedef long (*PFN_CSB)(void*, const void*, const void*, void**);
         hr = ((PFN_CSB)rt_vt[8])(rt, color, NULL, &brush);
-        SmokeOut("[d2d1_smoke] CreateSolidColorBrush  = ");
-        SmokeExpect((hr == 0 && brush), "PASS\r\n", "FAIL\r\n");
+        SmokeCheck("[d2d1_smoke] CreateSolidColorBrush  = ", (hr == 0 && brush), "PASS\r\n", "FAIL\r\n");
 
         /* slot 48 = BeginDraw (SDK ID2D1RenderTarget order) */
         typedef void (*PFN_BD)(void*);
@@ -82,8 +139,7 @@ void __cdecl mainCRTStartup(void)
         /* slot 49 = EndDraw(tag1, tag2) */
         typedef long (*PFN_ED)(void*, void*, void*);
         hr = ((PFN_ED)rt_vt[49])(rt, NULL, NULL);
-        SmokeOut("[d2d1_smoke] EndDraw                = ");
-        SmokeExpect((hr == 0), "PASS\r\n", "FAIL\r\n");
+        SmokeCheck("[d2d1_smoke] EndDraw                = ", (hr == 0), "PASS\r\n", "FAIL\r\n");
 
         if (brush)
         {
@@ -93,6 +149,8 @@ void __cdecl mainCRTStartup(void)
         typedef unsigned long (*PFN_Rel2)(void*);
         ((PFN_Rel2)rt_vt[2])(rt);
     }
+
+    DrawOnLargeWindow(factory);
 
     typedef unsigned long (*PFN_Rel)(void*);
     ((PFN_Rel)f_vt[2])(factory);

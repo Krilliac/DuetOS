@@ -51,6 +51,10 @@ struct Listener
     bool capture = false; // true: fire in the capture phase, not the bubble phase
     bool once = false;    // true: auto-remove after the first fire
     bool passive = false; // true: ignore preventDefault() inside this listener
+    // The event handler `on<type>` of the node (js_dom_props.cpp), not an
+    // addEventListener registration: at most one per node and type, `fn` is
+    // replaced in place and may be null, `return false` cancels the event.
+    bool handler = false;
 };
 
 struct DomCtx
@@ -110,6 +114,9 @@ struct DomCtx
     u32 ancScratchCap = 0;
     u32 ancScratchUsed = 0;
 
+    // DP-13: what this struct keeps of the JS arena is noted where it is stored
+    // (JsFunction::hostNotes): the wrapper map, the listener table and the timers.
+
     // Timers (setTimeout / setInterval). Callbacks are JS closures living in
     // this context's JS arena, so they persist exactly like listeners. The
     // browser's event loop pumps them through JsDomContextRunTimers with its
@@ -137,6 +144,7 @@ struct DomCtx
     i32 layoutScrollY = 0;
     u32 nextTimerId = 1;
     u64 clockMs = 0;
+    JsDomUrlResolver resolveUrl = nullptr; // JsDomContextSetUrlResolver
 };
 
 struct NodeBind
@@ -146,7 +154,8 @@ struct NodeBind
 };
 
 // ---------------------------------------------------------------------------
-// Helpers defined in js_dom.cpp and used by js_dom_cssom.cpp.
+// Helpers defined in js_dom.cpp and used by js_dom_cssom.cpp and
+// js_dom_props.cpp.
 // ---------------------------------------------------------------------------
 
 DomCtx* CtxOf(void* nativeCtx);
@@ -167,6 +176,17 @@ bool SetAttribute(js::Interp& I, DomCtx& ctx, Node* el, const char* name, u32 na
 js::JsValue Method(DomCtx& ctx, js::JsNativeCall cb, const char* name);
 js::JsValue ArgOr(const js::JsValue* a, u32 c, u32 i);
 Result<js::JsString*> ArgStr(js::Interp& I, const js::JsValue* args, u32 argc, u32 i);
+js::JsValue WrapDomNode(DomCtx& ctx, Node* node);
+Node* NewTextNode(DomCtx& ctx, const char* text, u32 len);
+Node* NewFragment(DomCtx& ctx);
+void RemoveAttributeOf(js::Interp& I, DomCtx& ctx, Node* el, const char* name);
+// The DOM's pre-insert: `child` (or a fragment's children) goes before `ref`,
+// at the end when `ref` is null. A refused insertion throws the DOM error.
+Result<void> InsertChecked(js::Interp& I, DomCtx& ctx, Node* parent, Node* child, Node* ref);
+void DetachNode(js::Interp& I, DomCtx& ctx, Node* child);
+// The next listener slot, the last of the table; nullptr (reported once in the
+// page console) when the table is full. Keeps the arena's open scopes.
+Listener* ReserveListener(js::Interp& I, DomCtx& ctx);
 
 // ---------------------------------------------------------------------------
 // CSSOM-lite entry points defined in js_dom_cssom.cpp and used by js_dom.cpp
@@ -180,5 +200,21 @@ Result<js::JsValue> MGetBoundingClientRect(js::Interp& I, const js::JsValue& rec
 Result<js::JsValue> BoxExtent(js::Interp& I, const DomCtx& ctx, const Node* el, bool width);
 Result<js::JsValue> MGetComputedStyle(js::Interp& I, const js::JsValue& recv, const js::JsValue* args, u32 argc,
                                       void* nctx);
+
+// ---------------------------------------------------------------------------
+// Entry points defined in js_dom_props.cpp and used by js_dom.cpp.
+// ---------------------------------------------------------------------------
+
+// Property hooks; false: not one of theirs.
+Result<bool> DomPropGet(js::Interp& I, DomCtx& ctx, Node* node, const char* key, u32 keyLen, js::JsValue& out);
+Result<bool> DomPropSet(js::Interp& I, DomCtx& ctx, Node* node, const char* key, u32 keyLen, const js::JsValue& v);
+// Before an event of `type` is dispatched to `target`: give each `on<type>`
+// attribute on the event's path its listener slot. A dispatch that wants to
+// skip an event nobody listens for must call this first.
+void CompileHandlersOnPath(js::Interp& I, DomCtx& ctx, Node* target, const char* type);
+// After an attribute was set or removed by a script.
+void HandlerAttrChanged(DomCtx& ctx, const Node* node, const char* attr);
+// Whether an `on<type>` attribute that has no slot yet is on the path.
+bool PathHasHandlerAttr(const DomCtx& ctx, const Node* target, const char* type);
 
 } // namespace duetos::web::js_dom_detail

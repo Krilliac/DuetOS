@@ -168,6 +168,7 @@ class AllocatorAccounting(unittest.TestCase):
         ("core::Result<PhysAddr> AllocateFrameInRange(PhysAddr max_phys)\n{", "AllocateFrameInRangeUnaccounted"),
         ("core::Result<PhysAddr> AllocateFrameNode(u8 node)\n{", "AllocateFrameNodeUnaccounted"),
         ("core::Result<PhysAddr> AllocateFrame()\n{", "AllocateFrameUnaccounted"),
+        ("core::Result<PhysAddr> AllocateUserFrame()\n{", "AllocateUserFrameUnaccounted"),
         ("core::Result<PhysAddr> TryAllocateContiguousFrames(u64 count)\n{", "AllocateContiguousFramesUnaccounted"),
         ("core::Result<PhysAddr> AllocateContiguousFramesInRange(u64 count, PhysAddr max_phys)\n{",
          "AllocateContiguousFramesInRangeUnaccounted"),
@@ -263,7 +264,7 @@ class AllocatorAccounting(unittest.TestCase):
 
     def test_internal_bodies_never_call_a_public_entry_point(self) -> None:
         # A body calling the public (charging) name would double count.
-        public_names = ("AllocateFrameInRange(", "AllocateFrameNode(", "AllocateFrame(", "FreeFrame(",
+        public_names = ("AllocateFrameInRange(", "AllocateFrameNode(", "AllocateFrame(", "AllocateUserFrame(", "FreeFrame(",
                         "AllocateContiguousFrames(", "AllocateContiguousFramesInRange(",
                         "TryAllocateContiguousFrames(",
                         "FreeContiguousFrames(")

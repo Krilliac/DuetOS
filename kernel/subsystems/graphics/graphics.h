@@ -545,6 +545,14 @@ VkResult VkCreateGraphicsPipeline(VkDevice dev, VkPipelineLayout layout, VkShade
 VkResult VkCreateComputePipeline(VkDevice dev, VkPipelineLayout layout, VkShaderModule cs, VkPipeline* out);
 void VkDestroyPipeline(VkDevice dev, VkPipeline pipe);
 
+/// How the bytes of a vertex attribute become the shader's 32-bit components.
+enum class VkVertexFormatDuet : u32
+{
+    Raw32 = 0,      // `byte_size` bytes of 32-bit components, copied as they are
+    Rgba8Unorm = 1, // four bytes, each read as value / 255
+    Bgra8Unorm = 2,
+};
+
 /// Per-attribute description used by the shader rasterizer to
 /// fetch vertex input data. Mirrors the relevant fields of
 /// `VkVertexInputAttributeDescription` from the spec — location,
@@ -557,16 +565,16 @@ struct VkVertexAttributeDuet
     u32 binding;
     u32 offset_bytes;
     u32 byte_size; // 4 / 8 / 12 / 16 — matches Sf32 vec1/2/3/4
+    VkVertexFormatDuet format = VkVertexFormatDuet::Raw32;
 };
 
-/// Per-binding description: the binding index + the per-vertex
-/// stride. v0 only honours one binding at index 0; multi-binding
-/// is recorded in `PipelineRecord` for the future slice that
-/// extends the shader rasterizer to walk it.
+/// Per-binding description: the binding index, the stride, and whether the
+/// binding advances once per vertex or once per instance.
 struct VkVertexBindingDuet
 {
     u32 binding;
     u32 stride_bytes;
+    u32 per_instance = 0; // VkVertexInputRate: 0 = vertex, 1 = instance
 };
 
 inline constexpr u32 kMaxVertexAttributes = 8;
@@ -581,6 +589,88 @@ inline constexpr u32 kMaxVertexBindings = 4;
 /// back to the canonical layout in that case.
 VkResult VkSetVertexInputDuet(VkPipeline pipe, const VkVertexBindingDuet* bindings, u32 binding_count,
                               const VkVertexAttributeDuet* attributes, u32 attribute_count);
+
+/// Fixed state of a graphics pipeline, with the numbers of the Vulkan
+/// specification. This is also the argument block of kVkOpSetPipelineState, so
+/// it is append-only: all members are u32 (floats as their bits), and `size` is
+/// the byte count the caller knows.
+struct VkPipelineStencilFaceDuet
+{
+    u32 fail_op;
+    u32 pass_op;
+    u32 depth_fail_op;
+    u32 compare_op;
+    u32 compare_mask;
+    u32 write_mask;
+    u32 reference;
+};
+
+/// A viewport as the bits of its six floats: the kernel does no float maths.
+struct VkViewportBitsDuet
+{
+    u32 x;
+    u32 y;
+    u32 width;
+    u32 height; // may be negative: y then points up
+    u32 min_depth;
+    u32 max_depth;
+};
+
+inline constexpr u32 kPipelineRasterDiscard = 1u << 0;
+inline constexpr u32 kPipelinePrimitiveRestart = 1u << 1;
+inline constexpr u32 kPipelineDepthTest = 1u << 2;
+inline constexpr u32 kPipelineDepthWrite = 1u << 3;
+inline constexpr u32 kPipelineStencilTest = 1u << 4;
+inline constexpr u32 kPipelineBlend = 1u << 5;
+inline constexpr u32 kPipelineDynamicViewport = 1u << 6;
+inline constexpr u32 kPipelineDynamicScissor = 1u << 7;
+inline constexpr u32 kPipelineKnownFlags = (1u << 8) - 1u;
+
+struct VkPipelineStateDuet
+{
+    u32 size;
+    u32 flags;         // kPipeline*
+    u32 topology;      // VkPrimitiveTopology: 3 list, 4 strip, 5 fan
+    u32 cull_mode;     // VkCullModeFlags
+    u32 front_face;    // VkFrontFace
+    u32 depth_compare; // VkCompareOp
+    VkPipelineStencilFaceDuet stencil_front;
+    VkPipelineStencilFaceDuet stencil_back;
+    u32 src_color_factor;
+    u32 dst_color_factor;
+    u32 color_blend_op;
+    u32 src_alpha_factor;
+    u32 dst_alpha_factor;
+    u32 alpha_blend_op;
+    u32 color_write_mask;
+    VkViewportBitsDuet viewport; // unless kPipelineDynamicViewport
+    i32 scissor_x;               // unless kPipelineDynamicScissor
+    i32 scissor_y;
+    u32 scissor_width;
+    u32 scissor_height;
+    u32 binding_count;
+    u32 attribute_count;
+    struct
+    {
+        u32 binding;
+        u32 stride;
+        u32 input_rate; // VkVertexInputRate
+    } bindings[kMaxVertexBindings];
+    struct
+    {
+        u32 location;
+        u32 binding;
+        u32 format; // VkFormat number: R32*, R8G8B8A8_UNORM, B8G8R8A8_UNORM
+        u32 offset;
+    } attributes[kMaxVertexAttributes];
+};
+static_assert(sizeof(VkPipelineStateDuet) == 332, "argument block of kVkOpSetPipelineState");
+
+/// Give a graphics pipeline its fixed state. From then on binding the pipeline
+/// sets all of it, and its draws follow the Vulkan rules for the viewport
+/// transform, pixel coverage and the depth range. Fails without changing the
+/// pipeline when any value is out of range or not supported.
+VkResult VkSetPipelineStateDuet(VkPipeline pipe, const VkPipelineStateDuet& state);
 
 // -------------------------------------------------------------------
 // Command pool + command buffer + recording
@@ -610,9 +700,11 @@ VkResult VkCmdDraw(VkCommandBuffer cb, u32 vertex_count, u32 instance_count, u32
 VkResult VkCmdDrawIndexed(VkCommandBuffer cb, u32 index_count, u32 instance_count, u32 first_index, i32 vertex_offset,
                           u32 first_instance);
 
-// Dynamic state — recorded only.  A real ICD feeds these into
-// the rasterizer at draw time.
+// Dynamic state. A viewport applies to pipelines with fixed state
+// (VkSetPipelineStateDuet); the scissor applies to every draw.
 VkResult VkCmdSetViewport(VkCommandBuffer cb, u32 first_viewport, u32 count, const VkViewport* viewports);
+/// The same with the viewport as float bits (viewport 0 only).
+VkResult VkCmdSetViewportBits(VkCommandBuffer cb, const VkViewportBitsDuet& viewport);
 VkResult VkCmdSetScissor(VkCommandBuffer cb, u32 first_scissor, u32 count, const VkRect2D* scissors);
 
 // Vertex / index binding — recorded only (no shader to consume
@@ -640,14 +732,22 @@ VkResult VkCmdPushConstants(VkCommandBuffer cb, VkPipelineLayout layout, u32 sta
 // Compute dispatch — recorded only.
 VkResult VkCmdDispatch(VkCommandBuffer cb, u32 group_count_x, u32 group_count_y, u32 group_count_z);
 
-/// Copy a contiguous range of host-visible buffer memory into
-/// an image's pixel store.  When the image is scanout-backed
-/// the replay path actually paints those bytes through
-/// `FramebufferBlit` — turning this into a real texture-upload
-/// path.  When the image is non-scanout, the bytes are
-/// recorded but discarded (no real image storage in v0).
-VkResult VkCmdCopyBufferToImage(VkCommandBuffer cb, VkBuffer src_buffer, VkImage dst_image, u64 src_offset, u32 width,
-                                u32 height);
+/// Copy rows of host-visible buffer memory into a rectangle of an
+/// image's pixel store. A scanout-backed image is painted through
+/// `FramebufferBlit` (kernel owner only).
+/// The region is one VkBufferImageCopy for the image's only level and layer.
+/// A region that leaves the image or the buffer copies nothing.
+struct VkBufferImageRegionDuet
+{
+    u64 buffer_offset;
+    u32 buffer_row_length; // texels per row in the buffer; 0 = width
+    i32 x;
+    i32 y;
+    u32 width;
+    u32 height;
+};
+VkResult VkCmdCopyBufferToImageRegion(VkCommandBuffer cb, VkBuffer src_buffer, VkImage dst_image,
+                                      const VkBufferImageRegionDuet& region);
 
 /// Image-to-image copy.  Recorded only.
 VkResult VkCmdCopyImage(VkCommandBuffer cb, VkImage src_image, VkImage dst_image, u32 width, u32 height);

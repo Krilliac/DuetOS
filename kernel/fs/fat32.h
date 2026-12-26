@@ -248,8 +248,11 @@ void Fat32ProbeNewBlockDevices();
 ///     delete/truncate/mkdir/rmdir/rename/trim entry point refuses it.
 ///   - Never calls `BlockOwnedRegionAdd`, keeping the block-layer
 ///     owned-write chokepoint closed on the foreign partition.
-/// Returns true and writes `*out_index` (>= 1) on success.
-bool Fat32MountForeignReadOnly(u32 block_handle, u32* out_index);
+/// A volume that is already mounted read-only is adopted, not mounted twice.
+/// Returns true and writes `*out_index` (>= 1) and, if given, the volume's
+/// `mount_incarnation` to `*out_incarnation` on success. Every success is one
+/// claim on the volume: undo it with `Fat32ReleaseForeignVolume`.
+bool Fat32MountForeignReadOnly(u32 block_handle, u32* out_index, u64* out_incarnation = nullptr);
 
 u32 Fat32VolumeCount();
 const Volume* Fat32Volume(u32 index);
@@ -598,6 +601,7 @@ enum class Fat32CreateStatus : u8
 /// Created only) are one Fat32VolumeGuard hold, so of two racing creators
 /// exactly one gets Created. Task context; may sleep.
 Fat32CreateStatus Fat32CreateEmptyAtPath(const Volume* v, const char* path, DirEntry* out);
+/// Files only: a directory is refused, empty or not (Fat32RmdirAtPath).
 bool Fat32DeleteAtPath(const Volume* v, const char* path);
 i64 Fat32TruncateAtPath(const Volume* v, const char* path, u64 new_size);
 i64 Fat32AppendAtPath(const Volume* v, const char* path, const void* buf, u64 len);
@@ -630,6 +634,18 @@ Fat32CheckedStatus Fat32TruncateChecked(const Volume* v, const char* path, u64 s
 /// the volume's Fat32VolumeGuard held: must not touch FAT32 or sleep on I/O
 /// (a short spinlock-protected scan is fine).
 using Fat32IdentityInUseFn = bool (*)(u64 slot_pos, u64 slot_gen);
+
+/// Told about every file whose content or directory slot is changing, for a
+/// cache of file bytes: a write in place or a truncate leaves slot, generation
+/// and write time as they were. `mount_incarnation` names the mount (never
+/// reused); `slot_pos` the record, 0 = any file of that mount. Runs under the
+/// volume's lock, inside the hold that does the change and before it returns,
+/// also for a change that then fails. It must not sleep or call FAT32.
+using Fat32FileChangedFn = void (*)(u64 mount_incarnation, u64 slot_pos);
+
+/// Install the one hook. Idempotent; false (nothing installed) when another
+/// function is already there.
+bool Fat32RegisterFileChangedHook(Fat32FileChangedFn fn);
 
 /// Register an identity probe (at most 4; idempotent per function). Returns
 /// false when the registry is full. Registration is boot-time; lookups are
@@ -733,7 +749,7 @@ enum class Fat32GuardedStatus : u8
 /// Fat32DeleteAtPath, with the lookup of `path`, the `allow` check of the
 /// regular file it names and the unlink all under ONE hold of the volume
 /// guard: no open / rename / unlink can slip between the check and the
-/// delete. Directories are not offered to `allow`.
+/// delete. A directory is not offered to `allow`; the call fails.
 Fat32GuardedStatus Fat32DeleteAtPathIf(const Volume* v, const char* path, Fat32MutationAllowFn allow, void* ctx);
 
 /// Fat32RenameAtPathOverwrite under one guard hold with the same contract:
@@ -893,11 +909,15 @@ bool Fat32ForgetVolume(u32 block_handle);
 /// forgets a replacement disk that recycled `block_handle`.
 bool Fat32ForgetVolumeForGeneration(u32 block_handle, u32 expected_generation);
 
-/// Drop the foreign read-only volume at registry slot `index`. Refuses slot 0
-/// and any slot that was mounted writable, returning false, so a foreign-mount
-/// teardown can never retract the RW system volume that shares its block
-/// handle (Fat32ForgetVolume matches the first slot with that handle).
-bool Fat32ForgetVolumeAt(u32 index);
+/// Give back one claim that `Fat32MountForeignReadOnly` took on the volume at
+/// registry slot `index`; the last one forgets the volume, unless Fat32Probe
+/// handed it out too. `incarnation` is the one the mount reported: a slot that
+/// holds another volume by now is left alone. Returns false, changing nothing,
+/// for that, for slot 0, for a volume that was mounted writable and when there
+/// is no claim, so a foreign-mount teardown can never retract the RW system
+/// volume that shares its block handle (Fat32ForgetVolume matches the first
+/// slot with that handle).
+bool Fat32ReleaseForeignVolume(u32 index, u64 incarnation);
 
 /// Lay down a fresh FAT32 file system on `block_handle` starting
 /// at the partition's LBA 0. Pre-conditions:
@@ -928,6 +948,12 @@ bool Fat32Format(u32 block_handle, u64 partition_sector_count);
 /// Generation-checked sibling of `Fat32Format`: routes every format write
 /// through `BlockDeviceWriteForGeneration(..., expected_generation, ...)` and
 /// refuses if `expected_generation == 0` or the handle changed.
-bool Fat32FormatForGeneration(u32 block_handle, u32 expected_generation, u64 partition_sector_count);
+/// `progress` (nullptr = none) is called after every write of the FATs and the
+/// root cluster, at most 64 KiB each, with the bytes written so far and in all.
+/// It may sleep; the mount-table lock is held meanwhile, so it must not probe,
+/// mount or format a FAT32 volume.
+using Fat32FormatProgressFn = void (*)(void* ctx, u64 done, u64 total);
+bool Fat32FormatForGeneration(u32 block_handle, u32 expected_generation, u64 partition_sector_count,
+                              Fat32FormatProgressFn progress = nullptr, void* progress_ctx = nullptr);
 
 } // namespace duetos::fs::fat32

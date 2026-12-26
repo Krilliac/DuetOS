@@ -1,10 +1,11 @@
 #include "fs/ramfs.h"
 
+#include "fs/tmpfs.h"
+
 #include "arch/x86_64/serial.h"
 #include "core/init.h"
 #include "diag/fix_journal.h"
 #include "diag/kstat.h"
-#include "fs/tmpfs.h"
 #include "loader/pe_loader.h"
 #include "log/klog.h"
 #include "proc/spawn.h"
@@ -21,6 +22,7 @@
 // duetos::fs::generated namespace. The build rule lives in
 // kernel/CMakeLists.txt.
 #include "generated_hello_pe.h"
+#include "generated_msiexec_pe.h"
 #include "generated_usershell_elf.h"
 #include "generated_firmware_ramfs.h"
 
@@ -245,6 +247,9 @@ constexpr u8 kEtcMotdBytes[] = "------------------------------------------------
                                " Tab          complete          Up/Down      history\n"
                                " help [TOPIC] grouped help      sysinfo      system status\n"
                                "------------------------------------------------------------\n";
+// The shell reads it through a kTmpFsContentMax buffer (ShellInit, `reset`):
+// a longer banner would be cut without a word.
+static_assert(sizeof(kEtcMotdBytes) - 1 <= kTmpFsContentMax);
 
 // Default shell profile — auto-sourced by the shell on init.
 // Each line dispatches as if typed at the prompt. Lines starting
@@ -282,11 +287,8 @@ constexpr u8 kEtcProfileBytes[] = "# DuetOS default profile\n"
 // produces a grep-able trace that "shell scripting v0 still works"
 // without anyone typing at the prompt.
 //
-// Lines stay under 64 bytes (kScriptLineMax), the file stays under
-// 64 lines (kScriptMaxLines) and under kTmpFsContentMax bytes (the
-// buffer `source` reads a script into). Passing a cap truncates at
-// source-time, so the byte cap is a static_assert below. The file was
-// 522 bytes until 2026-12-19, which cut its last line short.
+// Command lines stay under 64 bytes (kScriptLineMax): `source` refuses a
+// script with a longer one.
 constexpr u8 kEtcSelftestBytes[] = "# scripting self-test\n"
                                    "echo SELFTEST BEGIN\n"
                                    "true\n"
@@ -321,14 +323,12 @@ constexpr u8 kEtcSelftestBytes[] = "# scripting self-test\n"
                                    "echo SELFTEST EXIT-OK\n"
                                    "exit 0\n"
                                    "echo SELFTEST FAIL: exit did not stop\n";
-static_assert(sizeof(kEtcSelftestBytes) - 1 < kTmpFsContentMax, "/etc/selftest.sh must fit `source`'s read buffer");
 
 // Quoting self-test, sourced by the profile before /etc/selftest.sh under
 // DUETOS_SHELL_SELFTEST (that script ends in `exit`). Covers the quote
 // rules (shell_tokenize.h) as scripts see them: more than 8 words to echo,
 // a quoted ';' in an `if` header, and a quoted `for` word that stays one
-// argument when passed on as "$q". Its own file because `source` reads at
-// most kTmpFsContentMax bytes of a script.
+// argument when passed on as "$q".
 constexpr u8 kEtcSelftestQuoteBytes[] = "# shell quoting self-test\n"
                                         "echo SELFTEST TAIL 1 2 3 4 5 6 7 8 9\n"
                                         "if echo 'x ; y' ; then\n"
@@ -338,8 +338,6 @@ constexpr u8 kEtcSelftestQuoteBytes[] = "# shell quoting self-test\n"
                                         "echo SELFTEST QFOR \"$q\" END\n"
                                         "done\n"
                                         "echo SELFTEST QUOTE-OK\n";
-static_assert(sizeof(kEtcSelftestQuoteBytes) - 1 < kTmpFsContentMax,
-              "/etc/selftest-quote.sh must fit `source`'s read buffer");
 
 // Man pages — plain-text per-command help. Each file here lands
 // at /etc/man/<name> and is read by the shell's `man` command
@@ -480,7 +478,6 @@ constinit RamfsNode k_trusted_etc_selftest_quote = {
 // /etc/man — one RamfsNode per page. Macro-tight since the
 // shape is identical for every entry.
 #define MAN_NODE(name_str, bytes_sym)                                                                                  \
-    static_assert(sizeof(bytes_sym) - 1 < kTmpFsContentMax, "man page must fit `man`'s read buffer");                  \
     constinit RamfsNode k_man_##bytes_sym = {.name = name_str,                                                         \
                                              .type = RamfsNodeType::kFile,                                             \
                                              .children = nullptr,                                                      \
@@ -564,6 +561,16 @@ constinit RamfsNode k_trusted_bin_hello_pe = {
     .children = nullptr,
     .file_bytes = generated::kBinHelloPeBytes,
     .file_size = generated::kBinHelloPeBytes_len,
+};
+
+// /bin/msiexec.exe - installs .msi packages through msi.dll
+// (`peexec /bin/msiexec.exe /i X:\pkg.msi`).
+constinit RamfsNode k_trusted_bin_msiexec = {
+    .name = "msiexec.exe",
+    .type = RamfsNodeType::kFile,
+    .children = nullptr,
+    .file_bytes = generated::kBinMsiexecBytes,
+    .file_size = generated::kBinMsiexecBytes_len,
 };
 
 // /bin/windows-kill.exe — a real Windows executable copied from
@@ -734,6 +741,7 @@ constinit const RamfsNode* const k_trusted_bin_children[] = {
     &k_trusted_bin_hello,
     &k_trusted_bin_exit_elf,
     &k_trusted_bin_hello_pe,
+    &k_trusted_bin_msiexec,
     &k_trusted_bin_winkill,
     &k_trusted_bin_hello_winapi,
     &k_trusted_bin_thread_stress,
@@ -1044,10 +1052,10 @@ constinit RamfsNode k_proc_dir = {
 
 
 // /lib/ DLL nodes — populated at RamfsInit() from the kernel's
-// embedded DLL preload table (proc/spawn.h). Every DLL that the
-// spawn preload path knows about becomes findable by name at
-// runtime through SYS_DLL_LOAD_FROM_PATH / LoadLibraryW. The
-// firmware subdirectory entry is always slot 0.
+// embedded DLL preload table (proc/spawn.h), so trusted programs
+// can read the built-in DLLs as files. LoadLibrary takes them from
+// the table itself (SYS_DLL_LOAD_FROM_PATH). The firmware
+// subdirectory entry is always slot 0.
 constexpr u32 kLibDllNodeCap = 128;
 RamfsNode g_lib_dll_nodes[kLibDllNodeCap] = {};
 // +2: firmware node + nullptr terminator.
@@ -1140,9 +1148,7 @@ void RamfsInit()
     KLOG_TRACE_SCOPE("fs/ramfs", "RamfsInit");
 
     // Populate /lib/ from the kernel's embedded DLL preload table.
-    // This ensures every DLL that the spawn preload path knows about
-    // is also findable by name at runtime (SYS_DLL_LOAD_FROM_PATH /
-    // LoadLibraryW).  Firmware stays in slot 0.
+    // Firmware stays in slot 0.
     g_lib_children[0] = &generated::kFirmwareRamfsNode;
     u32 n = 1;
     for (u64 i = 0; i < core::kPreloadTableCount && n < kLibDllNodeCap; ++i)

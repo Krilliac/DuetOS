@@ -191,8 +191,42 @@ static void test_wide_names_never_alias(void)
     W2A_EXPECT(g_reg_calls == 0);
 }
 
+/* "Not found" is an answer that callers act on: msi.dll drops a product's entry
+ * when its key is not there. A status without a row of its own is a failure. */
+static void test_unknown_status_is_not_absence(void)
+{
+    static const struct
+    {
+        unsigned int status;
+        LSTATUS want;
+    } rows[] = {
+        {0u, 0},
+        {0xC0000034u, 2},
+        {0xC0000008u, 6},
+        {0xC0000023u, 234},
+        {0x8000001Au, 259},
+        {0xC0000022u, 5},
+        {0xC000000Du, 87},
+        {0xC000009Au, 8},
+        {0xC0000120u, 995},
+        {0xC0000121u, 5},
+        {0xC000017Cu, 1018},
+        {0xC000014Du, 1016},
+        {0xC0000001u, 31},
+        {0xC0000185u, 31},
+        {0xFFFFFFFFu, 31},
+        {1u, 31},
+    };
+    for (unsigned i = 0; i < sizeof(rows) / sizeof(rows[0]); ++i)
+    {
+        W2A_EXPECT(adv_ntstatus_to_win32((long long)(unsigned long long)rows[i].status, 6) == rows[i].want);
+        W2A_EXPECT(adv_ntstatus_to_win32((long long)(int)rows[i].status, 6) == rows[i].want);
+    }
+}
+
 int main(void)
 {
+    test_unknown_status_is_not_absence();
     test_wide_names_never_alias();
     test_reg_delete_key_a_rejects_empty_and_null();
     test_reg_delete_key_w_rejects_empty_null_and_lossy();

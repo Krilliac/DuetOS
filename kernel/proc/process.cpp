@@ -1,5 +1,6 @@
 #include "proc/process.h"
 #include "proc/debug_access_policy.h"
+#include "proc/desktop_turn.h"
 #include "proc/linux_ofd_pool.h"
 #include "proc/spawn_budget.h"
 #include "subsystems/win32/foreground_policy.h"
@@ -57,7 +58,9 @@
 #include "syscall/service_endpoint_ingress.h"
 #include "log/klog.h"
 #include "core/panic.h"
+#include "loader/apiset_static.h"
 #include "loader/pe_loader.h"
+#include "loader/sxs_dll.h"
 #include "security/event_ring.h"
 #include "security/ir_runbook.h"
 #include "time/tick.h"
@@ -719,6 +722,13 @@ Process* ProcessCreate(const char* name, mm::AddressSpace* as, CapSet caps, cons
     {
         (void)ProcessInheritRoot(p, spawn_parent);
     }
+    // A child in its parent's namespace reaches the parent's granted folders
+    // and no others (p was zeroed above, so everyone else has none).
+    if (spawn_parent != nullptr && root == spawn_parent->root)
+        p->path_grants = spawn_parent->path_grants;
+    // Whatever root it gets: it ends with the program that started it.
+    if (spawn_parent != nullptr)
+        p->desktop_turn = spawn_parent->desktop_turn;
     p->user_code_va = user_code_va;
     p->user_stack_va = user_stack_va;
     p->user_rsp_init = 0; // loader overrides if it wants a custom rsp
@@ -1098,6 +1108,19 @@ bool ProcessSetVfsRoot(Process* proc, const fs::VfsNode& node)
     return true;
 }
 
+bool ProcessSetPathGrantsBeforePublish(Process* process, const PathGrantTable& grants)
+{
+    if (process == nullptr || grants.count == 0 || grants.count > kPathGrantMax || process->path_grants.count != 0 ||
+        __atomic_load_n(&process->refcount, __ATOMIC_ACQUIRE) != 1 ||
+        ProcessLifecycleLoad(process) != ProcessLifecycleState::Private || process->root != fs::RamfsSandboxRoot() ||
+        ProcessHasCustomVfsRoot(process) || ProcessHasCap(process, kCapFsWrite))
+    {
+        return false;
+    }
+    process->path_grants = grants;
+    return true;
+}
+
 bool ProcessHasCustomVfsRoot(const Process* proc)
 {
     if (proc == nullptr)
@@ -1364,6 +1387,11 @@ bool ProcessRunPublicationGateAtSchedulerPublication(Process* process)
     void* context = process->publication_gate_context;
     process->publication_gate = nullptr;
     process->publication_gate_context = nullptr;
+    // Its user left while it was being loaded: it does not start. Under
+    // g_sched_lock, so the user-switch worker, which reads the scheduler's list
+    // after the turn moved, misses none that got through.
+    if (DesktopTurnStale(process->desktop_turn))
+        return false;
     if (gate == nullptr)
     {
         KASSERT(context == nullptr, "core/process", "Process publication gate has orphan context");
@@ -3036,6 +3064,10 @@ void TeardownProcessRuntimeResources(Process* p, bool observable_exit)
             (void)fs::routing::CloseForProcess(p, handle);
     }
 
+    // Side-by-side DLLs: let go of the cached file copies the images borrow.
+    // The mappings went with the address space.
+    ProcessReleaseDllImages(p);
+
     // L08: the main image's GuardCF target table (published by PeLoad, owned by the Process).
     if (p->eg_cfg_rvas != nullptr)
     {
@@ -4090,15 +4122,15 @@ bool ShouldLogDenial(u64 denial_index)
     return denial_index == 1 || (denial_index & 31) == 0;
 }
 
-i32 RecordFsWriteCheckLevel(Process* p, u64 bytes)
+i32 RecordFsChangeCheckLevel(Process* p, FsChange kind, u64 amount)
 {
-    if (p == nullptr || bytes == 0)
+    if (p == nullptr || amount == 0)
         return -1;
     const AuthorizationActionResult result =
-        AuthorizationRecordFsWriteWithClock(p->authorization, &::duetos::time::TickCount, bytes);
+        AuthorizationRecordFsWriteWithClock(p->authorization, &::duetos::time::TickCount, amount, kind);
     if (!result.resolved)
     {
-        KLOG_ONCE_WARN("proc", "RecordFsWrite: stale authorization owner; terminating fail-closed");
+        KLOG_ONCE_WARN("proc", "RecordFsChange: stale authorization owner; terminating fail-closed");
         return 0;
     }
     if (result.fs_write_window != kAuthorizationNoFsWriteWindow)
@@ -4108,21 +4140,19 @@ i32 RecordFsWriteCheckLevel(Process* p, u64 bytes)
     return result.action == AuthorizationAction::FsWriteRateExceeded ? 0 : -1;
 }
 
-bool RecordFsWriteCheck(Process* p, u64 bytes)
+void RecordFsChange(Process* p, FsChange kind, u64 amount)
 {
-    return RecordFsWriteCheckLevel(p, bytes) >= 0;
-}
-
-void RecordFsWrite(Process* p, u64 bytes)
-{
-    const i32 lvl = RecordFsWriteCheckLevel(p, bytes);
+    const i32 lvl = RecordFsChangeCheckLevel(p, kind, amount);
     if (lvl < 0)
         return;
     AuthorizationContextSnapshot authorization{};
     const bool have_snapshot = ProcessInspectAuthorization(p, &authorization);
-    const u64 window_bytes = have_snapshot && static_cast<u32>(lvl) < kAuthorizationFsWriteWindowCount
-                                 ? authorization.fs_write_window_bytes[static_cast<u32>(lvl)]
-                                 : ~u64{0};
+    const bool have_window = have_snapshot && static_cast<u32>(lvl) < kAuthorizationFsWriteWindowCount;
+    // Both kinds of bytes: the crossing may have been on their sum.
+    const u64 window_bytes = have_window ? authorization.fs_write_window_bytes[static_cast<u32>(lvl)] +
+                                               authorization.fs_write_window_new_bytes[static_cast<u32>(lvl)]
+                                         : ~u64{0};
+    const u64 window_files = have_window ? authorization.fs_write_window_files[static_cast<u32>(lvl)] : ~u64{0};
     // Threshold crossed. Log every over-cap call so the operator
     // sees how badly the rogue process pushed past the limit;
     // FlagCurrentForKill is itself idempotent so repeated calls
@@ -4135,26 +4165,28 @@ void RecordFsWrite(Process* p, u64 bytes)
     arch::SerialWrite(kFsWriteWindowLabels[lvl]);
     arch::SerialWrite(" cap (window_bytes=");
     arch::SerialWriteHex(window_bytes);
+    arch::SerialWrite(" existing_files=");
+    arch::SerialWriteHex(window_files);
     arch::SerialWrite(") — terminating (suspected ransomware)\n");
     RuntimeCheckerNoteFsWriteRateExceeded(static_cast<u32>(lvl));
     {
         const u32 pid = static_cast<u32>(p->pid);
-        ::duetos::security::EventKind kind;
+        ::duetos::security::EventKind event;
         switch (lvl)
         {
         case 0:
-            kind = ::duetos::security::EventKind::FsWriteRateBurst;
+            event = ::duetos::security::EventKind::FsWriteRateBurst;
             break;
         case 1:
-            kind = ::duetos::security::EventKind::FsWriteRateSustained;
+            event = ::duetos::security::EventKind::FsWriteRateSustained;
             break;
         default:
-            kind = ::duetos::security::EventKind::FsWriteRateLong;
+            event = ::duetos::security::EventKind::FsWriteRateLong;
             break;
         }
-        ::duetos::security::EventRingPublishKind(kind, pid, window_bytes, static_cast<u64>(lvl),
+        ::duetos::security::EventRingPublishKind(event, pid, window_bytes, static_cast<u64>(lvl),
                                                  p->name != nullptr ? p->name : "?");
-        ::duetos::security::IrRunbookEmit(kind, pid);
+        ::duetos::security::IrRunbookEmit(event, pid);
     }
     sched::FlagCurrentForKill(sched::KillReason::FsWriteRateExceeded);
 }
@@ -4287,20 +4319,27 @@ u64 FindImageIndexByIdLocked(const Process* proc, u32 module_id)
     return proc->dll_image_count;
 }
 
-bool AddDepEdgeLocked(Process* proc, u32 parent_id, u32 child_id)
+// Count `parent_id`'s import of `child`: one table row and one reference per
+// pair. A pinned child never unloads, so it needs neither. A child that the
+// full table has no row for is pinned: staying mapped too long is harmless,
+// being unmapped under an importer is not.
+void AddDependencyLocked(Process* proc, u32 parent_id, DllImage& child)
 {
-    if (parent_id == 0 || child_id == 0 || parent_id == child_id)
-        return false;
+    if (parent_id == 0 || child.module_id == 0 || parent_id == child.module_id || child.pinned)
+        return;
     for (u64 i = 0; i < proc->dll_dep_edge_count; ++i)
     {
         const auto& e = proc->dll_dep_edges[i];
-        if (e.parent_id == parent_id && e.child_id == child_id)
-            return false;
+        if (e.parent_id == parent_id && e.child_id == child.module_id)
+            return;
     }
     if (proc->dll_dep_edge_count >= Process::kDllDepEdgeCap)
-        return false;
-    proc->dll_dep_edges[proc->dll_dep_edge_count++] = Process::DllDepEdge{parent_id, child_id};
-    return true;
+    {
+        child.pinned = true;
+        return;
+    }
+    proc->dll_dep_edges[proc->dll_dep_edge_count++] = Process::DllDepEdge{parent_id, child.module_id};
+    ++child.ref_count;
 }
 
 void RemoveEdgesForModuleLocked(Process* proc, u32 module_id)
@@ -4478,7 +4517,8 @@ u64 ProcessFindModuleBaseByVa(const Process* proc, u64 va)
     return 0;
 }
 
-bool ProcessTrySnapshotDllImagesForPanic(const Process* proc, DllImage* out_images, u64 capacity, u64* out_count)
+bool ProcessTrySnapshotDllImagesForPanic(const Process* proc, DllImage* out_images, DllImageName* out_names,
+                                         u64 capacity, u64* out_count)
 {
     if (out_count != nullptr)
     {
@@ -4508,9 +4548,46 @@ bool ProcessTrySnapshotDllImagesForPanic(const Process* proc, DllImage* out_imag
     for (u64 i = 0; i < copy_count; ++i)
     {
         out_images[i] = proc->dll_images[i];
+        if (out_names != nullptr)
+        {
+            out_names[i] = DllImageNameCopy(proc->dll_images[i]);
+        }
     }
     *out_count = copy_count;
     return true;
+}
+
+DllImageName DllImageNameCopy(const DllImage& image)
+{
+    DllImageName out{};
+    const char* name = image.has_exports ? PeExportsDllName(image.exports) : nullptr;
+    for (u64 i = 0; name != nullptr && name[i] != '\0' && i + 1 < sizeof(out.text); ++i)
+    {
+        out.text[i] = name[i];
+    }
+    return out;
+}
+
+void ProcessReleaseDllImages(Process* proc)
+{
+    if (proc == nullptr)
+        return;
+    for (;;)
+    {
+        const u8* file = nullptr;
+        {
+            // Row first, bytes second: a reader under the lock never sees an
+            // image whose file bytes may be gone.
+            sync::SpinLockGuard guard(proc->dll_image_lock);
+            if (proc->dll_image_count == 0)
+                return;
+            DllImage& last = proc->dll_images[--proc->dll_image_count];
+            file = last.file;
+            last = DllImage{};
+            last.tls_slot = -1;
+        }
+        loader::SxsCacheRelease(file);
+    }
 }
 
 bool ProcessRegisterDllImage(Process* proc, const DllImage& image)
@@ -4650,6 +4727,52 @@ u64 ProcessBeginDllLoadBatch(Process* proc, u64 caller_tid)
     return id;
 }
 
+namespace
+{
+
+// A DLL that passes exports on to another one ("dll.name") keeps that other
+// one mapped: whoever imports through it calls the target directly. Targets
+// not loaded yet are found when the next importer of `exp` is recorded.
+// Caller holds dll_load_lock, so the DLL's file bytes stay.
+void RecordForwarderTargets(Process* proc, u32 module_id, u64 owner_tid, const PeExports& exp)
+{
+    char last[Process::kDllForwarderNameMax]{};
+    for (u32 i = 0; i < PeExportsCount(exp); ++i)
+    {
+        PeExport e{};
+        if (!PeExportLookupOrdinal(exp, exp.base_ordinal + i, e) || !e.is_forwarder || e.forwarder == nullptr)
+            continue;
+        // The DLL's name ends at the last dot; it may hold others itself.
+        u64 len = 0;
+        for (u64 k = 0; k < Process::kDllForwarderNameMax && e.forwarder[k] != '\0'; ++k)
+        {
+            if (e.forwarder[k] == '.')
+                len = k;
+        }
+        if (len == 0)
+            continue;
+        bool same = last[len] == '\0';
+        for (u64 k = 0; k < len && same; ++k)
+            same = last[k] == e.forwarder[k];
+        if (same)
+            continue;
+        for (u64 k = 0; k < len; ++k)
+            last[k] = e.forwarder[k];
+        last[len] = '\0';
+
+        const char* host = nullptr;
+        (void)::duetos::loader::ApiSetResolveStatic(last, &host);
+        sync::SpinLockGuard guard(proc->dll_image_lock);
+        u64 idx = FindMatchingDllIndexByNameLocked(proc, last, owner_tid);
+        if (idx >= proc->dll_image_count && host != nullptr)
+            idx = FindMatchingDllIndexByNameLocked(proc, host, owner_tid);
+        if (idx < proc->dll_image_count)
+            AddDependencyLocked(proc, module_id, proc->dll_images[idx]);
+    }
+}
+
+} // namespace
+
 bool ProcessRecordDllDependencies(Process* proc, u64 parent_base_va)
 {
     if (proc == nullptr || parent_base_va == 0)
@@ -4677,23 +4800,38 @@ bool ProcessRecordDllDependencies(Process* proc, u64 parent_base_va)
         Process* proc;
         u32 parent_id;
         u64 owner_tid;
-    } ctx{proc, parent_id, owner_tid};
+        bool walked[Process::kDllImageCap]; // by image index, which dll_load_lock keeps
+    } ctx{proc, parent_id, owner_tid, {}};
 
     (void)PeEnumImportDlls(
         file, file_len,
         [](const char* dep_name, void* raw_ctx) -> bool
         {
             auto* c = static_cast<DepWalkCtx*>(raw_ctx);
-            sync::SpinLockGuard guard(c->proc->dll_image_lock);
-            const u64 child_idx = FindMatchingDllIndexByNameLocked(c->proc, dep_name, c->owner_tid);
-            if (child_idx < c->proc->dll_image_count)
+            // An API-set name binds to its host DLL, so that is the one to keep.
+            const char* host = nullptr;
+            (void)::duetos::loader::ApiSetResolveStatic(dep_name, &host);
+            u32 child_id = 0;
+            PeExports child_exports{};
             {
-                DllImage& child = c->proc->dll_images[child_idx];
-                if (AddDepEdgeLocked(c->proc, c->parent_id, child.module_id) && !child.pinned)
+                sync::SpinLockGuard guard(c->proc->dll_image_lock);
+                u64 child_idx = FindMatchingDllIndexByNameLocked(c->proc, dep_name, c->owner_tid);
+                if (child_idx >= c->proc->dll_image_count && host != nullptr)
+                    child_idx = FindMatchingDllIndexByNameLocked(c->proc, host, c->owner_tid);
+                if (child_idx < c->proc->dll_image_count)
                 {
-                    ++child.ref_count;
+                    DllImage& child = c->proc->dll_images[child_idx];
+                    AddDependencyLocked(c->proc, c->parent_id, child);
+                    if (child.has_exports && !c->walked[child_idx])
+                    {
+                        c->walked[child_idx] = true;
+                        child_id = child.module_id;
+                        child_exports = child.exports;
+                    }
                 }
             }
+            if (child_id != 0)
+                RecordForwarderTargets(c->proc, child_id, c->owner_tid, child_exports);
             return true;
         },
         &ctx);
@@ -5577,9 +5715,9 @@ void ProcessHandleLifetimeSelfTest()
     {
         DllImage snap[2]{};
         u64 snap_count = 99;
-        Expect(!ProcessTrySnapshotDllImagesForPanic(nullptr, snap, 2, &snap_count) && snap_count == 0,
+        Expect(!ProcessTrySnapshotDllImagesForPanic(nullptr, snap, nullptr, 2, &snap_count) && snap_count == 0,
                "panic DLL snapshot rejects null proc");
-        Expect(!ProcessTrySnapshotDllImagesForPanic(owner, nullptr, 1, &snap_count) && snap_count == 0,
+        Expect(!ProcessTrySnapshotDllImagesForPanic(owner, nullptr, nullptr, 1, &snap_count) && snap_count == 0,
                "panic DLL snapshot rejects null buffer with non-zero cap");
 
         DllImage img0{};
@@ -5591,12 +5729,12 @@ void ProcessHandleLifetimeSelfTest()
         Expect(ProcessRegisterDllImage(owner, img0) && ProcessRegisterDllImage(owner, img1),
                "panic DLL snapshot fixture images registered");
 
-        Expect(ProcessTrySnapshotDllImagesForPanic(owner, snap, 2, &snap_count) && snap_count == 2 &&
+        Expect(ProcessTrySnapshotDllImagesForPanic(owner, snap, nullptr, 2, &snap_count) && snap_count == 2 &&
                    snap[0].base_va == 0x10000000ULL && snap[1].base_va == 0x20000000ULL,
                "panic DLL snapshot copies published rows");
 
         snap_count = 99;
-        Expect(ProcessTrySnapshotDllImagesForPanic(owner, snap, 1, &snap_count) && snap_count == 1 &&
+        Expect(ProcessTrySnapshotDllImagesForPanic(owner, snap, nullptr, 1, &snap_count) && snap_count == 1 &&
                    snap[0].base_va == 0x10000000ULL,
                "panic DLL snapshot respects caller capacity");
 
@@ -5604,13 +5742,13 @@ void ProcessHandleLifetimeSelfTest()
         u64 held_count = 99;
         {
             sync::SpinLockGuard hold_dll(owner->dll_image_lock);
-            held_result = ProcessTrySnapshotDllImagesForPanic(owner, snap, 2, &held_count);
+            held_result = ProcessTrySnapshotDllImagesForPanic(owner, snap, nullptr, 2, &held_count);
         }
         Expect(!held_result && held_count == 0, "panic DLL snapshot fails fast when dll_image_lock is held");
 
         owner->dll_image_count = Process::kDllImageCap + 1;
         snap_count = 99;
-        Expect(!ProcessTrySnapshotDllImagesForPanic(owner, snap, 2, &snap_count) && snap_count == 0,
+        Expect(!ProcessTrySnapshotDllImagesForPanic(owner, snap, nullptr, 2, &snap_count) && snap_count == 0,
                "panic DLL snapshot fails fast on corrupt dll_image_count");
         owner->dll_image_count = 0;
     }

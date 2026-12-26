@@ -253,12 +253,13 @@ struct IdleWakeTestResult
 {
     u64 rounds;
     u64 rounds_wanted;
-    u64 store_wakes; // wakes by store that ended the wait under test
-    bool consumed;   // no stored wake is left on a line
-    bool mwait;      // MWAIT was under test: every other block of rounds
-    bool timed;      // the TSC rate is known, so late wakes were looked for
-    u64 late_wakes;  // see IdleWakeWasLate, in MWAIT blocks
-    u64 late_polls;  // the same in the blocks between, which poll the line
+    u64 store_wakes;  // wakes by store that ended the wait under test
+    bool consumed;    // no stored wake is left on a line
+    bool mwait;       // MWAIT was under test: every other block of rounds
+    bool timed;       // the TSC rate is known, so late wakes were looked for
+    u64 late_wakes;   // see IdleWakeWasLate, in MWAIT blocks
+    u64 late_polls;   // the same in the blocks between, which poll the line
+    bool out_of_time; // the deadline ended the run, not the last round
 };
 
 /// Late wakes a good run may show. A long SMI looks like a missed store, and
@@ -282,14 +283,23 @@ constexpr bool IdleWakeTestHolds(bool mwait, u64 round)
     return mwait || (round / kIdleWakeTestBlockRounds) % 5u == 0u;
 }
 
+/// The fewest rounds that a guest out of time is judged on: two blocks that hold
+/// the ball (see IdleWakeTestHolds).
+constexpr u64 kIdleWakeTestLeastRounds = 6u * kIdleWakeTestBlockRounds;
+
 /// Boot work shares both CPUs, so some hand-offs meet a busy CPU and use the
-/// interrupt. A tenth by store proves the path carried real wakes.
+/// interrupt. A tenth by store proves the path carried real wakes. A guest polls
+/// and cannot miss a store, so a slow run only tells how busy its host is: out
+/// of time, it is judged on the rounds that ran. With MWAIT a missed store costs
+/// a tick, so there every round is asked for.
 constexpr bool IdleWakeTestPassed(const IdleWakeTestResult& r)
 {
     if (r.mwait && (!r.timed || r.late_wakes > IdleLateWakesAllowed(r.late_polls)))
         return false;
-    const u64 rounds_under_test = r.mwait ? r.rounds_wanted / 2u : r.rounds_wanted;
-    return r.rounds == r.rounds_wanted && r.store_wakes >= rounds_under_test / 10u && r.consumed;
+    const bool enough =
+        r.rounds == r.rounds_wanted || (!r.mwait && r.out_of_time && r.rounds >= kIdleWakeTestLeastRounds);
+    const u64 rounds_under_test = r.mwait ? r.rounds / 2u : r.rounds;
+    return enough && r.store_wakes >= rounds_under_test / 10u && r.consumed;
 }
 
 } // namespace duetos::sched

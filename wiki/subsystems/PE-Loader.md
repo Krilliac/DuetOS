@@ -32,8 +32,8 @@ array, so the import binder has one code path regardless of origin.
 
 | Source | Trust | Gated? | Selection |
 |---|---|---|---|
-| Preload table (`spawn.cpp`) | kernel image | no — part of the TCB | `kPreloadTable` (32-bit: `kPreloadTablePe32`) |
-| ramfs `/lib/*.dll` | kernel image | no — part of the TCB | every `*.dll` in the directory |
+| Preload table (`spawn.cpp`) | kernel image | no — part of the TCB | `kPreloadTable` (32-bit: `kPreloadTablePe32`): essential rows, plus those an import or forwarder needs ([Load Time](Win32-DLLs.md#load-time)) |
+| ramfs `/lib/*.dll` | kernel image | no — part of the TCB | every `*.dll` in the directory that is not a row of the table |
 | FAT32 `/LIB/*.dll` on volume 0 | operator-curated disk | **yes** | every `*.dll` in the directory |
 | The image's OWN directory | guest-writable disk | **yes** | driven by the import table |
 
@@ -50,7 +50,8 @@ for this process.
 Runtime loading is coordinated by `SYS_DLL_LIFECYCLE` (`233`) and
 `SYS_DLL_LOAD_FROM_PATH` (`205`) under userland recursive `g_loader_cs`:
 the kernel maps the image, patches its IAT against the process's existing
-DLL set, records static-TLS pinning and dependency edges, and publishes
+DLL set, records static-TLS pinning and dependency edges (an imported DLL that
+forwards exports also keeps the DLLs it forwards to), and publishes
 `PendingAttach` rows without holding `dll_load_lock` or `dll_image_lock`
 across ring-3 execution. Ring-3 `LoadLibrary*` then invokes TLS
 `DLL_PROCESS_ATTACH` callbacks and `DllMain` lock-free, committing on
@@ -100,6 +101,19 @@ recursive — a side-by-side DLL's own side-by-side dependencies resolve
 Cycles terminate for free: a name already present in the resolution set
 is never read again, and the set is checked before every disk access.
 
+**A built-in DLL comes before a file of its name.** An import of a name in the
+preload table is not looked for in the program's folder, whether the EXE or a
+DLL beside it imports it, and `/LIB` cannot replace a built-in DLL either; the
+built-in one is mapped once the folder was searched
+(`BuiltinDllComesFirst` in `dll_preload_policy.h`). `LoadLibrary` of a bare
+name follows the same rule. The exceptions:
+
+- `steam_api64.dll` / `steam_api.dll`: the file wins unless `steam_shim=1`;
+- an import by alias (`xaudio2_9redist.dll`, `d3dcompiler_43.dll`): a file of
+  that name wins, and the DLL that stands in for it is the fallback.
+  `LoadLibrary` of an alias returns the stand-in;
+- `LoadLibrary` of a path with a folder in it: the file is meant.
+
 ### Security contract
 
 A DLL read off a FAT32 volume is guest-writable and executes inside the
@@ -125,9 +139,35 @@ escalated the guard to Enforce, produces:
 Everything else fails closed too: the advertised file size is bounded
 before any allocation, a short read is refused rather than handed to the
 PE parser, the reference-counted byte cache (LRU eviction of unreferenced
-entries) has both a slot count (`kCacheSlots = 48`) and a total budget
-(`kSxsCacheBudgetBytes = 80 MiB`),
+entries) has both a slot count (`kCacheSlots = 128`) and a total budget
+(`SxsCacheBudgetBytes`: five eighths of what the kernel heap may reach, 80 to
+320 MiB), of which one process may use 48 files and four fifths of the bytes
+(`kSxsProcessFiles`, `SxsProcessBytes`: 64 MiB on a machine with up to 512 MiB
+of memory, 80 MiB from 640 MiB on, 256 MiB from 2 GiB on), so that a program
+that loads all it can leaves room for the others,
 and a path join that would truncate declines the load instead.
+
+Who holds a cached file (v-cve-win32): each loaded image holds one
+reference, and whoever retires the image gives it back, exactly once:
+`DllUnload` on every way out (FreeLibrary, a DllMain that refuses, a
+failed runtime load), process teardown for the images still registered
+(`ProcessReleaseDllImages`), and the spawner for images it mapped but
+never registered. Before this nothing gave a reference back, so after 48
+different DLL paths every further side-by-side load failed until reboot.
+A cached copy is served only while it still is the file on the volume.
+It is named by mount, directory slot and slot generation, never by path or
+write time (the FAT32 driver does not update write times). Each lookup asks
+the directory first: a create, delete or rename gives a new generation. A
+write in place or a truncate does not, so the driver reports every change of
+a file under the volume's lock (`Fat32RegisterFileChangedHook`, see
+[FAT32](../filesystem/FAT32.md)) and the copy is retired before the writer
+returns: freed when unused, otherwise found by nobody and freed by its last
+holder, whose program goes on with the bytes it has mapped. A change while a
+DLL is being read makes the load read it again (four times, then it is
+refused); a change of size between the lookup and the read counts as one, so
+the first part of a longer file never passes for the whole. GAP: several processes together can still fill the cache. Host
+tests: `sxs_cache_fat32` (real FAT32 driver), `sxs_cache_refs`,
+`runtime_dll_lifecycle`.
 
 API-set contract names (`api-ms-win-*` / `ext-ms-win-*`) are never taken
 to disk. No filesystem, here or on Windows, has a file by those names.
@@ -160,12 +200,13 @@ directory matches (a file without an export directory is accepted).
    .NET image ... no CLR is hosted" line, and the shell `PEEXEC` paths print
    `PEEXEC: NOT A VALID PE: ManagedClrImage`.
 3. **Address space**: allocate `mm::AddressSpace`, mirror kernel half.
-4. **Preload set**: register every userland DLL into the per-process
-   DLL table (`Process::dll_images[]`). `kPreloadTable` lists them, for
-   32-bit programs `kPreloadTablePe32`. Under `arch::IsEmulator()` a
-   non-essential entry loads only when the .exe or a DLL beside it imports
-   it. DLL and export counts are in Project Statistics in
-   [Home](../Home.md).
+4. **Preload set**: map the built-in DLLs marked essential and those the
+   program needs, and register them in the per-process DLL table
+   (`Process::dll_images[]`). `kPreloadTable` lists them, for 32-bit
+   programs `kPreloadTablePe32`. The same on every machine;
+   `dll-preload=full` maps the whole table. See
+   [Load Time](Win32-DLLs.md#load-time). DLL and export counts are in
+   Project Statistics in [Home](../Home.md).
    Per-DLL status lives in
    [`Win32-Surface-Status`](../reference/Win32-Surface-Status.md).
 5. **Map sections**: each PE section mapped at `ImageBase + VA` with
@@ -209,6 +250,25 @@ Bounded depth prevents pathological loops.
 
 This was a stage-2 closer — without it, `kernelbase` (44 forwarders to
 `kernel32`) couldn't be mapped.
+
+### Lookup budget (v-cve-win32)
+
+The depth limit (4) bounds how long one chain is, not how many chains are
+tried: several loaded images may carry one export module name (the name
+is in the file, not taken from the file name), and a forwarder that fails
+moves on to the next of them at every level. With N such images one
+import cost about N^5 export lookups. One top-level lookup now also has
+a budget of `4 * images + 64` export-table lookups (`ForwarderBudget` in
+`pe_loader.cpp`), shared by all levels, and the any-name fallback asks
+each module name once and shares one budget for its whole walk. A search
+that runs out resolves nothing and logs `[pe-resolve] export search cut off`:
+one WARN per boot, the import names at debug level.
+
+One lookup is bounded too. It is a binary search of the name table; an entry
+whose RVA points nowhere is skipped, 64 per lookup at most, and then the name
+counts as not found (`PeExportLookupName`). Before, one bad entry made every
+lookup read the whole table, up to 65536 names, under `dll_image_lock`. Host
+tests: `pe_forwarder_budget`, `pe_export_damaged_names`.
 
 ## By-ordinal IAT Resolution
 
@@ -273,9 +333,15 @@ and never guessed".
 
 A decoded slot that is absent from the process's staged-miss table is
 also called out explicitly rather than collapsing into `<unmapped>`;
-the usual cause is a slot belonging to a DLL whose imports were staged
-under a different `PeLoad`, or a staging buffer that overflowed
-(`Process::kWin32IatMissCap`, 128).
+the usual cause is a slot belonging to a DLL (only the EXE's own imports
+are kept), or a list that overflowed (`Process::kWin32IatMissCap`, 128).
+
+The list belongs to one load: `SpawnPeCommon` allocates a
+`PeIatMissTable`, passes it to `PeLoad` / `PeLoadStream` and hands it to
+the new process with `PeLoadDrainIatMisses(proc, table)`. It used to be a
+global that two spawns running at once shared without a lock (mixed
+entries, and a possible write one entry past it). DLL binding passes no
+list. Host test: `pe_iat_miss_owner`.
 
 ## API-Set Contracts
 
@@ -398,6 +464,16 @@ false` because it dies by design).
   with guard pages and an unmapped gap between slots.
 - **Exceptions.** A fault is delivered to `ntdll`; the process is killed
   only when no handler takes it or `ntdll` is not mapped.
+- **A 32-bit `LoadLibrary` only finds DLLs that are already mapped.**
+  `kernel32_32` answers it with `GetModuleHandle`, so it neither loads a file
+  nor runs `DllMain`. `CoCreateInstance` in `ole32_32` does reach
+  `SYS_DLL_LOAD_FROM_PATH`, which maps and binds the DLL and does not call its
+  `DllMain`: the caller has to, and `ole32_32` does not.
+- **Side-by-side DLL bytes stay while an image uses them.** `DllImage`
+  borrows its `file` pointer and the parsed export table points into that
+  buffer, so each image holds one reference on the cached copy. `DllUnload`,
+  a failed spawn or process teardown drops it. An unused copy stays as a
+  warm hit until the cache needs room or memory reclaim takes it.
 - **TLS callbacks on DETACH**: `DLL_PROCESS_ATTACH` and
   `DLL_THREAD_ATTACH` are both delivered for the executable's TLS callback
   array (see

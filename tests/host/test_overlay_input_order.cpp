@@ -401,6 +401,20 @@ void FilesResetForLogout()
     ++g_other_hooks_run;
 }
 } // namespace files
+namespace hexview
+{
+void HexViewResetForLogout()
+{
+    ++g_other_hooks_run;
+}
+} // namespace hexview
+namespace imageview
+{
+void ImageViewResetForLogout()
+{
+    ++g_other_hooks_run;
+}
+} // namespace imageview
 namespace calendar
 {
 void CalendarResetForLogout()

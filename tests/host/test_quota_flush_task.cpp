@@ -57,6 +57,10 @@ u32 g_wakeups = 0u;      // times the idle task was woken
 bool g_exempt = false;   // the hung-task detector was told about the idle wait
 bool g_disk_ok = true;   // the volume takes writes
 std::string g_quota_dat; // what is on disk
+// The root directory can be read, and holds a QUOTA.DAT.
+bool g_dir_reads = true;
+bool g_file_present = false;
+bool g_lookup_fails = false; // a lookup by name meets a read error that a walk of the directory does not
 std::string g_staging;
 duetos::sched::TaskEntry g_task = nullptr;
 void (*g_event)() = nullptr;
@@ -193,7 +197,28 @@ bool Fat32RenameAtPathOverwrite(const Volume*, const char*, const char*)
 }
 bool Fat32LookupPath(const Volume*, const char*, DirEntry*)
 {
-    return false;
+    return g_dir_reads && g_file_present && !g_lookup_fails; // false for a missing name and for a failed read alike
+}
+// Eleven other files, then QUOTA.DAT if it is there, at most `cap` a call.
+i64 Fat32ListDirWindow(const Volume*, u32, u64 start_slot, DirEntry* out, u32 cap, u64* out_next_slot, bool* out_end)
+{
+    if (!g_dir_reads)
+    {
+        return -1;
+    }
+    constexpr u64 kOthers = 11u;
+    const u64 records = kOthers + (g_file_present ? 1u : 0u);
+    u32 n = 0u;
+    u64 slot = start_slot;
+    for (; slot < records && n < cap; ++slot, ++n)
+    {
+        out[n] = DirEntry{};
+        std::strcpy(out[n].name, slot < kOthers ? "QUOTA.DA" : "quota.dat");
+        out[n].attributes = 0x20u;
+    }
+    *out_next_slot = slot;
+    *out_end = slot == records && n < cap;
+    return static_cast<i64>(n);
 }
 i64 Fat32ReadFile(const Volume*, const DirEntry*, void*, u64)
 {
@@ -352,6 +377,66 @@ void TestIdleWhenNothingIsLeft()
     EXPECT_FALSE(RunTask(60u));
 }
 
+// A read error while QUOTA.DAT is looked up at boot is not "no quota was ever
+// set": it is reported, and the file, which may hold other mounts' limits, is
+// not written over (storage-2).
+void TestAReadErrorAtBootKeepsTheFile()
+{
+    const std::string on_disk = "DQ1\nv /disk/7\n";
+    g_disk_ok = true;
+    g_quota_dat = on_disk;
+    g_dir_reads = false;
+    u32 warned = g_warnings;
+    QuotaPolicyLoad();
+    EXPECT_EQ(g_warnings, warned + 1u);
+    g_write_tries = 0u;
+    EXPECT_FALSE(QuotaPolicySave());
+    EXPECT_EQ(g_write_tries, 0u);
+    EXPECT_STREQ(g_quota_dat.c_str(), on_disk.c_str());
+
+    // The directory reads again and the file is there: its limits were never
+    // loaded, so it still is not written over.
+    g_dir_reads = true;
+    g_file_present = true;
+    EXPECT_FALSE(QuotaPolicySave());
+    EXPECT_STREQ(g_quota_dat.c_str(), on_disk.c_str());
+
+    // Not even when lookups by name fail while the directory walk works: a
+    // file the walk passed is there.
+    g_lookup_fails = true;
+    EXPECT_FALSE(QuotaPolicySave());
+    EXPECT_STREQ(g_quota_dat.c_str(), on_disk.c_str());
+    warned = g_warnings;
+    QuotaPolicyLoad(); // Fat32ReadFile fails
+    EXPECT_EQ(g_warnings, warned + 1u);
+    EXPECT_FALSE(QuotaPolicySave());
+    EXPECT_STREQ(g_quota_dat.c_str(), on_disk.c_str());
+    g_lookup_fails = false;
+
+    // It reads and there is no such file: nothing to lose, the save goes ahead.
+    g_file_present = false;
+    EXPECT_TRUE(QuotaPolicySave());
+    EXPECT_TRUE(g_quota_dat != on_disk && g_quota_dat.rfind("DQ1\n", 0) == 0);
+
+    // The file is found but its content cannot be read: the same.
+    g_quota_dat = on_disk;
+    g_file_present = true; // Fat32ReadFile fails
+    warned = g_warnings;
+    QuotaPolicyLoad();
+    EXPECT_EQ(g_warnings, warned + 1u);
+    EXPECT_FALSE(QuotaPolicySave());
+    EXPECT_STREQ(g_quota_dat.c_str(), on_disk.c_str());
+
+    // A healthy disk without the file: no message, and a save works.
+    g_file_present = false;
+    warned = g_warnings;
+    QuotaPolicyLoad();
+    EXPECT_EQ(g_warnings, warned);
+    g_quota_dat.clear();
+    EXPECT_TRUE(QuotaPolicySave());
+    EXPECT_TRUE(g_quota_dat.rfind("DQ1\n", 0) == 0);
+}
+
 } // namespace
 
 int main()
@@ -359,5 +444,6 @@ int main()
     TestBackOffAndOneWarning();
     TestAdminSaveEndsBackOff();
     TestIdleWhenNothingIsLeft();
+    TestAReadErrorAtBootKeepsTheFile();
     return duetos_host_test::finish_main("quota_flush_task");
 }

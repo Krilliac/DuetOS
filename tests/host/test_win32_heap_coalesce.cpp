@@ -220,6 +220,10 @@ core::Result<PhysAddr> AllocateFrame()
     ++g_vm.allocated_frames;
     return f;
 }
+core::Result<PhysAddr> AllocateUserFrame()
+{
+    return AllocateFrame();
+}
 
 void FreeFrame(PhysAddr)
 {

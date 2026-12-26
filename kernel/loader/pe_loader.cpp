@@ -64,7 +64,9 @@
 #include "diag/kpath.h"
 #include "log/klog.h"
 #include "loader/apiset_static.h"
+#include "loader/builtin_image.h"
 #include "loader/image_patch.h"
+#include "loader/loader_trace.h"
 #include "loader/pe_delay_import.h"
 #include "loader/pe_exports.h"
 #include "loader/pe_import_limits.h"
@@ -207,6 +209,10 @@ struct PeHeaders
     bool is_pe32;
     u32 data_dir_offset;
     u32 number_of_rva_and_sizes;
+    // Where the import binder records this load's unresolved function
+    // imports; null when nobody keeps them (DLL binding, a load without a
+    // list). Set by PeLoad, which is the one caller with a list to fill.
+    PeIatMissTable* iat_misses;
 };
 
 // Allocation-ladder unwind for PeLoad. PE startup maps headers,
@@ -616,7 +622,7 @@ bool MapSection(const u8* file, const u8* sec, u64 image_base, u64 image_size, d
         const u64 copy_hi = (raw_mem_end < page_end) ? raw_mem_end : page_end;
         if (!reusing)
         {
-            const PhysAddr frame = AllocateFrame().value_or(kNullFrame);
+            const PhysAddr frame = AllocateUserFrame().value_or(kNullFrame);
             if (frame == kNullFrame)
                 return false;
             auto* frame_direct = static_cast<u8*>(PhysToVirt(frame));
@@ -718,7 +724,7 @@ bool MapHeaders(const u8* file, u64 sizeof_headers, u64 image_base, duetos::mm::
         const u64 n = remain < kPageSize ? remain : kPageSize;
         if (!reusing)
         {
-            const PhysAddr frame = AllocateFrame().value_or(kNullFrame);
+            const PhysAddr frame = AllocateUserFrame().value_or(kNullFrame);
             if (frame == kNullFrame)
                 return false;
             auto* direct = static_cast<u8*>(PhysToVirt(frame));
@@ -870,36 +876,14 @@ u64 PeImageSizeOf(const u8* file, u64 file_len)
 namespace
 {
 
-// Staging buffer for Win32 catch-all misses recorded during the
-// current PeLoad. Drained by PeLoadDrainIatMisses() after the
-// Process is created — Process doesn't exist while PeLoad runs,
-// so the catch-all path queues entries here and SpawnPeFile
-// transfers them once it has a proc to attach them to. Single
-// PE load at a time (kernel has one boot-time loader worker),
-// so no concurrency guard needed.
-struct StagedMiss
-{
-    u64 slot_va;
-    // OWNED copy, taken at stage time. Must NOT be a borrowed pointer:
-    // an import by ordinal has no name in the file, so the caller
-    // synthesises "#123" into a function-local buffer and that buffer
-    // is gone long before PeLoadDrainIatMisses runs.
-    char name[Process::kWin32IatMissNameMax];
-};
-constexpr u64 kStagedMissCap = 128;
-StagedMiss g_staged_misses[kStagedMissCap];
-u64 g_staged_miss_count = 0;
-// Dropped imports past the cap. Surfaced as one WARN per
-// PeLoad in PeLoadDrainIatMisses so an operator can see the
-// PE legitimately exceeded the staging buffer rather than
-// just guess from the IAT-miss count being suspiciously round.
-u64 g_staged_miss_dropped = 0;
-
-void StagedMissReset()
-{
-    g_staged_miss_count = 0;
-    g_staged_miss_dropped = 0;
-}
+// Win32 catch-all misses are recorded while PeLoad walks the imports, when
+// the Process does not exist yet: the binder queues them in the load's own
+// PeIatMissTable (pe_loader.h) and SpawnPeFile hands them to the process with
+// PeLoadDrainIatMisses. The list belongs to ONE load. It used to be a global,
+// and two CPUs spawning at once mixed their entries and could write one entry
+// past it.
+static_assert(PeIatMissTable::kCap == Process::kWin32IatMissCap);
+static_assert(PeIatMissTable::kNameMax == Process::kWin32IatMissNameMax);
 
 // Build a fix-journal source-pin into pin_out. Format: "<dll>!<fn>\0".
 // Total pin buffer is 40 bytes (one record-field width). Drops the
@@ -949,26 +933,30 @@ void BuildFixJournalPin(const char* dll_name, const char* fn_name, char (&pin_ou
     pin_out[p] = '\0';
 }
 
-void StagedMissAppend(u64 slot_va, const char* name)
+void StagedMissAppend(PeIatMissTable* table, u64 slot_va, const char* name)
 {
-    if (g_staged_miss_count >= kStagedMissCap)
+    if (table == nullptr)
+        return;
+    if (table->count >= PeIatMissTable::kCap)
     {
-        ++g_staged_miss_dropped;
+        // Counted, and reported as one WARN by PeLoadDrainIatMisses, so an
+        // operator sees that the image had more misses than the list holds.
+        ++table->dropped;
         return;
     }
-    g_staged_misses[g_staged_miss_count].slot_va = slot_va;
-    // COPY the name now — `name` may point at the caller's stack (the
+    PeIatMissTable::Entry& entry = table->entries[table->count];
+    entry.slot_va = slot_va;
+    // COPY the name now: `name` may point at the caller's stack (the
     // synthesised "#<ordinal>" buffer), which is invalid by the time
     // PeLoadDrainIatMisses publishes these into the Process.
-    char* dst = g_staged_misses[g_staged_miss_count].name;
     u64 i = 0;
     if (name != nullptr)
     {
-        for (; i + 1 < Process::kWin32IatMissNameMax && name[i] != '\0'; ++i)
-            dst[i] = name[i];
+        for (; i + 1 < PeIatMissTable::kNameMax && name[i] != '\0'; ++i)
+            entry.name[i] = name[i];
     }
-    dst[i] = '\0';
-    ++g_staged_miss_count;
+    entry.name[i] = '\0';
+    ++table->count;
 }
 
 // Page-chunked user-memory read/write using AddressSpace mutation-locked
@@ -1155,7 +1143,7 @@ bool ReserveAndPopulateTlsBlock(duetos::mm::AddressSpace* as, u64 block_va, cons
     constexpr u64 rw = kPagePresent | kPageUser | kPageWritable | kPageNoExecute;
     for (u64 p = 0; p < npages; ++p)
     {
-        const PhysAddr frame = AllocateFrame().value_or(kNullFrame);
+        const PhysAddr frame = AllocateUserFrame().value_or(kNullFrame);
         if (frame == kNullFrame)
         {
             (void)AddressSpaceReleaseUserReservation(as, token, block_va, block_end);
@@ -1208,7 +1196,7 @@ bool EnsureTlsArraySlotMapped(duetos::mm::AddressSpace* as, u64 teb_va, u64 defa
             AddressSpaceReservationToken token{};
             if (!AddressSpaceReserveUserRange(as, arr_va, arr_va + kPageSize, &token))
                 return false;
-            const PhysAddr frame = AllocateFrame().value_or(kNullFrame);
+            const PhysAddr frame = AllocateUserFrame().value_or(kNullFrame);
             if (frame == kNullFrame)
             {
                 (void)AddressSpaceReleaseUserReservation(as, token, arr_va, arr_va + kPageSize);
@@ -1285,7 +1273,7 @@ TlsSetupResult SetupStaticTls(const u8* file, u64 file_len, const PeHeaders& h, 
         const u64 npages = total == 0 ? 1 : ((total + duetos::mm::kPageSize - 1) / duetos::mm::kPageSize);
         for (u64 p = 0; p < npages; ++p)
         {
-            const mm::PhysAddr f = mm::AllocateFrame().value_or(mm::kNullFrame);
+            const mm::PhysAddr f = mm::AllocateUserFrame().value_or(mm::kNullFrame);
             if (f == mm::kNullFrame)
             {
                 arch::SerialWrite("[pe-tls] FAIL block frame alloc\n");
@@ -1432,7 +1420,7 @@ TlsSetupResult SetupStaticTls(const u8* file, u64 file_len, const PeHeaders& h, 
     // 3 & 4. Map kV0TlsArrayVa and wire TEB+0x58 iff any module has static TLS.
     if (res.module_count != 0)
     {
-        const mm::PhysAddr f = mm::AllocateFrame().value_or(mm::kNullFrame);
+        const mm::PhysAddr f = mm::AllocateUserFrame().value_or(mm::kNullFrame);
         if (f == mm::kNullFrame)
         {
             arch::SerialWrite("[pe-tls] FAIL array frame alloc\n");
@@ -1611,7 +1599,7 @@ TlsSetupResult SetupStaticTls(const u8* file, u64 file_len, const PeHeaders& h, 
         total_cbs += res.modules[m].cb_count;
     if (total_cbs != 0 || init_count != 0)
     {
-        const mm::PhysAddr f = mm::AllocateFrame().value_or(mm::kNullFrame);
+        const mm::PhysAddr f = mm::AllocateUserFrame().value_or(mm::kNullFrame);
         if (f == mm::kNullFrame)
         {
             arch::SerialWrite("[pe-tls] FAIL trampoline frame alloc\n");
@@ -1859,9 +1847,12 @@ bool SeedSecurityCookie(const u8* file, u64 file_len, const PeHeaders& h, duetos
         SerialWrite("[pe-load] /GS cookie va unmapped — skipping seed\n");
         return true; // best-effort; keep loading.
     }
-    SerialWrite("[pe-load] step3c /GS cookie seeded va=");
-    SerialWriteHex(cookie_va);
-    SerialWrite("\n");
+    if (g_loader_trace)
+    {
+        arch::SerialWrite("[pe-load] step3c /GS cookie seeded va=");
+        arch::SerialWriteHex(cookie_va);
+        arch::SerialWrite("\n");
+    }
     return true;
 }
 
@@ -2036,13 +2027,16 @@ bool ApplyRelocations(const u8* file, u64 file_len, const PeHeaders& h, duetos::
         return false; // entry rejected; the lambda logged why
     const u32 blocks_seen = walk.blocks;
 
-    SerialWrite("[pe-reloc] blocks=");
-    SerialWriteHex(blocks_seen);
-    SerialWrite(" applied=");
-    SerialWriteHex(entries_applied);
-    SerialWrite(" delta=");
-    SerialWriteHex(delta);
-    SerialWrite("\n");
+    if (g_loader_trace)
+    {
+        arch::SerialWrite("[pe-reloc] blocks=");
+        arch::SerialWriteHex(blocks_seen);
+        arch::SerialWrite(" applied=");
+        arch::SerialWriteHex(entries_applied);
+        arch::SerialWrite(" delta=");
+        arch::SerialWriteHex(delta);
+        arch::SerialWrite("\n");
+    }
     return true;
 }
 
@@ -2201,11 +2195,49 @@ bool ParseForwarder(const char* fwd, char* out_dll, ParsedForwarder& out)
 // ordinal-form ("Dll.#N") forwarders are handled.
 constexpr u32 kMaxForwarderDepth = 4;
 
+// The depth limit bounds how long a chain is, not how many chains are tried:
+// several loaded images may carry one module name (the name is in the file,
+// not taken from the file name), and a forwarder that fails moves on to the
+// next of them at every level. One top-level lookup therefore also has a
+// budget of export-table lookups, linear in the number of images (and one
+// lookup looks at some 80 names at most, see PeExportLookupName). An honest
+// search needs at most two per image (the `_o_` retry) plus a few per hop.
+struct ForwarderBudget
+{
+    u64 left;
+    bool spent; // a lookup was refused: the search was cut off
+};
+
+constexpr u64 ForwarderLookupBudget(u64 image_count)
+{
+    return image_count * 4 + 64;
+}
+
+bool ForwarderBudgetTake(ForwarderBudget& budget)
+{
+    if (budget.left == 0)
+    {
+        budget.spent = true;
+        return false;
+    }
+    --budget.left;
+    return true;
+}
+
+// One warning per boot: a program can cause any number of these, from
+// GetProcAddress with its image table locked. The names are at debug level.
+void WarnForwarderSearchCutOff(const char* what)
+{
+    KLOG_ONCE_WARN("pe-resolve", "export search cut off: too many loaded images share a module name");
+    KLOG_DEBUG_AS(::duetos::core::LogArea::Loader, "pe-resolve", "export search cut off", "import",
+                  what != nullptr ? what : "<ordinal>");
+}
+
 bool TryResolveViaPreloadedDllsByOrdinalImpl(const char* dll_name, u32 ordinal, const DllImage* dlls, u64 count,
-                                             u32 depth, u64* out_va);
+                                             u32 depth, ForwarderBudget& budget, u64* out_va);
 
 bool TryResolveViaPreloadedDllsImpl(const char* dll_name, const char* fn_name, const DllImage* dlls, u64 count,
-                                    u32 depth, u64* out_va)
+                                    u32 depth, ForwarderBudget& budget, u64* out_va)
 {
     if (depth > kMaxForwarderDepth)
         return false;
@@ -2213,15 +2245,17 @@ bool TryResolveViaPreloadedDllsImpl(const char* dll_name, const char* fn_name, c
         return false;
     auto try_target = [&](const char* target_dll) -> bool
     {
+        const u32 target_hash = PeDllNameHash(target_dll);
         for (u64 i = 0; i < count; ++i)
         {
             const DllImage& img = dlls[i];
             if (!img.has_exports || img.state == DllLifecycleState::Unloading)
                 continue;
-            const char* img_dll_name = PeExportsDllName(img.exports);
-            if (!DllNameEqCI(img_dll_name, target_dll))
+            if (img.exports.name_hash != target_hash || !DllNameEqCI(PeExportsDllName(img.exports), target_dll))
                 continue;
             PeExport e{};
+            if (!ForwarderBudgetTake(budget))
+                return false;
             if (!PeExportLookupName(img.exports, fn_name, e))
             {
                 // `_o_`-prefix downlevel-forwarder alias. Modern
@@ -2237,7 +2271,11 @@ bool TryResolveViaPreloadedDllsImpl(const char* dll_name, const char* fn_name, c
                 // forwarder alias would have reached anyway.
                 const bool has_o_prefix =
                     fn_name[0] == '_' && fn_name[1] == 'o' && fn_name[2] == '_' && fn_name[3] != '\0';
-                if (!has_o_prefix || !PeExportLookupName(img.exports, fn_name + 3, e))
+                if (!has_o_prefix)
+                    continue;
+                if (!ForwarderBudgetTake(budget))
+                    return false;
+                if (!PeExportLookupName(img.exports, fn_name + 3, e))
                     continue;
             }
             if (e.is_forwarder)
@@ -2252,22 +2290,25 @@ bool TryResolveViaPreloadedDllsImpl(const char* dll_name, const char* fn_name, c
                     continue; // fall through to next DLL match / flat stubs
                 }
                 u64 target_va = 0;
-                const bool ok =
-                    parsed.is_ordinal
-                        ? TryResolveViaPreloadedDllsByOrdinalImpl(fwd_dll, parsed.ordinal, dlls, count, depth + 1,
-                                                                  &target_va)
-                        : TryResolveViaPreloadedDllsImpl(fwd_dll, parsed.func, dlls, count, depth + 1, &target_va);
+                const bool ok = parsed.is_ordinal
+                                    ? TryResolveViaPreloadedDllsByOrdinalImpl(fwd_dll, parsed.ordinal, dlls, count,
+                                                                              depth + 1, budget, &target_va)
+                                    : TryResolveViaPreloadedDllsImpl(fwd_dll, parsed.func, dlls, count, depth + 1,
+                                                                     budget, &target_va);
                 if (!ok)
                     continue; // target unknown; fall through
-                arch::SerialWrite("[pe-resolve] via-dll-fwd ");
-                arch::SerialWrite(dll_name);
-                arch::SerialWrite("!");
-                arch::SerialWrite(fn_name);
-                arch::SerialWrite(" -> ");
-                arch::SerialWrite(e.forwarder);
-                arch::SerialWrite(" -> ");
-                arch::SerialWriteHex(target_va);
-                arch::SerialWrite("\n");
+                if (g_loader_trace)
+                {
+                    arch::SerialWrite("[pe-resolve] via-dll-fwd ");
+                    arch::SerialWrite(dll_name);
+                    arch::SerialWrite("!");
+                    arch::SerialWrite(fn_name);
+                    arch::SerialWrite(" -> ");
+                    arch::SerialWrite(e.forwarder);
+                    arch::SerialWrite(" -> ");
+                    arch::SerialWriteHex(target_va);
+                    arch::SerialWrite("\n");
+                }
                 *out_va = target_va;
                 return true;
             }
@@ -2295,7 +2336,7 @@ bool TryResolveViaPreloadedDllsImpl(const char* dll_name, const char* fn_name, c
 // (with depth incremented), so a "kernel32.#100 -> ntdll.RtlFoo"
 // chain resolves cleanly.
 bool TryResolveViaPreloadedDllsByOrdinalImpl(const char* dll_name, u32 ordinal, const DllImage* dlls, u64 count,
-                                             u32 depth, u64* out_va)
+                                             u32 depth, ForwarderBudget& budget, u64* out_va)
 {
     if (depth > kMaxForwarderDepth)
         return false;
@@ -2303,15 +2344,17 @@ bool TryResolveViaPreloadedDllsByOrdinalImpl(const char* dll_name, u32 ordinal, 
         return false;
     auto try_target = [&](const char* target_dll) -> bool
     {
+        const u32 target_hash = PeDllNameHash(target_dll);
         for (u64 i = 0; i < count; ++i)
         {
             const DllImage& img = dlls[i];
             if (!img.has_exports || img.state == DllLifecycleState::Unloading)
                 continue;
-            const char* img_dll_name = PeExportsDllName(img.exports);
-            if (!DllNameEqCI(img_dll_name, target_dll))
+            if (img.exports.name_hash != target_hash || !DllNameEqCI(PeExportsDllName(img.exports), target_dll))
                 continue;
             PeExport e{};
+            if (!ForwarderBudgetTake(budget))
+                return false;
             if (!PeExportLookupOrdinal(img.exports, ordinal, e))
                 continue;
             if (e.is_forwarder)
@@ -2326,22 +2369,25 @@ bool TryResolveViaPreloadedDllsByOrdinalImpl(const char* dll_name, u32 ordinal, 
                     continue;
                 }
                 u64 target_va = 0;
-                const bool ok =
-                    parsed.is_ordinal
-                        ? TryResolveViaPreloadedDllsByOrdinalImpl(fwd_dll, parsed.ordinal, dlls, count, depth + 1,
-                                                                  &target_va)
-                        : TryResolveViaPreloadedDllsImpl(fwd_dll, parsed.func, dlls, count, depth + 1, &target_va);
+                const bool ok = parsed.is_ordinal
+                                    ? TryResolveViaPreloadedDllsByOrdinalImpl(fwd_dll, parsed.ordinal, dlls, count,
+                                                                              depth + 1, budget, &target_va)
+                                    : TryResolveViaPreloadedDllsImpl(fwd_dll, parsed.func, dlls, count, depth + 1,
+                                                                     budget, &target_va);
                 if (!ok)
                     continue;
-                arch::SerialWrite("[pe-resolve] via-dll-fwd ");
-                arch::SerialWrite(dll_name);
-                arch::SerialWrite("!#");
-                arch::SerialWriteHex(ordinal);
-                arch::SerialWrite(" -> ");
-                arch::SerialWrite(e.forwarder);
-                arch::SerialWrite(" -> ");
-                arch::SerialWriteHex(target_va);
-                arch::SerialWrite("\n");
+                if (g_loader_trace)
+                {
+                    arch::SerialWrite("[pe-resolve] via-dll-fwd ");
+                    arch::SerialWrite(dll_name);
+                    arch::SerialWrite("!#");
+                    arch::SerialWriteHex(ordinal);
+                    arch::SerialWrite(" -> ");
+                    arch::SerialWrite(e.forwarder);
+                    arch::SerialWrite(" -> ");
+                    arch::SerialWriteHex(target_va);
+                    arch::SerialWrite("\n");
+                }
                 *out_va = target_va;
                 return true;
             }
@@ -2362,13 +2408,22 @@ bool TryResolveViaPreloadedDllsByOrdinalImpl(const char* dll_name, u32 ordinal, 
 
 bool TryResolveViaPreloadedDlls(const char* dll_name, const char* fn_name, const DllImage* dlls, u64 count, u64* out_va)
 {
-    return TryResolveViaPreloadedDllsImpl(dll_name, fn_name, dlls, count, /*depth=*/0, out_va);
+    ForwarderBudget budget{ForwarderLookupBudget(count), false};
+    const bool found = TryResolveViaPreloadedDllsImpl(dll_name, fn_name, dlls, count, /*depth=*/0, budget, out_va);
+    if (budget.spent)
+        WarnForwarderSearchCutOff(fn_name);
+    return found;
 }
 
 bool TryResolveViaPreloadedDllsByOrdinal(const char* dll_name, u32 ordinal, const DllImage* dlls, u64 count,
                                          u64* out_va)
 {
-    return TryResolveViaPreloadedDllsByOrdinalImpl(dll_name, ordinal, dlls, count, /*depth=*/0, out_va);
+    ForwarderBudget budget{ForwarderLookupBudget(count), false};
+    const bool found =
+        TryResolveViaPreloadedDllsByOrdinalImpl(dll_name, ordinal, dlls, count, /*depth=*/0, budget, out_va);
+    if (budget.spent)
+        WarnForwarderSearchCutOff(dll_name);
+    return found;
 }
 
 // Resolve `fn_name` by NAME across every preloaded DLL, ignoring
@@ -2390,7 +2445,11 @@ bool TryResolveViaPreloadedDllsAnyName(const char* fn_name, const DllImage* dlls
 {
     if (fn_name == nullptr || dlls == nullptr || count == 0 || out_va == nullptr)
         return false;
-    for (u64 i = 0; i < count; ++i)
+    // One budget for the whole walk, and each module name is asked once: the
+    // pass for the first image of a name already asked every image of it.
+    ForwarderBudget budget{ForwarderLookupBudget(count), false};
+    bool found = false;
+    for (u64 i = 0; i < count && !found && !budget.spent; ++i)
     {
         const DllImage& img = dlls[i];
         if (!img.has_exports)
@@ -2398,10 +2457,16 @@ bool TryResolveViaPreloadedDllsAnyName(const char* fn_name, const DllImage* dlls
         const char* host = PeExportsDllName(img.exports);
         if (host == nullptr)
             continue;
-        if (TryResolveViaPreloadedDllsImpl(host, fn_name, dlls, count, /*depth=*/0, out_va))
-            return true;
+        bool asked = false;
+        for (u64 j = 0; j < i && !asked; ++j)
+            asked = dlls[j].has_exports && DllNameEqCI(PeExportsDllName(dlls[j].exports), host);
+        if (asked)
+            continue;
+        found = TryResolveViaPreloadedDllsImpl(host, fn_name, dlls, count, /*depth=*/0, budget, out_va);
     }
-    return false;
+    if (budget.spent)
+        WarnForwarderSearchCutOff(fn_name);
+    return found;
 }
 
 // Resolve ONE import symbol to the VA its IAT slot should hold.
@@ -2489,6 +2554,9 @@ bool DecodeThunkSymbol(const u8* file, u64 file_len, const PeHeaders& h, u64 ent
     return out_name != nullptr;
 }
 
+constinit u64 g_bind_slots = 0;
+constinit u64 g_bind_misses = 0;
+
 bool BindImportSymbol(const PeHeaders& h, const char* dll_name, const char* fn_name, bool is_ordinal_import,
                       u32 import_ordinal, const DllImage* preloaded_dlls, u64 preloaded_dll_count, u64 iat_slot_va,
                       u32 diag_table_rva, u32 diag_slot_index, ImportBinding& out)
@@ -2564,12 +2632,15 @@ bool BindImportSymbol(const PeHeaders& h, const char* dll_name, const char* fn_n
         TryResolveViaPreloadedDlls("kernel32.dll", fn_name, preloaded_dlls, preloaded_dll_count, &stub_va))
     {
         resolved_via_dll = true;
-        SerialLineGuard guard;
-        SerialWrite("[pe-resolve] via-retired-provider ");
-        SerialWrite(dll_name);
-        SerialWrite("!");
-        SerialWrite(fn_name);
-        SerialWrite(" -> kernel32.dll\n");
+        if (g_loader_trace)
+        {
+            SerialLineGuard guard;
+            arch::SerialWrite("[pe-resolve] via-retired-provider ");
+            arch::SerialWrite(dll_name);
+            arch::SerialWrite("!");
+            arch::SerialWrite(fn_name);
+            arch::SerialWrite(" -> kernel32.dll\n");
+        }
     }
 
     if (!resolved_via_dll && !is_ordinal_import && is_api_set_contract && !retired_import_requires_real_dll)
@@ -2579,14 +2650,17 @@ bool BindImportSymbol(const PeHeaders& h, const char* dll_name, const char* fn_n
             if (TryResolveViaPreloadedDlls(api_set_host, fn_name, preloaded_dlls, preloaded_dll_count, &stub_va))
             {
                 resolved_via_dll = true;
-                SerialLineGuard guard;
-                SerialWrite("[pe-resolve] via-apiset-table ");
-                SerialWrite(dll_name);
-                SerialWrite("!");
-                SerialWrite(fn_name);
-                SerialWrite(" -> ");
-                SerialWrite(api_set_host);
-                SerialWrite("\n");
+                if (g_loader_trace)
+                {
+                    SerialLineGuard guard;
+                    arch::SerialWrite("[pe-resolve] via-apiset-table ");
+                    arch::SerialWrite(dll_name);
+                    arch::SerialWrite("!");
+                    arch::SerialWrite(fn_name);
+                    arch::SerialWrite(" -> ");
+                    arch::SerialWrite(api_set_host);
+                    arch::SerialWrite("\n");
+                }
             }
         }
         // A retired kernel32 contract must never bind a coincidental
@@ -2630,14 +2704,17 @@ bool BindImportSymbol(const PeHeaders& h, const char* dll_name, const char* fn_n
         if (TryResolveViaPreloadedDllsAnyName(alias_base, preloaded_dlls, preloaded_dll_count, &stub_va))
         {
             resolved_via_dll = true;
-            SerialLineGuard guard;
-            SerialWrite("[pe-resolve] via-ucrt-o-alias ");
-            SerialWrite(dll_name);
-            SerialWrite("!");
-            SerialWrite(fn_name);
-            SerialWrite(" -> ");
-            SerialWrite(alias_base);
-            SerialWrite("\n");
+            if (g_loader_trace)
+            {
+                SerialLineGuard guard;
+                arch::SerialWrite("[pe-resolve] via-ucrt-o-alias ");
+                arch::SerialWrite(dll_name);
+                arch::SerialWrite("!");
+                arch::SerialWrite(fn_name);
+                arch::SerialWrite(" -> ");
+                arch::SerialWrite(alias_base);
+                arch::SerialWrite("\n");
+            }
         }
     }
 
@@ -2673,14 +2750,17 @@ bool BindImportSymbol(const PeHeaders& h, const char* dll_name, const char* fn_n
     }
     if (resolved_via_dll)
     {
-        SerialLineGuard guard;
-        SerialWrite("[pe-resolve] via-dll ");
-        SerialWrite(dll_name);
-        SerialWrite("!");
-        SerialWrite(fn_name);
-        SerialWrite(" -> ");
-        SerialWriteHex(stub_va);
-        SerialWrite("\n");
+        if (g_loader_trace)
+        {
+            SerialLineGuard guard;
+            arch::SerialWrite("[pe-resolve] via-dll ");
+            arch::SerialWrite(dll_name);
+            arch::SerialWrite("!");
+            arch::SerialWrite(fn_name);
+            arch::SerialWrite(" -> ");
+            arch::SerialWriteHex(stub_va);
+            arch::SerialWrite("\n");
+        }
     }
     else if (h.is_pe32)
     {
@@ -2761,7 +2841,7 @@ bool BindImportSymbol(const PeHeaders& h, const char* dll_name, const char* fn_n
         // hit SYS_WIN32_MISS_LOG.
         if (!is_data)
         {
-            StagedMissAppend(iat_slot_va, fn_name);
+            StagedMissAppend(h.iat_misses, iat_slot_va, fn_name);
         }
         core::CleanroomTraceRecord("pe-loader", is_data ? "import-data-catchall" : "import-fn-catchall", h.image_base,
                                    diag_table_rva, diag_slot_index);
@@ -2769,6 +2849,9 @@ bool BindImportSymbol(const PeHeaders& h, const char* dll_name, const char* fn_n
 
     out.stub_va = stub_va;
     out.is_noop_stub = is_noop_stub;
+    (void)__atomic_fetch_add(&g_bind_slots, 1, __ATOMIC_RELAXED);
+    if (is_noop_stub)
+        (void)__atomic_fetch_add(&g_bind_misses, 1, __ATOMIC_RELAXED);
     return true;
 }
 
@@ -2951,7 +3034,8 @@ bool ResolveImports(const u8* file, u64 file_len, const PeHeaders& h, duetos::mm
             // misbehave if the PE actually relies on them.
             const core::LogLevel lvl = is_noop_stub ? core::LogLevel::Warn : core::LogLevel::Info;
             const char* msg = is_noop_stub ? "import resolved to NO-OP stub" : "import resolved";
-            core::LogWithString(lvl, "pe-resolve", msg, "fn", fn_name);
+            if (is_noop_stub || g_loader_trace)
+                core::LogWithString(lvl, "pe-resolve", msg, "fn", fn_name);
 
             // Journal the resolved-to-NO-OP path too: the catch-all
             // earlier in this function only caught imports with no
@@ -2972,7 +3056,8 @@ bool ResolveImports(const u8* file, u64 file_len, const PeHeaders& h, duetos::mm
         }
     }
 
-    core::LogWithValue(core::LogLevel::Info, "pe-resolve", "total imports resolved", resolved);
+    if (g_loader_trace)
+        core::LogWithValue(core::LogLevel::Info, "pe-resolve", "total imports resolved", resolved);
     core::CleanroomTraceRecord("pe-loader", "imports-resolved", h.image_base, resolved, 0);
     return true;
 }
@@ -3021,7 +3106,7 @@ u64 FindPreloadedDllBaseForDelayHmod(const char* dll_name, const DllImage* prelo
         for (u64 i = 0; i < preloaded_dll_count; ++i)
         {
             const DllImage& img = preloaded_dlls[i];
-            if (!img.has_exports || img.base_va == 0)
+            if (!img.has_exports || img.base_va == 0 || img.state == DllLifecycleState::Unloading)
                 continue;
             const char* have = PeExportsDllName(img.exports);
             if (have != nullptr && DllNameEqCI(have, target))
@@ -3215,9 +3300,10 @@ bool ResolveDelayImports(const u8* file, u64 file_len, const PeHeaders& h, dueto
             ++bound;
 
             const core::LogLevel lvl = binding.is_noop_stub ? core::LogLevel::Warn : core::LogLevel::Info;
-            core::LogWithString(lvl, "pe-delay",
-                                binding.is_noop_stub ? "delay import bound to NO-OP stub" : "delay import bound", "fn",
-                                fn_name);
+            if (binding.is_noop_stub || g_loader_trace)
+                core::LogWithString(lvl, "pe-delay",
+                                    binding.is_noop_stub ? "delay import bound to NO-OP stub" : "delay import bound",
+                                    "fn", fn_name);
         }
 
         // Populate the descriptor's `rvaHmod` cache slot with the loaded
@@ -3246,21 +3332,28 @@ bool ResolveDelayImports(const u8* file, u64 file_len, const PeHeaders& h, dueto
             }
         }
 
-        SerialLineGuard guard;
-        SerialWrite("[pe-delay] ");
-        SerialWrite(dll_name);
-        SerialWrite(" bound=");
-        SerialWriteHex(dll_bound);
-        SerialWrite("\n");
+        if (g_loader_trace)
+        {
+            SerialLineGuard guard;
+            arch::SerialWrite("[pe-delay] ");
+            arch::SerialWrite(dll_name);
+            arch::SerialWrite(" bound=");
+            arch::SerialWriteHex(dll_bound);
+            arch::SerialWrite("\n");
+        }
     }
 
-    core::LogWithValue(core::LogLevel::Info, "pe-delay", "delay imports bound", bound);
+    if (g_loader_trace)
+        core::LogWithValue(core::LogLevel::Info, "pe-delay", "delay imports bound", bound);
     core::CleanroomTraceRecord("pe-loader", "delay-imports-resolved", h.image_base, bound, skipped);
-    SerialWrite("[pe-delay] total bound=");
-    SerialWriteHex(bound);
-    SerialWrite(" skipped=");
-    SerialWriteHex(skipped);
-    SerialWrite("\n");
+    if (g_loader_trace)
+    {
+        arch::SerialWrite("[pe-delay] total bound=");
+        arch::SerialWriteHex(bound);
+        arch::SerialWrite(" skipped=");
+        arch::SerialWriteHex(skipped);
+        arch::SerialWrite("\n");
+    }
     return true;
 }
 
@@ -3411,7 +3504,7 @@ bool MapSectionsStream(const PeByteSource& src, const u8* hdr, u64 hdr_len, cons
             const PhysAddr existing = AddressSpaceProbePte(as, page_va);
             if (existing == kNullFrame)
             {
-                const PhysAddr frame = AllocateFrame().value_or(kNullFrame);
+                const PhysAddr frame = AllocateUserFrame().value_or(kNullFrame);
                 if (frame == kNullFrame)
                     return false;
                 (void)AddressSpaceMapUserPage(as, page_va, frame, flags);
@@ -3453,9 +3546,10 @@ bool MapSectionsStream(const PeByteSource& src, const u8* hdr, u64 hdr_len, cons
         u32 sec_count;
         u64 total_file_len;
         u64 file_cursor;
+        LaunchTiming* timing;
         ::duetos::crypto::Sha256Ctx sha_ctx;
         bool error;
-    } copy_ctx{as, hdr, hdr_len, secs, active_secs, src.file_len, 0, {}, false};
+    } copy_ctx{as, hdr, hdr_len, secs, active_secs, src.file_len, 0, src.timing, {}, false};
     ::duetos::crypto::Sha256Init(copy_ctx.sha_ctx);
 
     auto deliver_chunk = [](const u8* data, u64 len, void* raw_ctx) -> bool
@@ -3489,14 +3583,19 @@ bool MapSectionsStream(const PeByteSource& src, const u8* hdr, u64 hdr_len, cons
 
         // Fold every streamed byte into the single-pass SHA-256 digest so the
         // caller can verify the exact mapped file matches the admitted digest.
-        u64 hashed = 0;
-        while (hashed < len)
         {
-            const u64 rem = len - hashed;
-            const u32 step = (rem > 0xFFFFFFFFull) ? 0xFFFFFFFFu : static_cast<u32>(rem);
-            ::duetos::crypto::Sha256Update(c->sha_ctx, data + hashed, step);
-            hashed += step;
+            u64 hashed = 0;
+            LaunchPhaseScope hash_phase(c->timing, LaunchPhase::Hash);
+            while (hashed < len)
+            {
+                const u64 rem = len - hashed;
+                const u32 step = (rem > 0xFFFFFFFFull) ? 0xFFFFFFFFu : static_cast<u32>(rem);
+                ::duetos::crypto::Sha256Update(c->sha_ctx, data + hashed, step);
+                hashed += step;
+            }
         }
+        if (c->timing != nullptr)
+            c->timing->counters.bytes_hashed += len;
 
         for (u32 s = 0; s < c->sec_count; ++s)
         {
@@ -3663,13 +3762,16 @@ bool ApplyRelocationsFromMappedAs(const u8* hdr, u64 hdr_len, const PeHeaders& h
         cursor += block_sz;
     }
 
-    SerialWrite("[pe-reloc] blocks=");
-    SerialWriteHex(blocks_seen);
-    SerialWrite(" applied=");
-    SerialWriteHex(entries_applied);
-    SerialWrite(" delta=");
-    SerialWriteHex(delta);
-    SerialWrite("\n");
+    if (g_loader_trace)
+    {
+        arch::SerialWrite("[pe-reloc] blocks=");
+        arch::SerialWriteHex(blocks_seen);
+        arch::SerialWrite(" applied=");
+        arch::SerialWriteHex(entries_applied);
+        arch::SerialWrite(" delta=");
+        arch::SerialWriteHex(delta);
+        arch::SerialWrite("\n");
+    }
     return true;
 }
 
@@ -3704,9 +3806,12 @@ bool SeedSecurityCookieFromMappedAs(const u8* hdr, u64 hdr_len, const PeHeaders&
     cookie &= 0x0000FFFFFFFFFFFFULL;
     if (!loader::ImageDirectWriteLe(as, cookie_va, 8, cookie))
         return true;
-    SerialWrite("[pe-load] step3c /GS cookie seeded va=");
-    SerialWriteHex(cookie_va);
-    SerialWrite("\n");
+    if (g_loader_trace)
+    {
+        arch::SerialWrite("[pe-load] step3c /GS cookie seeded va=");
+        arch::SerialWriteHex(cookie_va);
+        arch::SerialWrite("\n");
+    }
     return true;
 }
 
@@ -3805,7 +3910,8 @@ bool ResolveImportsFromMappedAs(const u8* hdr, u64 hdr_len, const PeHeaders& h, 
         }
     }
 
-    core::LogWithValue(core::LogLevel::Info, "pe-resolve", "total imports resolved", resolved);
+    if (g_loader_trace)
+        core::LogWithValue(core::LogLevel::Info, "pe-resolve", "total imports resolved", resolved);
     core::CleanroomTraceRecord("pe-loader", "imports-resolved", h.image_base, resolved, 0);
     return true;
 }
@@ -3946,21 +4052,28 @@ bool ResolveDelayImportsFromMappedAs(const u8* hdr, u64 hdr_len, const PeHeaders
             if (hmod != 0 && !loader::ImageDirectWriteLe(as, h.image_base + u64(desc.hmod_rva), ent_bytes, hmod))
                 return false;
         }
-        SerialLineGuard guard;
-        SerialWrite("[pe-delay] ");
-        SerialWrite(dll_name);
-        SerialWrite(" bound=");
-        SerialWriteHex(dll_bound);
-        SerialWrite("\n");
+        if (g_loader_trace)
+        {
+            SerialLineGuard guard;
+            arch::SerialWrite("[pe-delay] ");
+            arch::SerialWrite(dll_name);
+            arch::SerialWrite(" bound=");
+            arch::SerialWriteHex(dll_bound);
+            arch::SerialWrite("\n");
+        }
     }
 
-    core::LogWithValue(core::LogLevel::Info, "pe-delay", "delay imports bound", bound);
+    if (g_loader_trace)
+        core::LogWithValue(core::LogLevel::Info, "pe-delay", "delay imports bound", bound);
     core::CleanroomTraceRecord("pe-loader", "delay-imports-resolved", h.image_base, bound, skipped);
-    SerialWrite("[pe-delay] total bound=");
-    SerialWriteHex(bound);
-    SerialWrite(" skipped=");
-    SerialWriteHex(skipped);
-    SerialWrite("\n");
+    if (g_loader_trace)
+    {
+        arch::SerialWrite("[pe-delay] total bound=");
+        arch::SerialWriteHex(bound);
+        arch::SerialWrite(" skipped=");
+        arch::SerialWriteHex(skipped);
+        arch::SerialWrite("\n");
+    }
     return true;
 }
 
@@ -4083,44 +4196,6 @@ bool PeImportsDll(const u8* file, u64 file_len, const char* target_dll)
             {
                 c->found = true;
                 return false;
-            }
-            return true;
-        },
-        &ctx);
-    return ctx.found;
-}
-
-bool PeImportsDllOrAlias(const u8* file, u64 file_len, const char* canonical_target)
-{
-    if (file == nullptr || file_len == 0 || canonical_target == nullptr || canonical_target[0] == '\0')
-        return false;
-
-    struct Ctx
-    {
-        const char* target;
-        bool found;
-    } ctx{canonical_target, false};
-
-    (void)PeEnumImportDlls(
-        file, file_len,
-        [](const char* dll_name, void* raw_ctx) -> bool
-        {
-            auto* c = static_cast<Ctx*>(raw_ctx);
-            const char* canon = CanonicalizeDllAlias(dll_name);
-            if (DllNameEqCI(canon, c->target))
-            {
-                c->found = true;
-                return false;
-            }
-            if (IsApiSetContract(dll_name))
-            {
-                const char* host = nullptr;
-                if (::duetos::loader::ApiSetResolveStatic(dll_name, &host) && host != nullptr &&
-                    DllNameEqCI(host, c->target))
-                {
-                    c->found = true;
-                    return false;
-                }
             }
             return true;
         },
@@ -4329,46 +4404,41 @@ bool PeResolveImportsForLoadedImage(const u8* file, u64 file_len, duetos::mm::Ad
 namespace
 {
 
-// A-S13: SHA-256 of the whole host image file, for digest-keyed Exploit Guard
-// rules and for the Gate allowlist. `file` holds the whole image unless
-// `stream_src` is set, in which case only a header prefix is in memory and the
-// file is read through the source in 64 KiB chunks. False (digest unknown) on a
-// short read, OOM or a >4 GiB in-memory image. For streamed images,
-// MapSectionsStream hashes the entire file again during the mapping pass and
-// PeLoadInternal rejects the load unless the mapped digest matches this one
-// byte-for-byte (gm:s26:01).
-bool HashWholeImage(const u8* file, u64 file_len, const PeByteSource* stream_src, u8 out[32])
+// A-S13: SHA-256 of a whole in-memory image, for digest-keyed Exploit Guard
+// rules and for the Gate allowlist. False (digest unknown) for a >4 GiB image. A
+// streamed image is never hashed here: MapStreamThenAdmit takes its digest while
+// mapping it.
+bool HashWholeImage(const u8* file, u64 file_len, LaunchTiming* timing, u8 out[32])
 {
-    if (stream_src == nullptr)
-    {
-        if (file == nullptr || file_len > 0xFFFFFFFFull)
-            return false;
-        ::duetos::crypto::Sha256Hash(file, static_cast<u32>(file_len), out);
-        return true;
-    }
-    if (stream_src->read_at == nullptr)
+    LaunchPhaseScope hash_phase(timing, LaunchPhase::Hash);
+    if (file == nullptr || file_len > 0xFFFFFFFFull)
         return false;
-    constexpr u64 kChunk = 64ULL * 1024;
-    auto* chunk = static_cast<u8*>(duetos::mm::KMalloc(kChunk));
-    if (chunk == nullptr)
-        return false;
-    ::duetos::crypto::Sha256Ctx ctx{};
-    ::duetos::crypto::Sha256Init(ctx);
-    bool ok = true;
-    for (u64 off = 0; off < stream_src->file_len; off += kChunk)
+    const u64 hashed = ImageSha256(file, static_cast<u32>(file_len), out);
+    if (timing != nullptr)
+        timing->counters.bytes_hashed += hashed;
+    return true;
+}
+
+// Decides on the SHA-256 of the exact bytes that were just mapped.
+using StreamAdmitFn = bool (*)(const u8 (&sha256)[32], void* ctx);
+
+// Map a streamed image into the private address space and then run the admission
+// policy on the digest of precisely the mapped bytes. The file is read once, so
+// there is no window in which it can differ from what was judged: a change
+// during the read is in the digest, and a changed header prefix, short read or
+// failed map refuses the load before `admit` runs. The caller must not relocate,
+// bind or publish anything when this returns false; `guard` unmaps the image.
+bool MapStreamThenAdmit(const PeByteSource& src, const u8* hdr, u64 hdr_len, const PeHeaders& h,
+                        duetos::mm::AddressSpace* as, LoaderUnwindGuard& guard, StreamAdmitFn admit, void* ctx)
+{
+    u8 mapped_sha[32] = {};
+    if (!MapSectionsStream(src, hdr, hdr_len, h, as, guard, mapped_sha))
     {
-        const u64 n = (stream_src->file_len - off) < kChunk ? (stream_src->file_len - off) : kChunk;
-        if (!stream_src->read_at(stream_src->ctx, off, chunk, n))
-        {
-            ok = false;
-            break;
-        }
-        ::duetos::crypto::Sha256Update(ctx, chunk, static_cast<u32>(n));
+        arch::SerialWrite("[pe-load] FAIL MapSectionsStream\n");
+        KBP_PROBE(::duetos::debug::ProbeId::kPeLoaderOom);
+        return false;
     }
-    if (ok)
-        ::duetos::crypto::Sha256Final(ctx, out);
-    duetos::mm::KFree(chunk);
-    return ok;
+    return admit(mapped_sha, ctx);
 }
 
 // Read raw pre-relocation file bytes from the already-verified header buffer
@@ -4487,93 +4557,32 @@ u32* ReadCfgRvasFromMappedAs(const u8* hdr, u64 hdr_len, const PeHeaders& h, due
     return rvas;
 }
 
-// L08: locate the host image's GuardCFFunctionTable through the file bytes (an
-// in-memory image) or the stream source (a streamed one, only a header prefix
-// in memory).
-::duetos::security::PeCfgTableInfo LocateCfgTable(const u8* file, u64 file_len, const PeByteSource* stream_src)
-{
-    if (stream_src == nullptr)
-        return ::duetos::security::ExtractPeCfgTableInfo(file, file_len);
-    if (stream_src->read_at == nullptr)
-        return {};
-    return ::duetos::security::ExtractPeCfgTableInfoWith(
-        [stream_src](u64 off, void* dst, u64 len) { return stream_src->read_at(stream_src->ctx, off, dst, len); },
-        stream_src->file_len);
-}
-
 // L08: copy the GuardCF table's RVAs (one per `stride` bytes) into a fresh
 // kernel array and check they are strictly ascending and inside the image. The
 // caller owns (KFree) the array on success. nullptr when the table cannot be
 // read, is malformed or allocation fails.
-u32* ReadCfgRvas(const u8* file, u64 file_len, const PeByteSource* stream_src,
-                 const ::duetos::security::PeCfgTableInfo& info, u64 image_size)
+u32* ReadCfgRvas(const u8* file, u64 file_len, const ::duetos::security::PeCfgTableInfo& info, u64 image_size)
 {
     if (!info.present || info.count == 0 || info.count > ::duetos::security::kExploitGuardMaxCfgTargets ||
         info.stride < 4 || image_size == 0 || image_size > 0xFFFFFFFFull)
         return nullptr;
+    const u64 table_bytes = static_cast<u64>(info.count) * info.stride;
+    if (file == nullptr || info.table_file_off > file_len || table_bytes > file_len - info.table_file_off)
+        return nullptr;
     auto* rvas = static_cast<u32*>(duetos::mm::KMalloc(static_cast<u64>(info.count) * sizeof(u32)));
     if (rvas == nullptr)
         return nullptr;
-    constexpr u64 kChunk = 64ULL * 1024;
-    u8* chunk = nullptr;
-    const u64 per_chunk = kChunk / info.stride;
-    if (stream_src != nullptr)
+    u32 prev = 0;
+    for (u64 i = 0; i < info.count; ++i)
     {
-        chunk = static_cast<u8*>(duetos::mm::KMalloc(kChunk));
-        if (chunk == nullptr || stream_src->read_at == nullptr)
+        const u32 rva = LeU32(file + info.table_file_off + i * info.stride);
+        if (rva >= image_size || (i != 0 && rva <= prev))
         {
-            if (chunk != nullptr)
-                duetos::mm::KFree(chunk);
             duetos::mm::KFree(rvas);
             return nullptr;
         }
-    }
-    bool ok = true;
-    u32 prev = 0;
-    for (u64 done = 0; ok && done < info.count;)
-    {
-        const u64 n = (info.count - done) < per_chunk ? (info.count - done) : per_chunk;
-        const u64 off = info.table_file_off + done * info.stride;
-        const u8* src = nullptr;
-        if (stream_src == nullptr)
-        {
-            if (file == nullptr || off > file_len || n * info.stride > file_len - off)
-            {
-                ok = false;
-                break;
-            }
-            src = file + off;
-        }
-        else
-        {
-            if (!stream_src->read_at(stream_src->ctx, off, chunk, n * info.stride))
-            {
-                ok = false;
-                break;
-            }
-            src = chunk;
-        }
-        for (u64 i = 0; i < n; ++i)
-        {
-            const u8* e = src + i * info.stride;
-            const u32 rva = static_cast<u32>(e[0]) | (static_cast<u32>(e[1]) << 8) | (static_cast<u32>(e[2]) << 16) |
-                            (static_cast<u32>(e[3]) << 24);
-            if (rva >= image_size || (done + i != 0 && rva <= prev))
-            {
-                ok = false;
-                break;
-            }
-            rvas[done + i] = rva;
-            prev = rva;
-        }
-        done += n;
-    }
-    if (chunk != nullptr)
-        duetos::mm::KFree(chunk);
-    if (!ok)
-    {
-        duetos::mm::KFree(rvas);
-        return nullptr;
+        rvas[i] = rva;
+        prev = rva;
     }
     return rvas;
 }
@@ -4627,9 +4636,11 @@ bool ExploitGuardAdmitsLoadSet(const duetos::security::ExploitGuardHostId& host,
 
 PeLoadResult PeLoadInternal(const u8* file, u64 file_len, const PeByteSource* stream_src, duetos::mm::AddressSpace* as,
                             const char* program_name, u64 aslr_delta, const DllImage* preloaded_dlls,
-                            u64 preloaded_dll_count, const char* cmdline, const char* guard_host_name)
+                            u64 preloaded_dll_count, const char* cmdline, const char* guard_host_name,
+                            PeIatMissTable* iat_misses, LaunchTiming* timing)
 {
     KLOG_TRACE_SCOPE("pe-loader", "PeLoad");
+    LaunchPhaseScope map_phase(timing, LaunchPhase::Map);
     const bool streaming = (stream_src != nullptr);
     const u64 total_file_len = streaming ? stream_src->file_len : file_len;
     KDBG_S(PeLoad, "pe-loader", "PeLoad enter", "name", program_name != nullptr ? program_name : "(anon)");
@@ -4657,82 +4668,93 @@ PeLoadResult PeLoadInternal(const u8* file, u64 file_len, const PeByteSource* st
     // prompts an admin on Warn/Deny and default-denies otherwise; the
     // operator-only guard=advisory boot logs and allows.
     //
-    // The digest of the WHOLE image is computed once, here: Gate keys its allowlist,
-    // hash deny list and "always" exceptions on it, and the Exploit Guard digest rules
-    // use it. A streamed image has only a header prefix in memory, so an unreadable
-    // file refuses the load rather than let a prefix digest stand in for the image.
-    u8 host_sha[::duetos::security::kExploitGuardSha256Bytes] = {};
-    const bool have_hash = HashWholeImage(file, file_len, stream_src, host_sha);
-    if (have_hash)
-    {
-        for (u32 i = 0; i < ::duetos::security::kExploitGuardSha256Bytes; ++i)
-            r.guard_host_sha256[i] = host_sha[i];
-        r.guard_host_sha256_valid = true;
-    }
-    else if (streaming)
-    {
-        arch::SerialWrite("[pe-loader] streamed image digest unavailable: refusing load\n");
-        return r;
-    }
-    else
-    {
-        KLOG_WARN_S("pe-loader", "host image digest unavailable (exploit guard fails closed on digest rules)", "name",
-                    program_name != nullptr ? program_name : "(anon)");
-    }
-    duetos::security::ImageDescriptor gd{duetos::security::ImageKind::WindowsPE,
-                                         program_name != nullptr ? program_name : "(pe)", file, file_len,
-                                         have_hash ? host_sha : nullptr};
-    // The import data of a streamed image lies outside the prefix in memory:
-    // the guard reads it from the file, and judges the bound names below.
-    duetos::security::StreamedPeJudgement streamed_judgement{};
-    const bool admitted = streaming ? duetos::security::GateStreamedPe(gd, total_file_len, stream_src->read_at,
-                                                                       stream_src->ctx, streamed_judgement)
-                                    : duetos::security::Gate(gd);
-    if (!admitted)
-    {
-        arch::SerialWrite("[pe-loader] security guard blocked PE load\n");
-        return r;
-    }
-    // The Exploit Guard rule is keyed on the image itself: the spawn's host
-    // name (its origin path when the spawner read it from disk), else the
-    // spawner's label, and by the SHA-256 of the whole file (outranks a name,
-    // survives rename or copy). SpawnPeCommon records both on the Process for
-    // runtime LoadLibrary. A null name fails closed while any rule is installed,
-    // and so does a missing digest while any digest rule is.
+    // Gate keys its allowlist, hash deny list and "always" exceptions on the
+    // digest of the WHOLE image, and so do the Exploit Guard digest rules. An
+    // in-memory image is hashed and judged here, before anything is parsed or
+    // mapped. A streamed image has only a header prefix in memory, so it is
+    // judged at step 2 by the digest of the bytes just mapped into this private
+    // address space, before relocation, binding or publication; without a
+    // digest it never gets that far.
+    PeHeaders h{};
     const char* eg_host = ::duetos::security::ExploitGuardHostName(guard_host_name, program_name);
-    r.eg_system_image = ::duetos::security::GuardIsSystemHostImage(
-        file, file_len, ::duetos::security::ExploitGuardHostIdentity(eg_host), have_hash ? host_sha : nullptr);
-    // CFG: when this host's rule enforces it, find the image's GuardCFFunctionTable now. An image
-    // with none is MissingMetadata (fail closed, via the admit check); one with a table
-    // publishes it to the Process after the load succeeds (thread-start validation).
     ::duetos::security::PeCfgTableInfo cfg_info{};
     bool cfg_enforce = false;
-    ::duetos::security::CfgMetadata cfg_state = ::duetos::security::CfgMetadata::Unknown;
+    // The guard's descriptor and its notes on a streamed image outlive
+    // admit_image: GateBoundPeImports reads both once the imports are bound.
+    duetos::security::ImageDescriptor gd{duetos::security::ImageKind::WindowsPE,
+                                         program_name != nullptr ? program_name : "(pe)", file, file_len, nullptr};
+    duetos::security::StreamedPeJudgement streamed_judgement{};
+    // `host_sha` is null when the digest is unknown (in-memory images only).
+    auto admit_image = [&](const u8* host_sha) -> bool
     {
-        const ::duetos::security::ExploitGuardPolicy eg_policy = ::duetos::security::GuardGetExploitPolicy(
-            ::duetos::security::ExploitGuardHostIdentity(eg_host), have_hash ? host_sha : nullptr);
-        cfg_enforce = eg_policy.cfg_bitmap_enforce;
-    }
-    if (cfg_enforce)
+        if (host_sha != nullptr)
+        {
+            for (u32 i = 0; i < ::duetos::security::kExploitGuardSha256Bytes; ++i)
+                r.guard_host_sha256[i] = host_sha[i];
+            r.guard_host_sha256_valid = true;
+            // The copy in `r`, not the caller's buffer: `gd` is read again later.
+            gd.full_sha256 = r.guard_host_sha256;
+        }
+        // The import data of a streamed image lies outside the prefix in memory:
+        // the guard reads it from the file. That read comes after the mapping,
+        // so the file may differ from the bytes that were hashed and mapped;
+        // the names that are really bound are judged by GateBoundPeImports below.
+        const bool admitted = streaming ? duetos::security::GateStreamedPe(gd, total_file_len, stream_src->read_at,
+                                                                           stream_src->ctx, streamed_judgement)
+                                        : duetos::security::Gate(gd);
+        if (!admitted)
+        {
+            arch::SerialWrite("[pe-loader] security guard blocked PE load\n");
+            return false;
+        }
+        // The Exploit Guard rule is keyed on the image itself: the spawn's host
+        // name (its origin path when the spawner read it from disk), else the
+        // spawner's label, and by the SHA-256 of the whole file (outranks a name,
+        // survives rename or copy). SpawnPeCommon records both on the Process for
+        // runtime LoadLibrary. A null name fails closed while any rule is installed,
+        // and so does a missing digest while any digest rule is.
+        r.eg_system_image = ::duetos::security::GuardIsSystemHostImage(
+            file, file_len, ::duetos::security::ExploitGuardHostIdentity(eg_host), host_sha);
+        // CFG: when this host's rule enforces it, find the image's GuardCFFunctionTable now. An image
+        // with none is MissingMetadata (fail closed, via the admit check); one with a table
+        // publishes it to the Process after the load succeeds (thread-start validation).
+        ::duetos::security::CfgMetadata cfg_state = ::duetos::security::CfgMetadata::Unknown;
+        cfg_enforce =
+            ::duetos::security::GuardGetExploitPolicy(::duetos::security::ExploitGuardHostIdentity(eg_host), host_sha)
+                .cfg_bitmap_enforce;
+        if (cfg_enforce)
+        {
+            cfg_info = streaming ? LocateCfgTableFromMappedAs(file, file_len, h, as, total_file_len)
+                                 : ::duetos::security::ExtractPeCfgTableInfo(file, file_len);
+            cfg_state =
+                cfg_info.present ? ::duetos::security::CfgMetadata::Present : ::duetos::security::CfgMetadata::Absent;
+        }
+        return ExploitGuardAdmitsLoadSet({eg_host, host_sha, cfg_state}, file, file_len, preloaded_dlls,
+                                         preloaded_dll_count);
+    };
+    if (!streaming)
     {
-        cfg_info = LocateCfgTable(file, file_len, stream_src);
-        cfg_state =
-            cfg_info.present ? ::duetos::security::CfgMetadata::Present : ::duetos::security::CfgMetadata::Absent;
-    }
-    if (!ExploitGuardAdmitsLoadSet({eg_host, have_hash ? host_sha : nullptr, cfg_state}, file, file_len, preloaded_dlls,
-                                   preloaded_dll_count))
-    {
-        return r;
+        u8 host_sha[::duetos::security::kExploitGuardSha256Bytes] = {};
+        const bool have_hash = HashWholeImage(file, file_len, timing, host_sha);
+        if (!have_hash)
+        {
+            KLOG_WARN_S("pe-loader", "host image digest unavailable (exploit guard fails closed on digest rules)",
+                        "name", program_name != nullptr ? program_name : "(anon)");
+        }
+        if (!admit_image(have_hash ? host_sha : nullptr))
+            return r;
     }
 
-    // Clear staged miss buffer before walking imports — previous
-    // PeLoad's drain may have left it populated if a caller
-    // skipped PeLoadDrainIatMisses (e.g. PeLoad failed mid-way).
-    StagedMissReset();
+    // The caller's list starts empty: it describes this load and no other.
+    if (iat_misses != nullptr)
+    {
+        iat_misses->count = 0;
+        iat_misses->dropped = 0;
+    }
 
-    PeHeaders h{};
     const PeStatus ps =
         streaming ? ParseHeadersWithLen(file, file_len, total_file_len, h) : ParseHeaders(file, file_len, h);
+    h.iat_misses = iat_misses;
     // Two parse outcomes are tractable for v0:
     //   Ok             — freestanding PE, no imports, load
     //                    directly (hello_pe path).
@@ -4886,17 +4908,20 @@ PeLoadResult PeLoadInternal(const u8* file, u64 file_len, const PeByteSource* st
         }
     }
 
-    SerialWrite("[pe-load] begin status=");
-    SerialWrite(PeStatusName(ps));
-    SerialWrite(" preferred_base=");
-    SerialWriteHex(preferred_base);
-    SerialWrite(" aslr_delta=");
-    SerialWriteHex(aslr_delta);
-    SerialWrite(" image_base=");
-    SerialWriteHex(h.image_base);
-    SerialWrite(" sections=");
-    SerialWriteHex(h.section_count);
-    SerialWrite("\n");
+    if (g_loader_trace)
+    {
+        arch::SerialWrite("[pe-load] begin status=");
+        arch::SerialWrite(PeStatusName(ps));
+        arch::SerialWrite(" preferred_base=");
+        arch::SerialWriteHex(preferred_base);
+        arch::SerialWrite(" aslr_delta=");
+        arch::SerialWriteHex(aslr_delta);
+        arch::SerialWrite(" image_base=");
+        arch::SerialWriteHex(h.image_base);
+        arch::SerialWrite(" sections=");
+        arch::SerialWriteHex(h.section_count);
+        arch::SerialWrite("\n");
+    }
 
     // Allocation-ladder unwind. Every successful frame map is
     // tracked in `guard`; if PeLoad early-returns from any of the
@@ -4935,7 +4960,8 @@ PeLoadResult PeLoadInternal(const u8* file, u64 file_len, const PeByteSource* st
         KBP_PROBE(::duetos::debug::ProbeId::kPeLoaderOom);
         return r;
     }
-    SerialWrite("[pe-load] step1 headers mapped\n");
+    if (g_loader_trace)
+        arch::SerialWrite("[pe-load] step1 headers mapped\n");
 
     // 2. Map every section (single-pass verified stream for streaming loads;
     //    direct slice copy for full in-memory buffers). For streaming loads,
@@ -4959,33 +4985,17 @@ PeLoadResult PeLoadInternal(const u8* file, u64 file_len, const PeByteSource* st
     ScopedCfgRvas streamed_cfg_rvas{};
     if (streaming)
     {
-        u8 mapped_sha[::duetos::security::kExploitGuardSha256Bytes] = {};
-        if (!MapSectionsStream(*stream_src, file, file_len, h, as, guard, mapped_sha))
+        const auto admit_mapped = [](const u8(&sha256)[32], void* ctx) -> bool
+        { return (*static_cast<decltype(&admit_image)>(ctx))(sha256); };
+        if (!MapStreamThenAdmit(*stream_src, file, file_len, h, as, guard, admit_mapped, &admit_image))
         {
-            SerialWrite("[pe-load] FAIL MapSectionsStream\n");
-            KBP_PROBE(::duetos::debug::ProbeId::kPeLoaderOom);
-            return r;
-        }
-        u8 diff = 0;
-        for (u32 i = 0; i < ::duetos::security::kExploitGuardSha256Bytes; ++i)
-            diff |= static_cast<u8>(mapped_sha[i] ^ host_sha[i]);
-        if (diff != 0)
-        {
-            SerialWrite("[pe-load] FAIL streamed image changed between admission hash and section map\n");
+            SerialWrite("[pe-load] streamed image refused\n");
             return r;
         }
         if (cfg_enforce && cfg_info.present)
         {
-            const ::duetos::security::PeCfgTableInfo mapped_cfg =
-                LocateCfgTableFromMappedAs(file, file_len, h, as, total_file_len);
-            if (!mapped_cfg.present || mapped_cfg.table_file_off != cfg_info.table_file_off ||
-                mapped_cfg.count != cfg_info.count || mapped_cfg.stride != cfg_info.stride)
-            {
-                SerialWrite("[pe-loader] GuardCF table mismatch in mapped streamed image: refusing load\n");
-                return r;
-            }
             streamed_cfg_rvas.ptr =
-                ReadCfgRvasFromMappedAs(file, file_len, h, as, total_file_len, mapped_cfg, h.image_size);
+                ReadCfgRvasFromMappedAs(file, file_len, h, as, total_file_len, cfg_info, h.image_size);
             if (streamed_cfg_rvas.ptr == nullptr)
             {
                 SerialWrite("[pe-loader] GuardCF function table unreadable or malformed: refusing load\n");
@@ -5008,21 +5018,27 @@ PeLoadResult PeLoadInternal(const u8* file, u64 file_len, const PeByteSource* st
             }
         }
     }
-    SerialWrite("[pe-load] step2 sections mapped\n");
+    if (g_loader_trace)
+        arch::SerialWrite("[pe-load] step2 sections mapped\n");
 
     // 3. Apply base relocations. The delta is the ASLR shift
     //    from the preferred base. When delta == 0 the walk still
     //    runs (to reject a malformed .reloc section before ring-3
     //    entry) but the patch body is a no-op.
     const u64 reloc_delta = aslr_delta;
-    const bool relocs_ok = streaming ? ApplyRelocationsFromMappedAs(file, file_len, h, as, reloc_delta)
-                                     : ApplyRelocations(file, file_len, h, as, reloc_delta);
+    bool relocs_ok = false;
+    {
+        LaunchPhaseScope reloc_phase(timing, LaunchPhase::Reloc);
+        relocs_ok = streaming ? ApplyRelocationsFromMappedAs(file, file_len, h, as, reloc_delta)
+                              : ApplyRelocations(file, file_len, h, as, reloc_delta);
+    }
     if (!relocs_ok)
     {
         SerialWrite("[pe-load] FAIL ApplyRelocations\n");
         return r;
     }
-    SerialWrite("[pe-load] step3 relocs applied\n");
+    if (g_loader_trace)
+        arch::SerialWrite("[pe-load] step3 relocs applied\n");
 
     // 3a. /GS cookie randomisation (T9-02 follow-on). Best-effort:
     //     SeedSecurityCookie always returns true (silently skips on
@@ -5088,7 +5104,7 @@ PeLoadResult PeLoadInternal(const u8* file, u64 file_len, const PeByteSource* st
 
     for (u64 page_va = plan.commit_lo; page_va < plan.top; page_va += kPageSize)
     {
-        auto stack_frame_r = AllocateFrame();
+        auto stack_frame_r = AllocateUserFrame();
         if (!stack_frame_r)
         {
             SerialWrite("[pe-load] FAIL stack frame alloc va=");
@@ -5116,15 +5132,18 @@ PeLoadResult PeLoadInternal(const u8* file, u64 file_len, const PeByteSource* st
             return r;
         }
     }
-    SerialWrite("[pe-load] step4 stack reserve=");
-    SerialWriteHex(plan.top - plan.reserve_lo);
-    SerialWrite(" commit=");
-    SerialWriteHex(plan.top - plan.commit_lo);
-    SerialWrite(" lo=");
-    SerialWriteHex(plan.reserve_lo);
-    SerialWrite(" guard=");
-    SerialWriteHex(plan.guard_lo);
-    SerialWrite("\n");
+    if (g_loader_trace)
+    {
+        arch::SerialWrite("[pe-load] step4 stack reserve=");
+        arch::SerialWriteHex(plan.top - plan.reserve_lo);
+        arch::SerialWrite(" commit=");
+        arch::SerialWriteHex(plan.top - plan.commit_lo);
+        arch::SerialWrite(" lo=");
+        arch::SerialWriteHex(plan.reserve_lo);
+        arch::SerialWrite(" guard=");
+        arch::SerialWriteHex(plan.guard_lo);
+        arch::SerialWrite("\n");
+    }
 
     // 4b. TEB page. PE32+ (64-bit) reads via gs:[0x30] (self),
     //     PE32 (32-bit) via fs:[0x18] (self) and fs:[0x30] (PEB).
@@ -5136,7 +5155,7 @@ PeLoadResult PeLoadInternal(const u8* file, u64 file_len, const PeByteSource* st
     u64 teb_va = 0;
     if (has_imports)
     {
-        auto teb_frame_r = AllocateFrame();
+        auto teb_frame_r = AllocateUserFrame();
         if (!teb_frame_r)
         {
             SerialWrite("[pe-load] FAIL teb frame alloc\n");
@@ -5317,11 +5336,14 @@ PeLoadResult PeLoadInternal(const u8* file, u64 file_len, const PeByteSource* st
         if (!guard.Track(kV0TebVa))
             return r;
         teb_va = kV0TebVa;
-        SerialWrite("[pe-load] step4b teb mapped va=");
-        SerialWriteHex(teb_va);
-        if (h.is_pe32)
-            SerialWrite(" (pe32 fs-base)");
-        SerialWrite("\n");
+        if (g_loader_trace)
+        {
+            arch::SerialWrite("[pe-load] step4b teb mapped va=");
+            arch::SerialWriteHex(teb_va);
+            if (h.is_pe32)
+                arch::SerialWrite(" (pe32 fs-base)");
+            arch::SerialWrite("\n");
+        }
     }
 
     // 4c. Proc-env page + KUSER_SHARED_DATA (both PE32+ and PE32).
@@ -5330,7 +5352,7 @@ PeLoadResult PeLoadInternal(const u8* file, u64 file_len, const PeByteSource* st
     //     cwd / KUSER_SHARED_DATA fields as 64-bit tasks.
     if (has_imports)
     {
-        auto env_frame_r = AllocateFrame();
+        auto env_frame_r = AllocateUserFrame();
         if (!env_frame_r)
         {
             SerialWrite("[pe-load] FAIL proc-env frame alloc\n");
@@ -5354,9 +5376,12 @@ PeLoadResult PeLoadInternal(const u8* file, u64 file_len, const PeByteSource* st
         }
         if (!guard.Track(win32::kProcEnvVa))
             return r;
-        SerialWrite("[pe-load] step4c proc-env mapped va=");
-        SerialWriteHex(win32::kProcEnvVa);
-        SerialWrite("\n");
+        if (g_loader_trace)
+        {
+            arch::SerialWrite("[pe-load] step4c proc-env mapped va=");
+            arch::SerialWriteHex(win32::kProcEnvVa);
+            arch::SerialWrite("\n");
+        }
 
         // 4d. KUSER_SHARED_DATA. Windows maps a read-only system-data
         //     page at the fixed VA 0x7FFE0000 in every process. The
@@ -5368,7 +5393,7 @@ PeLoadResult PeLoadInternal(const u8* file, u64 file_len, const PeByteSource* st
         //     access-violation re-fault loop). Map a zero-filled R/O,
         //     NX page and seed the few fields a CRT timing fast-path
         //     reads so the values are sane rather than just non-faulting.
-        auto kusd_frame_r = AllocateFrame();
+        auto kusd_frame_r = AllocateUserFrame();
         if (!kusd_frame_r)
         {
             SerialWrite("[pe-load] FAIL KUSER_SHARED_DATA frame alloc\n");
@@ -5391,9 +5416,12 @@ PeLoadResult PeLoadInternal(const u8* file, u64 file_len, const PeByteSource* st
         }
         if (!guard.Track(win32::kKuserSharedDataVa))
             return r;
-        SerialWrite("[pe-load] step4d KUSER_SHARED_DATA mapped va=");
-        SerialWriteHex(win32::kKuserSharedDataVa);
-        SerialWrite("\n");
+        if (g_loader_trace)
+        {
+            arch::SerialWrite("[pe-load] step4d KUSER_SHARED_DATA mapped va=");
+            arch::SerialWriteHex(win32::kKuserSharedDataVa);
+            arch::SerialWrite("\n");
+        }
     }
 
     // 5. If imports are present, stand up the per-process
@@ -5457,6 +5485,7 @@ PeLoadResult PeLoadInternal(const u8* file, u64 file_len, const PeByteSource* st
         if (!guard.Track(win32::kWin32ThunksVa + kPageSize))
             return r;
 
+        LaunchPhaseScope bind_phase(timing, LaunchPhase::Bind);
         const bool imp_ok = streaming ? ResolveImportsFromMappedAs(file, file_len, h, as, preloaded_dlls,
                                                                    preloaded_dll_count, bound_apis)
                                       : ResolveImports(file, file_len, h, as, preloaded_dlls, preloaded_dll_count);
@@ -5465,7 +5494,8 @@ PeLoadResult PeLoadInternal(const u8* file, u64 file_len, const PeByteSource* st
             SerialWrite("[pe-load] FAIL ResolveImports\n");
             return r;
         }
-        SerialWrite("[pe-load] step5 imports resolved\n");
+        if (g_loader_trace)
+            arch::SerialWrite("[pe-load] step5 imports resolved\n");
 
         // Delay-load imports (directory 13) bind through the same
         // ladder, right after the static IAT so the thunks page and
@@ -5488,7 +5518,7 @@ PeLoadResult PeLoadInternal(const u8* file, u64 file_len, const PeByteSource* st
         // stub at kWin32Thunks32Va, so calling an unresolved
         // import cleanly terminates the process instead of #PFing
         // at the 64-bit catch-all VA (which isn't mapped for PE32).
-        auto thunks32_frame_r = AllocateFrame();
+        auto thunks32_frame_r = AllocateUserFrame();
         if (!thunks32_frame_r)
         {
             SerialWrite("[pe-load] FAIL pe32 thunks page alloc\n");
@@ -5513,6 +5543,7 @@ PeLoadResult PeLoadInternal(const u8* file, u64 file_len, const PeByteSource* st
         if (!guard.Track(win32::kWin32Thunks32Va))
             return r;
 
+        LaunchPhaseScope bind_phase(timing, LaunchPhase::Bind);
         const bool imp_ok = streaming ? ResolveImportsFromMappedAs(file, file_len, h, as, preloaded_dlls,
                                                                    preloaded_dll_count, bound_apis)
                                       : ResolveImports(file, file_len, h, as, preloaded_dlls, preloaded_dll_count);
@@ -5521,7 +5552,8 @@ PeLoadResult PeLoadInternal(const u8* file, u64 file_len, const PeByteSource* st
             SerialWrite("[pe-load] FAIL ResolveImports (pe32)\n");
             return r;
         }
-        SerialWrite("[pe-load] step5 pe32 imports resolved\n");
+        if (g_loader_trace)
+            arch::SerialWrite("[pe-load] step5 pe32 imports resolved\n");
 
         const bool delay_ok = streaming
                                   ? ResolveDelayImportsFromMappedAs(file, file_len, h, as, preloaded_dlls,
@@ -5579,7 +5611,7 @@ PeLoadResult PeLoadInternal(const u8* file, u64 file_len, const PeByteSource* st
     if (cfg_enforce && cfg_info.present)
     {
         u32* const cfg_rvas =
-            streaming ? streamed_cfg_rvas.Release() : ReadCfgRvas(file, file_len, nullptr, cfg_info, h.image_size);
+            streaming ? streamed_cfg_rvas.Release() : ReadCfgRvas(file, file_len, cfg_info, h.image_size);
         if (cfg_rvas == nullptr)
         {
             SerialWrite("[pe-loader] GuardCF function table unreadable or malformed: refusing load\n");
@@ -5617,38 +5649,138 @@ PeLoadResult PeLoadInternal(const u8* file, u64 file_len, const PeByteSource* st
 
 PeLoadResult PeLoad(const u8* file, u64 file_len, duetos::mm::AddressSpace* as, const char* program_name,
                     u64 aslr_delta, const DllImage* preloaded_dlls, u64 preloaded_dll_count, const char* cmdline,
-                    const char* guard_host_name)
+                    const char* guard_host_name, PeIatMissTable* iat_misses, LaunchTiming* timing)
 {
     return PeLoadInternal(file, file_len, nullptr, as, program_name, aslr_delta, preloaded_dlls, preloaded_dll_count,
-                          cmdline, guard_host_name);
+                          cmdline, guard_host_name, iat_misses, timing);
 }
 
 PeLoadResult PeLoadStream(const PeByteSource& src, const u8* hdr, u64 hdr_len, duetos::mm::AddressSpace* as,
                           const char* program_name, u64 aslr_delta, const DllImage* preloaded_dlls,
-                          u64 preloaded_dll_count, const char* cmdline, const char* guard_host_name)
+                          u64 preloaded_dll_count, const char* cmdline, const char* guard_host_name,
+                          PeIatMissTable* iat_misses, LaunchTiming* timing)
 {
     return PeLoadInternal(hdr, hdr_len, &src, as, program_name, aslr_delta, preloaded_dlls, preloaded_dll_count,
-                          cmdline, guard_host_name);
+                          cmdline, guard_host_name, iat_misses, timing);
 }
 
-void PeLoadDrainIatMisses(Process* proc)
+PeBindTotals PeBindTotalsRead()
+{
+    return {__atomic_load_n(&g_bind_slots, __ATOMIC_RELAXED), __atomic_load_n(&g_bind_misses, __ATOMIC_RELAXED)};
+}
+
+u32 PeDigestImportSlots(const u8* file, u64 file_len, duetos::mm::AddressSpace* as, u64 base, const DllImage* dlls,
+                        u64 dll_count, bool print_slots, u64* out_digest)
+{
+    using namespace ::duetos::loader::delayimp;
+    u64 digest = 0xCBF29CE484222325ULL; // FNV-1a
+    const auto mix = [&digest](u64 value, u32 bytes)
+    {
+        for (u32 i = 0; i < bytes; ++i)
+            digest = (digest ^ ((value >> (8 * i)) & 0xFF)) * 0x100000001B3ULL;
+    };
+    PeHeaders h{};
+    const PeStatus status = file != nullptr && as != nullptr ? ParseHeaders(file, file_len, h) : PeStatus::TooSmall;
+    u32 visited = 0;
+    const u64 slot_bytes = h.is_pe32 ? 4 : 8;
+    // Walks one name table; `iat_rva` is the parallel table of bound slots.
+    const auto walk = [&](u32 names_rva, u32 iat_rva)
+    {
+        const u64 names_off = RvaToFile(file, file_len, h, names_rva);
+        if (names_off == ~u64(0) || iat_rva == 0)
+            return;
+        for (u32 i = 0; i < 2048; ++i)
+        {
+            const u64 off = names_off + u64(i) * slot_bytes;
+            if (off > file_len || slot_bytes > file_len - off)
+                return;
+            if ((h.is_pe32 ? u64(LeU32(file + off)) : LeU64(file + off)) == 0)
+                return;
+            const u64 slot_rva = u64(iat_rva) + u64(i) * slot_bytes;
+            u64 target = 0;
+            if (!loader::ImageRangeInBounds(slot_rva, slot_bytes, h.image_size) ||
+                !loader::ImageDirectReadLe(as, base + slot_rva, slot_bytes, target))
+                return;
+            const char* owner = target - base < h.image_size ? "<self>" : "<fixed>";
+            u64 target_rva = target - base < h.image_size ? target - base : target;
+            for (u64 d = 0; d < dll_count; ++d)
+            {
+                if (target - dlls[d].base_va < dlls[d].size)
+                {
+                    const char* name = dlls[d].has_exports ? PeExportsDllName(dlls[d].exports) : nullptr;
+                    owner = name != nullptr ? name : "<unnamed>";
+                    target_rva = target - dlls[d].base_va;
+                    break;
+                }
+            }
+            mix(slot_rva, 8);
+            for (const char* c = owner; *c != '\0'; ++c)
+                mix(static_cast<u8>(*c), 1);
+            mix(target_rva, 8);
+            ++visited;
+            if (print_slots)
+            {
+                arch::SerialLineGuard guard;
+                arch::SerialWrite("[launch-slot] slot=");
+                arch::SerialWriteHex(slot_rva);
+                arch::SerialWrite(" -> ");
+                arch::SerialWrite(owner);
+                arch::SerialWrite("+");
+                arch::SerialWriteHex(target_rva);
+                arch::SerialWrite("\n");
+            }
+        }
+    };
+    if (status == PeStatus::Ok || status == PeStatus::ImportsPresent || status == PeStatus::TlsPresent)
+    {
+        const PeDataDir imports = ReadDataDir(file, file_len, h, kDirEntryImport);
+        const u64 table = imports.rva != 0 ? RvaToFile(file, file_len, h, imports.rva) : ~u64(0);
+        for (u64 d = 0; table != ~u64(0) && d < kMaxImportDescriptors && d < imports.size / kImportDescriptorSize; ++d)
+        {
+            const u64 off = table + d * kImportDescriptorSize;
+            if (off > file_len || kImportDescriptorSize > file_len - off || LeU32(file + off + 12) == 0)
+                break;
+            const u32 original = LeU32(file + off);
+            const u32 first = LeU32(file + off + 16);
+            walk(original != 0 ? original : first, first);
+        }
+        const PeDataDir delay = ReadDataDir(file, file_len, h, kDirEntryDelayImport);
+        const u64 delay_table = delay.rva != 0 ? RvaToFile(file, file_len, h, delay.rva) : ~u64(0);
+        for (u32 d = 0; delay_table != ~u64(0) && d < kMaxDelayDescriptors; ++d)
+        {
+            DelayDescriptor desc{};
+            if (ReadDelayDescriptor(file, file_len, delay_table, d, desc) != DelayDescStatus::Ok)
+                break;
+            walk(desc.int_rva, desc.iat_rva);
+        }
+    }
+    if (out_digest != nullptr)
+        *out_digest = digest;
+    return visited;
+}
+
+void PeLoadDrainIatMisses(Process* proc, PeIatMissTable* table)
 {
     if (proc == nullptr)
         return;
-    const u64 n = g_staged_miss_count < Process::kWin32IatMissCap ? g_staged_miss_count : Process::kWin32IatMissCap;
+    if (table == nullptr)
+    {
+        proc->win32_iat_miss_count = 0;
+        return;
+    }
+    const u64 n = table->count < Process::kWin32IatMissCap ? table->count : Process::kWin32IatMissCap;
     for (u64 i = 0; i < n; ++i)
     {
-        proc->win32_iat_misses[i].slot_va = g_staged_misses[i].slot_va;
+        proc->win32_iat_misses[i].slot_va = table->entries[i].slot_va;
         // Array-to-array copy; both sides own their storage.
         for (u64 c = 0; c < Process::kWin32IatMissNameMax; ++c)
-            proc->win32_iat_misses[i].name[c] = g_staged_misses[i].name[c];
+            proc->win32_iat_misses[i].name[c] = table->entries[i].name[c];
     }
     proc->win32_iat_miss_count = n;
-    if (g_staged_miss_dropped != 0)
-        KLOG_WARN_V("loader/pe", "IAT miss staging buffer overflowed; entries dropped",
-                    static_cast<u64>(g_staged_miss_dropped));
-    g_staged_miss_count = 0;
-    g_staged_miss_dropped = 0;
+    if (table->dropped != 0)
+        KLOG_WARN_V("loader/pe", "IAT miss list overflowed; entries dropped", static_cast<u64>(table->dropped));
+    table->count = 0;
+    table->dropped = 0;
 }
 
 namespace

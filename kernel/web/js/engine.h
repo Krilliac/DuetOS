@@ -17,7 +17,7 @@
  * wedging the boot. Recursion depth is separately capped to bound the
  * native C++ stack.
  *
- * See value.h for the (tagged int / Sf32) number model and its GAP.
+ * See value.h for the two stored forms of a number.
  */
 
 namespace duetos::web::js

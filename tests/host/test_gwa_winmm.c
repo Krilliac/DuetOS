@@ -33,8 +33,11 @@ static unsigned winmm_current_tid(void)
 {
     return duet_ae_sys_tid();
 }
+static int g_capture_present; /* the fake device plays only; check_capture_open gives it a microphone */
 static long long winmm_audio_device_info(long long op)
 {
+    if (op == 4) /* capture streams */
+        return (g_capture_present && !g_fad.no_device) ? 1 : 0;
     return fad_info((unsigned long long)op);
 }
 static long long winmm_audio_read(void* dst, unsigned long bytes)
@@ -438,6 +441,52 @@ static void check_no_device(void)
     g_fad.refuse_threads = 0;
 }
 
+/* waveInOpen: a format question opens nothing and changes nothing, and a
+ * format the mixer cannot read is refused, asked about or opened (loader-2). */
+static void check_capture_open(void)
+{
+    unsigned char fmt[40];
+    unsigned char mono[40];
+    unsigned char adpcm[40];
+    make_fmt(fmt, 1, 2, 48000, 16);
+    make_fmt(mono, 1, 1, 22050, 8);
+    make_fmt(adpcm, 2 /* ADPCM */, 1, 22050, 4);
+    HANDLE const untouched = (HANDLE)&fmt;
+    HANDLE h = untouched;
+    g_capture_present = 1;
+
+    /* Asked while closed: yes for PCM, no for ADPCM, and still closed. */
+    W2A_EXPECT(waveInOpen(&h, 0, fmt, 0, 0, 1 /* WAVE_FORMAT_QUERY */) == 0);
+    W2A_EXPECT(h == untouched && g_wavein_open == 0);
+    W2A_EXPECT(waveInOpen(NULL, 0, adpcm, 0, 0, 1) == 32); /* WAVERR_BADFORMAT */
+    W2A_EXPECT(waveInOpen(&h, 0, adpcm, 0, 0, 0) == 32);
+    W2A_EXPECT(g_wavein_open == 0);
+    W2A_EXPECT(waveInStart(MM_AUDIO_HDA_CAPTURE_HANDLE_SENTINEL) == 6); /* nothing was opened */
+
+    /* A real open, started. */
+    W2A_EXPECT(waveInOpen(&h, 0, fmt, 0, 0, 0) == 0 && h == MM_AUDIO_HDA_CAPTURE_HANDLE_SENTINEL);
+    W2A_EXPECT(g_wavein_open == 1 && g_wavein_ch == 2u && g_wavein_fmt == DUET_AUDIO_FMT_S16);
+    W2A_EXPECT(waveInStart(h) == 0 && g_wavein_started == 1);
+
+    /* Questions while it records leave its format and its state alone. */
+    W2A_EXPECT(waveInOpen(NULL, 0, mono, 0, 0, 1) == 0);
+    W2A_EXPECT(waveInOpen(NULL, 0, adpcm, 0, 0, 1) == 32);
+    W2A_EXPECT(waveInOpen(NULL, 0, adpcm, 0, 0, 0) == 32);
+    W2A_EXPECT(g_wavein_open == 1 && g_wavein_started == 1);
+    W2A_EXPECT(g_wavein_ch == 2u && g_wavein_fmt == DUET_AUDIO_FMT_S16);
+
+    /* Without a capture device the answer is "no driver", asked or opened. */
+    W2A_EXPECT(waveInClose(h) == 0 && g_wavein_open == 0);
+    g_fad.no_device = 1;
+    h = untouched;
+    W2A_EXPECT(waveInOpen(&h, 0, fmt, 0, 0, 1) == 6 && h == NULL);
+    h = untouched;
+    W2A_EXPECT(waveInOpen(&h, 0, fmt, 0, 0, 0) == 6 && h == NULL);
+    g_fad.no_device = 0;
+    W2A_EXPECT(g_wavein_open == 0);
+    g_capture_present = 0;
+}
+
 int main(void)
 {
     for (unsigned i = 0; i < 48000; ++i)
@@ -453,6 +502,7 @@ int main(void)
     check_44100_and_loops();
     check_surround_centre();
     check_no_device();
+    check_capture_open();
     W2A_EXPECT(fad_threads_alive() == 0); /* the last close ends the thread */
     return w2a_finish("gwa_winmm");
 }

@@ -93,7 +93,7 @@ done
 [[ -n "${GUEST_PGID}" ]] || fail "guest did not become its own process group leader within 5s"
 
 has() { grep -aqF -- "$1" "${LOG}" 2>/dev/null; }
-paniced() { grep -aqE 'PANIC|TRIPLE|kernel oops' "${LOG}" 2>/dev/null; }
+paniced() { grep -aqE '\[panic-precis|CPU EXCEPTION|DOUBLE FAULT|wild-kernel-rip|PANIC|TRIPLE|kernel oops' "${LOG}" 2>/dev/null; }
 
 waited=0
 until result="$(finished_line "${LOG}" "[suspend-selftest] post-veto outcome=")"; do

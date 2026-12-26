@@ -76,6 +76,7 @@ echo "== fuzz-all: ${#HARNESSES[@]} harnesses, ${FUZZ_SECONDS}s each, ${FUZZ_JOB
 maxlen_for() {
     case "$1" in
         fuzz_ext4)  echo 1048576 ;;
+        fuzz_msi)   echo 65536   ;;
         fuzz_pe)    echo 131072  ;;
         fuzz_gpt|fuzz_fat32|fuzz_exfat|fuzz_ntfs) echo 262144 ;;
         fuzz_aml|fuzz_aml_eval) echo 262144 ;;

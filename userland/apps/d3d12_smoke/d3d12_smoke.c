@@ -24,7 +24,45 @@
  */
 #include "smoke_common.h"
 
-extern long D3D12CreateDevice(void* adapter, UINT min_feature_level, const GUID* riid, void** device);
+#include <d3d12.h>
+
+#include "../../libs/dx_sdk_layout.h"
+
+/* The layout d3d12.dll reads must be the SDK's. */
+#define SAME(ours, sdk, field)                                                                                         \
+    _Static_assert(__builtin_offsetof(ours, field) == __builtin_offsetof(sdk, field), #sdk "::" #field)
+#define SAME_PSO(field) SAME(SdkD3D12GraphicsPipelineState, D3D12_GRAPHICS_PIPELINE_STATE_DESC, field)
+_Static_assert(sizeof(SdkD3D12GraphicsPipelineState) == sizeof(D3D12_GRAPHICS_PIPELINE_STATE_DESC), "size");
+_Static_assert(sizeof(SdkD3D12InputElement) == sizeof(D3D12_INPUT_ELEMENT_DESC), "size");
+SAME_PSO(VS.pShaderBytecode);
+SAME_PSO(VS.BytecodeLength);
+SAME_PSO(PS.pShaderBytecode);
+SAME_PSO(PS.BytecodeLength);
+SAME_PSO(BlendState.RenderTarget[0].BlendEnable);
+SAME_PSO(BlendState.RenderTarget[0].SrcBlend);
+SAME_PSO(BlendState.RenderTarget[0].DestBlend);
+SAME_PSO(BlendState.RenderTarget[0].BlendOp);
+SAME_PSO(BlendState.RenderTarget[0].SrcBlendAlpha);
+SAME_PSO(BlendState.RenderTarget[0].DestBlendAlpha);
+SAME_PSO(BlendState.RenderTarget[0].BlendOpAlpha);
+SAME_PSO(BlendState.RenderTarget[0].RenderTargetWriteMask);
+SAME_PSO(BlendState.RenderTarget[5]);
+SAME_PSO(SampleMask);
+SAME_PSO(RasterizerState.CullMode);
+SAME_PSO(RasterizerState.FrontCounterClockwise);
+SAME_PSO(DepthStencilState.DepthEnable);
+SAME_PSO(DepthStencilState.DepthWriteMask);
+SAME_PSO(DepthStencilState.DepthFunc);
+SAME_PSO(InputLayout.pInputElementDescs);
+SAME_PSO(InputLayout.NumElements);
+SAME_PSO(PrimitiveTopologyType);
+SAME_PSO(RTVFormats);
+SAME_PSO(CachedPSO);
+SAME_PSO(Flags);
+SAME(SdkD3D12InputElement, D3D12_INPUT_ELEMENT_DESC, SemanticName);
+SAME(SdkD3D12InputElement, D3D12_INPUT_ELEMENT_DESC, Format);
+SAME(SdkD3D12InputElement, D3D12_INPUT_ELEMENT_DESC, InputSlot);
+SAME(SdkD3D12InputElement, D3D12_INPUT_ELEMENT_DESC, AlignedByteOffset);
 
 /* IID_ID3D12Device = {189819f1-1db6-4b57-be54-1821339b85f7} */
 static const GUID kIidDevice = {0x189819f1, 0x1db6, 0x4b57, {0xbe, 0x54, 0x18, 0x21, 0x33, 0x9b, 0x85, 0xf7}};
@@ -86,9 +124,8 @@ void __cdecl mainCRTStartup(void)
     SmokeOut("[d3d12_smoke] starting\r\n");
 
     void* dev = NULL;
-    long hr = D3D12CreateDevice(NULL, 0xb000, &kIidDevice, &dev);
-    SmokeOut("[d3d12_smoke] CreateDevice          = ");
-    SmokeExpect((hr == 0 && dev), "PASS\r\n", "FAIL\r\n");
+    long hr = D3D12CreateDevice(NULL, D3D_FEATURE_LEVEL_11_0, &kIidDevice, &dev);
+    SmokeCheck("[d3d12_smoke] CreateDevice          = ", (hr == 0 && dev), "PASS\r\n", "FAIL\r\n");
     if (!dev)
     {
         SmokeAbort("ring3-d3d12-smoke", "createdevice");
@@ -101,8 +138,7 @@ void __cdecl mainCRTStartup(void)
     void* queue = NULL;
     typedef long (*PFN_CreateQueue)(void*, const void*, const GUID*, void**);
     hr = ((PFN_CreateQueue)dev_vt[8])(dev, &qd, NULL, &queue);
-    SmokeOut("[d3d12_smoke] CreateCommandQueue    = ");
-    SmokeExpect((hr == 0 && queue), "PASS\r\n", "FAIL\r\n");
+    SmokeCheck("[d3d12_smoke] CreateCommandQueue    = ", (hr == 0 && queue), "PASS\r\n", "FAIL\r\n");
     if (hr != 0 || !queue)
     {
         SmokeAbort("ring3-d3d12-smoke", "createqueue");
@@ -112,8 +148,7 @@ void __cdecl mainCRTStartup(void)
     void* alloc = NULL;
     typedef long (*PFN_CreateAlloc)(void*, UINT, const GUID*, void**);
     hr = ((PFN_CreateAlloc)dev_vt[9])(dev, 0, NULL, &alloc);
-    SmokeOut("[d3d12_smoke] CreateCommandAllocator= ");
-    SmokeExpect((hr == 0 && alloc), "PASS\r\n", "FAIL\r\n");
+    SmokeCheck("[d3d12_smoke] CreateCommandAllocator= ", (hr == 0 && alloc), "PASS\r\n", "FAIL\r\n");
     if (hr != 0 || !alloc)
     {
         SmokeAbort("ring3-d3d12-smoke", "createallocator");
@@ -123,8 +158,7 @@ void __cdecl mainCRTStartup(void)
     void* list = NULL;
     typedef long (*PFN_CreateList)(void*, UINT, UINT, void*, void*, const GUID*, void**);
     hr = ((PFN_CreateList)dev_vt[12])(dev, 0, 0, alloc, NULL, NULL, &list);
-    SmokeOut("[d3d12_smoke] CreateCommandList     = ");
-    SmokeExpect((hr == 0 && list), "PASS\r\n", "FAIL\r\n");
+    SmokeCheck("[d3d12_smoke] CreateCommandList     = ", (hr == 0 && list), "PASS\r\n", "FAIL\r\n");
     if (hr != 0 || !list)
     {
         SmokeAbort("ring3-d3d12-smoke", "createlist");
@@ -134,8 +168,7 @@ void __cdecl mainCRTStartup(void)
     void* fence = NULL;
     typedef long (*PFN_CreateFence)(void*, UINT64, UINT, const GUID*, void**);
     hr = ((PFN_CreateFence)dev_vt[36])(dev, 0, 0, NULL, &fence);
-    SmokeOut("[d3d12_smoke] CreateFence           = ");
-    SmokeExpect((hr == 0 && fence), "PASS\r\n", "FAIL\r\n");
+    SmokeCheck("[d3d12_smoke] CreateFence           = ", (hr == 0 && fence), "PASS\r\n", "FAIL\r\n");
     if (hr != 0 || !fence)
     {
         SmokeAbort("ring3-d3d12-smoke", "createfence");
@@ -146,8 +179,7 @@ void __cdecl mainCRTStartup(void)
     void* heap = NULL;
     typedef long (*PFN_CreateHeap)(void*, const void*, const GUID*, void**);
     hr = ((PFN_CreateHeap)dev_vt[14])(dev, &hd, NULL, &heap);
-    SmokeOut("[d3d12_smoke] CreateDescriptorHeap  = ");
-    SmokeExpect((hr == 0 && heap), "PASS\r\n", "FAIL\r\n");
+    SmokeCheck("[d3d12_smoke] CreateDescriptorHeap  = ", (hr == 0 && heap), "PASS\r\n", "FAIL\r\n");
     if (hr != 0 || !heap)
     {
         SmokeAbort("ring3-d3d12-smoke", "createheap");
@@ -156,8 +188,7 @@ void __cdecl mainCRTStartup(void)
     /* slot 15 = GetDescriptorHandleIncrementSize(type) */
     typedef UINT (*PFN_GetInc)(void*, UINT);
     UINT inc = ((PFN_GetInc)dev_vt[15])(dev, 2);
-    SmokeOut("[d3d12_smoke] GetDescIncSize        = ");
-    SmokeExpect((inc != 0), "PASS\r\n", "FAIL\r\n");
+    SmokeCheck("[d3d12_smoke] GetDescIncSize        = ", (inc != 0), "PASS\r\n", "FAIL\r\n");
 
     /* slot 27 = CreateCommittedResource(props, flags, desc, state, optClear, riid, **out) */
     HeapProps hp = {1, 0, 0, 0, 0}; /* DEFAULT */
@@ -176,8 +207,7 @@ void __cdecl mainCRTStartup(void)
     void* res = NULL;
     typedef long (*PFN_CreateRes)(void*, const void*, UINT, const void*, UINT, const void*, const GUID*, void**);
     hr = ((PFN_CreateRes)dev_vt[27])(dev, &hp, 0, &rd, 4 /*RENDER_TARGET*/, NULL, NULL, &res);
-    SmokeOut("[d3d12_smoke] CreateCommittedRes    = ");
-    SmokeExpect((hr == 0 && res), "PASS\r\n", "FAIL\r\n");
+    SmokeCheck("[d3d12_smoke] CreateCommittedRes    = ", (hr == 0 && res), "PASS\r\n", "FAIL\r\n");
     if (hr != 0 || !res)
     {
         SmokeAbort("ring3-d3d12-smoke", "createcommittedres");
@@ -187,8 +217,7 @@ void __cdecl mainCRTStartup(void)
     void** heap_vt = *(void***)heap;
     typedef SIZE_T (*PFN_GetCPUStart)(void*);
     SIZE_T cpu_handle = ((PFN_GetCPUStart)heap_vt[9])(heap);
-    SmokeOut("[d3d12_smoke] Heap::GetCPUStart     = ");
-    SmokeExpect((cpu_handle != 0), "PASS\r\n", "FAIL\r\n");
+    SmokeCheck("[d3d12_smoke] Heap::GetCPUStart     = ", (cpu_handle != 0), "PASS\r\n", "FAIL\r\n");
 
     /* slot 20 = CreateRenderTargetView(resource, desc, cpu_handle) */
     typedef void (*PFN_CreateRTV)(void*, void*, const void*, SIZE_T);
@@ -208,8 +237,7 @@ void __cdecl mainCRTStartup(void)
     void* rootsig = NULL;
     typedef long (*PFN_CreateRS)(void*, UINT, const void*, SIZE_T, const GUID*, void**);
     hr = ((PFN_CreateRS)dev_vt[16])(dev, 0, rootsig_blob, sizeof(rootsig_blob), NULL, &rootsig);
-    SmokeOut("[d3d12_smoke] CreateRootSignature   = ");
-    SmokeExpect((hr == 0 && rootsig), "PASS\r\n", "FAIL\r\n");
+    SmokeCheck("[d3d12_smoke] CreateRootSignature   = ", (hr == 0 && rootsig), "PASS\r\n", "FAIL\r\n");
     if (hr != 0 || !rootsig)
     {
         SmokeAbort("ring3-d3d12-smoke", "createrootsig");
@@ -243,8 +271,7 @@ void __cdecl mainCRTStartup(void)
     vb_desc.Layout = 1; /* ROW_MAJOR */
     void* vb_res = NULL;
     hr = ((PFN_CreateRes)dev_vt[27])(dev, &hp_upload, 0, &vb_desc, 0, NULL, NULL, &vb_res);
-    SmokeOut("[d3d12_smoke] CreateBufRes(36B)     = ");
-    SmokeExpect((hr == 0 && vb_res), "PASS\r\n", "FAIL\r\n");
+    SmokeCheck("[d3d12_smoke] CreateBufRes(36B)     = ", (hr == 0 && vb_res), "PASS\r\n", "FAIL\r\n");
     if (hr != 0 || !vb_res)
     {
         SmokeAbort("ring3-d3d12-smoke", "createbufres");
@@ -255,8 +282,7 @@ void __cdecl mainCRTStartup(void)
     typedef long (*PFN_Map)(void*, UINT, const void*, void**);
     void* mapped = NULL;
     hr = ((PFN_Map)vbres_vt[8])(vb_res, 0, NULL, &mapped);
-    SmokeOut("[d3d12_smoke] VBRes::Map            = ");
-    SmokeExpect((hr == 0 && mapped), "PASS\r\n", "FAIL\r\n");
+    SmokeCheck("[d3d12_smoke] VBRes::Map            = ", (hr == 0 && mapped), "PASS\r\n", "FAIL\r\n");
     if (hr != 0 || !mapped)
     {
         SmokeAbort("ring3-d3d12-smoke", "map");
@@ -274,38 +300,45 @@ void __cdecl mainCRTStartup(void)
     /* GetGPUVirtualAddress to populate the VB view. Slot 11. */
     typedef UINT64 (*PFN_GetGPUVA)(void*);
     UINT64 vb_va = ((PFN_GetGPUVA)vbres_vt[11])(vb_res);
-    SmokeOut("[d3d12_smoke] VBRes::GetGPUVA       = ");
-    SmokeExpect((vb_va != 0), "PASS\r\n", "FAIL\r\n");
+    SmokeCheck("[d3d12_smoke] VBRes::GetGPUVA       = ", (vb_va != 0), "PASS\r\n", "FAIL\r\n");
 
-    /* slot 10 = CreateGraphicsPipelineState(desc, riid, **out)
-     * The desc needs an InputLayout at offset 348 + topology type at 368.
-     * We zero everything else; v0 only reads those two fields. */
-    BYTE psodesc[400];
-    for (UINT i = 0; i < sizeof(psodesc); ++i)
-        psodesc[i] = 0;
-    /* InputLayout = D3D12_INPUT_LAYOUT_DESC at offset 348:
-     *   D3D12_INPUT_ELEMENT_DESC* pInputElementDescs (8)
-     *   UINT NumElements (4) */
-    BYTE ied[64];
-    for (UINT i = 0; i < sizeof(ied); ++i)
-        ied[i] = 0;
-    *(const char**)(ied + 0) = kPos;
-    *(UINT*)(ied + 12) = 6; /* DXGI_FORMAT_R32G32B32_FLOAT */
-    *(UINT*)(ied + 20) = 0;
-    *(const char**)(ied + 32) = kCol;
-    *(UINT*)(ied + 44) = 87; /* DXGI_FORMAT_B8G8R8A8_UNORM */
-    *(UINT*)(ied + 52) = 12;
-    *(const void**)(psodesc + 348) = (const void*)ied;
-    *(UINT*)(psodesc + 356) = 2;
-    *(UINT*)(psodesc + 368) = 3; /* PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE */
+    /* slot 10 = CreateGraphicsPipelineState(desc, riid, **out), with the
+     * description a program built against the SDK passes. Render target 5 is
+     * not used; the junk in it must not reach the pipeline. */
+    const D3D12_INPUT_ELEMENT_DESC ied[2] = {
+        {kPos, 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, 0, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0},
+        {kCol, 0, DXGI_FORMAT_B8G8R8A8_UNORM, 0, 12, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0}};
+    static D3D12_GRAPHICS_PIPELINE_STATE_DESC psodesc; /* static: zeroed without memset */
+    psodesc.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+    psodesc.BlendState.RenderTarget[5].SrcBlend = (D3D12_BLEND)0x5A5A5A5A;
+    psodesc.BlendState.RenderTarget[5].DestBlend = (D3D12_BLEND)0x5A5A5A5A;
+    psodesc.SampleMask = 0xFFFFFFFFu;
+    psodesc.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+    psodesc.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+    psodesc.InputLayout.pInputElementDescs = ied;
+    psodesc.InputLayout.NumElements = 2;
+    psodesc.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+    psodesc.NumRenderTargets = 1;
+    psodesc.RTVFormats[0] = DXGI_FORMAT_B8G8R8A8_UNORM;
+    psodesc.SampleDesc.Count = 1;
     void* pso = NULL;
     typedef long (*PFN_CreateGPSO)(void*, const void*, const GUID*, void**);
-    hr = ((PFN_CreateGPSO)dev_vt[10])(dev, psodesc, NULL, &pso);
-    SmokeOut("[d3d12_smoke] CreateGraphicsPSO     = ");
-    SmokeExpect((hr == 0 && pso), "PASS\r\n", "FAIL\r\n");
+    hr = ((PFN_CreateGPSO)dev_vt[10])(dev, &psodesc, NULL, &pso);
+    SmokeCheck("[d3d12_smoke] CreateGraphicsPSO     = ", (hr == 0 && pso), "PASS\r\n", "FAIL\r\n");
     if (hr != 0 || !pso)
     {
         SmokeAbort("ring3-d3d12-smoke", "createpso");
+    }
+
+    /* slot 7 = GetDevice: the parent device, with a reference. */
+    {
+        typedef long (*PFN_GetDevice)(void*, const GUID*, void**);
+        typedef unsigned long (*PFN_DevRelease)(void*);
+        void* parent = NULL;
+        hr = ((PFN_GetDevice)(*(void***)pso)[7])(pso, &kIidDevice, &parent);
+        SmokeCheck("[d3d12_smoke] PSO::GetDevice        = ", hr == 0 && parent == dev, "PASS\r\n", "FAIL\r\n");
+        if (parent)
+            ((PFN_DevRelease)dev_vt[2])(parent);
     }
 
     /* List record sequence:
@@ -341,8 +374,7 @@ void __cdecl mainCRTStartup(void)
     /* slot 9 = Close */
     typedef long (*PFN_Close)(void*);
     hr = ((PFN_Close)list_vt[9])(list);
-    SmokeOut("[d3d12_smoke] List::Close           = ");
-    SmokeExpect((hr == 0), "PASS\r\n", "FAIL\r\n");
+    SmokeCheck("[d3d12_smoke] List::Close           = ", (hr == 0), "PASS\r\n", "FAIL\r\n");
 
     /* Queue vtable: slot 10 = ExecuteCommandLists, slot 14 = Signal */
     void** q_vt = *(void***)queue;
@@ -353,15 +385,13 @@ void __cdecl mainCRTStartup(void)
 
     typedef long (*PFN_Signal)(void*, void*, UINT64);
     hr = ((PFN_Signal)q_vt[14])(queue, fence, 1);
-    SmokeOut("[d3d12_smoke] Queue::Signal(fence,1)= ");
-    SmokeExpect((hr == 0), "PASS\r\n", "FAIL\r\n");
+    SmokeCheck("[d3d12_smoke] Queue::Signal(fence,1)= ", (hr == 0), "PASS\r\n", "FAIL\r\n");
 
     /* Fence vtable: slot 8 = GetCompletedValue */
     void** f_vt = *(void***)fence;
     typedef UINT64 (*PFN_GetVal)(void*);
     UINT64 v = ((PFN_GetVal)f_vt[8])(fence);
-    SmokeOut("[d3d12_smoke] Fence::GetVal         = ");
-    SmokeExpect((v == 1), "PASS\r\n", "FAIL\r\n");
+    SmokeCheck("[d3d12_smoke] Fence::GetVal         = ", (v == 1), "PASS\r\n", "FAIL\r\n");
 
     /* Release */
     typedef unsigned long (*PFN_Rel)(void*);

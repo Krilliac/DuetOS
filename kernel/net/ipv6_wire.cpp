@@ -255,6 +255,73 @@ u64 LifetimeSecsToDeadline(u64 now_tick, u32 secs)
     return SaturatingAdd(now_tick, delta_ticks);
 }
 
+// RFC 4862 §5.5.3 (a) to (c): whether a prefix option takes part in address autoconfiguration at all.
+bool PioIsForAutoconfiguration(const RaPrefixInfo& pio)
+{
+    return pio.autonomous && pio.prefix_len == 64u && pio.preferred_lifetime <= pio.valid_lifetime &&
+           !IsLinkLocalAddress(pio.prefix) && !IsMulticastAddress(pio.prefix) && !IsUnspecifiedAddress(pio.prefix);
+}
+
+i32 SlaacFindAddress(const SlaacInterfaceState& st, const Ipv6Address& address)
+{
+    for (u32 i = 0u; i < kSlaacTableSlots; ++i)
+    {
+        if (st.addresses[i].in_use && Ipv6AddressEqual(st.addresses[i].address, address))
+        {
+            return static_cast<i32>(i);
+        }
+    }
+    return -1;
+}
+
+// Whether this RA may use the place beyond kMaxSlaacAddresses (see SlaacTable::ApplyRa): it is a default router's, and
+// no prefix that it announces as preferred is configured. Who sent it is not asked, because the source address of an
+// unauthenticated RA can be forged: counting what "this router" holds would let a forger use up the router's claim.
+bool SlaacRaMayUseLastPlace(const SlaacInterfaceState& st, const MacAddress& iface_mac, const RouterAdvertisement& ra)
+{
+    if (ra.router_lifetime == 0u)
+    {
+        return false;
+    }
+    for (u32 i = 0u; i < ra.prefix_count && i < kMaxRaPrefixes; ++i)
+    {
+        const RaPrefixInfo& pio = ra.prefixes[i];
+        if (PioIsForAutoconfiguration(pio) && pio.preferred_lifetime != 0u &&
+            SlaacFindAddress(st, DeriveSlaacAddress(pio.prefix, iface_mac)) >= 0)
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+// The slot for a new address, or -1. When every slot is taken, the newest address goes: it can only have come in
+// through the last place, since a table with fewer than kMaxSlaacAddresses others would still have had a free slot.
+i32 SlaacSlotForNewAddress(const SlaacInterfaceState& st, bool may_use_last_place)
+{
+    u32 live = 0u;
+    u32 newest = 0u;
+    i32 free_slot = -1;
+    for (u32 i = 0u; i < kSlaacTableSlots; ++i)
+    {
+        if (!st.addresses[i].in_use)
+        {
+            free_slot = (free_slot < 0) ? static_cast<i32>(i) : free_slot;
+            continue;
+        }
+        ++live;
+        if (st.addresses[i].install_seq > st.addresses[newest].install_seq)
+        {
+            newest = i;
+        }
+    }
+    if (live >= kMaxSlaacAddresses && !may_use_last_place)
+    {
+        return -1;
+    }
+    return (free_slot >= 0) ? free_slot : static_cast<i32>(newest);
+}
+
 bool Prefix64Equal(const Ipv6Address& a, const Ipv6Address& b)
 {
     for (u32 i = 0u; i < 8u; ++i)
@@ -265,6 +332,29 @@ bool Prefix64Equal(const Ipv6Address& a, const Ipv6Address& b)
         }
     }
     return true;
+}
+
+// How well a usable SLAAC address suits `dst_ip` (RFC 6724 §5, after rule 3): 2 when the destination is on the
+// address's own prefix (rule 8 for an on-link peer), 1 when the prefix was announced by the default router that
+// carries everything else (rule 5.5), 0 otherwise.
+u32 SlaacSourceRank(const SlaacInterfaceState& st, const SlaacAddressEntry& e, const Ipv6Address& dst_ip, u64 now_tick)
+{
+    if (Prefix64Equal(e.prefix, dst_ip))
+    {
+        return 2u;
+    }
+    const bool router_in_use = st.has_default_router && now_tick < st.router_until_tick;
+    return (router_in_use && Ipv6AddressEqual(e.router_ip, st.default_router_ip)) ? 1u : 0u;
+}
+
+// Between two prefixes of the router in use, the one that it announced last: a prefix that it was made to announce once,
+// by a forged RA, loses to those that it keeps announcing.
+bool SlaacBetterSource(const SlaacInterfaceState& st, const SlaacAddressEntry& e, const SlaacAddressEntry& best,
+                       const Ipv6Address& dst_ip, u64 now_tick)
+{
+    const u32 rank = SlaacSourceRank(st, e, dst_ip, now_tick);
+    const u32 best_rank = SlaacSourceRank(st, best, dst_ip, now_tick);
+    return rank > best_rank || (rank == 1u && best_rank == 1u && e.announced_ra > best.announced_ra);
 }
 
 bool IsLoopbackOrV4Loopback(const Ipv6Address& a)
@@ -1155,63 +1245,74 @@ bool SlaacTable::ApplyRa(u32 iface_index, const MacAddress& iface_mac, const Rou
     }
 
     // Autonomous SLAAC address derivation from /64 PIOs (RFC 4862 §5.5.3).
+    for (SlaacAddressEntry& e : st.addresses)
+    {
+        if (e.in_use && now_tick >= e.valid_until_tick)
+        {
+            e = SlaacAddressEntry{};
+        }
+    }
+    bool may_use_last_place = SlaacRaMayUseLastPlace(st, iface_mac, ra);
     for (u32 i = 0u; i < ra.prefix_count && i < kMaxRaPrefixes; ++i)
     {
         const RaPrefixInfo& pio = ra.prefixes[i];
-        if (!pio.autonomous || pio.prefix_len != 64u || pio.preferred_lifetime > pio.valid_lifetime)
+        if (!PioIsForAutoconfiguration(pio))
         {
             continue;
         }
-        if (IsLinkLocalAddress(pio.prefix) || IsMulticastAddress(pio.prefix) || IsUnspecifiedAddress(pio.prefix))
-        {
-            continue;
-        }
-
         const Ipv6Address derived = DeriveSlaacAddress(pio.prefix, iface_mac);
-        i32 existing = -1;
-        i32 free_slot = -1;
-        for (u32 s = 0u; s < kMaxSlaacAddresses; ++s)
+        const i32 existing = SlaacFindAddress(st, derived);
+        if (existing >= 0)
         {
-            SlaacAddressEntry& e = st.addresses[s];
-            if (e.in_use && now_tick >= e.valid_until_tick)
+            SlaacAddressEntry& e = st.addresses[static_cast<u32>(existing)];
+            // RFC 4862 §5.5.3 (e): the preferred lifetime is always taken, so a withdrawn prefix is deprecated at
+            // once. The valid lifetime may only grow, or shrink to two hours, because the RA is not authenticated.
+            const u64 advertised = LifetimeSecsToDeadline(now_tick, pio.valid_lifetime);
+            const u64 two_hours = LifetimeSecsToDeadline(now_tick, kSlaacTwoHoursSecs);
+            if (pio.valid_lifetime > kSlaacTwoHoursSecs || advertised > e.valid_until_tick)
             {
-                e = SlaacAddressEntry{};
+                e.valid_until_tick = advertised;
+                e.valid_lifetime_s = pio.valid_lifetime;
             }
-            if (e.in_use && Ipv6AddressEqual(e.address, derived))
+            else if (e.valid_until_tick > two_hours)
             {
-                existing = static_cast<i32>(s);
-                break;
+                e.valid_until_tick = two_hours;
+                e.valid_lifetime_s = kSlaacTwoHoursSecs;
             }
-            if (!e.in_use && free_slot < 0)
+            e.preferred_until_tick = LifetimeSecsToDeadline(now_tick, pio.preferred_lifetime);
+            e.preferred_lifetime_s = pio.preferred_lifetime;
+            e.on_link = pio.on_link;
+            if (ra.router_lifetime > 0u)
             {
-                free_slot = static_cast<i32>(s);
+                e.router_ip = ra.router_ip;
+                e.announced_ra = st.ra_accepted;
             }
+            continue;
         }
 
         if (pio.valid_lifetime == 0u)
         {
-            if (existing >= 0)
-            {
-                st.addresses[static_cast<u32>(existing)] = SlaacAddressEntry{};
-            }
             continue;
         }
-
-        const i32 target_slot = (existing >= 0) ? existing : free_slot;
-        if (target_slot < 0)
+        const bool preferred = pio.preferred_lifetime != 0u;
+        const i32 slot = SlaacSlotForNewAddress(st, may_use_last_place && preferred);
+        if (slot < 0)
         {
-            continue; // Bounded at kMaxSlaacAddresses (4); do not evict active prefixes.
+            continue;
         }
+        may_use_last_place = may_use_last_place && !preferred;
 
-        SlaacAddressEntry& dst = st.addresses[static_cast<u32>(target_slot)];
+        SlaacAddressEntry& dst = st.addresses[static_cast<u32>(slot)];
         dst.in_use = true;
         dst.address = derived;
         dst.prefix = pio.prefix;
+        dst.router_ip = ra.router_ip;
+        dst.announced_ra = st.ra_accepted;
         dst.prefix_len = pio.prefix_len;
         dst.on_link = pio.on_link;
         dst.valid_lifetime_s = pio.valid_lifetime;
         dst.preferred_lifetime_s = pio.preferred_lifetime;
-        dst.installed_tick = now_tick;
+        dst.install_seq = ++st.installs;
         dst.valid_until_tick = LifetimeSecsToDeadline(now_tick, pio.valid_lifetime);
         dst.preferred_until_tick = LifetimeSecsToDeadline(now_tick, pio.preferred_lifetime);
     }
@@ -1247,7 +1348,7 @@ bool SlaacTable::HasAddress(u32 iface_index, const Ipv6Address& ip, u64 now_tick
         return false;
     }
     const SlaacInterfaceState& st = ifaces[iface_index];
-    for (u32 i = 0u; i < kMaxSlaacAddresses; ++i)
+    for (u32 i = 0u; i < kSlaacTableSlots; ++i)
     {
         const SlaacAddressEntry& e = st.addresses[i];
         if (e.in_use && now_tick < e.valid_until_tick && Ipv6AddressEqual(e.address, ip))
@@ -1266,7 +1367,7 @@ u32 SlaacTable::SnapshotAddresses(u32 iface_index, u64 now_tick, SlaacAddressEnt
     }
     const SlaacInterfaceState& st = ifaces[iface_index];
     u32 count = 0u;
-    for (u32 i = 0u; i < kMaxSlaacAddresses && count < max_entries; ++i)
+    for (u32 i = 0u; i < kSlaacTableSlots && count < max_entries; ++i)
     {
         const SlaacAddressEntry& e = st.addresses[i];
         if (e.in_use && now_tick < e.valid_until_tick)
@@ -1292,25 +1393,18 @@ bool SlaacTable::SelectSourceAddress(u32 iface_index, const Ipv6Address& dst_ip,
     const SlaacInterfaceState& st = ifaces[iface_index];
     const SlaacAddressEntry* preferred_any = nullptr;
     const SlaacAddressEntry* valid_any = nullptr;
-    for (u32 i = 0u; i < kMaxSlaacAddresses; ++i)
+    for (u32 i = 0u; i < kSlaacTableSlots; ++i)
     {
         const SlaacAddressEntry& e = st.addresses[i];
         if (!e.in_use || now_tick >= e.valid_until_tick)
         {
             continue;
         }
-        if (Prefix64Equal(e.prefix, dst_ip))
+        // RFC 6724 §5: avoiding a deprecated address (rule 3) comes before the prefix rules (5.5 and 8).
+        const SlaacAddressEntry*& best = (now_tick < e.preferred_until_tick) ? preferred_any : valid_any;
+        if (best == nullptr || SlaacBetterSource(st, e, *best, dst_ip, now_tick))
         {
-            *out_src = e.address;
-            return true;
-        }
-        if (now_tick < e.preferred_until_tick && preferred_any == nullptr)
-        {
-            preferred_any = &e;
-        }
-        if (valid_any == nullptr)
-        {
-            valid_any = &e;
+            best = &e;
         }
     }
     if (preferred_any != nullptr)
@@ -1351,7 +1445,7 @@ u32 SlaacTable::Age(u64 now_tick)
             st.router_until_tick = 0u;
             ++expired;
         }
-        for (u32 s = 0u; s < kMaxSlaacAddresses; ++s)
+        for (u32 s = 0u; s < kSlaacTableSlots; ++s)
         {
             SlaacAddressEntry& e = st.addresses[s];
             if (e.in_use && now_tick >= e.valid_until_tick)
@@ -1771,6 +1865,18 @@ void GlobalNdpReset()
 {
     NdpLockGuard guard(g_ndp_lock);
     g_global_ndp_cache.Reset();
+}
+
+void GlobalNdpResetInterface(u32 iface_index)
+{
+    NdpLockGuard guard(g_ndp_lock);
+    for (NdpEntry& e : g_global_ndp_cache.entries)
+    {
+        if (e.in_use && e.iface_index == iface_index)
+        {
+            e = NdpEntry{};
+        }
+    }
 }
 
 bool GlobalNdpLookup(u32 iface_index, const Ipv6Address& ip, u64 now_tick, NdpEntry* out_entry)

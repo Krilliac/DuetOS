@@ -406,6 +406,7 @@ void IdleWakeSelfTest()
             SchedSleepTicks(1);
         __atomic_store_n(&g_poll_cpus, 0u, __ATOMIC_RELEASE);
     }
+    r.out_of_time = pinned && __atomic_load_n(&pp.sides_done, __ATOMIC_ACQUIRE) != 2u;
     __atomic_store_n(&pp.stop, true, __ATOMIC_RELEASE);
 
     r.rounds = __atomic_load_n(&pp.rounds_done, __ATOMIC_ACQUIRE);
@@ -442,6 +443,8 @@ void IdleWakeSelfTest()
         arch::SerialWriteHex(pp.slow_rounds);
         arch::SerialWrite(" ticks=");
         arch::SerialWriteHex(arch::TimerTicks() - begin);
+        if (r.out_of_time)
+            arch::SerialWrite(" out-of-time");
         arch::SerialWrite("\n");
     }
     if (!ok)

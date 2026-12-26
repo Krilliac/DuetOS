@@ -12,6 +12,7 @@
 // so the existing if/else dispatch chain keeps reading like the
 // in-TU layout the file used to have.
 
+#include "fs/tmpfs.h"
 #include "security/auth.h"
 #include "shell/shell_command_table.h"
 #include "shell/shell_config_table.h"
@@ -28,6 +29,11 @@ enum Cap : u32;
 struct Process;
 } // namespace duetos::core
 #endif
+
+namespace duetos::fs
+{
+struct VfsNode;
+} // namespace duetos::fs
 
 namespace duetos::fs::fat32
 {
@@ -134,6 +140,11 @@ inline bool ShellAliasNameValid(const char* name)
 /// Which console the running line came from (Serial for the COM1 pump,
 /// Remote for drsh, Local otherwise). Defined in shell_security.cpp.
 duetos::core::AuthChannel ShellLineChannel();
+
+/// The desktop turn that a program started by this line belongs to; 0 on a
+/// serial or remote line: those are not the desktop's (proc/desktop_turn.h).
+/// Read it before the program is loaded.
+u64 ShellDesktopTurn();
 /// The running line owns the open session (one is open AND it was opened on
 /// this line's console). `out` (optional) receives the same snapshot.
 bool ShellLineOwnsSession(duetos::core::AuthSessionSnapshot* out);
@@ -527,16 +538,20 @@ bool ParseU16Decimal(const char* s, u16* out);
 bool ParseHex32(const char* s, u32* out);
 
 // ---------------------------------------------------------------
-// Filesystem I/O helpers (shell_fsio.cpp). Read-only helpers
-// that handle the standard "fetch file body into a stack buffer
-// + walk lines" pattern shared by every shell command that
-// processes file content.
+// Filesystem I/O helpers (shell_fsio.cpp).
 //
-// ReadFileToBuf returns the number of bytes copied (capped at
-// `cap`) or u32(-1) if the path doesn't resolve. Resolves tmpfs
-// directly and everything else through the cross-mount
-// `VfsResolve` (ramfs, FAT32 /disk/<n> + /fat alias, DuetFS).
-// Never dereferences a nullptr buf.
+// A command either acts on a whole file or says why not and sets
+// `$?`. Two ways to get the bytes:
+//   - ShellStreamFile hands the file to a sink piece by piece, any
+//     size (hashes, counts, dumps, head, grep).
+//   - ShellFileBody holds the whole file on the heap up to a limit,
+//     for a command that needs it in one piece (sort, readelf, ...).
+//
+// ReadFileToBuf is for a caller with a small fixed buffer: it clamps
+// silently at `cap`, so only motd, truncate (/tmp only, whose files
+// fit) and cp (asks for one byte more than it takes) may use it.
+// Returns the bytes copied, or u32(-1) if the path doesn't resolve or
+// the read failed. Never dereferences a nullptr buf.
 //
 // SliceLines walks `scratch[0..n)` and populates parallel
 // `offs[]`/`lens[]` arrays — one entry per line, excluding the
@@ -550,6 +565,116 @@ u32 ReadFileToBuf(const char* path, char* buf, u32 cap);
 bool ShellStreamFat32(const duetos::fs::fat32::Volume* v, const duetos::fs::fat32::DirEntry* e,
                       bool (*cb)(const u8* data, u64 len, void* ctx), void* ctx, bool* stopped);
 u32 SliceLines(const char* scratch, u32 n, u32* offs, u32* lens, u32 cap);
+
+// Takes the next piece of a file; false = the sink wants no more. The piece is
+// only valid during the call.
+using ShellSinkFn = bool (*)(const u8* data, u64 len, void* ctx);
+
+enum class ShellReadStatus : u8
+{
+    Ok,      // the whole file, or all the sink wanted of it
+    Stopped, // Ctrl+C: "^C" is printed and `$?` is 130
+    NotFound,
+    IsDirectory,
+    IoError,         // the volume failed or the file ends before its size; what the sink got is not the file
+    TooBigForDevice, // exFAT / ext4 / NTFS metadata claims more than the device holds; nothing was read
+};
+
+// Where a bare path (no mount prefix) is looked up first.
+enum class ShellLookup : u8
+{
+    MountTable,   // as `cat` does; what `source`, `exec` and `man` must do (no disk file replaces /etc/...)
+    Fat32RootDir, // FAT32 volume 0 first (sha256sum, wc, crc32, ...), then the mount table
+};
+
+// Stream a resolved file to `sink` (shell_filesystem.cpp). Checks Ctrl+C before
+// every piece; the size is not a limit, so a sink that collects must bound
+// itself. Task context. FAT32 calls the sink while holding that volume's
+// Fat32VolumeGuard (a sleeping mutex): a sink may take only leaf spinlocks,
+// never a sleeping lock. ShellStopRequested's hook may take spinlocks only (the
+// drsh hook goes through the socket and TCP locks), never block or print.
+ShellReadStatus VfsStreamNode(const duetos::fs::VfsNode& n, ShellSinkFn sink, void* ctx);
+// One FAT32 file to `sink`. A chain that ends before the size is IoError.
+ShellReadStatus ShellStreamFat32File(const duetos::fs::fat32::Volume* v, const duetos::fs::fat32::DirEntry* e,
+                                     ShellSinkFn sink, void* ctx);
+// Any path a command takes: /tmp, then (`lookup`) FAT32 volume 0, then every
+// mount. The caller has passed the FsRead gate.
+ShellReadStatus ShellStreamFile(const char* path, ShellSinkFn sink, void* ctx, ShellLookup lookup);
+// "<CMD>: NO SUCH FILE | IS A DIRECTORY | I/O ERROR: <path>" and `$?` = 1.
+// Silent for Ok and Stopped.
+void ShellReportRead(const char* cmd, const char* path, ShellReadStatus status);
+
+// Largest file a command that needs the whole body takes.
+inline constexpr u32 kShellFileMax = duetos::fs::kTmpFsPrivateContentMax;
+
+enum class ShellAppend : u8
+{
+    Ok,
+    TooLarge,
+    NoMemory,
+};
+
+/// A file body on the heap. Owns its buffer (wiped before it is freed: a pipe
+/// file may hold anything a command printed); not copyable or movable; used by
+/// one task. Grows by doubling from 4 KiB as bytes arrive, never from a size
+/// the file system claims.
+class ShellFileBody
+{
+  public:
+    ShellFileBody() = default;
+    ~ShellFileBody();
+    ShellFileBody(const ShellFileBody&) = delete;
+    ShellFileBody& operator=(const ShellFileBody&) = delete;
+
+    /// The whole of `path`, at most `max` bytes. False, with `cmd`'s message
+    /// printed and `$?` set, when it cannot be had; the contents then mean
+    /// nothing. After true, Data() is not null even for an empty file.
+    bool Load(const char* cmd, const char* path, u32 max, ShellLookup lookup);
+    /// Append, keeping the total at or below `max`. Unchanged unless Ok.
+    ShellAppend Append(const u8* data, u64 len, u32 max);
+    void Clear() { m_size = 0; }
+
+    const u8* Data() const { return m_data; }
+    const char* Text() const { return reinterpret_cast<const char*>(m_data); }
+    u32 Size() const { return m_size; }
+
+  private:
+    u8* m_data = nullptr;
+    u32 m_capacity = 0;
+    u32 m_size = 0;
+};
+
+// Print text[0..n), asking for Ctrl+C every 512 bytes. False when stopped.
+bool ShellPrintBytes(const char* text, u32 n);
+
+// Most lines a command that keeps a table of them takes.
+inline constexpr u32 kShellMaxLines = 4096;
+
+/// The lines of a text as SliceLines gives them, on the heap. Owns the table,
+/// not the text; not copyable; used by one task.
+class ShellLineTable
+{
+  public:
+    ShellLineTable() = default;
+    ~ShellLineTable();
+    ShellLineTable(const ShellLineTable&) = delete;
+    ShellLineTable& operator=(const ShellLineTable&) = delete;
+
+    /// False, with `cmd`'s message printed and `$?` = 1, above kShellMaxLines
+    /// lines or without memory. Call once.
+    bool Build(const char* cmd, const char* path, const char* text, u32 n);
+
+    u32 Count() const { return m_count; }
+    u32 Offset(u32 i) const { return m_offs[i]; }
+    u32 Length(u32 i) const { return m_lens[i]; }
+    u32* Offsets() { return m_offs; } // for a sort: both arrays move together
+    u32* Lengths() { return m_lens; }
+
+  private:
+    u32* m_offs = nullptr; // one allocation; m_lens is its second half
+    u32* m_lens = nullptr;
+    u32 m_count = 0;
+};
 
 // ---------------------------------------------------------------
 // Networking primitives (shell_network.cpp). Pure helpers shared
@@ -964,7 +1089,11 @@ void CmdLsmod();
 void CmdMkfs(u32 argc, char** argv);
 void CmdMkfsDuetfs(u32 argc, char** argv);
 void CmdFstrim(u32 argc, char** argv);
+// shell_install.cpp. ShellInstallTakeLine: true when `line` answered an open
+// question of `install` (which disk, `ERASE <name>`) and must not run as a
+// command. Dispatch asks it about every top-level line.
 void CmdInstall(u32 argc, char** argv);
+bool ShellInstallTakeLine(const char* line);
 void CmdLastdump();
 
 // ---------------------------------------------------------------
@@ -1052,9 +1181,10 @@ void BenchDisk(u32 argc, char** argv);
 // the same line as their introducer (split across lines is v1).
 //
 // Scope limits (intentional):
-//   - 64 lines per script (kScriptMaxLines), 64 bytes per line
-//     (kScriptLineMax, kept fixed to bound CmdSource stack usage).
-//     Source files larger than that get a "TOO LONG" diagnostic.
+//   - 4096 lines per script (kScriptMaxLines), 63 characters per line
+//     (kScriptLineMax). `source` runs nothing of a script with more lines
+//     or with a longer line that is not a comment.
+//   - At most kMaxScriptBlockDepth (16, shell_depth.h) open blocks per chain.
 //   - No functions; aliases cover the common cases.
 //   - Quoting follows Dispatch (shell_tokenize.h): '...' / "..." in plain
 //     lines, in for-word lists and around a ';' in if/while/for headers.
@@ -1064,14 +1194,16 @@ void BenchDisk(u32 argc, char** argv);
 // future commands (e.g. a future `eval` or REPL-time block) can also
 // feed the executor.
 // ---------------------------------------------------------------
-inline constexpr u32 kScriptMaxLines = 64;
+inline constexpr u32 kScriptMaxLines = kShellMaxLines;
 inline constexpr u32 kScriptLineMax = 64;
 
 // Walk `body[0..body_n)` and execute it as a script. `body_lines` is
 // a parallel array of nul-terminated string pointers, length
 // `body_n`. Returns nothing — control flow is observable through
 // $? on exit and through the side effects of each Dispatch() call.
-void ScriptExecute(char (*body_lines)[kScriptLineMax], u32 body_n);
+// `open_blocks` is the calling chain's open control blocks (DispatchDepths);
+// a script that would take it past kMaxScriptBlockDepth runs nothing.
+void ScriptExecute(char (*body_lines)[kScriptLineMax], u32 body_n, u32& open_blocks);
 
 // Read `n` bytes from `scratch` and split into lines, copying each
 // into `out_lines`. Drops trailing whitespace per line. Returns the

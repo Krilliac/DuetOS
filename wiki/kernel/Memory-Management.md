@@ -46,13 +46,14 @@ Bitmap-backed, one bit per 4 KiB frame.
 
 | Counter | Meaning |
 |---------|---------|
-| `TotalFrames()` | RAM the allocator manages: below the 1 GiB direct-map ceiling, holes in the address space left out |
+| `TotalFrames()` | RAM the allocator manages, holes in the address space left out |
 | `FreeFramesCount()` | the part of it an allocation can get right now |
 | `InstalledFrames()` | all RAM fitted, reachable or not. For showing the user only, never a budget |
+| `LowTotalFrames()`, `LowFreeFramesCount()` | the same two figures for the first 1 GiB |
 
 `total - free` is therefore always memory in use, and `free / total` a true
-pressure figure. On a 4 GiB machine the total is 1023 MiB and the fitted figure
-4091 MiB; System Monitor and `mem` show the fitted figure when it is larger.
+pressure figure. On a 4 GiB machine the total is about 4 MiB below the fitted
+figure of 4091 MiB: only whole 2 MiB pieces of RAM above 1 GiB are used.
 `SystemMemoryStatsRead()` (`kheap.h`) is the byte-level view built on the same
 three counters. Host test: `test_mm_ram_accounting`, which runs the real
 allocator on fake 512 MiB to 8 GiB maps through `tests/host/mm_host_world.h`.
@@ -124,12 +125,83 @@ map and keeps its reservation disjoint from `_kernel_start_phys.._kernel_end_phy
 The kernel runs at `0xFFFFFFFF80000000` (the canonical higher half).
 The first 1 GiB of physical RAM is aliased through that base via 2 MiB
 PS pages — the **direct map**. `PhysToVirt` / `VirtToPhys` convert
-within that window and panic on out-of-range input.
+within that window and the high map below, and panic on anything else.
 
 ```
 0xFFFFFFFF80000000 .. 0xFFFFFFFFC0000000   higher-half direct map (1 GiB)
 0xFFFFFFFFC0000000 .. 0xFFFFFFFFE0000000   kernel MMIO arena (512 MiB)
+0xFFFF888000000000 + P                     high map: RAM at P >= 1 GiB (up to 512 GiB)
 ```
+
+### Low and high memory
+
+The first 1 GiB is **low** memory, all RAM above it is **high** memory.
+`PagingMapHighMemory()` (`kernel/mm/paging.cpp`, layout in `mm/high_map.h`)
+maps high RAM in `PML4[273]`, writable and never executable, with 1 GiB pages
+if the CPU has them and 2 MiB pages if not. It runs before the first address
+space exists, because each one copies the kernel half of the PML4. Only 2 MiB
+pieces that are RAM throughout are mapped, so device memory never gets a
+cacheable alias. `PhysToVirt` / `VirtToPhys` pick the right map; an address in
+neither panics.
+
+| Entry point | Returns |
+|---|---|
+| `AllocateUserFrame()` | high first, then low, but never the last 1/16 of low memory |
+| every other allocator call | low only |
+
+User pages (program images, stacks, `mmap`, `VirtualAlloc`, Win32 heaps, shared
+memory) and cached file pages use `AllocateUserFrame()`. Page tables, kernel
+stacks, the kernel heap and DMA buffers stay low, so a device with 32-bit
+addresses never sees a high frame. `TryVirtToPhys` answers only for low memory:
+the block layer uses it to decide between direct DMA and its bounce buffer, so
+a disk read into a high page is copied once.
+
+Sharer counts (`mm/page_ref`) sit in 128 KiB heap chunks, one per 128 MiB of
+physical memory, allocated when a frame in that range is first shared.
+
+Proof: host tests `test_mm_high_alias` and `test_mm_high_frames`;
+`tools/test/high-memory-smoke.sh` can boot 512 MiB to 8 GiB, commits up to
+1.5 GiB over eight address spaces, reads it back and checks that every frame
+returns. Only its 2 GiB leg has been run on this code (2026-12-24, TCG): no boot
+has yet used frames above 4 GiB, 1 GiB leaves or KPTI with the high map.
+
+## Memory reclaim
+
+`kernel/mm/reclaim.{h,cpp}` keeps a list of caches that can give memory back.
+`main.cpp` registers them in this order:
+
+| Cache | Gives back | Keeps |
+|---|---|---|
+| wallpaper | the backdrop of a theme that is no longer shown | the one on the screen |
+| DLL cache | file copies no image uses, oldest first | copies whose DLL is loaded in a process |
+| page cache | clean pages mapped nowhere | dirty, mapped or in writeback |
+
+After them, empty kernel heap memory returns to the frame allocator. Reclaim
+runs at three points:
+
+- The `kreclaim` thread checks once a second, or every 250 ms while less than
+  1/8 of low memory is free. When free memory, low or total, is under 1/12 of
+  low memory it reclaims until 1/8 is free.
+- `AllocateUserFrame()` reclaims before it reports that no frame is left. This
+  covers user commit, `mmap` and page-cache fills.
+- Page-table allocation, DLL loads and program loads (`KMallocReclaim`) do the
+  same.
+
+An allocation that reclaims goes on, cache after cache, until it can have what
+it asked for or no cache gives anything more. Bytes freed into the kernel heap
+do not count for a caller that needs a frame: only a heap run that is empty as a
+whole turns into frames.
+
+An image holds one reference on the cached file copy of a side-by-side DLL.
+`DllUnload`, a failed spawn or process teardown (`ProcessReleaseDllImages`)
+drops it.
+
+Reclaim does nothing in a context that may not sleep (interrupt, spinlock held,
+critical section). `ReclaimFreedBytes()` counts what it has freed; each run logs
+its share at debug level. Proof: host tests `test_mm_reclaim` and
+`test_runtime_dll_lifecycle`. `tools/test/reclaim-smoke.sh` pauses the thread,
+leaves 32 KiB free on a 512 MiB machine and starts a program, which must make the
+caches give memory back itself.
 
 ## Managed Paging API
 
@@ -587,8 +659,8 @@ slices land.
   `SlabCacheTrim` drains the magazines, finds the slabs whose every
   object is on the freelist, unlinks them under the cache lock, checks
   their freed-object poison and returns them with `KFree`, keeping one
-  spare per cache. `KernelHeapDrainBins` (the autonomic `MemReclaim`
-  action) trims the eight `kmalloc-N` caches. Normal alloc / free never
+  spare per cache. `KernelHeapDrainBins` (called by memory
+  reclaim) trims the eight `kmalloc-N` caches. Normal alloc / free never
   looks for empty slabs. Host test: `test_mm_slab_trim`.
 - **Automatic KMalloc→slab routing landed (2026-06-10)** —
   `KMalloc` calls ≤512 B route through eight `kmalloc-N` irq-safe
@@ -603,9 +675,9 @@ slices land.
   only. Boot gate: `[kmalloc-route-selftest] PASS`. See the
   [Roadmap](../reference/Roadmap.md) for the deferred real
   KASAN work.
-- **No page reclaim or compaction.** The frame allocator never evicts a
-  page that is in use. The kernel heap and its slab caches give unused
-  memory back (see Kernel Heap).
+- **No swap and no compaction.** Reclaim drops what can be rebuilt (see
+  Memory reclaim). It does not write dirty pages back to free them, and it
+  never takes a page a process has mapped.
 - **Truncate past-EOF revocation preserves COW-broken `MAP_PRIVATE` copies and
   defers write-leased pages until lease release.** `PageCacheNoteFileTruncate`
   revokes all `kPageUserFileBacked` (`MAP_SHARED` and un-broken `MAP_PRIVATE`)

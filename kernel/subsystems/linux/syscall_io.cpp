@@ -118,7 +118,8 @@ i64 FinishRegularWrite(core::Process* process, core::LinuxFdIoGuard* guard, core
     core::LinuxFdAcquiredRelease(acquired);
     if (written != 0)
     {
-        core::RecordFsWrite(process, written);
+        const bool fresh = (modified.flags & core::Process::kLinuxFdFlagFreshFile) != 0;
+        core::RecordFsChange(process, fresh ? core::FsChange::NewData : core::FsChange::Overwrite, written);
         // mtime and ctime = now for a file with a canonical Linux timestamp
         // path (including FAT32 and custom-root RamVol fds via times_path;
         // virtual /dev, /proc, devpts and cgroup fds have no stored times).

@@ -1,5 +1,6 @@
 #include "apps/files.h"
 
+#include "apps/desktop_launch.h"
 #include "apps/files_a11y.h"
 #include "apps/files_filter.h"
 #include "apps/files_job.h"
@@ -8,6 +9,7 @@
 #include "apps/imageview.h"
 #include "apps/notes.h"
 #include "apps/trash.h"
+#include "apps/user_scope.h"
 #include "arch/x86_64/serial.h"
 #include "arch/x86_64/timer.h"
 #include "diag/fix_journal.h"
@@ -22,6 +24,8 @@
 #include "drivers/video/app_widgets/widget_group.h"
 #include "drivers/video/blend_math.h"
 #include "drivers/video/chrome_text.h"
+#include "drivers/video/contrast.h"
+#include "drivers/video/ui_metrics.h"
 #include "drivers/video/framebuffer.h"
 #include "drivers/video/cursor.h"
 #include "drivers/video/dialog.h"
@@ -37,8 +41,10 @@
 #include "i18n/live_ui_hooks.h"
 #include "mm/address_space.h"
 #include "mm/kheap.h"
+#include "proc/desktop_turn.h"
 #include "proc/process.h"
 #include "proc/spawn.h"
+#include "proc/user_launch.h"
 #include "security/auth.h"
 #include "security/canary.h"
 #include "sched/sched.h"
@@ -721,7 +727,12 @@ void ApplyFilesPalette()
         if (p.aurora && i < kFilesModeBtnCount && i == static_cast<u32>(g_state.mode))
         {
             btn->bg_rgb = p.sel;
-            btn->fg_rgb = p.accent;
+            // The accent itself is too pale for text on the light themes; and
+            // under the hover and pressed washes only the body's ink reads.
+            using namespace duetos::drivers::video::app_widgets;
+            const bool washed = HasFlag(btn->state.flags, WidgetStateFlags::Hover) ||
+                                HasFlag(btn->state.flags, WidgetStateFlags::Pressed);
+            btn->fg_rgb = washed ? p.ink : duetos::drivers::video::UiAccentText(duetos::drivers::video::ThemeCurrent());
         }
     }
 
@@ -768,6 +779,23 @@ void RebindFilesBounds(u32 cx, u32 cy, u32 cw, u32 ch)
     // toolbar slot, so the flat palettes are untouched.
     const u32 rail = RailW(cw);
     const CrumbGeom crumb = CrumbGeomFor(cx, cy, cw);
+    // The 56 px slot was sized for seven 8 px cells. Under Aurora the
+    // toolbar keys are as wide as their longest word plus the control
+    // padding, so "REFRESH" is not squeezed edge to edge.
+    u32 toolbar_btn_w = kHdrBtnW;
+    if (rail != 0)
+    {
+        for (u32 i = kFilesModeBtnCount; i < kHdrBtnCount; ++i)
+        {
+            if (i == kBtnNavBack || i == kBtnNavForward)
+                continue;
+            const u32 want = duetos::drivers::video::ChromeTextMeasure(duetos::drivers::video::ChromeTextRole::Body,
+                                                                       HdrButton(i)->label) +
+                             2U * duetos::drivers::video::UiMetrics().pad_control_x;
+            if (want > toolbar_btn_w)
+                toolbar_btn_w = want;
+        }
+    }
     for (u32 i = 0; i < kHdrBtnCount; ++i)
     {
         // The breadcrumb nav pair lives in its own band, from the same
@@ -791,7 +819,8 @@ void RebindFilesBounds(u32 cx, u32 cy, u32 cw, u32 ch)
         }
         const u32 slot = (rail != 0) ? i - kFilesModeBtnCount : i;
         HdrButton(i)->align_left = false;
-        HdrButton(i)->bounds = Rect{cx + kHdrPadX + slot * (kHdrBtnW + kHdrBtnGap), cy + kHdrPadY, kHdrBtnW, kHdrBtnH};
+        HdrButton(i)->bounds =
+            Rect{cx + kHdrPadX + slot * (toolbar_btn_w + kHdrBtnGap), cy + kHdrPadY, toolbar_btn_w, kHdrBtnH};
     }
 
     auto& label = FooterLabel();
@@ -1366,19 +1395,12 @@ void RescanDuetFs()
     }
     const df::Device dev = df::DeviceForMountHandle(df::BootHandle());
     const u32 node = g_state.duet_stack[g_state.duet_depth - 1];
-    u32 start = 0;
-    for (;;)
-    {
-        df::DirEntry batch[16];
-        duetos::usize got = 0;
-        if (df::duetfs_readdir(&dev, node, start, batch, sizeof(batch) / sizeof(batch[0]), &got) != df::kStatusOk)
-            break;
-        if (got == 0)
-            break;
-        for (duetos::usize i = 0; i < got && g_state.duet_count < kFatMax; ++i)
-            g_state.duet_entries[g_state.duet_count++] = batch[i];
-        start += static_cast<u32>(got);
-    }
+    // One call: each one checks the whole directory, and the view keeps the
+    // first kFatMax entries only.
+    static_assert(kFatMax <= df::kReaddirMaxEntries);
+    duetos::usize got = 0;
+    if (df::duetfs_readdir(&dev, node, 0, g_state.duet_entries, kFatMax, &got) == df::kStatusOk)
+        g_state.duet_count = static_cast<u32>(got);
 }
 
 // ---- Mode-switch helpers (shared by toolbar trampolines + self-test)
@@ -2707,8 +2729,8 @@ void DrawCrumbText(u32 cx, u32 cy, u32 cw, const duetos::drivers::video::app_wid
         {
             const u32 bx_min = g.search.x + kCrumbPad;
             const u32 bx_right = g.search.x + g.search.w - kCrumbPad;
-            AppTextCellRight(ChromeTextRole::Caption, bx_right, bx_min, g.search.y, g.search.h, badge, p.accent,
-                             p.recess);
+            AppTextCellRight(ChromeTextRole::Caption, bx_right, bx_min, g.search.y, g.search.h, badge,
+                             duetos::drivers::video::ReadableTint(p.accent, p.recess), p.recess);
         }
     }
 }
@@ -3177,12 +3199,16 @@ bool MaybeLaunchRamfsBytes(const char* name, const duetos::u8* file_bytes, dueto
         tag[ti++] = name[ni++];
     }
     tag[ti] = '\0';
+    duetos::u64 turn = duetos::core::DesktopTurnNow();
     const duetos::u64 pid =
         is_exe
             ? duetos::core::SpawnPeFile(tag, file_bytes, file_size, UserLaunchCaps(), duetos::fs::RamfsSandboxRoot(),
-                                        kUserLaunchFrames, duetos::core::kTickBudgetSandbox)
+                                        kUserLaunchFrames, duetos::core::kTickBudgetSandbox, UserLaunchCaps(),
+                                        /*origin_volume=*/0, /*origin_path=*/nullptr, /*origin_incarnation=*/0,
+                                        &duetos::core::DesktopTurnPrepareChild, &turn)
             : duetos::core::SpawnElfFile(tag, file_bytes, file_size, UserLaunchCaps(), duetos::fs::RamfsSandboxRoot(),
-                                         kUserLaunchFrames, duetos::core::kTickBudgetSandbox);
+                                         kUserLaunchFrames, duetos::core::kTickBudgetSandbox, UserLaunchCaps(),
+                                         &duetos::core::DesktopTurnPrepareChild, &turn);
     duetos::arch::SerialWrite("[files] launch ");
     duetos::arch::SerialWrite(is_exe ? "PE" : "ELF");
     duetos::arch::SerialWrite(" name=");
@@ -3247,7 +3273,8 @@ bool MaybeLaunchFat32Entry(const duetos::fs::fat32::DirEntry& e)
     // The path also selects the side-by-side DLL directory, so a cut or
     // inexact path would load DLLs from (or launch) a different file:
     // sized for the deepest exact path, and refused rather than cut. (An
-    // ELF launch reads the listed entry directly and needs no path.)
+    // ELF launch reads the listed entry directly; without a path it only
+    // goes without its folder and data grants.)
     char origin_path[kFat32PathCap];
     const fpath::PathStatus origin_st =
         BuildFat32EntryPath(e.name, origin_path, sizeof(origin_path), /*slash_at_root=*/false);
@@ -3258,6 +3285,8 @@ bool MaybeLaunchFat32Entry(const duetos::fs::fat32::DirEntry& e)
         return true;
     }
 
+    // What the program may reach on disk: its own folder and its data folder.
+    duetos::core::UserLaunchContext launch;
     duetos::u64 pid = 0;
     if (is_exe)
     {
@@ -3266,10 +3295,12 @@ bool MaybeLaunchFat32Entry(const duetos::fs::fat32::DirEntry& e)
             duetos::drivers::video::NotifyShow("file too large to launch");
             return true;
         }
+        duetos::apps::DesktopUserLaunchInit(&launch, duetos::core::UserLaunchImage::Pe, origin_path,
+                                            e.mount_incarnation);
         pid = duetos::core::SpawnPeFromFat32(tag, /*origin_volume=*/0, origin_path, e.mount_incarnation,
                                              UserLaunchCaps(), duetos::fs::RamfsSandboxRoot(), kUserLaunchFrames,
-                                             duetos::core::kTickBudgetSandbox, UserLaunchCaps(), nullptr, nullptr,
-                                             origin_path);
+                                             duetos::core::kTickBudgetSandbox, UserLaunchCaps(),
+                                             &duetos::core::UserLaunchPrepareChild, &launch, origin_path);
     }
     else
     {
@@ -3292,8 +3323,12 @@ bool MaybeLaunchFat32Entry(const duetos::fs::fat32::DirEntry& e)
             duetos::drivers::video::NotifyShow("read failed");
             return true;
         }
+        duetos::apps::DesktopUserLaunchInit(&launch, duetos::core::UserLaunchImage::Elf,
+                                            origin_st == fpath::PathStatus::Ok ? origin_path : nullptr,
+                                            e.mount_incarnation);
         pid = duetos::core::SpawnElfFile(tag, staging, e.size_bytes, UserLaunchCaps(), duetos::fs::RamfsSandboxRoot(),
-                                         kUserLaunchFrames, duetos::core::kTickBudgetSandbox);
+                                         kUserLaunchFrames, duetos::core::kTickBudgetSandbox, UserLaunchCaps(),
+                                         &duetos::core::UserLaunchPrepareChild, &launch);
         duetos::mm::KFree(staging);
     }
     duetos::arch::SerialWrite("[files] launch ");
@@ -5702,6 +5737,16 @@ void FilesResetForLogout()
     // no admin check and the confirm checks only the session current then,
     // so one left behind the gate was committed by the next user's first 'y'.
     ClearPending();
+    // Quick Look: the inspected file's name, path and first bytes. Closed too,
+    // or the next paint would fill it again from the old selection.
+    volatile u8* ql = reinterpret_cast<volatile u8*>(&g_state.quick_look);
+    for (u32 i = 0; i < sizeof(g_state.quick_look); ++i)
+        ql[i] = 0;
+    g_state.quick_look = QuickLookState{};
+    volatile char* crumb = g_ql_cache.crumb;
+    for (u32 i = 0; i < sizeof(g_ql_cache.crumb); ++i)
+        crumb[i] = '\0';
+    g_ql_cache = QuickLookCacheKey{};
 }
 
 namespace

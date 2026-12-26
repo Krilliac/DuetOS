@@ -70,6 +70,10 @@ struct MockState
     u64 next_handle = 1u;
     u64 file_size = 64u;   // what every fake size lookup reports
     i64 write_result = -2; // -2: all of it, -1: failure, else a short count
+    bool rename_target_exists = true;
+    // The one NTFS record: the sequence it has at the moment the driver runs,
+    // which may differ from the one it had when the route looked.
+    u16 ntfs_live_sequence = 1u;
 };
 
 MockState g_mock{};
@@ -193,7 +197,20 @@ u64 RecordSandboxDenial(Cap)
 {
     return 0;
 }
-void RecordFsWrite(Process*, u64) {}
+// What the mass-overwrite guard was told (proc/authorization_context.h FsChange).
+struct FsChanges
+{
+    u64 overwritten = 0;
+    u64 fresh = 0;
+    u64 files = 0;
+};
+FsChanges g_changes;
+void RecordFsChange(Process*, FsChange kind, u64 amount)
+{
+    (kind == FsChange::ExistingFile ? g_changes.files
+     : kind == FsChange::NewData    ? g_changes.fresh
+                                    : g_changes.overwritten) += amount;
+}
 [[noreturn]] void Panic(const char*, const char*)
 {
     std::abort();
@@ -390,7 +407,7 @@ VfsNode VfsResolveForProcess(const core::Process* proc, const char* path, u64 ca
         const bool is_dir = (std::strcmp(t.backend_path, "/") == 0 || std::strcmp(t.backend_path, "/dir") == 0);
         n.duetfs_kind = is_dir ? duetfs::kKindDir : duetfs::kKindFile;
         n.duetfs_node_id = is_dir ? 1u : g_mock.duet_open_node_id;
-        n.duetfs_size_bytes = 64u;
+        n.duetfs_size_bytes = static_cast<u32>(g_mock.file_size);
     }
     return n;
 }
@@ -556,9 +573,22 @@ i64 fat32::Fat32ReadAt(const Volume*, const DirEntry*, u64, void*, u64)
 
 namespace ntfs
 {
-core::Result<void> NtfsReadFile(const Volume&, const u8*, const DataLocation&, u64, void*, u64, u64*)
+// The driver's own check, made under its lock.
+bool NamesLiveRecord(u32 expected)
 {
-    return core::Err{core::ErrorCode::IoError};
+    return expected == g_mock.ntfs_live_sequence;
+}
+core::Result<void> NtfsReadByReference(const Volume&, u64, u32 expected, u64 offset, void*, u64 len, u64* got,
+                                       u64* size)
+{
+    if (!NamesLiveRecord(expected))
+        return core::Err{core::ErrorCode::NotFound};
+    constexpr u64 kSize = 64u;
+    if (got != nullptr)
+        *got = (offset >= kSize) ? 0u : ((len < kSize - offset) ? len : kSize - offset);
+    if (size != nullptr)
+        *size = kSize;
+    return {};
 }
 const Volume* NtfsVolumeByHandle(u32)
 {
@@ -583,15 +613,19 @@ core::Result<void> NtfsLookupPath(const Volume&, const char*, DirEntry* out)
     }
     return {};
 }
-core::Result<void> NtfsCreateFile(Volume&, const char*, bool, u64* out_ref)
+core::Result<void> NtfsCreateFile(Volume&, const char*, bool, u64* out_ref, u16* out_sequence)
 {
     ++g_mock.backend_mutations;
     if (out_ref != nullptr)
         *out_ref = 25u;
+    if (out_sequence != nullptr)
+        *out_sequence = 1u;
     return {};
 }
-core::Result<void> NtfsWriteFile(Volume&, u64, u64, const void*, u64 len, u64* out_w, u64* out_sb)
+core::Result<void> NtfsWriteFile(Volume&, u64, u64, const void*, u64 len, u64* out_w, u64* out_sb, u32 expected)
 {
+    if (!NamesLiveRecord(expected))
+        return core::Err{core::ErrorCode::NotFound};
     ++g_mock.backend_mutations;
     if (out_w != nullptr)
         *out_w = len;
@@ -599,45 +633,32 @@ core::Result<void> NtfsWriteFile(Volume&, u64, u64, const void*, u64 len, u64* o
         *out_sb = 64u;
     return {};
 }
-core::Result<void> NtfsWriteFileNoHole(Volume&, u64, u64, const void*, u64 len, u64* out_w)
+core::Result<void> NtfsWriteFileNoHole(Volume&, u64, u64, const void*, u64 len, u64* out_w, u32 expected)
 {
+    if (!NamesLiveRecord(expected))
+        return core::Err{core::ErrorCode::NotFound};
     ++g_mock.backend_mutations;
     if (out_w != nullptr)
         *out_w = len;
     return {};
 }
-core::Result<void> NtfsTruncateFile(Volume&, u64, u64)
+core::Result<void> NtfsTruncateFile(Volume&, u64, u64, u32 expected)
 {
+    if (!NamesLiveRecord(expected))
+        return core::Err{core::ErrorCode::NotFound};
     ++g_mock.backend_mutations;
     return {};
 }
-core::Result<void> NtfsDeleteFile(Volume&, const char*)
+core::Result<void> NtfsDeleteFile(Volume&, const char*, u64 only_record, u16 only_sequence)
 {
+    if (only_record != 0 && !NamesLiveRecord(only_sequence))
+        return core::Err{core::ErrorCode::NotFound};
     ++g_mock.backend_mutations;
     return {};
 }
 core::Result<void> NtfsRename(Volume&, const char*, const char*)
 {
     ++g_mock.backend_mutations;
-    return {};
-}
-core::Result<void> NtfsReadMftRecord(const Volume&, u64, u8* out)
-{
-    if (out != nullptr)
-    {
-        std::memset(out, 0, 1024);
-        out[0x10] = 1;
-    }
-    return {};
-}
-core::Result<void> NtfsResolveData(const Volume&, const u8*, DataLocation* out)
-{
-    if (out != nullptr)
-    {
-        std::memset(out, 0, sizeof(*out));
-        out->valid = true;
-        out->size_bytes = 64u;
-    }
     return {};
 }
 } // namespace ntfs
@@ -902,14 +923,6 @@ u64 PathLen(const char* p)
     return p != nullptr ? std::strlen(p) : 0;
 }
 
-u16 NtfsRecordSequence(const ntfs::Volume&, u64)
-{
-    return 1u;
-}
-bool NtfsHandleRecordIsLive(const ntfs::Volume&, const core::Process::Win32FileHandle&)
-{
-    return true;
-}
 bool DuetFsHandleNodeIsLive(const core::Process::Win32FileHandle&)
 {
     return true;
@@ -927,10 +940,10 @@ bool RefreshFat32HandleEntry(const fat32::Volume*, core::Process::Win32FileHandl
 {
     return true;
 }
-bool ResolveNtfsFileSize(const ntfs::Volume&, u64, u64* out, u16 = 0)
+bool ResolveNtfsFileSize(const ntfs::Volume&, u64, u16, u64* out)
 {
     if (out != nullptr)
-        *out = 64u;
+        *out = g_mock.file_size;
     return true;
 }
 u64 HandleSize(const core::Process::Win32FileHandle&)
@@ -946,16 +959,6 @@ u64 OpenDevPtsForProcess(core::Process*, const char*, u32, u32)
 {
     return u64(-1);
 }
-
-class NtfsRecordBuffer final
-{
-  public:
-    explicit NtfsRecordBuffer(u32) {}
-    u8* data() { return m_buf; }
-
-  private:
-    u8 m_buf[ntfs::kMaxMftRecordSize] = {};
-};
 
 class HandleReservation final
 {
@@ -1021,6 +1024,13 @@ bool IsStreamHandle(core::Process*, u64 slot)
 #include "dpfr_allow_rename_endpoints.inc"
 
 } // namespace
+
+bool StatPathForProcess(core::Process*, const char*, u64* size, bool*, bool*)
+{
+    if (size != nullptr)
+        *size = g_mock.file_size;
+    return g_mock.rename_target_exists;
+}
 
 #include "dpfr_open_for_process.inc"
 #include "dpfr_read_for_process_impl.inc"
@@ -1362,6 +1372,201 @@ void TestRoutesApplyQuota()
     q::g_quota_hooks = nullptr;
 }
 
+
+void ExpectChanges(const char* what, u64 overwritten, u64 fresh, u64 files)
+{
+    const core::FsChanges c = core::g_changes;
+    core::g_changes = {};
+    if (c.overwritten != overwritten || c.fresh != fresh || c.files != files)
+        std::printf("%s: overwritten %llu, new %llu, files %llu\n", what,
+                    static_cast<unsigned long long>(c.overwritten), static_cast<unsigned long long>(c.fresh),
+                    static_cast<unsigned long long>(c.files));
+    EXPECT_EQ(c.overwritten, overwritten);
+    EXPECT_EQ(c.fresh, fresh);
+    EXPECT_EQ(c.files, files);
+}
+
+// ---------------------------------------------------------------------------
+// 6. The mass-overwrite guard is told new data from destroyed files
+// ---------------------------------------------------------------------------
+void TestGuardSeesNewDataAndDestroyedFiles()
+{
+    const u8 data[8] = {};
+    for (const char* root : {"/rw-duet", "/rw-fat", "/rw-ntfs", "/rw-rv"})
+    {
+        ResetMock();
+        core::g_changes = {};
+        core::Process proc{};
+        const std::string file = std::string(root) + "/f.txt";
+        const std::string other = std::string(root) + "/g.txt";
+
+        // A new file: all of it is new data, however much is rewritten.
+        const u64 made = CreateForProcess(&proc, file.c_str(), data, 4);
+        EXPECT_TRUE(made != u64(-1));
+        EXPECT_EQ(WriteForProcess(&proc, made, data, 8), 8u);
+        EXPECT_EQ(WriteAtForProcess(&proc, made, data, 8, 0), 8u);
+        ExpectChanges("write to a new file", 0, 20, 0);
+        EXPECT_EQ(TruncateForProcess(&proc, made, i64(10)), 0u);
+        ExpectChanges("cut a new file", 0, 0, 0);
+
+        // An existing file: one file, once per handle, and each byte.
+        const u64 old = OpenForProcess(&proc, file.c_str(), Win32FileAccessLegacy(), 0);
+        EXPECT_TRUE(old != u64(-1));
+        ExpectChanges("open", 0, 0, 0);
+        EXPECT_EQ(WriteForProcess(&proc, old, data, 0), 0u);
+        EXPECT_EQ(WriteForProcess(&proc, old, data, 8), 8u);
+        EXPECT_EQ(WriteAtForProcess(&proc, old, data, 8, 0), 8u);
+        ExpectChanges("write in place", 16, 0, 1);
+
+        // Longer or the same length destroys nothing; shorter does. Cut to
+        // nothing, the handle has an empty file to fill.
+        const u64 cut = OpenForProcess(&proc, file.c_str(), Win32FileAccessLegacy(), 0);
+        EXPECT_EQ(TruncateForProcess(&proc, cut, i64(65)), 0u);
+        EXPECT_EQ(TruncateForProcess(&proc, cut, i64(64)), 0u);
+        ExpectChanges("grow", 0, 0, 0);
+        EXPECT_EQ(TruncateForProcess(&proc, cut, i64(63)), 0u);
+        ExpectChanges("cut by one byte", 0, 0, 1);
+        EXPECT_EQ(TruncateForProcess(&proc, cut, i64(0)), 0u);
+        EXPECT_EQ(WriteForProcess(&proc, cut, data, 8), 8u);
+        ExpectChanges("cut to nothing and refill", 0, 8, 0); // counted above
+
+        // By name.
+        EXPECT_TRUE(UnlinkForProcess(&proc, file.c_str(), nullptr));
+        ExpectChanges("delete", 0, 0, 1);
+        EXPECT_TRUE(TruncateForProcess(&proc, file.c_str(), u64(0)));
+        ExpectChanges("truncate by path", 0, 0, 1);
+        EXPECT_TRUE(RenameForProcess(&proc, file.c_str(), other.c_str(), nullptr));
+        ExpectChanges("rename over a file", 0, 0, 1);
+        g_mock.rename_target_exists = false;
+        EXPECT_TRUE(RenameForProcess(&proc, file.c_str(), other.c_str(), nullptr));
+        ExpectChanges("rename to a free name", 0, 0, 0);
+    }
+
+    // A write that failed is not a change, and does not use up the handle's
+    // first one.
+    ResetMock();
+    core::Process proc{};
+    const u64 h = OpenForProcess(&proc, "/rw-fat/f.txt", Win32FileAccessLegacy(), 0);
+    g_mock.write_result = -1;
+    EXPECT_EQ(WriteForProcess(&proc, h, data, 8), u64(-1));
+    ExpectChanges("failed write", 0, 0, 0);
+    g_mock.write_result = -2;
+    EXPECT_EQ(WriteForProcess(&proc, h, data, 8), 8u);
+    ExpectChanges("write after a failed one", 8, 0, 1);
+    EXPECT_FALSE(UnlinkForProcess(&proc, "/ro-fat/f.txt", nullptr));
+    ExpectChanges("refused delete", 0, 0, 0);
+}
+
+// kernel32 CreateFileA/W makes a new file with SYS_FILE_CREATE, closes that
+// handle and opens the empty file again: the program writes through the second
+// handle. A file is judged by its size at open, whoever made it. (The close
+// has no part in it and is not done here.)
+void TestGuardJudgesAFileByItsSizeAtOpen()
+{
+    const u8 data[8] = {};
+    for (const char* root : {"/rw-duet", "/rw-fat", "/rw-ntfs", "/rw-rv"})
+    {
+        const std::string file = std::string(root) + "/new.txt";
+        for (const u64 size : {u64(0), u64(1)})
+        {
+            ResetMock();
+            core::g_changes = {};
+            core::Process proc{};
+            g_mock.file_size = 0;
+            const u64 made = CreateForProcess(&proc, file.c_str(), nullptr, 0);
+            EXPECT_TRUE(made != u64(-1));
+            g_mock.file_size = size;
+            const u64 again = OpenForProcess(&proc, file.c_str(), Win32FileAccessLegacy(), 0);
+            EXPECT_TRUE(again != u64(-1));
+            EXPECT_EQ(WriteForProcess(&proc, again, data, 8), 8u);
+            // Grown by that write, the file still has only this handle's bytes.
+            g_mock.file_size = 8;
+            EXPECT_EQ(WriteAtForProcess(&proc, again, data, 8, 0), 8u);
+            const std::string what = file + (size == 0 ? " opened empty" : " opened with one byte");
+            ExpectChanges(what.c_str(), size == 0 ? 0 : 16, size == 0 ? 16 : 0, size);
+            // Cutting it: the handle's own bytes, or the file already counted.
+            EXPECT_EQ(TruncateForProcess(&proc, again, i64(4)), 0u);
+            ExpectChanges(what.c_str(), 0, 0, 0);
+        }
+    }
+}
+
+// One handle destroys one file, however often it cuts and writes it.
+void TestGuardCountsAFileOncePerHandle()
+{
+    const u8 data[8] = {};
+    for (const char* root : {"/rw-duet", "/rw-fat", "/rw-ntfs", "/rw-rv"})
+    {
+        ResetMock();
+        core::g_changes = {};
+        core::Process proc{};
+        const std::string file = std::string(root) + "/log.txt";
+        const u64 h = OpenForProcess(&proc, file.c_str(), Win32FileAccessLegacy(), 0);
+        EXPECT_TRUE(h != u64(-1));
+        for (u64 size = 64; size > 1; --size)
+        {
+            g_mock.file_size = size;
+            EXPECT_EQ(TruncateForProcess(&proc, h, i64(size - 1)), 0u);
+        }
+        ExpectChanges("63 cuts of one file", 0, 0, 1);
+        EXPECT_EQ(WriteForProcess(&proc, h, data, 8), 8u);
+        ExpectChanges("a write after the cuts", 8, 0, 0);
+        EXPECT_EQ(TruncateForProcess(&proc, h, i64(0)), 0u);
+        ExpectChanges("the cut to nothing", 0, 0, 0);
+        g_mock.file_size = 0;
+        EXPECT_EQ(WriteForProcess(&proc, h, data, 8), 8u);
+        ExpectChanges("the refill", 0, 8, 0);
+
+        // A second handle is a second change of the file.
+        g_mock.file_size = 64;
+        const u64 other = OpenForProcess(&proc, file.c_str(), Win32FileAccessLegacy(), 0);
+        EXPECT_EQ(TruncateForProcess(&proc, other, i64(63)), 0u);
+        ExpectChanges("a cut through a new handle", 0, 0, 1);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 7. The NTFS record behind a handle is given to another file after the route
+//    looked at it and before the driver runs. The route names the incarnation
+//    in the driver call, so nothing reaches the other file.
+// ---------------------------------------------------------------------------
+void TestNtfsRouteNamesTheIncarnation()
+{
+    ResetMock();
+    core::Process proc{};
+    u8 data[4] = {'T', 'E', 'S', 'T'};
+    const u64 h = OpenForProcess(&proc, "/rw-ntfs/f.txt", Win32FileAccessLegacy(), 0);
+    EXPECT_TRUE(h != u64(-1));
+    if (h == u64(-1))
+        return;
+    EXPECT_EQ(ReadForProcess(&proc, h, data, sizeof(data)), sizeof(data));
+    EXPECT_EQ(WriteForProcess(&proc, h, data, sizeof(data)), sizeof(data));
+    EXPECT_EQ(WriteAtForProcess(&proc, h, data, sizeof(data), 0u), sizeof(data));
+    EXPECT_EQ(TruncateForProcess(&proc, h, 8), 0u);
+    EXPECT_TRUE(TruncateForProcess(&proc, "/rw-ntfs/f.txt", 8u));
+
+    g_mock.ntfs_live_sequence = 2u;
+    g_mock.backend_mutations = 0;
+    g_mock.table[h].cursor = 0;
+    EXPECT_EQ(ReadForProcess(&proc, h, data, sizeof(data)), u64(-1));
+    EXPECT_EQ(WriteForProcess(&proc, h, data, sizeof(data)), u64(-1));
+    EXPECT_EQ(WriteAtForProcess(&proc, h, data, sizeof(data), 0u), u64(-1));
+    EXPECT_EQ(TruncateForProcess(&proc, h, 8), u64(-1));
+    EXPECT_FALSE(TruncateForProcess(&proc, "/rw-ntfs/f.txt", 8u));
+    EXPECT_EQ(g_mock.backend_mutations, 0);
+
+    // Create with contents: the new file is gone before its bytes are written.
+    // Only the create itself reached the volume, neither the write nor the
+    // clean-up touched the file that has the record now.
+    EXPECT_EQ(CreateForProcess(&proc, "/rw-ntfs/g.txt", data, sizeof(data)), u64(-1));
+    EXPECT_EQ(g_mock.backend_mutations, 1);
+    g_mock.ntfs_live_sequence = 1u;
+    const u64 made = CreateForProcess(&proc, "/rw-ntfs/g.txt", data, sizeof(data));
+    EXPECT_TRUE(made != u64(-1));
+    if (made != u64(-1))
+        EXPECT_EQ(g_mock.table[made].ntfs_sequence, 1u);
+}
+
 } // namespace
 
 int main(int argc, char** argv)
@@ -1377,8 +1582,16 @@ int main(int argc, char** argv)
         TestRamVolHandleStampsCanary();
     if (want("exfat_open_and_read"))
         TestExfatOpenAndRead();
+    if (want("guard_new_data_and_destroyed_files"))
+        TestGuardSeesNewDataAndDestroyedFiles();
+    if (want("guard_judges_file_size_at_open"))
+        TestGuardJudgesAFileByItsSizeAtOpen();
+    if (want("guard_counts_file_once_per_handle"))
+        TestGuardCountsAFileOncePerHandle();
     if (want("routes_apply_quota"))
         TestRoutesApplyQuota();
+    if (want("ntfs_route_names_incarnation"))
+        TestNtfsRouteNamesTheIncarnation();
 
     return duetos_host_test::finish_main("dp_file_route_security");
 }

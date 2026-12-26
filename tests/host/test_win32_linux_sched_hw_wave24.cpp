@@ -215,6 +215,12 @@ u64 RecordSandboxDenial(Cap cap)
     return g_env.denied_count;
 }
 
+// cgroup.procs re-checks its target after the attach; fixture processes never exit.
+ProcessLifecycleState ProcessLifecycleLoad(const Process*)
+{
+    return ProcessLifecycleState::Published;
+}
+
 // The production subset rule (proc/debug_access_policy.h) over the fixture's
 // caps; effective == ceiling here.
 bool ProcessMayDebug(const Process* caller, const Process* target)

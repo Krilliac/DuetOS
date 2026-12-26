@@ -95,6 +95,15 @@ length. `RamfsTeardown` resets these (cursor and size both to
 zero) so a `cat` between Teardown and the next Snapshot reads
 empty. The constinit subtrees are not touched.
 
+`/proc/boottrace`, `/proc/dumps`, `/proc/fixjournal` and `/proc/kstat`
+(`RamfsNodeRequiresDiagCap`) hold kernel log text, function offsets and
+trap-frame registers. Every reader asks for `kCapDiag`: the handle path
+(`file_route.cpp`), the Linux `open` / `read` / `stat` paths, and the native
+path syscalls `SYS_READ` and `SYS_STAT`, which also refuse to tell the size.
+`SYS_READ` copies ramfs bytes out through `RamfsCopyFileBytes` (the node's
+lock, one 64 KiB bounce buffer), not through the node's pointer
+(`test_native_fs_path_syscalls`).
+
 ### Dentry cache
 
 Lookups go through a 128-slot direct-mapped dentry cache keyed on
@@ -141,11 +150,13 @@ sink (appending `/tmp/boot.log` from whatever context logged) use the
 slot table at once. One irqsave spinlock (`g_flat_lock`) guards it. It
 is a leaf lock: nothing is called while it is held, so the "slot table
 full" warning is logged after it is released. Critical sections are a
-16-slot scan plus at most a 512-byte copy. Every entry point takes it by
+16-slot scan plus at most a 512-byte copy (`TmpFsReadCopy` copies the
+caller's cap). Every entry point takes it by
 try-then-acquire: when this CPU already holds it (an NMI, e.g. the NMI
 watchdog, logging into the boot.log sink mid-operation) the call fails
 instead of self-deadlocking, and that log line is not appended.
-`TmpFsUnlink` zeroes the freed slot's name and content.
+`TmpFsUnlink` zeroes the freed slot's name and content, and wipes and frees a
+private file's body.
 
 ### Private files
 
@@ -155,6 +166,13 @@ registers (`TmpFsSetCallerKeyFn(&ShellChainKey)`, one key per task).
 Every other key's read, list, write, append, touch, unlink and rename miss
 them, and the public API refuses to create or rename anything into the
 prefix. The shell's pipe stages use this for their handoff files.
+
+A private file's body is a heap block of its exact length, up to 256 KiB
+(`kTmpFsPrivateContentMax`), owned by the slot: allocated and filled before
+the lock is taken, and wiped and freed after it when the file is overwritten
+or unlinked. A longer body or a failed allocation returns false and nothing
+is cut. Readers take it in pieces with `TmpFsReadAt`, which fails if the file
+changes between two pieces.
 
 ### Why kept separate from ramfs
 

@@ -86,6 +86,9 @@ bool g_workerStartOk = true; // false: the scheduler has no task to give
 duetos::u32 g_fetchStarts = 0;
 std::string g_lastFetch;
 duetos::u32 g_jsContextsDestroyed = 0;
+bool g_pageListens = false;  // the page has a keydown listener
+bool g_pagePrevents = false; // which calls preventDefault()
+std::string g_pageKeys;      // what it was given
 } // namespace
 
 namespace duetos::sched
@@ -111,6 +114,10 @@ namespace duetos::web
 void JsDomContextDestroyForTab(duetos::u32)
 {
     ++g_jsContextsDestroyed;
+}
+bool JsDomContextHasListener(const void* ctx, const char* type)
+{
+    return ctx != nullptr && g_pageListens && std::string(type) == "keydown";
 }
 } // namespace duetos::web
 
@@ -618,6 +625,11 @@ void RenderWelcomePage()
 #include "ab_cancel_url_bar.inc"
 #include "ab_url_bar_copy.inc"
 #include "ab_url_bar_paste.inc"
+bool DispatchKeyToPage(u16 keycode, u8)
+{
+    g_pageKeys += static_cast<char>(keycode);
+    return g_pagePrevents;
+}
 #include "ab_run_key_route.inc"
 
 // StartFetch's gate and token as they are, around the lines of the real one
@@ -640,6 +652,8 @@ void StartFetch(const char* url)
 #include "ab_bookmark_contains.inc"
 #include "ab_bookmark_current.inc"
 #include "ab_show_start_page.inc"
+bool g_page_had_key = false;
+#include "ab_page_hears_keys.inc"
 #include "ab_current_key_state.inc"
 #include "ab_feed_char.inc"
 #include "ab_list_visible_rows.inc"
@@ -958,6 +972,9 @@ void ResetBrowser()
     g_saveFault = SaveFault::None;
     g_savedFile.clear();
     g_priv_confirm = false;
+    g_pageListens = false;
+    g_pagePrevents = false;
+    g_pageKeys.clear();
     g_windowShown = false;
     g_windowH = 480;
     g_painted.clear();
@@ -2394,10 +2411,63 @@ void TestStopTakesBackAWaitingNewTab()
     }
 }
 
+// A page with a keydown listener hears a key before the browser acts on it,
+// and preventDefault() keeps the browser from acting. What the user types into
+// the browser itself never reaches the page.
+void TestAPageThatListensHearsItsKeys()
+{
+    ResetBrowser();
+    Load(kPageA);
+    g_pageListens = true;
+    g_pagePrevents = true;
+    EXPECT_TRUE(BrowserFeedChar('h'));
+    EXPECT_STREQ(g_pageKeys.c_str(), "h");
+    EXPECT_TRUE(g_state.mode == Mode::View);
+    EXPECT_TRUE(BrowserFeedChar(0x1B));
+    EXPECT_TRUE(BrowserFeedChar('\n'));
+    EXPECT_TRUE(BrowserFeedChar('\t'));
+    EXPECT_STREQ(g_pageKeys.c_str(), "h\x1B\n\t");
+    EXPECT_TRUE(g_state.mode == Mode::View);
+
+    // Not prevented: the page hears it once and the browser acts as before.
+    g_pagePrevents = false;
+    g_pageKeys.clear();
+    SetMode(Mode::View);
+    EXPECT_TRUE(BrowserFeedChar('h'));
+    EXPECT_STREQ(g_pageKeys.c_str(), "h");
+    EXPECT_TRUE(g_state.mode == Mode::History);
+
+    // The list, the address bar, the privileged-page dialog, a page on its way
+    // out and a page without a listener: nothing.
+    g_pageKeys.clear();
+    g_pagePrevents = true;
+    EXPECT_TRUE(BrowserFeedChar('j'));
+    EXPECT_TRUE(BrowserFeedChar(0x1B));
+    EXPECT_TRUE(g_state.mode == Mode::View);
+    EnterUrlEdit();
+    (void)BrowserFeedChar('s');
+    (void)BrowserFeedChar('3');
+    Key('p');
+    (void)BrowserFeedChar(0x1B);
+    EXPECT_TRUE(g_state.mode == Mode::View);
+    g_priv_confirm = true;
+    (void)BrowserFeedChar('q');
+    g_priv_confirm = false;
+    BeginLoad(kSlowPage);
+    (void)BrowserFeedChar('q');
+    (void)BrowserFeedChar(0x1B);
+    WorkerFailsOrStops();
+    g_pageListens = false;
+    (void)BrowserFeedChar('q');
+    EXPECT_STREQ(g_pageKeys.c_str(), "");
+    ResetBrowser();
+}
+
 } // namespace
 
 int main()
 {
+    TestAPageThatListensHearsItsKeys();
     TestEscAfterARedirectShowsTheLandedAddress();
     TestBarShowsTheAddressThatAnswered();
     TestTypingSurvivesARedirect();

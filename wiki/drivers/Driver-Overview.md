@@ -120,8 +120,9 @@ userland. See [Subsystem Isolation](../kernel/Subsystem-Isolation.md).
 | `tpm` | 9 | `kernel/drivers/tpm/` |
 | `tty` | 4 | `kernel/drivers/tty/` |
 | `usb` | 33 | `kernel/drivers/usb/` |
-| `video` | 69 | `kernel/drivers/video/` |
+| `video` | 70 | `kernel/drivers/video/` |
 | `virtio` | 11 | `kernel/drivers/virtio/` |
+| `watchdog` | 1 | `kernel/drivers/watchdog/` |
 <!-- /AUTO:driver_list -->
 
 _The driver inventory above is auto-synced by `docs/sync-wiki.sh sync`

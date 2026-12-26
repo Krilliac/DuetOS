@@ -778,6 +778,11 @@ DnsResult NetDnsResultWait(DnsQueryReceipt receipt, u64 max_ticks);
 /// an answer that is already in. Task context, no locks held; may sleep.
 void NetDnsQueryCancel(DnsQueryReceipt* receipt);
 
+/// For a caller whose lookup was refused as Busy: sleep until some lookup is decided or given up (a place may be free
+/// then), or `max_ticks` have passed, or the task is killed. A place can also free without an event (a lookup over its
+/// time, a UDP port), so keep `max_ticks` short and try again. Task context, no locks held.
+void NetDnsPlaceWait(u64 max_ticks);
+
 /// Gives up whatever receipt the variable holds when the scope ends, so that no way out of a wait loop leaves a lookup
 /// behind. A killed task in a system call unwinds through it too.
 class DnsQueryHold
@@ -1238,6 +1243,11 @@ Ipv6Stats Ipv6StatsRead();
 /// transport pseudo-header checksum before handing UDP/TCP to the
 /// shared demux. Returns true iff a counter was touched.
 bool Ipv6HandleIncoming(u32 iface_index, const void* frame, u64 len);
+
+/// Forget the SLAAC addresses, default router and neighbours learned on
+/// `iface_index`. Called at unbind, after the last frame of that binding: what
+/// one network announced must not be used on the next.
+void Ipv6InterfaceReset(u32 iface_index);
 
 /// Boot-time IPv6 self-test. Builds synthetic frames in memory and
 /// asserts header parse/build round-trip, ICMPv6 echo-reply

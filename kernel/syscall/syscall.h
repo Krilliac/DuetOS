@@ -858,6 +858,9 @@ enum SyscallNumber : u64
     //         held; low bit set iff toggled (v1: toggled bit
     //         not tracked — always 0). Backs Win32 GetKeyState
     //         + GetAsyncKeyState.
+    //   Served to the owner of the active window or a kCapInput
+    //   holder; anyone else (and everyone during login or the
+    //   secure screen) reads 0.
     SYS_WIN_GET_KEYSTATE = 77,
 
     // SYS_WIN_GET_CURSOR — read cursor position.
@@ -886,16 +889,21 @@ enum SyscallNumber : u64
     SYS_WIN_GET_CAPTURE = 82,
 
     // SYS_WIN_CLIP_SET_TEXT — replace clipboard text.
-    //   rdi = user pointer to NUL-terminated ASCII (nullable).
-    //   rax = 1 always. Backs Win32 SetClipboardData(CF_TEXT)
-    //         via the user32 wrapper.
+    //   rdi = user pointer to NUL-terminated UTF-8, at most
+    //         32 KiB with the NUL (null clears).
+    //   rax = 1 when stored; 0 when refused (same rule as
+    //         SYS_WIN_GET_KEYSTATE), too long or unreadable.
+    //         Backs Win32 SetClipboardData via user32.
     SYS_WIN_CLIP_SET_TEXT = 83,
 
     // SYS_WIN_CLIP_GET_TEXT — read clipboard text.
-    //   rdi = user buffer pointer, rsi = buffer capacity.
-    //   rax = stored length in bytes (0 if empty / bad
-    //         pointer / zero cap). Backs Win32
-    //         GetClipboardData(CF_TEXT).
+    //   rdi = user buffer pointer (0 = return the length only),
+    //   rsi = buffer capacity. UTF-8, cut on a character
+    //         boundary.
+    //   rax = bytes copied without the NUL (0 if empty / bad
+    //         pointer / zero cap / refused, see
+    //         SYS_WIN_GET_KEYSTATE). Backs Win32
+    //         GetClipboardData.
     SYS_WIN_CLIP_GET_TEXT = 84,
 
     // SYS_WIN_GET_LONG — read a per-window long slot.
@@ -1168,10 +1176,8 @@ enum SyscallNumber : u64
     SYS_GDI_RECTANGLE_FILLED = 122,
 
     // SYS_GDI_ELLIPSE_FILLED — Win32 Ellipse. Same arg shape as
-    // SYS_GDI_RECTANGLE_FILLED. v0: memDC path fills via
-    // bounding-box ellipse scan (integer math, no sqrt); window
-    // path records the outline only (filled-ellipse display-list
-    // prim is a future slice).
+    // SYS_GDI_RECTANGLE_FILLED: the DC's brush fills, its pen draws the
+    // outline, on a memory DC and on a window alike.
     SYS_GDI_ELLIPSE_FILLED = 123,
 
     // SYS_GDI_PAT_BLT — fill a rect with the DC's current brush.
@@ -1212,9 +1218,11 @@ enum SyscallNumber : u64
     //   +0x30  int   x1
     //   +0x38  int   y1
     //   +0x40  DWORD rop    (treated as SRCCOPY for any value in v0)
-    // Effect: the pixels from `hdcSrc`'s selected HBITMAP, subrect
-    // `(x1, y1, cx, cy)`, are blitted into `hdcDst` (a window HWND)
-    // at `(x, y)` as a Blit display-list primitive. Recomposes.
+    // Effect: the pixels `(x1, y1, cx, cy)` of `hdcSrc` are copied to
+    // `(x, y)` of `hdcDst`. Either one is a memory DC (its selected
+    // HBITMAP) or an HWND of the caller. A window source reads the
+    // client area as the window's own display list composes it, black
+    // outside; a window destination records a Blit and recomposes.
     // rax = 1 on success, 0 on any validation failure.
     // Capped at `kWinBlitMaxPx` total pixels per call.
     SYS_GDI_BITBLT_DC = 113,
@@ -1693,7 +1701,9 @@ enum SyscallNumber : u64
     //     attribute in the optional PreviousState writeback.
     //   - SE_PRIVILEGE_REMOVED on a privilege with a mapped cap
     //     drops the cap (CapSetRemove).
-    //   - DisableAllPrivileges drops every mapped cap.
+    //   - SeBackup / SeRestore off or on: a flag, the file caps stay;
+    //     "on" without the file cap → not all assigned, never a prompt.
+    //   - DisableAllPrivileges switches all four modelled privileges off.
     //
     //   rdi = u32 disable_all       (0 / 1)
     //   rsi = const u8* user_new    (TOKEN_PRIVILEGES*; ignored if disable_all)
@@ -2152,24 +2162,23 @@ enum SyscallNumber : u64
     SYS_DIAG_FAULT_INJECT = 204,
 
     // SYS_DLL_LOAD_FROM_PATH — first half of a real LoadLibraryExW:
-    // look up <name> in the trusted ramfs `/lib/` directory, map
-    // the PE via `DllLoad`, register the resulting `DllImage` in
-    // the calling process's image table, and return the base VA.
+    // find <name> among the built-in DLLs of the process's bitness
+    // (by name, alias or API-set name) or beside the program, map it
+    // and every DLL it needs, bind them, register them in the calling
+    // process's image table, and return the base VA.
     // Idempotent: if a DLL with this name (or an exports-table DLL
     // name matching the same basename) is already registered in
     // the process, the existing base VA is returned without
     // re-mapping.
     //
-    //   rdi = user pointer to NUL-terminated ASCII basename
-    //         (e.g. "customdll.dll"). The handler prepends
-    //         "/lib/" and walks the ramfs.
-    //   rsi = name length in bytes (excluding NUL), capped at 63.
+    //   rdi = user pointer to a NUL-terminated ASCII basename
+    //         (e.g. "customdll.dll") or a relative subpath, which is
+    //         looked up beside the program only.
+    //   rsi = name length in bytes (excluding NUL), capped at 127.
     //   rax = base VA on success, 0 on miss / bad pointer /
-    //         file-not-found / DllLoad failure / image-table full.
+    //         a DLL it needs that cannot be mapped / image-table full.
     //
-    // Cap: kCapFsRead (the syscall reads a file out of the
-    // kernel-owned ramfs; same gate as SYS_FILE_READ on the
-    // trusted root).
+    // Cap: kCapFsRead (same gate as SYS_FILE_READ).
     //
     // This is the kernel half of `LoadLibraryW`/`LoadLibraryExW`
     // in `userland/libs/kernel32/`. The userland thunk first calls
@@ -2486,7 +2495,7 @@ enum SyscallNumber : u64
     //   rsi = target size in bytes, or (u64)-1 to use current cursor
     //   rax = 0 on success, (u64)-1 on bad handle / read-only backing /
     //         I/O error.
-    // Gated on kCapFsWrite (cap_table.def).
+    // Gated on kCapFsWrite (cap_table.def) or a path grant that covers the target.
     SYS_FILE_TRUNCATE = 232,
 
     // SYS_DLL_LIFECYCLE — kernel state machine supporting ring-3
@@ -2597,7 +2606,8 @@ enum SyscallNumber : u64
     // Returns the bytes written or u64(-1). The offset may equal but not
     // exceed the current file size (no holes); the write may grow the
     // file. The handle cursor is neither used nor moved; pipes fail.
-    // Requires kCapFsWrite (cap_table.def), like SYS_FILE_WRITE.
+    // Requires kCapFsWrite (cap_table.def) or a path grant that covers the
+    // target, like SYS_FILE_WRITE.
     SYS_FILE_WRITE_AT = 243,
 
     // SYS_PTY_IOCTL - terminal control on a pseudo-terminal handle.
@@ -2756,11 +2766,9 @@ enum VkOp : u64
     kVkOpAllocateDescriptorSet = 50,      // rdx=device, r10=pool, r8=layout; rax = VkDescriptorSet
     kVkOpCmdBindDescriptorSet = 51,       // rdx=cb, r10=layout, r8=first_set, r9=set
     // Release the command-buffer slot a kVkOpAllocateCommandBuffer
-    // call took. Without this op a userland ladder that tears down
-    // (e.g. the D3D11 Vulkan backend on swap-chain destroy) leaks
-    // one of the kernel's command-buffer slots per create/destroy
-    // cycle — kVkOpDestroyCommandPool frees only the pool record,
-    // not the buffers allocated from it.
+    // call took, for a caller that keeps its pool (e.g. the D3D11
+    // Vulkan backend between frames). kVkOpDestroyCommandPool frees
+    // the buffers that are left in the pool.
     kVkOpFreeCommandBuffer = 52, // rdx=device, r10=pool, r8=cb; rax = 1 on success
     // Physical-device property queries, sync primitives, views/framebuffers,
     // render-pass/draw/copy recording, and multi-cb fence submit.
@@ -2787,16 +2795,17 @@ enum VkOp : u64
     kVkOpCmdNextSubpass = 71,             // rdx=cb, r10=contents; rax=1/0
     kVkOpCmdDrawIndexed = 72,             // rdx=cb, r10=(cnt<<32)|first, r8=(u32(voff)<<32)|inst, r9=first_inst
     kVkOpCmdCopyBuffer = 73,              // rdx=cb, r10=user VkCopyBufferArgsDuet*; rax=1/0
-    kVkOpCmdCopyBufferToImage = 74,       // rdx=cb, r10=user VkCopyBufferToImageArgsDuet*; rax=1/0
+    kVkOpCmdCopyBufferToImage = 74,       // rdx=cb, r10=user VkCopyBufferToImageArgsDuet* (48 bytes); rax=1/0
     kVkOpCmdPipelineBarrier = 75,         // rdx=cb, r10=src, r8=dst, r9=flags; rax=1/0
-    kVkOpCmdSetViewportScissor = 76,      // rdx=cb, r10=is_scissor, r8=(u32(x)<<32)|u32(y), r9=(w<<32)|h; rax=1/0
+    kVkOpCmdSetViewportScissor = 76,      // rdx=cb, r10=1: scissor r8=(x<<32)|y, r9=(w<<32)|h; r10=0: r8=VkViewport*
     kVkOpResetCommandBuffer = 77,         // rdx=cb; rax=1/0
     kVkOpResetCommandPool = 78,           // rdx=dev, r10=pool, r8=flags; rax=1/0
-    kVkOpQueueSubmitWithFence = 79,       // rdx=queue, r10=cb_count, r8=cbs*, r9=fence; rax=1/0
+    kVkOpQueueSubmitWithFence = 79,       // rdx=queue, r10=cb_count, r8=cbs*, r9=fence; rax=1/0, 2=device lost
     kVkOpCmdPushConstants = 80,           // rdx=cb, r10=layout, r8=(off<<32)|size, r9=values*; rax=1/0
-    kVkOpSetVertexInputDuet = 81,         // rdx=pipeline, r10=user VkSetVertexInputArgsDuet*; rax=1/0
+    kVkOpSetPipelineState = 81,           // rdx=pipeline, r10=user VkPipelineStateDuet* (size first); rax=1/0
     kVkOpPresentClient = 82,              // rdx=HWND, r10=w, r8=h, r9=u32* pixels; rax=1/0
     kVkOpUpdateDescriptorSetSampled = 83, // rdx=set, r10=(type<<32)|binding, r8=handle, r9=sampler; rax=1/0
+    kVkOpCmdDrawInstanced = 84,           // rdx=cb, r10=(vertex_count<<32)|first_vertex, r8=(instances<<32)|first
 };
 
 // Diagnostic counter IDs for kVkOpGetStatsCounter. Exposes the

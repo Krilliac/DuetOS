@@ -1,0 +1,11 @@
+# Lines a healthy kernel prints that look like a crash. One complete line per
+# entry; colour codes, the [t=...] stamp and spaces around the line are ignored,
+# nothing else is. Read by lib-fault-lines.sh and live-os-ux-and-security-suite.py.
+#
+# 84 clean boots (bringup, ring3, pe-*, linux and cancellation-smp profiles,
+# December 2026) printed no such line, so no boot self-test is listed. The
+# entries are the help texts of two shell commands, seen in recorded sessions.
+# Add a line only after copying it from a real log of a healthy boot.
+LOCKDEP PANIC: USAGE: LOCKDEP PANIC ON|OFF
+LOCKDEP PANIC: ARG MUST BE ON OR OFF
+FAULT-INJECT PANIC        DELIBERATE KERNEL PANIC

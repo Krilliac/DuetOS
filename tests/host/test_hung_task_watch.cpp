@@ -4,7 +4,8 @@
 // The heartbeat reads block devices (boot-slot record, boot-sector health
 // checks), and a wedged USB stick can hold one of those reads for ever. The
 // hung-task detector exists to report that, so it must keep running while
-// the heartbeat is stuck.
+// the heartbeat is stuck. The same task reloads the chipset watchdog
+// (watchdog=1): that stick must not reset a machine that works.
 
 #include "core/panic.h"
 #include "sched/sched.h"
@@ -35,6 +36,7 @@ struct OutOfTime
 std::vector<Spawned> g_spawned;
 u64 g_slept_ticks = 0;
 u32 g_detector_ticks = 0;
+u32 g_watchdog_pets = 0;
 
 // Ten heartbeat periods of simulated time.
 constexpr u64 kRunTicks = 5000;
@@ -72,6 +74,14 @@ void HungTaskTick()
     ++g_detector_ticks;
 }
 } // namespace duetos::diag
+
+namespace duetos::drivers::watchdog
+{
+void WatchdogPet()
+{
+    ++g_watchdog_pets;
+}
+} // namespace duetos::drivers::watchdog
 
 namespace duetos::core
 {
@@ -111,5 +121,7 @@ int main()
     EXPECT_TRUE(heartbeat_started);
     // The detector ran on its own cadence with the heartbeat stuck.
     EXPECT_TRUE(g_detector_ticks >= kRunTicks / 500);
+    // 64 s without a reload is a reset; this is one reload per 5 s.
+    EXPECT_TRUE(g_watchdog_pets >= kRunTicks / 500);
     return ::duetos_host_test::finish_main("hung_task_watch");
 }

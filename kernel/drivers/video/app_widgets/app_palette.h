@@ -50,6 +50,12 @@ struct AppPalette
     /// False means "paint what you painted before" — see AppPick.
     bool aurora;
 
+    /// True for the High Contrast theme's row: every text level is the
+    /// full-strength ink (at least 7:1 on the body), rules are solid ink,
+    /// and nothing is told apart by a faint wash. `aurora` is false with
+    /// it; an app that has a High Contrast look branches on this first.
+    bool high_contrast;
+
     /// The client fill the rest of the tokens were resolved against.
     u32 body;
 
@@ -70,11 +76,23 @@ struct AppPalette
 /// Design tokens, dark mode (README "Design tokens").
 inline constexpr u32 kAppInkDark = 0x00EEF3F9;
 inline constexpr u32 kAppInk2Dark = 0x00A7B3C2;
-inline constexpr u32 kAppInk3Dark = 0x0068737F;
+// Muted ink is what 11 px captions, units and column heads are drawn in, so
+// it has to reach 4.5:1 on every client fill a theme ships and on what an
+// app lays over that fill: the wash, the recess and the selected row. The
+// design's first value (0x68737F) was 3.6 to 4.1:1 on the dark fills, the
+// second (0x8A96A4) 4.4:1 on a selected row of Duet. This one is 4.5 or
+// better on all of them and still clearly dimmer than ink-2.
+inline constexpr u32 kAppInk3Dark = 0x008D99A7;
 /// ...and light mode, for a cream / near-white client fill.
 inline constexpr u32 kAppInkLight = 0x00111A24;
 inline constexpr u32 kAppInk2Light = 0x004B5765;
-inline constexpr u32 kAppInk3Light = 0x007B8794;
+// Was 0x7B8794 (3.0 to 3.5:1 on the light fills), then 0x5C6876, which
+// reached 4.5:1 on the fills but 3.95 to 4.4:1 on the washes, recesses and
+// selected rows of the light themes. This is 4.6:1 on the worst of those
+// (the selected row over Duet Light's darkest client fill) and 5.9:1 on
+// the plain fill. That leaves it close to ink-2 (6.6:1): on a light theme
+// there is little room between "readable" and "secondary".
+inline constexpr u32 kAppInk3Light = 0x00525E6B;
 
 inline constexpr u32 kAppDanger = 0x00FF5F57;
 
@@ -109,6 +127,7 @@ constexpr AppPalette AppPaletteMake(u32 body, u32 accent, u32 accent_peer, bool 
 
     AppPalette p{};
     p.aurora = aurora;
+    p.high_contrast = false;
     p.body = body & 0x00FFFFFFU;
     p.ink = light ? kAppInkLight : kAppInkDark;
     p.ink_2 = light ? kAppInk2Light : kAppInk2Dark;
@@ -119,6 +138,32 @@ constexpr AppPalette AppPaletteMake(u32 body, u32 accent, u32 accent_peer, bool 
     p.sel = BlendOver(p.body, accent, 36U);   // accent 14 %
     p.accent = accent & 0x00FFFFFFU;
     p.accent_peer = (accent_peer == 0) ? (accent & 0x00FFFFFFU) : (accent_peer & 0x00FFFFFFU);
+    p.danger = kAppDanger;
+    return p;
+}
+
+/// The High Contrast row for a client fill `body`: black-or-white ink by the
+/// fill's luma at every level (21:1 on the shipped black fill), the muted
+/// level a light grey that still clears 7:1, solid ink hairlines, and the
+/// selection as an accent wash the ink still reads on at 7:1.
+constexpr AppPalette AppPaletteMakeHighContrast(u32 body, u32 accent)
+{
+    const bool light = AppLuma(body) > 128U;
+    AppPalette p{};
+    p.aurora = false;
+    p.high_contrast = true;
+    p.body = body & 0x00FFFFFFU;
+    p.ink = light ? 0x00000000U : 0x00FFFFFFU;
+    p.ink_2 = p.ink;
+    p.ink_3 = light ? 0x00303030U : 0x00D0D0D0U;
+    p.recess = p.body;
+    p.wash = p.body;
+    p.line = p.ink;
+    // A wash of the accent, not the accent itself: the row's text stays
+    // the body's ink, and white on the theme's yellow would be 1.07:1.
+    p.sel = BlendOver(p.body, accent, 72U);
+    p.accent = accent & 0x00FFFFFFU;
+    p.accent_peer = accent & 0x00FFFFFFU;
     p.danger = kAppDanger;
     return p;
 }

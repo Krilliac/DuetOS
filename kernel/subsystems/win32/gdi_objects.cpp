@@ -1748,6 +1748,37 @@ void DoGdiSetRop2(arch::TrapFrame* frame)
     frame->rax = GdiSetRop2(frame->rdi, static_cast<u8>(frame->rsi));
 }
 
+// Copy client pixels [x, x+w) x [y, y+h) of the caller's window into `out`, as
+// the window's own display list composes them: whatever covers the window on
+// screen is never read. Pixels outside the client area are black. False when
+// the window is not the caller's.
+// CompositorLock is taken per row. The read-back tile stays cached between
+// rows, and a tall block cannot hold the compositor for its whole height.
+bool ReadWindowDcBlock(u64 hwnd, u64 pid, i32 x, i32 y, u32 w, u32 h, u32* out)
+{
+    using namespace duetos::drivers::video;
+    constexpr i64 kMaxCoord = 0x7FFFFFFF;
+    for (u32 row = 0; row < h; ++row)
+    {
+        const i64 py = static_cast<i64>(y) + row;
+        CompositorLock();
+        const u32 h_comp = HwndToCompositorHandleForCaller(hwnd, pid);
+        for (u32 col = 0; h_comp != kWindowInvalid && col < w; ++col)
+        {
+            const i64 px = static_cast<i64>(x) + col;
+            u32 rgb = 0;
+            if (px > kMaxCoord || py > kMaxCoord ||
+                !WindowClientReadPixel(h_comp, static_cast<i32>(px), static_cast<i32>(py), &rgb))
+                rgb = 0;
+            out[static_cast<u64>(row) * w + col] = rgb;
+        }
+        CompositorUnlock();
+        if (h_comp == kWindowInvalid)
+            return false;
+    }
+    return true;
+}
+
 void DoGdiBitBltDC(arch::TrapFrame* frame)
 {
     using namespace duetos::drivers::video;
@@ -1792,29 +1823,8 @@ void DoGdiBitBltDC(arch::TrapFrame* frame)
         return;
     }
 
-    // Source: a memory DC with a selected compatible bitmap. Pin it so
-    // concurrent DeleteObject / GdiReapByOwner cannot free `pixels` while
-    // we allocate staging memory and copy pixels out.
-    BitmapPinGuard src_pin;
-    MemDC src_dc{};
-    Bitmap src_bmp{};
-    if (!GdiPinMemDcBitmap(args.hdc_src, &src_dc, &src_bmp, &src_pin.slot))
-    {
-        frame->rax = 0;
-        return;
-    }
-    src_pin.pinned = true;
-
-    if (src_x < 0 || src_y < 0 || static_cast<u64>(src_x) + static_cast<u64>(cx) > src_bmp.width ||
-        static_cast<u64>(src_y) + static_cast<u64>(cy) > src_bmp.height)
-    {
-        frame->rax = 0;
-        return;
-    }
-
-    // Extract the source subrect into a contiguous staging buffer.
-    // The per-window blit-pool writer `WindowClientBitBlt` expects
-    // row-major tight-packed BGRA pixels (pitch = width*4).
+    // Row-major, tight-packed (pitch = width * 4), as `WindowClientBitBlt`
+    // expects it.
     const u32 bytes = static_cast<u32>(cx) * static_cast<u32>(cy) * 4;
     u32* staging = static_cast<u32*>(duetos::mm::KMalloc(bytes));
     if (staging == nullptr)
@@ -1822,19 +1832,41 @@ void DoGdiBitBltDC(arch::TrapFrame* frame)
         frame->rax = 0;
         return;
     }
-    const u32* src_rows = src_bmp.pixels;
-    const u32 src_stride_px = src_bmp.pitch / 4;
-    for (u32 row = 0; row < static_cast<u32>(cy); ++row)
+    bool have_src = false;
+    if ((args.hdc_src & kGdiTagMask) == 0)
     {
-        const u32* src_row = src_rows + static_cast<u64>(static_cast<u32>(src_y) + row) * src_stride_px +
-                             static_cast<u64>(static_cast<u32>(src_x));
-        u32* dst_row = staging + static_cast<u64>(row) * static_cast<u64>(static_cast<u32>(cx));
-        for (u32 col = 0; col < static_cast<u32>(cx); ++col)
-            dst_row[col] = src_row[col];
+        have_src = ReadWindowDcBlock(args.hdc_src, proc->pid, src_x, src_y, static_cast<u32>(cx), static_cast<u32>(cy),
+                                     staging);
     }
-    // Release source pin before dispatching to destination (supports self-blits cleanly).
-    GdiUnpinBitmap(src_pin.slot);
-    src_pin.pinned = false;
+    else
+    {
+        // A memory DC with a selected compatible bitmap. The pin keeps a
+        // concurrent DeleteObject / GdiReapByOwner from freeing `pixels`
+        // during the copy; it is dropped before the destination is touched,
+        // so a blit within one bitmap works.
+        BitmapPinGuard src_pin;
+        MemDC src_dc{};
+        Bitmap src_bmp{};
+        src_pin.pinned = GdiPinMemDcBitmap(args.hdc_src, &src_dc, &src_bmp, &src_pin.slot);
+        have_src = src_pin.pinned && src_x >= 0 && src_y >= 0 &&
+                   static_cast<u64>(src_x) + static_cast<u64>(cx) <= src_bmp.width &&
+                   static_cast<u64>(src_y) + static_cast<u64>(cy) <= src_bmp.height;
+        const u32 src_stride_px = src_bmp.pitch / 4;
+        for (u32 row = 0; have_src && row < static_cast<u32>(cy); ++row)
+        {
+            const u32* src_row = src_bmp.pixels + static_cast<u64>(static_cast<u32>(src_y) + row) * src_stride_px +
+                                 static_cast<u64>(static_cast<u32>(src_x));
+            u32* dst_row = staging + static_cast<u64>(row) * static_cast<u64>(static_cast<u32>(cx));
+            for (u32 col = 0; col < static_cast<u32>(cx); ++col)
+                dst_row[col] = src_row[col];
+        }
+    }
+    if (!have_src)
+    {
+        duetos::mm::KFree(staging);
+        frame->rax = 0;
+        return;
+    }
     (void)args.rop; // SRCCOPY assumed in v0
 
     // Destination can be either a window HWND (display-list Blit

@@ -589,6 +589,7 @@ void CompositorLock() {}
 void CompositorUnlock() {}
 void CursorHide() {}
 void CursorShow() {}
+void WindowInputReleaseAllKeys() {}
 void DesktopCompose(u32, const char*) {}
 bool FramebufferScreenHeld()
 {

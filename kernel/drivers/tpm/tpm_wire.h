@@ -239,6 +239,7 @@ inline constexpr u32 kSealedObjectAttributes = kObjFixedTpm | kObjFixedParent | 
 // assuming it was merely forgotten.
 
 inline constexpr u32 kCcStartup = 0x00000144;
+inline constexpr u32 kCcShutdown = 0x00000145; // TPM_SU_CLEAR only: see `CommandBytesAllowed`
 inline constexpr u32 kCcSelfTest = 0x00000143;
 inline constexpr u32 kCcGetCapability = 0x0000017A;
 inline constexpr u32 kCcGetRandom = 0x0000017B;
@@ -279,6 +280,7 @@ inline constexpr u32 kAllowedCommands[] = {
     kCcStartup,          kCcSelfTest,        kCcGetCapability, kCcGetRandom,   kCcPcrRead,   kCcPcrExtend,
     kCcCreate,           kCcCreatePrimary,   kCcLoad,          kCcUnseal,      kCcPolicyPcr, kCcFlushContext,
     kCcStartAuthSession, kCcPolicyGetDigest, kCcNvDefineSpace, kCcNvIncrement, kCcNvRead,    kCcNvReadPublic,
+    kCcShutdown,
 };
 
 inline constexpr u32 kAllowedCommandCount = sizeof(kAllowedCommands) / sizeof(kAllowedCommands[0]);
@@ -498,7 +500,7 @@ class Reader
 /// opcode must be on `kAllowedCommands`; an NV command must additionally
 /// name an Owner-range NV Index (`NvIndexInOwnerRange`), and the
 /// read/increment pair must be authorised by that Index itself or by
-/// the owner. An opcode-only check would let a future builder aim
+/// the owner. TPM2_Shutdown must carry TPM_SU_CLEAR. An opcode-only check would let a future builder aim
 /// TPM2_NV_Read at an EK certificate Index (01 C0 00 02), which is the
 /// identity half this file refuses. `command_length` is the byte count
 /// actually being submitted, so a truncated command is refused too.
@@ -508,14 +510,22 @@ inline constexpr bool CommandBytesAllowed(const u8* command, u32 command_length)
         return false;
 
     Reader r(command, command_length);
-    (void)r.U16(); // tag
-    (void)r.U32(); // commandSize
+    const u16 tag = r.U16();
+    const u32 command_size = r.U32();
     const u32 command_code = r.U32();
     if (!CommandAllowed(command_code))
         return false;
 
     switch (command_code)
     {
+    case kCcShutdown:
+    {
+        // Exactly the bytes BuildShutdownClear writes. TPM_SU_STATE would
+        // save the PCRs for a resume; no suspend path here may do that.
+        const u16 shutdown_type = r.U16();
+        return !r.Overflowed() && r.Remaining() == 0u && tag == kStNoSessions && command_size == command_length &&
+               shutdown_type == kSuClear;
+    }
     case kCcNvReadPublic:
     {
         const u32 nv_index = r.U32();
@@ -616,6 +626,15 @@ inline constexpr u32 BuildStartup(u8* out, u32 capacity, u16 startup_type)
     Writer w(out, capacity);
     BeginCommand(w, kStNoSessions, kCcStartup);
     w.U16(startup_type);
+    return FinishCommand(w);
+}
+
+/// TPM2_Shutdown(CLEAR). No type parameter: STATE is refused anyway.
+inline constexpr u32 BuildShutdownClear(u8* out, u32 capacity)
+{
+    Writer w(out, capacity);
+    BeginCommand(w, kStNoSessions, kCcShutdown);
+    w.U16(kSuClear);
     return FinishCommand(w);
 }
 

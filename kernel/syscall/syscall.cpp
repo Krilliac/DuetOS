@@ -140,6 +140,7 @@
 #include "diag/kpath.h"
 #include "diag/log_names.h"
 #include "loader/compat_shim.h"
+#include "proc/dll_preload_policy.h"
 #include "proc/process.h"
 #include "proc/ring3_smoke.h"
 #include "proc/spawn.h"
@@ -682,6 +683,72 @@ bool ThreadCreateCfgDenied(const Process* proc, const arch::TrapFrame* frame)
 {
     return ::duetos::security::ThreadCreateCfgDenied(frame->rdi, frame->r10, frame->r8,
                                                      [proc](u64 va) { return ThreadStartCfgDenied(proc, va); });
+}
+
+// SYS_DLL_LOAD_FROM_PATH: map one built-in DLL into `proc` at a free base and
+// append it to `set`, unbound and not yet visible to the process. Returns its
+// base, or 0 after reporting why and setting the thread's last error. Task
+// context, under proc->dll_load_lock.
+u64 StageBuiltinDll(Process* proc, const PreloadEntry& entry, const ::duetos::loader::DllSet& set)
+{
+    constexpr u32 kErrorNotEnoughMemory = 8;
+    constexpr u32 kErrorBadExeFormat = 193;
+    constexpr u32 kErrorInvalidImageHash = 577;
+    auto refuse = [&](const char* why, u32 win32_error) -> u64
+    {
+        arch::SerialLineGuard guard;
+        arch::SerialWrite("[dll-load] built-in ");
+        arch::SerialWrite(entry.name);
+        arch::SerialWrite(" not mapped: ");
+        arch::SerialWrite(why);
+        arch::SerialWrite("\n");
+        (void)sched::SetCurrentTaskWin32LastError(win32_error);
+        return 0;
+    };
+    if (*set.count >= set.cap)
+        return refuse("image-table FULL", kErrorNotEnoughMemory);
+
+    // A-S13: the built-in copy is bound by the host's Exploit Guard rule too,
+    // as the same bytes are at spawn time; keyed on the identity recorded at
+    // spawn (not the display label in proc->name).
+    char path[80] = "/lib/";
+    for (u64 at = 5, i = 0; entry.name[i] != '\0' && at + 1 < sizeof(path); ++i, ++at)
+        path[at] = entry.name[i];
+    if (!::duetos::security::GuardAdmitDllImage({proc->exploit_guard_host, proc->exploit_guard_host_sha256_valid
+                                                                               ? proc->exploit_guard_host_sha256
+                                                                               : nullptr},
+                                                path, entry.data, entry.size))
+    {
+        return refuse("exploit guard refused", kErrorInvalidImageHash);
+    }
+
+    // A base clear of every DLL mapped so far, the staged ones included, of the
+    // EXE and of everything else in the address space.
+    const DllPlacement placed = DllLoadAtFreeBase(entry.data, entry.size, proc->as, set.images, *set.count, set.exe,
+                                                  ::duetos::loader::kDllRollBuiltin);
+    const DllLoadResult& dl = placed.load;
+    if (dl.status != DllLoadStatus::Ok)
+    {
+        return refuse(placed.no_base ? "no free base" : DllLoadStatusName(dl.status),
+                      dl.status == DllLoadStatus::MapFailed ? kErrorNotEnoughMemory : kErrorBadExeFormat);
+    }
+    set.images[*set.count] = dl.image;
+    ++*set.count;
+    return dl.image.base_va;
+}
+
+// SYS_DLL_LOAD_FROM_PATH: undo a load that was never published. Unmaps the rows
+// [first, end) of `staged`, the newest first, and gives their files back; the
+// rows before `first` are copies of the process's own.
+void DiscardStagedDlls(Process* proc, DllImage* staged, u64 first, u64 end)
+{
+    for (u64 i = end; i > first; --i)
+    {
+        DllImage& bad = staged[i - 1];
+        if (bad.has_static_tls)
+            PeRollbackRuntimeDllTls(proc, bad);
+        (void)DllUnload(proc->as, bad);
+    }
 }
 
 } // namespace
@@ -2397,7 +2464,7 @@ void SyscallDispatch(arch::TrapFrame* frame)
         }
         for (u64 va = base_va; va < base_va + aligned_size; va += page_size)
         {
-            const mm::PhysAddr fp = mm::AllocateFrame().value_or(mm::kNullFrame);
+            const mm::PhysAddr fp = mm::AllocateUserFrame().value_or(mm::kNullFrame);
             if (fp == mm::kNullFrame)
             {
                 const bool released = mm::AddressSpaceReleaseUserReservation(target->as, allocation_token, base_va,
@@ -2960,6 +3027,20 @@ void SyscallDispatch(arch::TrapFrame* frame)
             return;
         }
 
+        // Format, W^X, layout, size and the security guard, asked while the
+        // caller still has its old image: a refusal is -1 to a caller that
+        // goes on running.
+        core::ElfLoadOptions exec_opts{};
+        exec_opts.image_name = kpath;
+        exec_opts.frame_budget = mm::AddressSpaceNewImageBudget(caller->as);
+        if (core::ElfAdmit(buf, e.size_bytes, exec_opts) != core::ElfAdmitStatus::Ok)
+        {
+            mm::KFree(buf);
+            frame->rax = static_cast<u64>(-1);
+            return;
+        }
+        exec_opts.admitted = true;
+
         // Exclude every VM/Section transaction targeting this Process from
         // the single-task check through new-image publication. A foreign
         // kCapDebug caller can retain the Process while exec runs; without
@@ -3046,7 +3127,7 @@ void SyscallDispatch(arch::TrapFrame* frame)
         // same AS. Past this point any failure is fatal — the caller's
         // old address space and stack authority are already gone.
         mm::AddressSpaceClearUserMappings(caller->as);
-        const core::ElfLoadResult r = core::ElfLoad(buf, e.size_bytes, caller->as);
+        const core::ElfLoadResult r = core::ElfLoadEx(buf, e.size_bytes, caller->as, exec_opts);
         mm::KFree(buf);
         if (!r.ok)
         {
@@ -3105,7 +3186,7 @@ void SyscallDispatch(arch::TrapFrame* frame)
         arch::SerialWrite("[execve] task pid=");
         arch::SerialWriteHex(caller->pid);
         arch::SerialWrite(" -> ");
-        arch::SerialWrite(kpath);
+        arch::SerialWriteUntrusted(kpath);
         arch::SerialWrite(" entry=");
         arch::SerialWriteHex(r.entry_va);
         arch::SerialWrite(" rsp=");
@@ -4925,7 +5006,7 @@ void SyscallDispatch(arch::TrapFrame* frame)
             arch::SerialWrite("[fs] read miss pid=");
             arch::SerialWriteHex(proc->pid);
             arch::SerialWrite(" path=\"");
-            arch::SerialWrite(kpath);
+            arch::SerialWriteUntrusted(kpath);
             arch::SerialWrite("\"\n");
             frame->rax = static_cast<u64>(-1);
             return;
@@ -4935,8 +5016,18 @@ void SyscallDispatch(arch::TrapFrame* frame)
             arch::SerialWrite("[fs] read not-file pid=");
             arch::SerialWriteHex(proc->pid);
             arch::SerialWrite(" path=\"");
-            arch::SerialWrite(kpath);
+            arch::SerialWriteUntrusted(kpath);
             arch::SerialWrite("\"\n");
+            frame->rax = static_cast<u64>(-1);
+            return;
+        }
+        // The /proc nodes with kernel log text and trap frames need kCapDiag
+        // here as on the open path (file_route) and the Linux paths; before
+        // the size is looked at, so the answer says nothing about content.
+        if (vnode.backend == fs::VfsBackend::Ramfs && fs::RamfsNodeRequiresDiagCap(vnode.ramfs) &&
+            !ProcessHasCap(proc, kCapDiag))
+        {
+            RecordSandboxDenial(kCapDiag);
             frame->rax = static_cast<u64>(-1);
             return;
         }
@@ -4947,7 +5038,7 @@ void SyscallDispatch(arch::TrapFrame* frame)
         // rax and handles partial reads.
         const u64 file_sz = fs::VfsNodeSize(vnode);
         const u64 cap_bytes = frame->rdx;
-        const u64 to_copy = (file_sz < cap_bytes) ? file_sz : cap_bytes;
+        u64 to_copy = (file_sz < cap_bytes) ? file_sz : cap_bytes;
         if (to_copy == 0)
         {
             frame->rax = 0;
@@ -4956,12 +5047,40 @@ void SyscallDispatch(arch::TrapFrame* frame)
 
         if (vnode.backend == fs::VfsBackend::Ramfs)
         {
-            if (vnode.ramfs == nullptr || vnode.ramfs->file_bytes == nullptr ||
-                !mm::CopyToUser(reinterpret_cast<void*>(frame->rsi), vnode.ramfs->file_bytes, to_copy))
+            // Through RamfsCopyFileBytes, which holds the node's lock: a
+            // writable or snapshot node's bytes can be replaced while this
+            // runs, so its pointer is not ours to hand to CopyToUser. One
+            // bounded kernel buffer, whatever the file size.
+            constexpr u64 kRamfsBounceBytes = 64ull * 1024ull;
+            const u64 bounce_bytes = (to_copy < kRamfsBounceBytes) ? to_copy : kRamfsBounceBytes;
+            u8* bounce = static_cast<u8*>(mm::KMalloc(bounce_bytes));
+            if (bounce == nullptr)
             {
                 frame->rax = static_cast<u64>(-1);
                 return;
             }
+            u64 done = 0;
+            bool fault = false;
+            while (done < to_copy)
+            {
+                const u64 want = (to_copy - done < bounce_bytes) ? to_copy - done : bounce_bytes;
+                const u64 got = fs::RamfsCopyFileBytes(vnode.ramfs, done, bounce, want);
+                if (got == 0)
+                    break; // the file shrank since its size was read: a short read
+                if (!mm::CopyToUser(reinterpret_cast<void*>(frame->rsi + done), bounce, got))
+                {
+                    fault = true;
+                    break;
+                }
+                done += got;
+            }
+            mm::KFree(bounce);
+            if (fault)
+            {
+                frame->rax = static_cast<u64>(-1);
+                return;
+            }
+            to_copy = done;
         }
         else
         {
@@ -5016,7 +5135,7 @@ void SyscallDispatch(arch::TrapFrame* frame)
         arch::SerialWrite("[fs] read ok pid=");
         arch::SerialWriteHex(proc->pid);
         arch::SerialWrite(" path=\"");
-        arch::SerialWrite(kpath);
+        arch::SerialWriteUntrusted(kpath);
         arch::SerialWrite("\" bytes=");
         arch::SerialWriteHex(to_copy);
         arch::SerialWrite("\n");
@@ -5062,8 +5181,17 @@ void SyscallDispatch(arch::TrapFrame* frame)
             arch::SerialWrite("[fs] stat miss pid=");
             arch::SerialWriteHex(proc->pid);
             arch::SerialWrite(" path=\"");
-            arch::SerialWrite(kpath);
+            arch::SerialWriteUntrusted(kpath);
             arch::SerialWrite("\"\n");
+            frame->rax = static_cast<u64>(-1);
+            return;
+        }
+
+        // The size of a kCapDiag-only /proc node is withheld with its bytes.
+        if (vnode.backend == fs::VfsBackend::Ramfs && fs::RamfsNodeRequiresDiagCap(vnode.ramfs) &&
+            !ProcessHasCap(proc, kCapDiag))
+        {
+            RecordSandboxDenial(kCapDiag);
             frame->rax = static_cast<u64>(-1);
             return;
         }
@@ -5081,7 +5209,7 @@ void SyscallDispatch(arch::TrapFrame* frame)
         arch::SerialWrite("[fs] stat ok pid=");
         arch::SerialWriteHex(proc->pid);
         arch::SerialWrite(" path=\"");
-        arch::SerialWrite(kpath);
+        arch::SerialWriteUntrusted(kpath);
         arch::SerialWrite("\" size=");
         arch::SerialWriteHex(size);
         arch::SerialWrite("\n");
@@ -5146,7 +5274,7 @@ void SyscallDispatch(arch::TrapFrame* frame)
             arch::SerialWrite("[sys] spawn miss pid=");
             arch::SerialWriteHex(proc->pid);
             arch::SerialWrite(" path=\"");
-            arch::SerialWrite(kpath);
+            arch::SerialWriteUntrusted(kpath);
             arch::SerialWrite("\"\n");
             frame->rax = static_cast<u64>(-1);
             return;
@@ -5211,7 +5339,7 @@ void SyscallDispatch(arch::TrapFrame* frame)
             arch::SerialWrite("[sys] spawn fail pid=");
             arch::SerialWriteHex(proc->pid);
             arch::SerialWrite(" path=\"");
-            arch::SerialWrite(kpath);
+            arch::SerialWriteUntrusted(kpath);
             arch::SerialWrite("\"\n");
             frame->rax = static_cast<u64>(-1);
             return;
@@ -5221,7 +5349,7 @@ void SyscallDispatch(arch::TrapFrame* frame)
         arch::SerialWrite(" child=");
         arch::SerialWriteHex(child_pid);
         arch::SerialWrite(" path=\"");
-        arch::SerialWrite(kpath);
+        arch::SerialWriteUntrusted(kpath);
         arch::SerialWrite("\"\n");
         frame->rax = child_pid;
         return;
@@ -5484,12 +5612,11 @@ void SyscallDispatch(arch::TrapFrame* frame)
 
     case SYS_DLL_LOAD_FROM_PATH:
     {
-        // Real LoadLibraryW from disk: look the name up under
-        // `/lib/` in the calling process's namespace, hand the
-        // bytes to DllLoad, register the resulting DllImage in the
-        // process's image table, and return the base VA. Idempotent
-        // — a second call with the same name returns the original
-        // base.
+        // Real LoadLibraryW: find the name among the built-in DLLs or
+        // beside the program, map it and every DLL it needs, bind them
+        // all, register them in the process's image table, and return
+        // the base VA. Idempotent — a second call with the same name
+        // returns the original base.
         // kCapFsRead is enforced centrally by SyscallGate via the
         // cap_table.def row for this number — no in-handler check.
         Process* proc = CurrentProcess();
@@ -5595,7 +5722,7 @@ void SyscallDispatch(arch::TrapFrame* frame)
         // DLL that actually exports the functions. The IMPORT binder
         // already does this via the same static table; until now the
         // RUNTIME LoadLibrary path did not, so a contract name fell
-        // straight through to the ramfs lookup and missed.
+        // straight through to the file lookup and missed.
         //
         // That divergence is not cosmetic: MSVC's UCRT builds its
         // internal thunk tables at startup by LoadLibrary-ing several
@@ -5608,7 +5735,8 @@ void SyscallDispatch(arch::TrapFrame* frame)
         //
         // Resolution order matches Windows: the literal name wins if
         // something by that name is genuinely loaded, and only then
-        // does the contract get rewritten to its host.
+        // does the contract get rewritten to its host. A host the launch
+        // left out is found by FindBuiltinDll below.
         if (!has_subdir)
         {
             const char* apiset_host = nullptr;
@@ -5629,70 +5757,63 @@ void SyscallDispatch(arch::TrapFrame* frame)
             }
         }
 
-        // Compose `/lib/<name>` and look it up in the trusted ramfs.
-        // Nested relative subpaths stay strictly off `/lib/` (flat
-        // leaf-only) and resolve only on the process's SxS origin volume.
-        char kpath[80];
-        kpath[0] = '\0';
-        const fs::RamfsNode* n = nullptr;
-        if (!has_subdir)
+        // A built-in DLL comes from the kernel's own table for the process's
+        // bitness, not from `/lib` in its namespace: a program started by the
+        // user runs in the sandbox root, which has no `/lib`, and `/lib` holds
+        // 64-bit images only. These are the DLLs a launch maps by itself when
+        // something imports them, so no new code or authority is reached.
+        // Nested relative subpaths are never built-in names; they resolve only
+        // on the process's SxS origin volume.
+        const PreloadEntry* const builtin_table = proc->user_is_pe32 ? kPreloadTablePe32 : kPreloadTable;
+        const u64 builtin_count = proc->user_is_pe32 ? kPreloadTablePe32Count : kPreloadTableCount;
+        const PreloadEntry* const builtin = has_subdir ? nullptr : FindBuiltinDll(builtin_table, builtin_count, kname);
+        // Same rule as at launch: without `steam_shim=1` a Steamworks DLL
+        // beside the program wins and the built-in one is the fallback.
+        const bool side_by_side_first =
+            builtin != nullptr && IsSteamShimDllName(builtin->name) && !SteamShimPreferred();
+
+        // Everything this call maps is staged here and becomes visible to the
+        // process only when it is bound: a sibling thread that found a DLL
+        // earlier would call through unbound import slots.
+        auto* staged = static_cast<DllImage*>(mm::KMalloc(sizeof(DllImage) * Process::kDllImageCap));
+        if (staged == nullptr)
         {
-            auto lookup_lib = [&](const char* leaf_name) -> const fs::RamfsNode*
+            (void)sched::SetCurrentTaskWin32LastError(8); // ERROR_NOT_ENOUGH_MEMORY
+            frame->rax = 0;
+            return;
+        }
+        DUETOS_DEFER(mm::KFree(staged));
+        for (u64 i = 0; i < Process::kDllImageCap; ++i)
+            staged[i] = DllImage{};
+
+        u64 first_new_image = 0;
+        {
+            sync::SpinLockGuard dll_guard(proc->dll_image_lock);
+            first_new_image = proc->dll_image_count;
+            if (first_new_image > Process::kDllImageCap)
+                first_new_image = Process::kDllImageCap;
+            for (u64 i = 0; i < first_new_image; ++i)
+                staged[i] = proc->dll_images[i];
+        }
+        u64 staged_count = first_new_image;
+        const BuiltinDllNames builtin_names{builtin_table, builtin_count, SteamShimPreferred()};
+        auto failure = ::duetos::loader::SxsLoadFailure::None;
+        const ::duetos::loader::DllSet set{
+            staged,   &staged_count,        Process::kDllImageCap, {proc->pe_image_base, proc->pe_image_size},
+            &failure, BuiltinDllComesFirst, &builtin_names};
+
+        u64 base = 0;
+        bool side_by_side = false;
+        if (builtin != nullptr && !side_by_side_first)
+        {
+            base = StageBuiltinDll(proc, *builtin, set);
+            if (base == 0)
             {
-                kpath[0] = '/';
-                kpath[1] = 'l';
-                kpath[2] = 'i';
-                kpath[3] = 'b';
-                kpath[4] = '/';
-                u64 p = 5;
-                for (u64 i = 0; leaf_name[i] != '\0' && p < sizeof(kpath) - 1; ++i, ++p)
-                {
-                    kpath[p] = leaf_name[i];
-                }
-                kpath[p] = '\0';
-                return fs::VfsLookup(proc->root, kpath, sizeof(kpath));
-            };
-            auto is_valid_lib_file = [](const fs::RamfsNode* node) -> bool
-            {
-                return node != nullptr && node->type == fs::RamfsNodeType::kFile && node->file_bytes != nullptr &&
-                       node->file_size != 0;
-            };
-            n = lookup_lib(kname);
-            if (!is_valid_lib_file(n))
-            {
-                // Ramfs `/lib/` entries are stored lowercase with `.dll` (e.g.
-                // `d3dcompiler_47.dll`, `shcore.dll`), while Win32 callers pass
-                // mixed-case or suffix-less names (`D3DCompiler_47.dll`, `Shcore`).
-                char lower_leaf[72];
-                u64 li = 0;
-                bool has_dot = false;
-                for (; kname[li] != '\0' && li + 5 < sizeof(lower_leaf); ++li)
-                {
-                    const char ch = kname[li];
-                    if (ch == '.')
-                        has_dot = true;
-                    lower_leaf[li] = (ch >= 'A' && ch <= 'Z') ? static_cast<char>(ch + ('a' - 'A')) : ch;
-                }
-                if (!has_dot && li + 4 < sizeof(lower_leaf))
-                {
-                    lower_leaf[li++] = '.';
-                    lower_leaf[li++] = 'd';
-                    lower_leaf[li++] = 'l';
-                    lower_leaf[li++] = 'l';
-                }
-                lower_leaf[li] = '\0';
-                n = lookup_lib(lower_leaf);
-            }
-            if (!is_valid_lib_file(n))
-            {
-                const char* canon = core::CanonicalizeDllAlias(kname);
-                if (canon != nullptr && canon != kname)
-                {
-                    n = lookup_lib(canon);
-                }
+                frame->rax = 0;
+                return;
             }
         }
-        if (n == nullptr || n->type != fs::RamfsNodeType::kFile || n->file_bytes == nullptr || n->file_size == 0)
+        if (base == 0 && proc->sxs_dir[0] != '\0')
         {
             // Side-by-side: a DLL shipped beside the process's own
             // .exe (or in a safe normalized subdirectory beneath it).
@@ -5701,206 +5822,90 @@ void SyscallDispatch(arch::TrapFrame* frame)
             // (`Process::sxs_dir`) — a bind-time / run-time divergence
             // here is exactly the bug class that has bitten this loader
             // twice already.
-            if (proc->sxs_dir[0] != '\0')
+            ::duetos::loader::SxsSource exe_src{};
+            exe_src.volume = proc->sxs_volume;
+            exe_src.mount_incarnation = proc->sxs_mount_incarnation;
+            exe_src.valid = true;
+            u64 di = 0;
+            for (; proc->sxs_dir[di] != '\0' && di + 1 < sizeof(exe_src.dir); ++di)
+                exe_src.dir[di] = proc->sxs_dir[di];
+            exe_src.dir[di] = '\0';
+            // A-S13: bind this runtime load to the host's Exploit Guard
+            // rule, keyed on the identity recorded at spawn (not the
+            // display label in proc->name).
+            exe_src.host_image = proc->exploit_guard_host;
+            exe_src.host_sha256 = proc->exploit_guard_host_sha256_valid ? proc->exploit_guard_host_sha256 : nullptr;
+
+            ::duetos::loader::SxsSource src = exe_src;
+            bool subdir_in_src = false;
+            if (has_subdir)
             {
-                ::duetos::loader::SxsSource exe_src{};
-                exe_src.volume = proc->sxs_volume;
-                exe_src.mount_incarnation = proc->sxs_mount_incarnation;
-                exe_src.valid = true;
-                u64 di = 0;
-                for (; proc->sxs_dir[di] != '\0' && di + 1 < sizeof(exe_src.dir); ++di)
-                    exe_src.dir[di] = proc->sxs_dir[di];
-                exe_src.dir[di] = '\0';
-                // A-S13: bind this runtime load to the host's Exploit Guard
-                // rule, keyed on the identity recorded at spawn (not the
-                // display label in proc->name).
-                exe_src.host_image = proc->exploit_guard_host;
-                exe_src.host_sha256 = proc->exploit_guard_host_sha256_valid ? proc->exploit_guard_host_sha256 : nullptr;
-
-                ::duetos::loader::SxsSource src = exe_src;
-                bool subdir_in_src = false;
-                if (has_subdir)
+                u64 dst_i = di;
+                const bool need_sep = (dst_i > 0 && src.dir[dst_i - 1] != '/');
+                const u64 rel_dir_len = last_slash + 1;
+                if (dst_i + (need_sep ? 1u : 0u) + rel_dir_len < sizeof(src.dir))
                 {
-                    u64 dst_i = di;
-                    const bool need_sep = (dst_i > 0 && src.dir[dst_i - 1] != '/');
-                    const u64 rel_dir_len = last_slash + 1;
-                    if (dst_i + (need_sep ? 1u : 0u) + rel_dir_len < sizeof(src.dir))
-                    {
-                        if (need_sep)
-                            src.dir[dst_i++] = '/';
-                        for (u64 j = 0; j < rel_dir_len; ++j)
-                            src.dir[dst_i++] = raw_path[j];
-                        src.dir[dst_i] = '\0';
-                        subdir_in_src = true;
-                    }
-                }
-
-                auto* staged = static_cast<DllImage*>(mm::KMalloc(sizeof(DllImage) * Process::kDllImageCap));
-                if (staged == nullptr)
-                {
-                    (void)sched::SetCurrentTaskWin32LastError(8); // ERROR_NOT_ENOUGH_MEMORY
-                    frame->rax = 0;
-                    return;
-                }
-                DUETOS_DEFER(mm::KFree(staged));
-                for (u64 i = 0; i < Process::kDllImageCap; ++i)
-                    staged[i] = DllImage{};
-
-                u64 first_new_image = 0;
-                {
-                    sync::SpinLockGuard dll_guard(proc->dll_image_lock);
-                    first_new_image = proc->dll_image_count;
-                    if (first_new_image > Process::kDllImageCap)
-                        first_new_image = Process::kDllImageCap;
-                    for (u64 i = 0; i < first_new_image; ++i)
-                        staged[i] = proc->dll_images[i];
-                }
-                u64 staged_count = first_new_image;
-                auto failure = ::duetos::loader::SxsLoadFailure::None;
-                const ::duetos::loader::DllSet set{
-                    staged, &staged_count, Process::kDllImageCap, {proc->pe_image_base, proc->pe_image_size}, &failure};
-                const u64 base = (!has_subdir || subdir_in_src)
-                                     ? ::duetos::loader::SxsLoadNamed(src, kname, proc->as, set)
-                                     : ::duetos::loader::SxsLoadNamed(exe_src, raw_path, proc->as, set);
-                if (base != 0)
-                {
-                    const DllImage* root_image = nullptr;
-                    for (u64 i = first_new_image; i < staged_count; ++i)
-                    {
-                        if (staged[i].base_va == base)
-                        {
-                            root_image = &staged[i];
-                            break;
-                        }
-                    }
-                    bool imports_ok = root_image != nullptr;
-                    if (root_image != nullptr)
-                    {
-                        (void)::duetos::loader::SxsResolveImports(src, root_image->file, root_image->file_len, proc->as,
-                                                                  set, 1);
-                        if (has_subdir && subdir_in_src)
-                        {
-                            const u64 after_sub = staged_count;
-                            for (u64 i = first_new_image; i < after_sub; ++i)
-                            {
-                                (void)::duetos::loader::SxsResolveImports(exe_src, staged[i].file, staged[i].file_len,
-                                                                          proc->as, set, 1);
-                            }
-                        }
-                        for (u64 i = first_new_image; i < staged_count; ++i)
-                        {
-                            const DllImage& image = staged[i];
-                            if (!PeResolveImportsForLoadedImage(image.file, image.file_len, proc->as, image.base_va,
-                                                                staged, staged_count))
-                            {
-                                imports_ok = false;
-                                break;
-                            }
-                        }
-                        if (imports_ok)
-                        {
-                            for (u64 i = first_new_image; i < staged_count; ++i)
-                            {
-                                if (!PeSetupRuntimeDllTls(proc, staged[i]))
-                                {
-                                    imports_ok = false;
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                    if (!imports_ok)
-                    {
-                        {
-                            sync::SpinLockGuard dll_guard(proc->dll_image_lock);
-                            proc->dll_image_count = first_new_image;
-                        }
-                        for (u64 i = staged_count; i > first_new_image; --i)
-                        {
-                            DllImage& bad = staged[i - 1];
-                            if (bad.has_static_tls)
-                                PeRollbackRuntimeDllTls(proc, bad);
-                            (void)DllUnload(proc->as, bad);
-                        }
-                        arch::SerialWrite("[dll-load] side-by-side import bind FAIL name=\"");
-                        arch::SerialWrite(has_subdir ? raw_path : kname);
-                        arch::SerialWrite("\"\n");
-                        (void)sched::SetCurrentTaskWin32LastError(127); // ERROR_PROC_NOT_FOUND
-                        frame->rax = 0;
-                        return;
-                    }
-                    for (u64 i = first_new_image; i < staged_count; ++i)
-                    {
-                        staged[i].runtime_loaded = true;
-                        staged[i].state =
-                            (active_batch_id != 0) ? DllLifecycleState::PendingAttach : DllLifecycleState::Attached;
-                        staged[i].load_batch_id = active_batch_id;
-                        staged[i].owner_tid = (active_batch_id != 0) ? caller_tid : 0;
-                        staged[i].ref_count = (active_batch_id != 0) ? 0u : 1u;
-                        if (staged[i].has_static_tls)
-                            staged[i].pinned = true;
-                    }
-                    // Publish all fully bound SxS rows atomically under
-                    // proc->dll_image_lock so lock-only readers (such as
-                    // seh_dispatch / ProcessFindModuleBaseByVa) never observe
-                    // torn or unbound tentative entries.
-                    bool published = false;
-                    {
-                        sync::SpinLockGuard dll_guard(proc->dll_image_lock);
-                        if (proc->dll_image_count == first_new_image && staged_count <= Process::kDllImageCap)
-                        {
-                            for (u64 i = first_new_image; i < staged_count; ++i)
-                            {
-                                u32 id = proc->dll_next_module_id == 0 ? 1u : proc->dll_next_module_id;
-                                u32 next = id + 1u;
-                                if (next == 0)
-                                    next = 1u;
-                                proc->dll_next_module_id = next;
-                                staged[i].module_id = id;
-                                proc->dll_images[i] = staged[i];
-                            }
-                            proc->dll_image_count = staged_count;
-                            published = true;
-                        }
-                    }
-                    if (!published)
-                    {
-                        for (u64 i = staged_count; i > first_new_image; --i)
-                        {
-                            DllImage& bad = staged[i - 1];
-                            if (bad.has_static_tls)
-                                PeRollbackRuntimeDllTls(proc, bad);
-                            (void)DllUnload(proc->as, bad);
-                        }
-                        (void)sched::SetCurrentTaskWin32LastError(8); // ERROR_NOT_ENOUGH_MEMORY
-                        frame->rax = 0;
-                        return;
-                    }
-                    for (u64 i = first_new_image; i < staged_count; ++i)
-                        (void)ProcessRecordDllDependencies(proc, staged[i].base_va);
-                    if (active_batch_id != 0)
-                        ProcessFinalizeBatchDependencyRefcounts(proc, active_batch_id, base);
-                    arch::SerialWrite("[dll-load] OK (side-by-side) name=\"");
-                    arch::SerialWrite(has_subdir ? raw_path : kname);
-                    arch::SerialWrite("\" base=");
-                    arch::SerialWriteHex(base);
-                    arch::SerialWrite("\n");
-                    frame->rax = base;
-                    return;
-                }
-                // Found but not loadable: that is not a miss.
-                if (failure != ::duetos::loader::SxsLoadFailure::None)
-                {
-                    const bool no_base = failure == ::duetos::loader::SxsLoadFailure::NoBase;
-                    arch::SerialWrite(no_base ? "[dll-load] no room in the address space (side-by-side) name=\""
-                                              : "[dll-load] DllLoad FAIL (side-by-side) name=\"");
-                    arch::SerialWrite(has_subdir ? raw_path : kname);
-                    arch::SerialWrite("\"\n");
-                    (void)sched::SetCurrentTaskWin32LastError(::duetos::loader::SxsLoadError(failure));
-                    frame->rax = 0;
-                    return;
+                    if (need_sep)
+                        src.dir[dst_i++] = '/';
+                    for (u64 j = 0; j < rel_dir_len; ++j)
+                        src.dir[dst_i++] = raw_path[j];
+                    src.dir[dst_i] = '\0';
+                    subdir_in_src = true;
                 }
             }
+
+            base = (!has_subdir || subdir_in_src) ? ::duetos::loader::SxsLoadNamed(src, kname, proc->as, set)
+                                                  : ::duetos::loader::SxsLoadNamed(exe_src, raw_path, proc->as, set);
+            const bool not_loadable = base == 0 && failure != ::duetos::loader::SxsLoadFailure::None;
+            const DllImage* root_image = nullptr;
+            for (u64 i = first_new_image; base != 0 && i < staged_count; ++i)
+            {
+                if (staged[i].base_va == base)
+                {
+                    root_image = &staged[i];
+                    break;
+                }
+            }
+            if (root_image != nullptr)
+            {
+                side_by_side = true;
+                (void)::duetos::loader::SxsResolveImports(src, root_image->file, root_image->file_len, proc->as, set,
+                                                          1);
+                if (has_subdir && subdir_in_src)
+                {
+                    const u64 after_sub = staged_count;
+                    for (u64 i = first_new_image; i < after_sub; ++i)
+                    {
+                        (void)::duetos::loader::SxsResolveImports(exe_src, staged[i].file, staged[i].file_len, proc->as,
+                                                                  set, 1);
+                    }
+                }
+            }
+            else
+            {
+                // SxsLoadNamed found the name in the set, yet the lookup above
+                // did not show it to this thread: another thread is still
+                // attaching the DLL. Its base is not ours.
+                base = 0;
+            }
+            // Found but not loadable: that is not a miss, and the built-in
+            // fallback of a Steamworks name does not hide it.
+            if (not_loadable)
+            {
+                const bool no_base = failure == ::duetos::loader::SxsLoadFailure::NoBase;
+                arch::SerialWrite(no_base ? "[dll-load] no room in the address space (side-by-side) name=\""
+                                          : "[dll-load] DllLoad FAIL (side-by-side) name=\"");
+                arch::SerialWriteUntrusted(has_subdir ? raw_path : kname);
+                arch::SerialWrite("\"\n");
+                (void)sched::SetCurrentTaskWin32LastError(::duetos::loader::SxsLoadError(failure));
+                frame->rax = 0;
+                return;
+            }
+        }
+        if (base == 0 && side_by_side_first)
+            base = StageBuiltinDll(proc, *builtin, set);
+        if (base == 0)
+        {
             // An api-set contract that reached here is a DIFFERENT
             // failure from a missing file, and saying "miss path=..."
             // for it invites exactly the wrong fix. `api-ms-win-*`
@@ -5937,13 +5942,13 @@ void SyscallDispatch(arch::TrapFrame* frame)
                 // PE is observed to REQUIRE a contract's functions
                 // rather than probe for them.
                 arch::SerialWrite("[dll-load] api-set contract has no host (returning NULL, as Windows does) name=\"");
-                arch::SerialWrite(kname);
+                arch::SerialWriteUntrusted(kname);
                 arch::SerialWrite("\"\n");
             }
             else
             {
                 arch::SerialWrite("[dll-load] miss path=\"");
-                arch::SerialWrite(has_subdir ? raw_path : kpath);
+                arch::SerialWriteUntrusted(has_subdir ? raw_path : kname);
                 arch::SerialWrite("\"\n");
             }
             // LoadLibrary's documented failure contract is NULL with the
@@ -5957,113 +5962,97 @@ void SyscallDispatch(arch::TrapFrame* frame)
             return;
         }
 
-        const u8* bytes = n->file_bytes;
-        const u64 len = n->file_size;
-        // A-S13: the /lib copy is bound by the host's Exploit Guard rule too,
-        // as the same /LIB bytes are at spawn time; keyed on the identity
-        // recorded at spawn (not the display label in proc->name).
-        if (!::duetos::security::GuardAdmitDllImage({proc->exploit_guard_host, proc->exploit_guard_host_sha256_valid
-                                                                                   ? proc->exploit_guard_host_sha256
-                                                                                   : nullptr},
-                                                    kpath, bytes, len))
+        // The launch maps only what the program imports, so a DLL loaded now
+        // may need built-in ones that are not there yet. Map them before
+        // binding; one that cannot be mapped fails the load, as on Windows,
+        // instead of leaving its functions as silent no-ops.
+        PreloadRows needed_rows{};
+        bool imports_ok = MapNeededBuiltinDlls(
+            builtin_table, builtin_count, staged, staged_count, first_new_image, needed_rows, [&](u64 row) -> bool
+            { return builtin_table[row].size == 0 || StageBuiltinDll(proc, builtin_table[row], set) != 0; });
+        for (u64 i = first_new_image; imports_ok && i < staged_count; ++i)
         {
-            arch::SerialWrite("[dll-load] exploit guard refused path=\"");
-            arch::SerialWrite(kpath);
+            const DllImage& image = staged[i];
+            imports_ok = PeResolveImportsForLoadedImage(image.file, image.file_len, proc->as, image.base_va, staged,
+                                                        staged_count);
+            if (!imports_ok)
+                (void)sched::SetCurrentTaskWin32LastError(127); // ERROR_PROC_NOT_FOUND
+        }
+        for (u64 i = first_new_image; imports_ok && i < staged_count; ++i)
+        {
+            imports_ok = PeSetupRuntimeDllTls(proc, staged[i]);
+            if (!imports_ok)
+                (void)sched::SetCurrentTaskWin32LastError(8); // ERROR_NOT_ENOUGH_MEMORY
+        }
+        if (!imports_ok)
+        {
+            DiscardStagedDlls(proc, staged, first_new_image, staged_count);
+            arch::SerialLineGuard guard;
+            arch::SerialWrite("[dll-load] import bind FAIL name=\"");
+            arch::SerialWriteUntrusted(has_subdir ? raw_path : kname);
             arch::SerialWrite("\"\n");
-            constexpr u32 kErrorInvalidImageHash = 577;
-            (void)sched::SetCurrentTaskWin32LastError(kErrorInvalidImageHash);
             frame->rax = 0;
             return;
         }
-        // /lib holds 64-bit DLLs: none of them can run in a PE32 process.
-        if (PeIsPe32(bytes, len) != proc->user_is_pe32)
+        for (u64 i = first_new_image; i < staged_count; ++i)
         {
-            arch::SerialWrite("[dll-load] wrong bitness path=\"");
-            arch::SerialWrite(kpath);
-            arch::SerialWrite("\"\n");
-            constexpr u32 kErrorBadExeFormat = 193;
-            (void)sched::SetCurrentTaskWin32LastError(kErrorBadExeFormat);
-            frame->rax = 0;
-            return;
+            staged[i].runtime_loaded = true;
+            staged[i].state = (active_batch_id != 0) ? DllLifecycleState::PendingAttach : DllLifecycleState::Attached;
+            staged[i].load_batch_id = active_batch_id;
+            staged[i].owner_tid = (active_batch_id != 0) ? caller_tid : 0;
+            staged[i].ref_count = (active_batch_id != 0) ? 0u : 1u;
+            if (staged[i].has_static_tls)
+                staged[i].pinned = true;
         }
-        // dll_images[] is stable here: loads and unloads hold dll_load_lock.
-        DllPlacement placed =
-            DllLoadAtFreeBase(bytes, len, proc->as, proc->dll_images, proc->dll_image_count,
-                              {proc->pe_image_base, proc->pe_image_size}, ::duetos::loader::kDllRollBuiltin);
-        DllLoadResult& dl = placed.load;
-        if (dl.status != DllLoadStatus::Ok)
+        // Publish all fully bound SxS rows atomically under
+        // proc->dll_image_lock so lock-only readers (such as
+        // seh_dispatch / ProcessFindModuleBaseByVa) never observe
+        // torn or unbound tentative entries.
+        bool published = false;
         {
-            arch::SerialWrite("[dll-load] DllLoad FAIL status=");
-            arch::SerialWrite(DllLoadStatusName(dl.status));
-            arch::SerialWrite(placed.no_base ? " reason=no free base path=\"" : " path=\"");
-            arch::SerialWrite(kpath);
-            arch::SerialWrite("\"\n");
-            constexpr u32 kErrorNotEnoughMemory = 8;
-            constexpr u32 kErrorBadExeFormat = 193;
-            (void)sched::SetCurrentTaskWin32LastError(dl.status == DllLoadStatus::MapFailed ? kErrorNotEnoughMemory
-                                                                                            : kErrorBadExeFormat);
-            frame->rax = 0;
-            return;
+            sync::SpinLockGuard dll_guard(proc->dll_image_lock);
+            if (proc->dll_image_count == first_new_image && staged_count <= Process::kDllImageCap)
+            {
+                for (u64 i = first_new_image; i < staged_count; ++i)
+                {
+                    u32 id = proc->dll_next_module_id == 0 ? 1u : proc->dll_next_module_id;
+                    u32 next = id + 1u;
+                    if (next == 0)
+                        next = 1u;
+                    proc->dll_next_module_id = next;
+                    staged[i].module_id = id;
+                    proc->dll_images[i] = staged[i];
+                }
+                proc->dll_image_count = staged_count;
+                published = true;
+            }
         }
-        // DllLoad maps sections and parses the EAT only. Patch the DLL's own
-        // IAT against the process's already-published DLL set before making
-        // this image discoverable through GetModuleHandle/GetProcAddress.
-        // Publishing first would let a sibling thread call an export while
-        // its imported call slots still contain on-disk placeholders.
-        if (!PeResolveImportsForLoadedImage(dl.image.file, dl.image.file_len, proc->as, dl.image.base_va,
-                                            proc->dll_images, proc->dll_image_count))
+        if (!published)
         {
-            (void)DllUnload(proc->as, dl.image);
-            arch::SerialWrite("[dll-load] import bind FAIL path=\"");
-            arch::SerialWrite(kpath);
-            arch::SerialWrite("\"\n");
-            (void)sched::SetCurrentTaskWin32LastError(127); // ERROR_PROC_NOT_FOUND
-            frame->rax = 0;
-            return;
-        }
-        if (!PeSetupRuntimeDllTls(proc, dl.image))
-        {
-            (void)DllUnload(proc->as, dl.image);
-            arch::SerialWrite("[dll-load] static-TLS setup FAIL path=\"");
-            arch::SerialWrite(kpath);
-            arch::SerialWrite("\"\n");
+            DiscardStagedDlls(proc, staged, first_new_image, staged_count);
             (void)sched::SetCurrentTaskWin32LastError(8); // ERROR_NOT_ENOUGH_MEMORY
             frame->rax = 0;
             return;
         }
-        dl.image.runtime_loaded = true;
-        dl.image.state = (active_batch_id != 0) ? DllLifecycleState::PendingAttach : DllLifecycleState::Attached;
-        dl.image.load_batch_id = active_batch_id;
-        dl.image.owner_tid = (active_batch_id != 0) ? caller_tid : 0;
-        dl.image.ref_count = 1;
-        if (!ProcessRegisterDllImage(proc, dl.image))
+        for (u64 i = first_new_image; i < staged_count; ++i)
+            (void)ProcessRecordDllDependencies(proc, staged[i].base_va);
+        if (active_batch_id != 0)
+            ProcessFinalizeBatchDependencyRefcounts(proc, active_batch_id, base);
+        arch::SerialLineGuard guard;
+        if (!side_by_side)
         {
-            if (dl.image.has_static_tls)
-                PeRollbackRuntimeDllTls(proc, dl.image);
-            (void)DllUnload(proc->as, dl.image);
-            arch::SerialWrite("[dll-load] image-table FULL pid=");
-            arch::SerialWriteHex(proc->pid);
-            arch::SerialWrite("\n");
-            (void)sched::SetCurrentTaskWin32LastError(8); // ERROR_NOT_ENOUGH_MEMORY
-            frame->rax = 0;
-            return;
+            // Atomic scenario oracle: the strict VM profile combines this with
+            // module_smoke's imported-export call, proving the slow path
+            // actually mapped, bound, and published a DLL instead of taking
+            // the preloaded GetModuleHandle fast path.
+            arch::SerialWrite("[dll-load] runtime-map PASS\n");
         }
-        (void)ProcessRecordDllDependencies(proc, dl.image.base_va);
-        // Atomic scenario oracle: the strict VM profile combines this with
-        // module_smoke's imported-export call, proving the slow path actually
-        // mapped, bound, and published a DLL instead of taking the preloaded
-        // GetModuleHandle fast path.
-        arch::SerialWrite("[dll-load] runtime-map PASS\n");
-        arch::SerialWrite("[dll-load] OK name=\"");
-        arch::SerialWrite(kname);
+        arch::SerialWrite(side_by_side ? "[dll-load] OK (side-by-side) name=\"" : "[dll-load] OK name=\"");
+        arch::SerialWriteUntrusted(has_subdir ? raw_path : kname);
         arch::SerialWrite("\" base=");
-        arch::SerialWriteHex(dl.image.base_va);
-        arch::SerialWrite(" size=");
-        arch::SerialWriteHex(dl.image.size);
-        arch::SerialWrite(" aslr_delta=");
-        arch::SerialWriteHex(placed.delta);
+        arch::SerialWriteHex(base);
         arch::SerialWrite("\n");
-        frame->rax = dl.image.base_va;
+        frame->rax = base;
         return;
     }
 
@@ -6604,7 +6593,8 @@ void SyscallDispatch(arch::TrapFrame* frame)
         }
         sched::MutexLock(&proc->dll_load_lock);
         u64 va = ProcessResolveDllExportByBase(proc, frame->rdi, name_buf);
-        const char* module_name = nullptr;
+        // A copy: once the locks are gone, the DLL and its file bytes may go too.
+        DllImageName module_name{};
         if (va == 0 && frame->rdi != 0 && !proc->user_is_pe32)
         {
             sync::SpinLockGuard dll_guard(proc->dll_image_lock);
@@ -6613,7 +6603,7 @@ void SyscallDispatch(arch::TrapFrame* frame)
                 const auto& img = proc->dll_images[j];
                 if (img.base_va == frame->rdi && img.has_exports)
                 {
-                    module_name = ::duetos::core::PeExportsDllName(img.exports);
+                    module_name = DllImageNameCopy(img);
                     break;
                 }
             }
@@ -6643,19 +6633,19 @@ void SyscallDispatch(arch::TrapFrame* frame)
             // PE32 images never get the thunk page mapped (see spawn.cpp),
             // so offering them a thunk VA would hand back an unmapped
             // address — worse than the miss.
-            if (module_name != nullptr)
+            if (module_name.text[0] != '\0')
             {
                 u64 thunk_va = 0;
                 bool is_noop = true;
-                bool hit = ::duetos::win32::Win32ThunksLookupKind(module_name, name_buf, &thunk_va, &is_noop);
+                bool hit = ::duetos::win32::Win32ThunksLookupKind(module_name.text, name_buf, &thunk_va, &is_noop);
                 // kernelbase.dll is a declared pure forwarder to kernel32
                 // (see its .def — every entry forwards). Consulting
                 // kernel32's thunks for a kernelbase handle is exactly that
                 // forwarding relationship, extended to the thunk-provided
                 // subset, and matters because the api-set contracts resolve
                 // to kernelbase.
-                if (!hit && (::duetos::win32::ThunkRetirementDllEqual(module_name, "kernelbase.dll") ||
-                             ::duetos::win32::ThunkRetirementDllEqual(module_name, "kernelbase")))
+                if (!hit && (::duetos::win32::ThunkRetirementDllEqual(module_name.text, "kernelbase.dll") ||
+                             ::duetos::win32::ThunkRetirementDllEqual(module_name.text, "kernelbase")))
                 {
                     hit = ::duetos::win32::Win32ThunksLookupKind("kernel32.dll", name_buf, &thunk_va, &is_noop);
                 }
@@ -6820,7 +6810,12 @@ void SyscallDispatch(arch::TrapFrame* frame)
             }
             DllLifecycleEntry entries[kDllLifecycleMaxBatchEntries]{};
             u64 count = 0;
-            if (!ProcessBeginDllUnload(proc, base_va, caller_tid, entries, max_entries, &count))
+            // A load binds imports first and records them after; an unload in
+            // between would take away a DLL that is already bound.
+            sched::MutexLock(&proc->dll_load_lock);
+            const bool begun = ProcessBeginDllUnload(proc, base_va, caller_tid, entries, max_entries, &count);
+            sched::MutexUnlock(&proc->dll_load_lock);
+            if (!begun)
             {
                 frame->rax = 0;
                 return;

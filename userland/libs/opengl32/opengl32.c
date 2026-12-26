@@ -384,6 +384,7 @@ static void gl_sincos_deg(float deg, float* out_s, float* out_c)
 
 #define GL_CULL_FACE 0x0B44u
 #define GL_DEPTH_TEST 0x0B71u
+#define GL_ALPHA_TEST 0x0BC0u
 #define GL_STENCIL_TEST 0x0B90u
 #define GL_BLEND 0x0BE2u
 #define GL_SCISSOR_TEST 0x0C11u
@@ -422,6 +423,10 @@ static void gl_sincos_deg(float deg, float* out_s, float* out_c)
 #define GL_MAX_TEXTURE_SIZE 0x0D33u
 #define GL_MAX_VIEWPORT_DIMS 0x0D3Au
 #define GL_COLOR_CLEAR_VALUE 0x0C22u
+#define GL_CURRENT_COLOR 0x0B00u
+#define GL_MODELVIEW_MATRIX 0x0BA6u
+#define GL_PROJECTION_MATRIX 0x0BA7u
+#define GL_TEXTURE_MATRIX 0x0BA8u
 #define GL_DEPTH_CLEAR_VALUE 0x0B73u
 #define GL_DEPTH_FUNC 0x0B74u
 #define GL_DEPTH_WRITEMASK 0x0B72u
@@ -485,6 +490,13 @@ static void gl_sincos_deg(float deg, float* out_s, float* out_c)
 #define GL_SHADER_TYPE 0x8B4Fu
 #define GL_FRAMEBUFFER_COMPLETE 0x8CD5u
 #define GL_ALREADY_SIGNALED 0x911Au
+
+static void* gl_valloc(SIZE_T bytes);
+static void gl_vfree(void* p);
+#define DUET_GL_ALLOC(bytes) gl_valloc(bytes)
+#define DUET_GL_FREE(ptr) gl_vfree(ptr)
+#define DUET_GL_CALL
+#include "../common/duet_gl_lists.h"
 
 /* --- Software GL resource pools --- */
 #define GL_MAX_CONTEXTS 8
@@ -583,9 +595,16 @@ typedef struct
     float u, v;
 } GlVert;
 
+/* What wglShareLists connects, guarded by the lock of duet_gl_thread.h. */
 typedef struct
 {
-    int in_use;
+    int contexts; /* that use this group */
+    DuetGlListTable lists;
+} GlShare;
+
+typedef struct
+{
+    DuetGlOwner owner; /* first: wglCreateContext clears all that follows */
     HDC hdc;
     HANDLE hwnd;
     int buf_w;
@@ -611,6 +630,9 @@ typedef struct
     GLenum front_face;
     GLenum cull_mode;
     int scissor_test;
+    int alpha_test;
+    GLenum alpha_func;
+    float alpha_ref;
     int texture_2d;
     GLenum tex_env_mode;
     int stencil_test;
@@ -655,11 +677,16 @@ typedef struct
     GLenum begin_mode;
     float cur_r, cur_g, cur_b, cur_a;
     float cur_u, cur_v;
+    GlVert* imm_verts; /* GL_MAX_IMM_VERTS entries: what the draw calls gather */
     int imm_count;
+    int imm_pieces;   /* full buffers of this glBegin shape drawn already */
+    GlVert imm_first; /* its first vertex: a line loop ends there */
     /* Legacy client-state vertex arrays */
     GlAttribState legacy_pos;
     GlAttribState legacy_col;
     GlAttribState legacy_tex;
+    GlShare* share;        /* heap-allocated, never null in a live context */
+    DuetGlListState lists; /* the display list being made, and the list base */
     /* Default VAO (when bound_vao == 0) */
     GlVao default_vao;
     /* Generic constant vertex attribute values (glVertexAttrib4f/fv). */
@@ -667,18 +694,18 @@ typedef struct
 } GlContext;
 
 static GlContext g_ctxs[GL_MAX_CONTEXTS];
-static GlContext* g_cur_ctx = NULL;
-static HDC g_cur_dc = NULL;
-static HGLRC g_cur_hglrc = NULL;
 static int g_swap_interval = 1;
 
-/* Shared object pools across contexts (satisfies wglShareLists automatically). */
+/* GAP: textures, buffers, shaders and programs are one pool for all contexts of
+ * the process, shared or not; only display lists follow wglShareLists -- when a
+ * program relies on two contexts having different objects under one name.
+ * Guarded by the lock of duet_gl_thread.h: held exclusively to make, replace and
+ * delete, shared to draw. */
 static GlTexture g_textures[GL_MAX_TEXTURES];
 static GlBuffer g_buffers[GL_MAX_BUFFERS];
 static GlVao g_vaos[GL_MAX_VAOS];
 static GlShader g_shaders[GL_MAX_SHADERS];
 static GlProgram g_programs[GL_MAX_PROGRAMS];
-static GlVert g_imm_verts[GL_MAX_IMM_VERTS];
 static unsigned int g_fbo_used[GL_MAX_FBOS];
 static unsigned int g_next_rbo = 1;
 static unsigned int g_next_sampler = 1;
@@ -736,8 +763,15 @@ static void gl_mat_identity(GlMat4* m)
     m->m[15] = 1.0f;
 }
 
+#ifdef DUETOS_OPENGL32_HOST_SHIM
+static GL_HOST_TLS unsigned long long g_gl_mat_mul_calls; /* read by tests/host/test_gl_long_primitives64.c */
+#endif
+
 static void gl_mat_mul(GlMat4* out, const GlMat4* a, const GlMat4* b)
 {
+#ifdef DUETOS_OPENGL32_HOST_SHIM
+    ++g_gl_mat_mul_calls;
+#endif
     GlMat4 r;
     for (int col = 0; col < 4; ++col)
     {
@@ -783,45 +817,44 @@ static int gl_ensure_buffers(GlContext* ctx, int w, int h)
         h = 1200;
     if (ctx->color_buf && ctx->depth_buf && ctx->stencil_buf && ctx->buf_w == w && ctx->buf_h == h)
         return 1;
-    if (ctx->color_buf)
-    {
-        gl_vfree(ctx->color_buf);
-        ctx->color_buf = NULL;
-    }
-    if (ctx->depth_buf)
-    {
-        gl_vfree(ctx->depth_buf);
-        ctx->depth_buf = NULL;
-    }
-    if (ctx->stencil_buf)
-    {
-        gl_vfree(ctx->stencil_buf);
-        ctx->stencil_buf = NULL;
-    }
+    /* Another thread may be presenting the old ones: take them away first. */
+    DWORD* color = ctx->color_buf;
+    float* depth = ctx->depth_buf;
+    BYTE* stencil = ctx->stencil_buf;
+    DuetGlLock();
+    ctx->color_buf = NULL;
+    ctx->depth_buf = NULL;
+    ctx->stencil_buf = NULL;
+    ctx->buf_w = 0;
+    ctx->buf_h = 0;
+    DuetGlUnlock();
+    gl_vfree(color);
+    gl_vfree(depth);
+    gl_vfree(stencil);
     SIZE_T npx = (SIZE_T)w * (SIZE_T)h;
-    ctx->color_buf = (DWORD*)gl_valloc(npx * sizeof(DWORD));
-    ctx->depth_buf = (float*)gl_valloc(npx * sizeof(float));
-    ctx->stencil_buf = (BYTE*)gl_valloc(npx * sizeof(BYTE));
-    if (!ctx->color_buf || !ctx->depth_buf || !ctx->stencil_buf)
+    color = (DWORD*)gl_valloc(npx * sizeof(DWORD));
+    depth = (float*)gl_valloc(npx * sizeof(float));
+    stencil = (BYTE*)gl_valloc(npx * sizeof(BYTE));
+    if (!color || !depth || !stencil)
     {
-        gl_vfree(ctx->color_buf);
-        gl_vfree(ctx->depth_buf);
-        gl_vfree(ctx->stencil_buf);
-        ctx->color_buf = NULL;
-        ctx->depth_buf = NULL;
-        ctx->stencil_buf = NULL;
-        ctx->buf_w = 0;
-        ctx->buf_h = 0;
+        gl_vfree(color);
+        gl_vfree(depth);
+        gl_vfree(stencil);
         return 0;
     }
-    ctx->buf_w = w;
-    ctx->buf_h = h;
     for (SIZE_T i = 0; i < npx; ++i)
     {
-        ctx->color_buf[i] = 0xFF000000u;
-        ctx->depth_buf[i] = 1.0f;
-        ctx->stencil_buf[i] = 0u;
+        color[i] = 0xFF000000u;
+        depth[i] = 1.0f;
+        stencil[i] = 0u;
     }
+    DuetGlLock();
+    ctx->color_buf = color;
+    ctx->depth_buf = depth;
+    ctx->stencil_buf = stencil;
+    ctx->buf_w = w;
+    ctx->buf_h = h;
+    DuetGlUnlock();
     return 1;
 }
 
@@ -831,8 +864,36 @@ static GlContext* gl_ctx_from_hglrc(HGLRC h)
     if (raw <= GL_HGLRC_BASE || raw > GL_HGLRC_BASE + GL_MAX_CONTEXTS)
         return NULL;
     GlContext* c = &g_ctxs[raw - GL_HGLRC_BASE - 1];
-    return c->in_use ? c : NULL;
+    return DuetGlCtxLive(&c->owner) ? c : NULL;
 }
+
+static HGLRC gl_hglrc_of(const GlContext* ctx)
+{
+    return (HGLRC)(unsigned long long)(GL_HGLRC_BASE + (unsigned long long)(ctx - g_ctxs) + 1ULL);
+}
+
+/* The calling thread's current context, or NULL. The thread's slot can hold what
+ * another thread, or an earlier one in the same block, left there: it counts only
+ * for the context that names this thread as its owner. */
+static GlContext* gl_current(void)
+{
+    GlContext* ctx = gl_ctx_from_hglrc((HGLRC)*DuetGlSlot());
+    return (ctx && DuetGlCtxOwned(&ctx->owner)) ? ctx : NULL;
+}
+
+/* Put a call into the display list being made, if any. 1: that was all. */
+static int DuetGlRecordCall(uint32_t op, const uint32_t* args, uint32_t n)
+{
+    GlContext* ctx = gl_current();
+    return ctx && DuetGlListRecord(&ctx->lists, op, args, n);
+}
+
+/* From duet_gl11.h, at the end of this file. */
+typedef GlContext DuetGlCtx;
+static int DuetGlRecordDraw(DuetGlCtx* ctx, GLenum mode, GLint first, GLsizei count, GLenum type, const void* indices);
+static int DuetGlRecordTexels(DuetGlCtx* ctx, uint32_t op, const uint32_t (*head)[6], GLsizei w, GLsizei h,
+                              const DuetGlLayout* layout, const void* pixels);
+static int DuetGlGetListValue(DuetGlCtx* ctx, GLenum pname, GLint* params);
 
 /* --- Software rasterizer --- */
 
@@ -1174,6 +1235,8 @@ static void gl_write_pixel_face(GlContext* ctx, int x, int y_gl, float z, float 
         if (x < ctx->sc_x || x >= ctx->sc_x + ctx->sc_w || y_gl < ctx->sc_y || y_gl >= ctx->sc_y + ctx->sc_h)
             return;
     }
+    if (ctx->alpha_test && !gl_depth_pass(ctx->alpha_func, gl_clamp01(a), ctx->alpha_ref))
+        return;
     int py = ctx->buf_h - 1 - y_gl;
     SIZE_T idx = (SIZE_T)py * (SIZE_T)ctx->buf_w + (SIZE_T)x;
     int use_stencil = (ctx->stencil_test && ctx->stencil_buf) ? 1 : 0;
@@ -1262,38 +1325,54 @@ static void gl_write_pixel(GlContext* ctx, int x, int y_gl, float z, float r, fl
     gl_write_pixel_face(ctx, x, y_gl, z, r, g, b, a, 1);
 }
 
-static void gl_xform_to_clip(const GlContext* ctx, const GlVert* in, GlVert* out, int use_matrices)
+/* The object-to-clip transform of one draw, combined once: the matrix stacks, or
+ * a program's uniforms, do not change between the vertices of a draw. */
+typedef struct
+{
+    int has_mvp; /* 0: positions are clip space already */
+    GlMat4 mvp;
+} GlXform;
+
+static void gl_xform_prepare(const GlContext* ctx, int use_matrices, GlXform* xf)
+{
+    xf->has_mvp = 1;
+    if (use_matrices)
+    {
+        gl_mat_mul(&xf->mvp, &ctx->proj_stack[ctx->proj_top], &ctx->mv_stack[ctx->mv_top]);
+        return;
+    }
+    const GlProgram* prog = gl_active_program(ctx);
+    if (prog && prog->has_mvp)
+    {
+        gl_memcpy(&xf->mvp, &prog->mvp, sizeof(xf->mvp));
+    }
+    else if (prog && (prog->has_proj || prog->has_view || prog->has_model))
+    {
+        GlMat4 pv;
+        gl_mat_mul(&pv, &prog->proj, &prog->view);
+        gl_mat_mul(&xf->mvp, &pv, &prog->model);
+    }
+    else
+    {
+        xf->has_mvp = 0;
+    }
+}
+
+static void gl_xform_to_clip(const GlXform* xf, const GlVert* in, GlVert* out)
 {
     *out = *in;
     float clip[4];
     float iw = (in->w != 0.0f) ? in->w : 1.0f;
-    if (use_matrices)
+    if (xf->has_mvp)
     {
-        GlMat4 mvp;
-        gl_mat_mul(&mvp, &ctx->proj_stack[ctx->proj_top], &ctx->mv_stack[ctx->mv_top]);
-        gl_mat_mul_vec4(&mvp, in->x, in->y, in->z, iw, clip);
+        gl_mat_mul_vec4(&xf->mvp, in->x, in->y, in->z, iw, clip);
     }
     else
     {
-        const GlProgram* prog = gl_active_program(ctx);
-        if (prog && prog->has_mvp)
-        {
-            gl_mat_mul_vec4(&prog->mvp, in->x, in->y, in->z, iw, clip);
-        }
-        else if (prog && (prog->has_proj || prog->has_view || prog->has_model))
-        {
-            GlMat4 pv, mvp;
-            gl_mat_mul(&pv, &prog->proj, &prog->view);
-            gl_mat_mul(&mvp, &pv, &prog->model);
-            gl_mat_mul_vec4(&mvp, in->x, in->y, in->z, iw, clip);
-        }
-        else
-        {
-            clip[0] = in->x;
-            clip[1] = in->y;
-            clip[2] = in->z;
-            clip[3] = iw;
-        }
+        clip[0] = in->x;
+        clip[1] = in->y;
+        clip[2] = in->z;
+        clip[3] = iw;
     }
     out->x = clip[0];
     out->y = clip[1];
@@ -1456,6 +1535,14 @@ static void gl_raster_tri(GlContext* ctx, const GlVert* v0, const GlVert* v1, co
     }
 }
 
+/* The pixel that holds window coordinate `v`: pixel p covers [p, p + 1). The
+ * coordinate is snapped to 1/256 pixel first, so that a position a program put
+ * on a pixel border does not fall below it by the rounding of the transform. */
+static int gl_pixel_of(float v)
+{
+    return (int)gl_floorf(v + 1.0f / 512.0f);
+}
+
 static void gl_raster_line(GlContext* ctx, const GlVert* a, const GlVert* b)
 {
     if (!gl_isfinite(a->x) || !gl_isfinite(a->y) || !gl_isfinite(b->x) || !gl_isfinite(b->y))
@@ -1463,10 +1550,10 @@ static void gl_raster_line(GlContext* ctx, const GlVert* a, const GlVert* b)
     if (a->x < -16384.0f || a->x > 16384.0f || a->y < -16384.0f || a->y > 16384.0f || b->x < -16384.0f ||
         b->x > 16384.0f || b->y < -16384.0f || b->y > 16384.0f)
         return;
-    int x0 = (int)(a->x + 0.5f);
-    int y0 = (int)(a->y + 0.5f);
-    int x1 = (int)(b->x + 0.5f);
-    int y1 = (int)(b->y + 0.5f);
+    int x0 = gl_pixel_of(a->x);
+    int y0 = gl_pixel_of(a->y);
+    int x1 = gl_pixel_of(b->x);
+    int y1 = gl_pixel_of(b->y);
     int dx = x1 - x0;
     int dy = y1 - y0;
     int steps = (dx < 0 ? -dx : dx);
@@ -1484,8 +1571,8 @@ static void gl_raster_line(GlContext* ctx, const GlVert* a, const GlVert* b)
     for (int i = 0; i <= steps; ++i)
     {
         float t = (float)i * inv;
-        int x = (int)(a->x + (b->x - a->x) * t + 0.5f);
-        int y = (int)(a->y + (b->y - a->y) * t + 0.5f);
+        int x = gl_pixel_of(a->x + (b->x - a->x) * t);
+        int y = gl_pixel_of(a->y + (b->y - a->y) * t);
         gl_write_pixel(ctx, x, y, a->z + (b->z - a->z) * t, a->r + (b->r - a->r) * t, a->g + (b->g - a->g) * t,
                        a->b + (b->b - a->b) * t, a->a + (b->a - a->a) * t);
     }
@@ -1557,18 +1644,20 @@ static void gl_draw_prim_list(GlContext* ctx, GLenum mode, const GlVert* verts, 
 {
     if (!ctx || !ctx->color_buf || count <= 0)
         return;
+    GlXform xf;
+    gl_xform_prepare(ctx, use_matrices, &xf);
     if (mode == GL_POINTS)
     {
         for (int i = 0; i < count; ++i)
         {
             GlVert c, v;
-            gl_xform_to_clip(ctx, &verts[i], &c, use_matrices);
+            gl_xform_to_clip(&xf, &verts[i], &c);
             if (c.w < 0.001f)
                 continue;
             gl_project_clip(ctx, &c, &v);
             if (gl_isfinite(v.x) && gl_isfinite(v.y) && v.x >= -16384.0f && v.x <= 16384.0f && v.y >= -16384.0f &&
                 v.y <= 16384.0f)
-                gl_write_pixel(ctx, (int)(v.x + 0.5f), (int)(v.y + 0.5f), v.z, v.r, v.g, v.b, v.a);
+                gl_write_pixel(ctx, gl_pixel_of(v.x), gl_pixel_of(v.y), v.z, v.r, v.g, v.b, v.a);
         }
     }
     else if (mode == GL_LINES)
@@ -1576,8 +1665,8 @@ static void gl_draw_prim_list(GlContext* ctx, GLenum mode, const GlVert* verts, 
         for (int i = 0; i + 1 < count; i += 2)
         {
             GlVert c0, c1;
-            gl_xform_to_clip(ctx, &verts[i], &c0, use_matrices);
-            gl_xform_to_clip(ctx, &verts[i + 1], &c1, use_matrices);
+            gl_xform_to_clip(&xf, &verts[i], &c0);
+            gl_xform_to_clip(&xf, &verts[i + 1], &c1);
             gl_clip_and_raster_line(ctx, &c0, &c1);
         }
     }
@@ -1586,15 +1675,15 @@ static void gl_draw_prim_list(GlContext* ctx, GLenum mode, const GlVert* verts, 
         for (int i = 0; i + 1 < count; ++i)
         {
             GlVert c0, c1;
-            gl_xform_to_clip(ctx, &verts[i], &c0, use_matrices);
-            gl_xform_to_clip(ctx, &verts[i + 1], &c1, use_matrices);
+            gl_xform_to_clip(&xf, &verts[i], &c0);
+            gl_xform_to_clip(&xf, &verts[i + 1], &c1);
             gl_clip_and_raster_line(ctx, &c0, &c1);
         }
         if (mode == GL_LINE_LOOP && count >= 2)
         {
             GlVert c0, c1;
-            gl_xform_to_clip(ctx, &verts[count - 1], &c0, use_matrices);
-            gl_xform_to_clip(ctx, &verts[0], &c1, use_matrices);
+            gl_xform_to_clip(&xf, &verts[count - 1], &c0);
+            gl_xform_to_clip(&xf, &verts[0], &c1);
             gl_clip_and_raster_line(ctx, &c0, &c1);
         }
     }
@@ -1603,9 +1692,9 @@ static void gl_draw_prim_list(GlContext* ctx, GLenum mode, const GlVert* verts, 
         for (int i = 0; i + 2 < count; i += 3)
         {
             GlVert c0, c1, c2;
-            gl_xform_to_clip(ctx, &verts[i], &c0, use_matrices);
-            gl_xform_to_clip(ctx, &verts[i + 1], &c1, use_matrices);
-            gl_xform_to_clip(ctx, &verts[i + 2], &c2, use_matrices);
+            gl_xform_to_clip(&xf, &verts[i], &c0);
+            gl_xform_to_clip(&xf, &verts[i + 1], &c1);
+            gl_xform_to_clip(&xf, &verts[i + 2], &c2);
             gl_clip_and_raster_tri(ctx, &c0, &c1, &c2);
         }
     }
@@ -1616,15 +1705,15 @@ static void gl_draw_prim_list(GlContext* ctx, GLenum mode, const GlVert* verts, 
             GlVert c0, c1, c2;
             if ((i & 1) == 0)
             {
-                gl_xform_to_clip(ctx, &verts[i], &c0, use_matrices);
-                gl_xform_to_clip(ctx, &verts[i + 1], &c1, use_matrices);
-                gl_xform_to_clip(ctx, &verts[i + 2], &c2, use_matrices);
+                gl_xform_to_clip(&xf, &verts[i], &c0);
+                gl_xform_to_clip(&xf, &verts[i + 1], &c1);
+                gl_xform_to_clip(&xf, &verts[i + 2], &c2);
             }
             else
             {
-                gl_xform_to_clip(ctx, &verts[i + 1], &c0, use_matrices);
-                gl_xform_to_clip(ctx, &verts[i], &c1, use_matrices);
-                gl_xform_to_clip(ctx, &verts[i + 2], &c2, use_matrices);
+                gl_xform_to_clip(&xf, &verts[i + 1], &c0);
+                gl_xform_to_clip(&xf, &verts[i], &c1);
+                gl_xform_to_clip(&xf, &verts[i + 2], &c2);
             }
             gl_clip_and_raster_tri(ctx, &c0, &c1, &c2);
         }
@@ -1634,12 +1723,12 @@ static void gl_draw_prim_list(GlContext* ctx, GLenum mode, const GlVert* verts, 
         if (count >= 3)
         {
             GlVert c0;
-            gl_xform_to_clip(ctx, &verts[0], &c0, use_matrices);
+            gl_xform_to_clip(&xf, &verts[0], &c0);
             for (int i = 1; i + 1 < count; ++i)
             {
                 GlVert c1, c2;
-                gl_xform_to_clip(ctx, &verts[i], &c1, use_matrices);
-                gl_xform_to_clip(ctx, &verts[i + 1], &c2, use_matrices);
+                gl_xform_to_clip(&xf, &verts[i], &c1);
+                gl_xform_to_clip(&xf, &verts[i + 1], &c2);
                 gl_clip_and_raster_tri(ctx, &c0, &c1, &c2);
             }
         }
@@ -1649,10 +1738,10 @@ static void gl_draw_prim_list(GlContext* ctx, GLenum mode, const GlVert* verts, 
         for (int i = 0; i + 3 < count; i += 4)
         {
             GlVert c0, c1, c2, c3;
-            gl_xform_to_clip(ctx, &verts[i], &c0, use_matrices);
-            gl_xform_to_clip(ctx, &verts[i + 1], &c1, use_matrices);
-            gl_xform_to_clip(ctx, &verts[i + 2], &c2, use_matrices);
-            gl_xform_to_clip(ctx, &verts[i + 3], &c3, use_matrices);
+            gl_xform_to_clip(&xf, &verts[i], &c0);
+            gl_xform_to_clip(&xf, &verts[i + 1], &c1);
+            gl_xform_to_clip(&xf, &verts[i + 2], &c2);
+            gl_xform_to_clip(&xf, &verts[i + 3], &c3);
             gl_clip_and_raster_tri(ctx, &c0, &c1, &c2);
             gl_clip_and_raster_tri(ctx, &c0, &c2, &c3);
         }
@@ -1662,10 +1751,10 @@ static void gl_draw_prim_list(GlContext* ctx, GLenum mode, const GlVert* verts, 
         for (int i = 0; i + 3 < count; i += 2)
         {
             GlVert c0, c1, c2, c3;
-            gl_xform_to_clip(ctx, &verts[i], &c0, use_matrices);
-            gl_xform_to_clip(ctx, &verts[i + 1], &c1, use_matrices);
-            gl_xform_to_clip(ctx, &verts[i + 3], &c2, use_matrices);
-            gl_xform_to_clip(ctx, &verts[i + 2], &c3, use_matrices);
+            gl_xform_to_clip(&xf, &verts[i], &c0);
+            gl_xform_to_clip(&xf, &verts[i + 1], &c1);
+            gl_xform_to_clip(&xf, &verts[i + 3], &c2);
+            gl_xform_to_clip(&xf, &verts[i + 2], &c3);
             gl_clip_and_raster_tri(ctx, &c0, &c1, &c2);
             gl_clip_and_raster_tri(ctx, &c0, &c2, &c3);
         }
@@ -1768,22 +1857,61 @@ static int gl_read_attrib_f(const GlAttribState* a, int idx, float out[4], float
 
 /* --- WGL core functions --- */
 
+/* Leave a share group; the last context frees the display lists in it. */
+static void gl_share_drop(GlShare* sh)
+{
+    if (!sh)
+        return;
+    DuetGlLock();
+    const int left = --sh->contexts;
+    DuetGlUnlock();
+    if (left > 0)
+        return;
+    DuetGlTableFree(&sh->lists);
+    gl_vfree(sh);
+}
+
+/* Free what a context holds, and its place in the table. Nobody finds it any
+ * more, or nobody has found it yet. */
+static void gl_free_context(GlContext* ctx)
+{
+    gl_share_drop(ctx->share);
+    gl_vfree(ctx->color_buf);
+    gl_vfree(ctx->depth_buf);
+    gl_vfree(ctx->stencil_buf);
+    gl_vfree(ctx->imm_verts);
+    DuetGlListDiscard(&ctx->lists);
+    ctx->share = NULL;
+    ctx->color_buf = NULL;
+    ctx->depth_buf = NULL;
+    ctx->stencil_buf = NULL;
+    ctx->imm_verts = NULL;
+    DuetGlCtxAbandon(&ctx->owner);
+}
+
 __declspec(dllexport) HGLRC wglCreateContext(HDC hdc)
 {
-    int slot = -1;
-    for (int i = 0; i < GL_MAX_CONTEXTS; ++i)
+    GlContext* ctx = NULL;
+    for (int i = 0; i < GL_MAX_CONTEXTS && !ctx; ++i)
     {
-        if (!g_ctxs[i].in_use)
-        {
-            slot = i;
-            break;
-        }
+        if (DuetGlCtxReserve(&g_ctxs[i].owner))
+            ctx = &g_ctxs[i];
     }
-    if (slot < 0)
+    if (!ctx)
         return NULL;
-    GlContext* ctx = &g_ctxs[slot];
-    gl_memzero(ctx, sizeof(*ctx));
-    ctx->in_use = 1;
+    gl_memzero(&ctx->owner + 1, sizeof(*ctx) - sizeof(ctx->owner));
+    ctx->imm_verts = (GlVert*)gl_valloc(sizeof(GlVert) * GL_MAX_IMM_VERTS);
+    ctx->share = (GlShare*)gl_valloc(sizeof(GlShare));
+    if (ctx->share)
+    {
+        gl_memzero(ctx->share, sizeof(GlShare));
+        ctx->share->contexts = 1;
+    }
+    if (!ctx->imm_verts || !ctx->share)
+    {
+        gl_free_context(ctx);
+        return NULL;
+    }
     ctx->hdc = hdc;
     ctx->hwnd = gl_hwnd_from_hdc(hdc);
     int w = 640, h = 480;
@@ -1819,6 +1947,7 @@ __declspec(dllexport) HGLRC wglCreateContext(HDC hdc)
     ctx->blend_eq_rgb = GL_FUNC_ADD;
     ctx->blend_eq_a = GL_FUNC_ADD;
     ctx->tex_env_mode = GL_MODULATE;
+    ctx->alpha_func = GL_ALWAYS;
     ctx->front_face = GL_CCW;
     ctx->cull_mode = GL_BACK;
     ctx->color_mask[0] = 1;
@@ -1842,41 +1971,58 @@ __declspec(dllexport) HGLRC wglCreateContext(HDC hdc)
         ctx->default_attrib[a][2] = 1.0f;
         ctx->default_attrib[a][3] = 1.0f;
     }
-    return (HGLRC)(unsigned long long)(GL_HGLRC_BASE + (unsigned long long)slot + 1ULL);
+    if (!DuetGlCtxPublish(&ctx->owner))
+    {
+        gl_free_context(ctx);
+        return NULL;
+    }
+    return gl_hglrc_of(ctx);
 }
 
+/* The current context of another thread cannot be deleted: that thread may be
+ * drawing into it right now. */
 __declspec(dllexport) BOOL wglDeleteContext(HGLRC hglrc)
 {
     GlContext* ctx = gl_ctx_from_hglrc(hglrc);
     if (!ctx)
-        return 0;
-    if (g_cur_ctx == ctx)
     {
-        g_cur_ctx = NULL;
-        g_cur_dc = NULL;
-        g_cur_hglrc = NULL;
+        DuetGlSetLastError(DUET_GL_ERROR_INVALID_HANDLE);
+        return 0;
     }
-    gl_vfree(ctx->color_buf);
-    gl_vfree(ctx->depth_buf);
-    gl_vfree(ctx->stencil_buf);
-    gl_memzero(ctx, sizeof(*ctx));
+    if (gl_current() == ctx)
+        *DuetGlSlot() = NULL;
+    else if (!DuetGlCtxTake(&ctx->owner))
+        return 0;
+    DuetGlCtxWithdraw(&ctx->owner);
+    gl_free_context(ctx);
     return 1;
 }
 
+/* On failure the thread keeps the context it had. */
 __declspec(dllexport) BOOL wglMakeCurrent(HDC hdc, HGLRC hglrc)
 {
-    if (!hglrc)
+    GlContext* old = gl_current();
+    GlContext* ctx = NULL;
+    if (hglrc)
     {
-        g_cur_ctx = NULL;
-        g_cur_dc = NULL;
-        g_cur_hglrc = NULL;
-        return 1;
+        ctx = gl_ctx_from_hglrc(hglrc);
+        if (!ctx)
+        {
+            DuetGlSetLastError(DUET_GL_ERROR_INVALID_HANDLE);
+            return 0;
+        }
+        if (ctx != old && !DuetGlCtxTake(&ctx->owner))
+            return 0;
     }
-    GlContext* ctx = gl_ctx_from_hglrc(hglrc);
+    *DuetGlSlot() = hglrc;
+    if (old && old != ctx)
+        DuetGlCtxGive(&old->owner);
     if (!ctx)
-        return 0;
+        return 1;
+    DuetGlLock();
     ctx->hdc = hdc;
     ctx->hwnd = gl_hwnd_from_hdc(hdc);
+    DuetGlUnlock();
     int w = 0, h = 0;
     if (gl_get_client_size(ctx->hwnd, &w, &h) && (w != ctx->buf_w || h != ctx->buf_h))
     {
@@ -1888,29 +2034,55 @@ __declspec(dllexport) BOOL wglMakeCurrent(HDC hdc, HGLRC hglrc)
             ctx->sc_h = h;
         }
     }
-    g_cur_ctx = ctx;
-    g_cur_dc = hdc;
-    g_cur_hglrc = hglrc;
     return 1;
 }
 
 __declspec(dllexport) HGLRC wglGetCurrentContext(void)
 {
-    return g_cur_hglrc;
+    const GlContext* ctx = gl_current();
+    return ctx ? gl_hglrc_of(ctx) : NULL;
 }
 
 __declspec(dllexport) HDC wglGetCurrentDC(void)
 {
-    return g_cur_dc;
+    const GlContext* ctx = gl_current();
+    return ctx ? ctx->hdc : NULL;
 }
 
+/* From here on b uses the display lists of a. As on Windows b must not have any
+ * of its own yet, nor share already. */
 __declspec(dllexport) BOOL wglShareLists(HGLRC a, HGLRC b)
 {
-    (void)a;
-    (void)b;
-    return 1;
+    GlContext* from = gl_ctx_from_hglrc(a);
+    GlContext* to = gl_ctx_from_hglrc(b);
+    if (!from || !to)
+    {
+        DuetGlSetLastError(DUET_GL_ERROR_INVALID_HANDLE);
+        return 0;
+    }
+    GlShare* unused = NULL;
+    int ok = 1;
+    DuetGlLock();
+    if (!DuetGlCtxLive(&from->owner) || !DuetGlCtxLive(&to->owner))
+        ok = 0;
+    else if (from->share != to->share)
+    {
+        ok = to->share->contexts == 1 && to->share->lists.count == 0u;
+        if (ok)
+        {
+            unused = to->share;
+            to->share = from->share;
+            ++to->share->contexts;
+        }
+    }
+    DuetGlUnlock();
+    if (!ok)
+        DuetGlSetLastError(DUET_GL_ERROR_BUSY);
+    gl_share_drop(unused);
+    return ok;
 }
 
+// STUB: nothing is copied
 __declspec(dllexport) BOOL wglCopyContext(HGLRC src, HGLRC dst, UINT mask)
 {
     (void)src;
@@ -1921,30 +2093,34 @@ __declspec(dllexport) BOOL wglCopyContext(HGLRC src, HGLRC dst, UINT mask)
 
 __declspec(dllexport) BOOL wglSwapBuffers(HDC hdc)
 {
-    GlContext* ctx = g_cur_ctx;
+    GlContext* own = gl_current();
+    GlContext* ctx = own;
     HANDLE hwnd = gl_hwnd_from_hdc(hdc);
+    /* The window may be drawn by a context that another thread has: the lock
+     * keeps that context and its frame buffer from going away. */
+    DuetGlLockShared();
     if (!ctx || (hwnd && ctx->hwnd != hwnd))
     {
         for (int i = 0; i < GL_MAX_CONTEXTS; ++i)
         {
-            if (g_ctxs[i].in_use && (g_ctxs[i].hdc == hdc || (hwnd && g_ctxs[i].hwnd == hwnd)))
+            if (DuetGlCtxLive(&g_ctxs[i].owner) && (g_ctxs[i].hdc == hdc || (hwnd && g_ctxs[i].hwnd == hwnd)))
             {
                 ctx = &g_ctxs[i];
                 break;
             }
         }
     }
-    if (!ctx)
-        ctx = g_cur_ctx;
-    if (!ctx || !ctx->color_buf || ctx->buf_w <= 0 || ctx->buf_h <= 0)
-        return 1;
-    HANDLE target = hwnd ? hwnd : ctx->hwnd;
-    if (!target)
-        return 1;
-    gl_present_client(target, ctx->buf_w, ctx->buf_h, ctx->color_buf);
+    if (ctx && ctx->color_buf && ctx->buf_w > 0 && ctx->buf_h > 0)
+    {
+        HANDLE target = hwnd ? hwnd : ctx->hwnd;
+        if (target)
+            gl_present_client(target, ctx->buf_w, ctx->buf_h, ctx->color_buf);
+    }
+    DuetGlUnlockShared();
     return 1;
 }
 
+// STUB: no glyph lists are made
 __declspec(dllexport) BOOL wglUseFontBitmapsA(HDC dc, DWORD first, DWORD count, DWORD list_base)
 {
     (void)dc;
@@ -1954,6 +2130,7 @@ __declspec(dllexport) BOOL wglUseFontBitmapsA(HDC dc, DWORD first, DWORD count, 
     return 1;
 }
 
+// STUB: no glyph lists are made
 __declspec(dllexport) BOOL wglUseFontBitmapsW(HDC dc, DWORD first, DWORD count, DWORD list_base)
 {
     (void)dc;
@@ -2017,9 +2194,19 @@ __declspec(dllexport) BOOL wglSwapLayerBuffers(HDC dc, UINT planes)
 
 static HGLRC wglCreateContextAttribsARB_impl(HDC hdc, HGLRC share, const int* attribs)
 {
-    (void)share;
     (void)attribs;
-    return wglCreateContext(hdc);
+    if (share && !gl_ctx_from_hglrc(share))
+    {
+        DuetGlSetLastError(DUET_GL_ERROR_INVALID_HANDLE);
+        return NULL;
+    }
+    HGLRC rc = wglCreateContext(hdc);
+    if (rc && share && !wglShareLists(share, rc))
+    {
+        (void)wglDeleteContext(rc);
+        return NULL;
+    }
+    return rc;
 }
 
 static BOOL wglChoosePixelFormatARB_impl(HDC hdc, const int* piAttribIList, const float* pfAttribFList,
@@ -2129,29 +2316,33 @@ static int wglGetSwapIntervalEXT_impl(void)
 
 __declspec(dllexport) void glClearColor(GLclampf r, GLclampf g, GLclampf b, GLclampf a)
 {
-    if (!g_cur_ctx)
+    DUET_GL_RECORD(DUET_GL_OP_CLEAR_COLOR, DuetGlWordOf(r), DuetGlWordOf(g), DuetGlWordOf(b), DuetGlWordOf(a));
+    if (!gl_current())
         return;
-    g_cur_ctx->clear_r = r;
-    g_cur_ctx->clear_g = g;
-    g_cur_ctx->clear_b = b;
-    g_cur_ctx->clear_a = a;
+    gl_current()->clear_r = r;
+    gl_current()->clear_g = g;
+    gl_current()->clear_b = b;
+    gl_current()->clear_a = a;
 }
 
 __declspec(dllexport) void glClearDepth(GLclampd d)
 {
-    if (g_cur_ctx)
-        g_cur_ctx->clear_depth = d;
+    DUET_GL_RECORD(DUET_GL_OP_CLEAR_DEPTH, DuetGlWordOf((float)d));
+    if (gl_current())
+        gl_current()->clear_depth = d;
 }
 
 __declspec(dllexport) void glClearStencil(GLint s)
 {
-    if (g_cur_ctx)
-        g_cur_ctx->clear_stencil = s;
+    DUET_GL_RECORD(DUET_GL_OP_CLEAR_STENCIL, (uint32_t)s);
+    if (gl_current())
+        gl_current()->clear_stencil = s;
 }
 
 __declspec(dllexport) void glClear(GLbitfield mask)
 {
-    GlContext* ctx = g_cur_ctx;
+    DUET_GL_RECORD(DUET_GL_OP_CLEAR, mask);
+    GlContext* ctx = gl_current();
     if (!ctx)
         return;
     if (!ctx->color_buf)
@@ -2212,7 +2403,8 @@ __declspec(dllexport) void glClear(GLbitfield mask)
 
 __declspec(dllexport) void glViewport(GLint x, GLint y, GLsizei w, GLsizei h)
 {
-    GlContext* ctx = g_cur_ctx;
+    DUET_GL_RECORD(DUET_GL_OP_VIEWPORT, (uint32_t)x, (uint32_t)y, (uint32_t)w, (uint32_t)h);
+    GlContext* ctx = gl_current();
     if (!ctx)
         return;
     if (w < 0 || h < 0)
@@ -2230,7 +2422,8 @@ __declspec(dllexport) void glViewport(GLint x, GLint y, GLsizei w, GLsizei h)
 
 __declspec(dllexport) void glScissor(GLint x, GLint y, GLsizei w, GLsizei h)
 {
-    GlContext* ctx = g_cur_ctx;
+    DUET_GL_RECORD(DUET_GL_OP_SCISSOR, (uint32_t)x, (uint32_t)y, (uint32_t)w, (uint32_t)h);
+    GlContext* ctx = gl_current();
     if (!ctx)
         return;
     if (w < 0 || h < 0)
@@ -2246,7 +2439,7 @@ __declspec(dllexport) void glScissor(GLint x, GLint y, GLsizei w, GLsizei h)
 
 static void gl_set_cap(GLenum cap, int val)
 {
-    GlContext* ctx = g_cur_ctx;
+    GlContext* ctx = gl_current();
     if (!ctx)
         return;
     switch (cap)
@@ -2262,6 +2455,9 @@ static void gl_set_cap(GLenum cap, int val)
         break;
     case GL_SCISSOR_TEST:
         ctx->scissor_test = val;
+        break;
+    case GL_ALPHA_TEST:
+        ctx->alpha_test = val;
         break;
     case GL_TEXTURE_2D:
         ctx->texture_2d = val;
@@ -2282,17 +2478,19 @@ static void gl_set_cap(GLenum cap, int val)
 
 __declspec(dllexport) void glEnable(GLenum cap)
 {
+    DUET_GL_RECORD(DUET_GL_OP_ENABLE, cap);
     gl_set_cap(cap, 1);
 }
 
 __declspec(dllexport) void glDisable(GLenum cap)
 {
+    DUET_GL_RECORD(DUET_GL_OP_DISABLE, cap);
     gl_set_cap(cap, 0);
 }
 
 __declspec(dllexport) GLboolean glIsEnabled(GLenum cap)
 {
-    GlContext* ctx = g_cur_ctx;
+    GlContext* ctx = gl_current();
     if (!ctx)
         return GL_FALSE;
     switch (cap)
@@ -2305,6 +2503,8 @@ __declspec(dllexport) GLboolean glIsEnabled(GLenum cap)
         return (GLboolean)(ctx->cull_face != 0);
     case GL_SCISSOR_TEST:
         return (GLboolean)(ctx->scissor_test != 0);
+    case GL_ALPHA_TEST:
+        return (GLboolean)(ctx->alpha_test != 0);
     case GL_TEXTURE_2D:
         return (GLboolean)(ctx->texture_2d != 0);
     case GL_STENCIL_TEST:
@@ -2320,10 +2520,10 @@ __declspec(dllexport) GLboolean glIsEnabled(GLenum cap)
 
 __declspec(dllexport) GLenum glGetError(void)
 {
-    if (!g_cur_ctx)
+    if (!gl_current())
         return GL_NO_ERROR;
-    GLenum e = g_cur_ctx->error_code;
-    g_cur_ctx->error_code = GL_NO_ERROR;
+    GLenum e = gl_current()->error_code;
+    gl_current()->error_code = GL_NO_ERROR;
     return e;
 }
 
@@ -2357,7 +2557,9 @@ __declspec(dllexport) void glGetIntegerv(GLenum pname, GLint* params)
 {
     if (!params)
         return;
-    GlContext* ctx = g_cur_ctx;
+    GlContext* ctx = gl_current();
+    if (DuetGlGetListValue(ctx, pname, params))
+        return;
     switch (pname)
     {
     case GL_MAJOR_VERSION:
@@ -2507,17 +2709,60 @@ __declspec(dllexport) void glGetIntegerv(GLenum pname, GLint* params)
     }
 }
 
+/* How many values glGet* returns for `pname`. */
+static int gl_get_count(GLenum pname)
+{
+    switch (pname)
+    {
+    case GL_MODELVIEW_MATRIX:
+    case GL_PROJECTION_MATRIX:
+    case GL_TEXTURE_MATRIX:
+        return 16;
+    case GL_VIEWPORT:
+    case GL_SCISSOR_BOX:
+    case GL_COLOR_CLEAR_VALUE:
+    case GL_CURRENT_COLOR:
+        return 4;
+    case GL_MAX_VIEWPORT_DIMS:
+        return 2;
+    default:
+        return 1;
+    }
+}
+
 __declspec(dllexport) void glGetFloatv(GLenum pname, GLfloat* params)
 {
     if (!params)
         return;
-    GlContext* ctx = g_cur_ctx;
-    if (pname == GL_COLOR_CLEAR_VALUE && ctx)
+    GlContext* ctx = gl_current();
+    const float* from = NULL;
+    float color[4];
+    if (ctx && pname == GL_COLOR_CLEAR_VALUE)
     {
-        params[0] = ctx->clear_r;
-        params[1] = ctx->clear_g;
-        params[2] = ctx->clear_b;
-        params[3] = ctx->clear_a;
+        color[0] = ctx->clear_r;
+        color[1] = ctx->clear_g;
+        color[2] = ctx->clear_b;
+        color[3] = ctx->clear_a;
+        from = color;
+    }
+    else if (ctx && pname == GL_CURRENT_COLOR)
+    {
+        color[0] = ctx->cur_r;
+        color[1] = ctx->cur_g;
+        color[2] = ctx->cur_b;
+        color[3] = ctx->cur_a;
+        from = color;
+    }
+    else if (ctx && pname == GL_MODELVIEW_MATRIX)
+        from = ctx->mv_stack[ctx->mv_top].m;
+    else if (ctx && pname == GL_PROJECTION_MATRIX)
+        from = ctx->proj_stack[ctx->proj_top].m;
+    else if (ctx && pname == GL_TEXTURE_MATRIX)
+        from = ctx->tex_stack[ctx->tex_top].m;
+    if (from)
+    {
+        for (int i = 0; i < gl_get_count(pname); ++i)
+            params[i] = from[i];
         return;
     }
     if (pname == GL_DEPTH_CLEAR_VALUE && ctx)
@@ -2527,23 +2772,26 @@ __declspec(dllexport) void glGetFloatv(GLenum pname, GLfloat* params)
     }
     GLint iv[4] = {0, 0, 0, 0};
     glGetIntegerv(pname, iv);
-    params[0] = (GLfloat)iv[0];
+    for (int i = 0; i < gl_get_count(pname) && i < 4; ++i)
+        params[i] = (GLfloat)iv[i];
 }
 
 __declspec(dllexport) void glGetDoublev(GLenum pname, GLdouble* params)
 {
     if (!params)
         return;
-    GLfloat fv[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    GLfloat fv[16];
+    gl_memzero(fv, sizeof(fv));
     glGetFloatv(pname, fv);
-    params[0] = (GLdouble)fv[0];
+    for (int i = 0; i < gl_get_count(pname); ++i)
+        params[i] = (GLdouble)fv[i];
 }
 
 __declspec(dllexport) void glGetBooleanv(GLenum pname, GLboolean* params)
 {
     if (!params)
         return;
-    GlContext* ctx = g_cur_ctx;
+    GlContext* ctx = gl_current();
     if (pname == GL_COLOR_WRITEMASK && ctx)
     {
         params[0] = (GLboolean)(ctx->color_mask[0] != 0);
@@ -2568,270 +2816,241 @@ __declspec(dllexport) void glFinish(void) {}
 
 __declspec(dllexport) void glFrontFace(GLenum mode)
 {
-    if (g_cur_ctx && (mode == GL_CW || mode == GL_CCW))
-        g_cur_ctx->front_face = mode;
+    DUET_GL_RECORD(DUET_GL_OP_FRONT_FACE, mode);
+    if (gl_current() && (mode == GL_CW || mode == GL_CCW))
+        gl_current()->front_face = mode;
 }
 
 __declspec(dllexport) void glCullFace(GLenum mode)
 {
-    if (g_cur_ctx)
-        g_cur_ctx->cull_mode = mode;
+    DUET_GL_RECORD(DUET_GL_OP_CULL_FACE, mode);
+    if (gl_current())
+        gl_current()->cull_mode = mode;
 }
 
 __declspec(dllexport) void glDepthFunc(GLenum func)
 {
-    if (!g_cur_ctx)
+    DUET_GL_RECORD(DUET_GL_OP_DEPTH_FUNC, func);
+    if (!gl_current())
         return;
     if (!gl_is_valid_cmp_func(func))
     {
-        g_cur_ctx->error_code = GL_INVALID_ENUM;
+        gl_current()->error_code = GL_INVALID_ENUM;
         return;
     }
-    g_cur_ctx->depth_func = func;
+    gl_current()->depth_func = func;
 }
 
 __declspec(dllexport) void glDepthMask(GLboolean flag)
 {
-    if (g_cur_ctx)
-        g_cur_ctx->depth_mask = flag ? 1 : 0;
+    DUET_GL_RECORD(DUET_GL_OP_DEPTH_MASK, flag);
+    if (gl_current())
+        gl_current()->depth_mask = flag ? 1 : 0;
 }
 
 __declspec(dllexport) void glDepthRange(GLclampd near_v, GLclampd far_v)
 {
-    if (!g_cur_ctx)
+    DUET_GL_RECORD(DUET_GL_OP_DEPTH_RANGE, DuetGlWordOf((float)near_v), DuetGlWordOf((float)far_v));
+    if (!gl_current())
         return;
-    g_cur_ctx->depth_near = gl_clamp01((float)near_v);
-    g_cur_ctx->depth_far = gl_clamp01((float)far_v);
+    gl_current()->depth_near = gl_clamp01((float)near_v);
+    gl_current()->depth_far = gl_clamp01((float)far_v);
 }
 
 __declspec(dllexport) void glColorMask(GLboolean r, GLboolean g, GLboolean b, GLboolean a)
 {
-    if (!g_cur_ctx)
+    DUET_GL_RECORD(DUET_GL_OP_COLOR_MASK, r, g, b, a);
+    if (!gl_current())
         return;
-    g_cur_ctx->color_mask[0] = r ? 1 : 0;
-    g_cur_ctx->color_mask[1] = g ? 1 : 0;
-    g_cur_ctx->color_mask[2] = b ? 1 : 0;
-    g_cur_ctx->color_mask[3] = a ? 1 : 0;
+    gl_current()->color_mask[0] = r ? 1 : 0;
+    gl_current()->color_mask[1] = g ? 1 : 0;
+    gl_current()->color_mask[2] = b ? 1 : 0;
+    gl_current()->color_mask[3] = a ? 1 : 0;
 }
 
 __declspec(dllexport) void glBlendFunc(GLenum sfactor, GLenum dfactor)
 {
-    if (!g_cur_ctx)
+    DUET_GL_RECORD(DUET_GL_OP_BLEND_FUNC, sfactor, dfactor);
+    if (!gl_current())
         return;
-    g_cur_ctx->blend_src_rgb = sfactor;
-    g_cur_ctx->blend_dst_rgb = dfactor;
-    g_cur_ctx->blend_src_a = sfactor;
-    g_cur_ctx->blend_dst_a = dfactor;
+    gl_current()->blend_src_rgb = sfactor;
+    gl_current()->blend_dst_rgb = dfactor;
+    gl_current()->blend_src_a = sfactor;
+    gl_current()->blend_dst_a = dfactor;
 }
 
 __declspec(dllexport) void glAlphaFunc(GLenum func, GLclampf ref)
 {
-    (void)func;
-    (void)ref;
-}
-
-__declspec(dllexport) void glShadeModel(GLenum mode)
-{
-    (void)mode;
-}
-
-__declspec(dllexport) void glPolygonMode(GLenum face, GLenum mode)
-{
-    (void)face;
-    (void)mode;
-}
-
-__declspec(dllexport) void glLineWidth(GLfloat w)
-{
-    (void)w;
-}
-
-__declspec(dllexport) void glPointSize(GLfloat s)
-{
-    (void)s;
-}
-
-__declspec(dllexport) void glHint(GLenum target, GLenum mode)
-{
-    (void)target;
-    (void)mode;
-}
-
-__declspec(dllexport) void glPushAttrib(GLbitfield mask)
-{
-    (void)mask;
-}
-
-__declspec(dllexport) void glPopAttrib(void) {}
-
-__declspec(dllexport) void glReadBuffer(GLenum mode)
-{
-    (void)mode;
-}
-
-__declspec(dllexport) void glDrawBuffer(GLenum mode)
-{
-    (void)mode;
-}
-
-__declspec(dllexport) void glPolygonOffset(GLfloat factor, GLfloat units)
-{
-    (void)factor;
-    (void)units;
+    DUET_GL_RECORD(DUET_GL_OP_ALPHA_FUNC, func, DuetGlWordOf(ref));
+    if (!gl_current())
+        return;
+    if (!gl_is_valid_cmp_func(func))
+    {
+        gl_current()->error_code = GL_INVALID_ENUM;
+        return;
+    }
+    gl_current()->alpha_func = func;
+    gl_current()->alpha_ref = gl_clamp01(ref);
 }
 
 __declspec(dllexport) void glStencilFunc(GLenum func, GLint ref, GLuint mask)
 {
-    if (!g_cur_ctx)
+    DUET_GL_RECORD(DUET_GL_OP_STENCIL_FUNC, func, (uint32_t)ref, mask);
+    if (!gl_current())
         return;
     if (!gl_is_valid_cmp_func(func))
     {
-        g_cur_ctx->error_code = GL_INVALID_ENUM;
+        gl_current()->error_code = GL_INVALID_ENUM;
         return;
     }
-    g_cur_ctx->stencil_func = func;
-    g_cur_ctx->stencil_ref = ref;
-    g_cur_ctx->stencil_value_mask = mask;
-    g_cur_ctx->stencil_back_func = func;
-    g_cur_ctx->stencil_back_ref = ref;
-    g_cur_ctx->stencil_back_value_mask = mask;
+    gl_current()->stencil_func = func;
+    gl_current()->stencil_ref = ref;
+    gl_current()->stencil_value_mask = mask;
+    gl_current()->stencil_back_func = func;
+    gl_current()->stencil_back_ref = ref;
+    gl_current()->stencil_back_value_mask = mask;
 }
 
 __declspec(dllexport) void glStencilOp(GLenum sfail, GLenum dpfail, GLenum dppass)
 {
-    if (!g_cur_ctx)
+    DUET_GL_RECORD(DUET_GL_OP_STENCIL_OP, sfail, dpfail, dppass);
+    if (!gl_current())
         return;
     if (!gl_is_valid_stencil_op(sfail) || !gl_is_valid_stencil_op(dpfail) || !gl_is_valid_stencil_op(dppass))
     {
-        g_cur_ctx->error_code = GL_INVALID_ENUM;
+        gl_current()->error_code = GL_INVALID_ENUM;
         return;
     }
-    g_cur_ctx->stencil_sfail = sfail;
-    g_cur_ctx->stencil_dpfail = dpfail;
-    g_cur_ctx->stencil_dppass = dppass;
-    g_cur_ctx->stencil_back_sfail = sfail;
-    g_cur_ctx->stencil_back_dpfail = dpfail;
-    g_cur_ctx->stencil_back_dppass = dppass;
+    gl_current()->stencil_sfail = sfail;
+    gl_current()->stencil_dpfail = dpfail;
+    gl_current()->stencil_dppass = dppass;
+    gl_current()->stencil_back_sfail = sfail;
+    gl_current()->stencil_back_dpfail = dpfail;
+    gl_current()->stencil_back_dppass = dppass;
 }
 
 __declspec(dllexport) void glStencilMask(GLuint mask)
 {
-    if (!g_cur_ctx)
+    DUET_GL_RECORD(DUET_GL_OP_STENCIL_MASK, mask);
+    if (!gl_current())
         return;
-    g_cur_ctx->stencil_write_mask = mask;
-    g_cur_ctx->stencil_back_write_mask = mask;
+    gl_current()->stencil_write_mask = mask;
+    gl_current()->stencil_back_write_mask = mask;
 }
 
 static void glStencilFuncSeparate_impl(GLenum face, GLenum func, GLint ref, GLuint mask)
 {
-    if (!g_cur_ctx)
+    if (!gl_current())
         return;
     if (!gl_is_valid_cmp_func(func) || (face != GL_FRONT && face != GL_BACK && face != GL_FRONT_AND_BACK))
     {
-        g_cur_ctx->error_code = GL_INVALID_ENUM;
+        gl_current()->error_code = GL_INVALID_ENUM;
         return;
     }
     if (face == GL_FRONT || face == GL_FRONT_AND_BACK)
     {
-        g_cur_ctx->stencil_func = func;
-        g_cur_ctx->stencil_ref = ref;
-        g_cur_ctx->stencil_value_mask = mask;
+        gl_current()->stencil_func = func;
+        gl_current()->stencil_ref = ref;
+        gl_current()->stencil_value_mask = mask;
     }
     if (face == GL_BACK || face == GL_FRONT_AND_BACK)
     {
-        g_cur_ctx->stencil_back_func = func;
-        g_cur_ctx->stencil_back_ref = ref;
-        g_cur_ctx->stencil_back_value_mask = mask;
+        gl_current()->stencil_back_func = func;
+        gl_current()->stencil_back_ref = ref;
+        gl_current()->stencil_back_value_mask = mask;
     }
 }
 
 static void glStencilOpSeparate_impl(GLenum face, GLenum sfail, GLenum dpfail, GLenum dppass)
 {
-    if (!g_cur_ctx)
+    if (!gl_current())
         return;
     if (!gl_is_valid_stencil_op(sfail) || !gl_is_valid_stencil_op(dpfail) || !gl_is_valid_stencil_op(dppass) ||
         (face != GL_FRONT && face != GL_BACK && face != GL_FRONT_AND_BACK))
     {
-        g_cur_ctx->error_code = GL_INVALID_ENUM;
+        gl_current()->error_code = GL_INVALID_ENUM;
         return;
     }
     if (face == GL_FRONT || face == GL_FRONT_AND_BACK)
     {
-        g_cur_ctx->stencil_sfail = sfail;
-        g_cur_ctx->stencil_dpfail = dpfail;
-        g_cur_ctx->stencil_dppass = dppass;
+        gl_current()->stencil_sfail = sfail;
+        gl_current()->stencil_dpfail = dpfail;
+        gl_current()->stencil_dppass = dppass;
     }
     if (face == GL_BACK || face == GL_FRONT_AND_BACK)
     {
-        g_cur_ctx->stencil_back_sfail = sfail;
-        g_cur_ctx->stencil_back_dpfail = dpfail;
-        g_cur_ctx->stencil_back_dppass = dppass;
+        gl_current()->stencil_back_sfail = sfail;
+        gl_current()->stencil_back_dpfail = dpfail;
+        gl_current()->stencil_back_dppass = dppass;
     }
 }
 
 static void glStencilMaskSeparate_impl(GLenum face, GLuint mask)
 {
-    if (!g_cur_ctx)
+    if (!gl_current())
         return;
     if (face != GL_FRONT && face != GL_BACK && face != GL_FRONT_AND_BACK)
     {
-        g_cur_ctx->error_code = GL_INVALID_ENUM;
+        gl_current()->error_code = GL_INVALID_ENUM;
         return;
     }
     if (face == GL_FRONT || face == GL_FRONT_AND_BACK)
-        g_cur_ctx->stencil_write_mask = mask;
+        gl_current()->stencil_write_mask = mask;
     if (face == GL_BACK || face == GL_FRONT_AND_BACK)
-        g_cur_ctx->stencil_back_write_mask = mask;
+        gl_current()->stencil_back_write_mask = mask;
 }
 
 /* GAP: GL_*_ROW_LENGTH and GL_*_SKIP_* are accepted and ignored -- revisit with
  * a program that uploads part of a larger image. */
 __declspec(dllexport) void glPixelStorei(GLenum pname, GLint param)
 {
-    if (!g_cur_ctx || (pname != GL_PACK_ALIGNMENT && pname != GL_UNPACK_ALIGNMENT))
+    if (!gl_current() || (pname != GL_PACK_ALIGNMENT && pname != GL_UNPACK_ALIGNMENT))
         return;
     if (param != 1 && param != 2 && param != 4 && param != 8)
-        g_cur_ctx->error_code = GL_INVALID_VALUE;
+        gl_current()->error_code = GL_INVALID_VALUE;
     else if (pname == GL_PACK_ALIGNMENT)
-        g_cur_ctx->pack_align = param;
+        gl_current()->pack_align = param;
     else
-        g_cur_ctx->unpack_align = param;
+        gl_current()->unpack_align = param;
 }
 
 /* --- Matrix stack API --- */
 
 __declspec(dllexport) void glMatrixMode(GLenum mode)
 {
-    if (g_cur_ctx && (mode == GL_MODELVIEW || mode == GL_PROJECTION || mode == GL_TEXTURE))
-        g_cur_ctx->matrix_mode = mode;
-}
-
-__declspec(dllexport) void glLoadIdentity(void)
-{
-    if (g_cur_ctx)
-        gl_mat_identity(gl_cur_mat(g_cur_ctx));
+    DUET_GL_RECORD(DUET_GL_OP_MATRIX_MODE, mode);
+    if (gl_current() && (mode == GL_MODELVIEW || mode == GL_PROJECTION || mode == GL_TEXTURE))
+        gl_current()->matrix_mode = mode;
 }
 
 __declspec(dllexport) void glLoadMatrixf(const GLfloat* m)
 {
-    if (!g_cur_ctx || !m)
+    if (!gl_current() || !m || DuetGlRecordCall(DUET_GL_OP_LOAD_MATRIXF, (const uint32_t*)m, 16u))
         return;
-    gl_memcpy(gl_cur_mat(g_cur_ctx)->m, m, 16 * sizeof(float));
+    gl_memcpy(gl_cur_mat(gl_current())->m, m, 16 * sizeof(float));
 }
 
+__declspec(dllexport) void glLoadIdentity(void)
+{
+    GlMat4 one;
+    gl_mat_identity(&one);
+    glLoadMatrixf(one.m);
+}
+
+/* The transforms below end here, so this one call is what a list records. */
 __declspec(dllexport) void glMultMatrixf(const GLfloat* m)
 {
-    if (!g_cur_ctx || !m)
+    if (!gl_current() || !m || DuetGlRecordCall(DUET_GL_OP_MULT_MATRIXF, (const uint32_t*)m, 16u))
         return;
     GlMat4 rhs;
     gl_memcpy(rhs.m, m, 16 * sizeof(float));
-    GlMat4* cur = gl_cur_mat(g_cur_ctx);
+    GlMat4* cur = gl_cur_mat(gl_current());
     gl_mat_mul(cur, cur, &rhs);
 }
 
 __declspec(dllexport) void glOrtho(GLdouble l, GLdouble r, GLdouble b, GLdouble t, GLdouble n, GLdouble f)
 {
-    if (!g_cur_ctx || r == l || t == b || f == n)
+    if (!gl_current() || r == l || t == b || f == n)
         return;
     GlMat4 o;
     gl_memzero(&o, sizeof(o));
@@ -2842,13 +3061,12 @@ __declspec(dllexport) void glOrtho(GLdouble l, GLdouble r, GLdouble b, GLdouble 
     o.m[13] = (float)(-(t + b) / (t - b));
     o.m[14] = (float)(-(f + n) / (f - n));
     o.m[15] = 1.0f;
-    GlMat4* cur = gl_cur_mat(g_cur_ctx);
-    gl_mat_mul(cur, cur, &o);
+    glMultMatrixf(o.m);
 }
 
 __declspec(dllexport) void glFrustum(GLdouble l, GLdouble r, GLdouble b, GLdouble t, GLdouble n, GLdouble f)
 {
-    if (!g_cur_ctx || r == l || t == b || f == n || n <= 0.0 || f <= 0.0)
+    if (!gl_current() || r == l || t == b || f == n || n <= 0.0 || f <= 0.0)
         return;
     GlMat4 fr;
     gl_memzero(&fr, sizeof(fr));
@@ -2859,13 +3077,13 @@ __declspec(dllexport) void glFrustum(GLdouble l, GLdouble r, GLdouble b, GLdoubl
     fr.m[10] = (float)(-(f + n) / (f - n));
     fr.m[11] = -1.0f;
     fr.m[14] = (float)(-(2.0 * f * n) / (f - n));
-    GlMat4* cur = gl_cur_mat(g_cur_ctx);
-    gl_mat_mul(cur, cur, &fr);
+    glMultMatrixf(fr.m);
 }
 
 __declspec(dllexport) void glPushMatrix(void)
 {
-    GlContext* ctx = g_cur_ctx;
+    DUET_GL_RECORD0(DUET_GL_OP_PUSH_MATRIX);
+    GlContext* ctx = gl_current();
     if (!ctx)
         return;
     if (ctx->matrix_mode == GL_PROJECTION && ctx->proj_top + 1 < 8)
@@ -2887,7 +3105,8 @@ __declspec(dllexport) void glPushMatrix(void)
 
 __declspec(dllexport) void glPopMatrix(void)
 {
-    GlContext* ctx = g_cur_ctx;
+    DUET_GL_RECORD0(DUET_GL_OP_POP_MATRIX);
+    GlContext* ctx = gl_current();
     if (!ctx)
         return;
     if (ctx->matrix_mode == GL_PROJECTION && ctx->proj_top > 0)
@@ -2900,33 +3119,31 @@ __declspec(dllexport) void glPopMatrix(void)
 
 __declspec(dllexport) void glTranslatef(GLfloat x, GLfloat y, GLfloat z)
 {
-    if (!g_cur_ctx)
+    if (!gl_current())
         return;
     GlMat4 t;
     gl_mat_identity(&t);
     t.m[12] = x;
     t.m[13] = y;
     t.m[14] = z;
-    GlMat4* cur = gl_cur_mat(g_cur_ctx);
-    gl_mat_mul(cur, cur, &t);
+    glMultMatrixf(t.m);
 }
 
 __declspec(dllexport) void glScalef(GLfloat x, GLfloat y, GLfloat z)
 {
-    if (!g_cur_ctx)
+    if (!gl_current())
         return;
     GlMat4 s;
     gl_mat_identity(&s);
     s.m[0] = x;
     s.m[5] = y;
     s.m[10] = z;
-    GlMat4* cur = gl_cur_mat(g_cur_ctx);
-    gl_mat_mul(cur, cur, &s);
+    glMultMatrixf(s.m);
 }
 
 __declspec(dllexport) void glRotatef(GLfloat angle, GLfloat x, GLfloat y, GLfloat z)
 {
-    if (!g_cur_ctx)
+    if (!gl_current())
         return;
     float len = gl_sqrtf(x * x + y * y + z * z);
     if (len < 1e-6f)
@@ -2948,37 +3165,109 @@ __declspec(dllexport) void glRotatef(GLfloat angle, GLfloat x, GLfloat y, GLfloa
     r.m[8] = x * z * ic + y * s;
     r.m[9] = y * z * ic - x * s;
     r.m[10] = z * z * ic + c;
-    GlMat4* cur = gl_cur_mat(g_cur_ctx);
-    gl_mat_mul(cur, cur, &r);
+    glMultMatrixf(r.m);
+}
+
+/* --- Primitives longer than the vertex buffer ---
+ * ctx->imm_verts holds GL_MAX_IMM_VERTS vertices; a primitive may have any number.
+ * It is drawn in pieces that share the vertices a strip, fan or loop goes on
+ * with, so that the pieces together are the primitive the program asked for. */
+
+/* Vertices of one piece. Lists: a whole number of points, lines, triangles and
+ * quads. The rest: even, so that every piece of a strip starts on an even
+ * vertex and its triangles keep their winding. */
+static int gl_piece_size(GLenum mode)
+{
+    if (mode == GL_POINTS || mode == GL_LINES || mode == GL_TRIANGLES || mode == GL_QUADS)
+        return GL_MAX_IMM_VERTS - GL_MAX_IMM_VERTS % 12;
+    return GL_MAX_IMM_VERTS & ~1;
+}
+
+/* The buffer holds a full piece of `n` vertices and more follow: draw it, and
+ * move the vertices the next piece starts with to the front. Returns how many. */
+static int gl_draw_piece(GlContext* ctx, GLenum mode, int n, int use_mat)
+{
+    /* A loop is a strip until its last vertex is known. */
+    gl_draw_prim_list(ctx, (mode == GL_LINE_LOOP) ? GL_LINE_STRIP : mode, ctx->imm_verts, n, use_mat);
+    switch (mode)
+    {
+    case GL_LINE_STRIP:
+    case GL_LINE_LOOP:
+        ctx->imm_verts[0] = ctx->imm_verts[n - 1];
+        return 1;
+    case GL_TRIANGLE_STRIP:
+    case GL_QUAD_STRIP:
+        ctx->imm_verts[0] = ctx->imm_verts[n - 2];
+        ctx->imm_verts[1] = ctx->imm_verts[n - 1];
+        return 2;
+    case GL_TRIANGLE_FAN:
+    case GL_POLYGON:
+        ctx->imm_verts[1] = ctx->imm_verts[n - 1]; /* [0] stays the centre */
+        return 2;
+    default:
+        return 0;
+    }
+}
+
+/* The last piece. `first` is the first vertex of the whole primitive: a line
+ * loop that was drawn in `pieces` pieces returns to it here. */
+static void gl_draw_last_piece(GlContext* ctx, GLenum mode, int n, int pieces, const GlVert* first, int use_mat)
+{
+    if (mode == GL_LINE_LOOP && pieces > 0 && n > 0)
+    {
+        GlVert closing[2];
+        closing[0] = ctx->imm_verts[n - 1];
+        closing[1] = *first;
+        gl_draw_prim_list(ctx, GL_LINE_STRIP, ctx->imm_verts, n, use_mat);
+        gl_draw_prim_list(ctx, GL_LINES, closing, 2, use_mat);
+        return;
+    }
+    gl_draw_prim_list(ctx, mode, ctx->imm_verts, n, use_mat);
 }
 
 /* --- Immediate-mode geometry --- */
 
 __declspec(dllexport) void glBegin(GLenum mode)
 {
-    if (!g_cur_ctx)
+    DUET_GL_RECORD(DUET_GL_OP_BEGIN, mode);
+    if (!gl_current())
         return;
-    g_cur_ctx->in_begin = 1;
-    g_cur_ctx->begin_mode = mode;
-    g_cur_ctx->imm_count = 0;
+    gl_current()->in_begin = 1;
+    gl_current()->begin_mode = mode;
+    gl_current()->imm_count = 0;
+    gl_current()->imm_pieces = 0;
 }
 
 __declspec(dllexport) void glEnd(void)
 {
-    GlContext* ctx = g_cur_ctx;
+    DUET_GL_RECORD0(DUET_GL_OP_END);
+    GlContext* ctx = gl_current();
     if (!ctx || !ctx->in_begin)
         return;
     ctx->in_begin = 0;
-    gl_draw_prim_list(ctx, ctx->begin_mode, g_imm_verts, ctx->imm_count, 1);
+    DuetGlLockShared();
+    gl_draw_last_piece(ctx, ctx->begin_mode, ctx->imm_count, ctx->imm_pieces, &ctx->imm_first, 1);
+    DuetGlUnlockShared();
     ctx->imm_count = 0;
+    ctx->imm_pieces = 0;
 }
 
 __declspec(dllexport) void glVertex4f(GLfloat x, GLfloat y, GLfloat z, GLfloat w)
 {
-    GlContext* ctx = g_cur_ctx;
-    if (!ctx || !ctx->in_begin || ctx->imm_count >= GL_MAX_IMM_VERTS)
+    DUET_GL_RECORD(DUET_GL_OP_VERTEX4F, DuetGlWordOf(x), DuetGlWordOf(y), DuetGlWordOf(z), DuetGlWordOf(w));
+    GlContext* ctx = gl_current();
+    if (!ctx || !ctx->in_begin)
         return;
-    GlVert* v = &g_imm_verts[ctx->imm_count++];
+    /* The buffer is full and the shape goes on: draw what is there. */
+    if (ctx->imm_count >= gl_piece_size(ctx->begin_mode))
+    {
+        DuetGlLockShared();
+        ctx->imm_count = gl_draw_piece(ctx, ctx->begin_mode, ctx->imm_count, 1);
+        DuetGlUnlockShared();
+        ++ctx->imm_pieces;
+    }
+    const int is_first = (ctx->imm_count == 0 && ctx->imm_pieces == 0);
+    GlVert* v = &ctx->imm_verts[ctx->imm_count++];
     v->x = x;
     v->y = y;
     v->z = z;
@@ -2989,158 +3278,66 @@ __declspec(dllexport) void glVertex4f(GLfloat x, GLfloat y, GLfloat z, GLfloat w
     v->a = ctx->cur_a;
     v->u = ctx->cur_u;
     v->v = ctx->cur_v;
-}
-
-__declspec(dllexport) void glVertex3f(GLfloat x, GLfloat y, GLfloat z)
-{
-    glVertex4f(x, y, z, 1.0f);
-}
-
-__declspec(dllexport) void glVertex2f(GLfloat x, GLfloat y)
-{
-    glVertex4f(x, y, 0.0f, 1.0f);
-}
-
-__declspec(dllexport) void glVertex2i(GLint x, GLint y)
-{
-    glVertex4f((GLfloat)x, (GLfloat)y, 0.0f, 1.0f);
-}
-
-__declspec(dllexport) void glVertex2d(GLdouble x, GLdouble y)
-{
-    glVertex4f((GLfloat)x, (GLfloat)y, 0.0f, 1.0f);
-}
-
-__declspec(dllexport) void glVertex3d(GLdouble x, GLdouble y, GLdouble z)
-{
-    glVertex4f((GLfloat)x, (GLfloat)y, (GLfloat)z, 1.0f);
+    if (is_first)
+        ctx->imm_first = *v;
 }
 
 __declspec(dllexport) void glColor4f(GLfloat r, GLfloat g, GLfloat b, GLfloat a)
 {
-    if (!g_cur_ctx)
+    DUET_GL_RECORD(DUET_GL_OP_COLOR4F, DuetGlWordOf(r), DuetGlWordOf(g), DuetGlWordOf(b), DuetGlWordOf(a));
+    if (!gl_current())
         return;
-    g_cur_ctx->cur_r = r;
-    g_cur_ctx->cur_g = g;
-    g_cur_ctx->cur_b = b;
-    g_cur_ctx->cur_a = a;
-}
-
-__declspec(dllexport) void glColor3f(GLfloat r, GLfloat g, GLfloat b)
-{
-    glColor4f(r, g, b, 1.0f);
-}
-
-__declspec(dllexport) void glColor4ub(GLubyte r, GLubyte g, GLubyte b, GLubyte a)
-{
-    glColor4f((float)r * (1.0f / 255.0f), (float)g * (1.0f / 255.0f), (float)b * (1.0f / 255.0f),
-              (float)a * (1.0f / 255.0f));
-}
-
-__declspec(dllexport) void glColor3ub(GLubyte r, GLubyte g, GLubyte b)
-{
-    glColor4ub(r, g, b, 255);
-}
-
-__declspec(dllexport) void glColor3fv(const GLfloat* v)
-{
-    if (v)
-        glColor4f(v[0], v[1], v[2], 1.0f);
-}
-
-__declspec(dllexport) void glColor4fv(const GLfloat* v)
-{
-    if (v)
-        glColor4f(v[0], v[1], v[2], v[3]);
+    gl_current()->cur_r = r;
+    gl_current()->cur_g = g;
+    gl_current()->cur_b = b;
+    gl_current()->cur_a = a;
 }
 
 __declspec(dllexport) void glTexCoord2f(GLfloat s, GLfloat t)
 {
-    if (!g_cur_ctx)
+    DUET_GL_RECORD(DUET_GL_OP_TEXCOORD2F, DuetGlWordOf(s), DuetGlWordOf(t));
+    if (!gl_current())
         return;
-    g_cur_ctx->cur_u = s;
-    g_cur_ctx->cur_v = t;
-}
-
-__declspec(dllexport) void glTexCoord2fv(const GLfloat* v)
-{
-    if (v)
-        glTexCoord2f(v[0], v[1]);
-}
-
-__declspec(dllexport) void glNormal3f(GLfloat nx, GLfloat ny, GLfloat nz)
-{
-    (void)nx;
-    (void)ny;
-    (void)nz;
-}
-
-__declspec(dllexport) void glNormal3fv(const GLfloat* v)
-{
-    (void)v;
-}
-
-__declspec(dllexport) void glRectf(GLfloat x1, GLfloat y1, GLfloat x2, GLfloat y2)
-{
-    glBegin(GL_QUADS);
-    glVertex2f(x1, y1);
-    glVertex2f(x2, y1);
-    glVertex2f(x2, y2);
-    glVertex2f(x1, y2);
-    glEnd();
-}
-
-__declspec(dllexport) void glRasterPos2f(GLfloat x, GLfloat y)
-{
-    (void)x;
-    (void)y;
-}
-
-__declspec(dllexport) void glDrawPixels(GLsizei w, GLsizei h, GLenum fmt, GLenum type, const GLvoid* data)
-{
-    (void)w;
-    (void)h;
-    (void)fmt;
-    (void)type;
-    (void)data;
+    gl_current()->cur_u = s;
+    gl_current()->cur_v = t;
 }
 
 /* --- Legacy client-state arrays + glDrawArrays / glDrawElements --- */
 
 __declspec(dllexport) void glVertexPointer(GLint size, GLenum type, GLsizei stride, const GLvoid* ptr)
 {
-    if (!g_cur_ctx)
+    if (!gl_current())
         return;
-    g_cur_ctx->legacy_pos.size = size;
-    g_cur_ctx->legacy_pos.type = type;
-    g_cur_ctx->legacy_pos.normalized = GL_FALSE;
-    g_cur_ctx->legacy_pos.stride = stride;
-    g_cur_ctx->legacy_pos.offset_or_ptr = (unsigned long long)ptr;
-    g_cur_ctx->legacy_pos.buffer = g_cur_ctx->bound_array_buf;
+    gl_current()->legacy_pos.size = size;
+    gl_current()->legacy_pos.type = type;
+    gl_current()->legacy_pos.normalized = GL_FALSE;
+    gl_current()->legacy_pos.stride = stride;
+    gl_current()->legacy_pos.offset_or_ptr = (unsigned long long)ptr;
+    gl_current()->legacy_pos.buffer = gl_current()->bound_array_buf;
 }
 
 __declspec(dllexport) void glColorPointer(GLint size, GLenum type, GLsizei stride, const GLvoid* ptr)
 {
-    if (!g_cur_ctx)
+    if (!gl_current())
         return;
-    g_cur_ctx->legacy_col.size = size;
-    g_cur_ctx->legacy_col.type = type;
-    g_cur_ctx->legacy_col.normalized = GL_TRUE;
-    g_cur_ctx->legacy_col.stride = stride;
-    g_cur_ctx->legacy_col.offset_or_ptr = (unsigned long long)ptr;
-    g_cur_ctx->legacy_col.buffer = g_cur_ctx->bound_array_buf;
+    gl_current()->legacy_col.size = size;
+    gl_current()->legacy_col.type = type;
+    gl_current()->legacy_col.normalized = GL_TRUE;
+    gl_current()->legacy_col.stride = stride;
+    gl_current()->legacy_col.offset_or_ptr = (unsigned long long)ptr;
+    gl_current()->legacy_col.buffer = gl_current()->bound_array_buf;
 }
 
 __declspec(dllexport) void glTexCoordPointer(GLint size, GLenum type, GLsizei stride, const GLvoid* ptr)
 {
-    if (!g_cur_ctx)
+    if (!gl_current())
         return;
-    g_cur_ctx->legacy_tex.size = size;
-    g_cur_ctx->legacy_tex.type = type;
-    g_cur_ctx->legacy_tex.normalized = GL_FALSE;
-    g_cur_ctx->legacy_tex.stride = stride;
-    g_cur_ctx->legacy_tex.offset_or_ptr = (unsigned long long)ptr;
-    g_cur_ctx->legacy_tex.buffer = g_cur_ctx->bound_array_buf;
+    gl_current()->legacy_tex.size = size;
+    gl_current()->legacy_tex.type = type;
+    gl_current()->legacy_tex.normalized = GL_FALSE;
+    gl_current()->legacy_tex.stride = stride;
+    gl_current()->legacy_tex.offset_or_ptr = (unsigned long long)ptr;
+    gl_current()->legacy_tex.buffer = gl_current()->bound_array_buf;
 }
 
 __declspec(dllexport) void glNormalPointer(GLenum type, GLsizei stride, const GLvoid* ptr)
@@ -3152,26 +3349,26 @@ __declspec(dllexport) void glNormalPointer(GLenum type, GLsizei stride, const GL
 
 __declspec(dllexport) void glEnableClientState(GLenum arr)
 {
-    if (!g_cur_ctx)
+    if (!gl_current())
         return;
     if (arr == GL_VERTEX_ARRAY)
-        g_cur_ctx->legacy_pos.enabled = 1;
+        gl_current()->legacy_pos.enabled = 1;
     else if (arr == GL_COLOR_ARRAY)
-        g_cur_ctx->legacy_col.enabled = 1;
+        gl_current()->legacy_col.enabled = 1;
     else if (arr == GL_TEXTURE_COORD_ARRAY)
-        g_cur_ctx->legacy_tex.enabled = 1;
+        gl_current()->legacy_tex.enabled = 1;
 }
 
 __declspec(dllexport) void glDisableClientState(GLenum arr)
 {
-    if (!g_cur_ctx)
+    if (!gl_current())
         return;
     if (arr == GL_VERTEX_ARRAY)
-        g_cur_ctx->legacy_pos.enabled = 0;
+        gl_current()->legacy_pos.enabled = 0;
     else if (arr == GL_COLOR_ARRAY)
-        g_cur_ctx->legacy_col.enabled = 0;
+        gl_current()->legacy_col.enabled = 0;
     else if (arr == GL_TEXTURE_COORD_ARRAY)
-        g_cur_ctx->legacy_tex.enabled = 0;
+        gl_current()->legacy_tex.enabled = 0;
 }
 
 static void gl_fetch_vertex(GlContext* ctx, int vidx, GlVert* out)
@@ -3239,57 +3436,39 @@ static void gl_fetch_vertex(GlContext* ctx, int vidx, GlVert* out)
     out->v = uv[1];
 }
 
-static int gl_chunk_step(GLenum mode)
+/* The two array draws, with the lock held shared. */
+static void gl_draw_arrays_locked(GlContext* ctx, GLenum mode, GLint first, GLsizei count)
 {
-    if (mode == GL_TRIANGLES)
-        return 999; /* largest multiple of 3 <= GL_MAX_IMM_VERTS */
-    if (mode == GL_LINES)
-        return 1024;
-    if (mode == GL_QUADS)
-        return 1024;
-    if (mode == GL_POINTS)
-        return 1024;
-    return 0; /* strips/fans drawn in one bounded batch */
-}
-
-__declspec(dllexport) void glDrawArrays(GLenum mode, GLint first, GLsizei count)
-{
-    GlContext* ctx = g_cur_ctx;
-    if (!ctx || count <= 0)
-        return;
     GlVao* vao = gl_active_vao(ctx);
     const GlProgram* prog = gl_active_program(ctx);
     int p_idx = (prog && prog->pos_loc >= 0 && prog->pos_loc < GL_MAX_ATTRIBS) ? prog->pos_loc : 0;
     if (!vao->attribs[p_idx].enabled && !vao->attribs[0].enabled && !ctx->legacy_pos.enabled)
         return;
     int use_mat = (ctx->current_program == 0) ? 1 : 0;
-    int step = gl_chunk_step(mode);
-    if (step > 0)
+    const int piece = gl_piece_size(mode);
+    GlVert first_vert;
+    gl_memzero(&first_vert, sizeof(first_vert));
+    int n = 0;
+    int pieces = 0;
+    for (int i = 0; i < count; ++i)
     {
-        for (int off = 0; off < count; off += step)
+        if (n >= piece)
         {
-            int n = count - off;
-            if (n > step)
-                n = step;
-            for (int i = 0; i < n; ++i)
-                gl_fetch_vertex(ctx, first + off + i, &g_imm_verts[i]);
-            gl_draw_prim_list(ctx, mode, g_imm_verts, n, use_mat);
+            n = gl_draw_piece(ctx, mode, n, use_mat);
+            ++pieces;
         }
-        return;
+        /* first + i as unsigned: any pair of ints is the program's to pass. */
+        gl_fetch_vertex(ctx, (int)((unsigned)first + (unsigned)i), &ctx->imm_verts[n]);
+        if (i == 0)
+            first_vert = ctx->imm_verts[0];
+        ++n;
     }
-    int n = count;
-    if (n > GL_MAX_IMM_VERTS)
-        n = GL_MAX_IMM_VERTS;
-    for (int i = 0; i < n; ++i)
-        gl_fetch_vertex(ctx, first + i, &g_imm_verts[i]);
-    gl_draw_prim_list(ctx, mode, g_imm_verts, n, use_mat);
+    gl_draw_last_piece(ctx, mode, n, pieces, &first_vert, use_mat);
 }
 
-static void gl_draw_elements_common(GLenum mode, GLsizei count, GLenum type, const GLvoid* indices, GLint basevertex)
+static void gl_draw_elements_locked(GlContext* ctx, GLenum mode, GLsizei count, GLenum type, const GLvoid* indices,
+                                    GLint basevertex)
 {
-    GlContext* ctx = g_cur_ctx;
-    if (!ctx || count <= 0)
-        return;
     GlVao* vao = gl_active_vao(ctx);
     const GlProgram* prog = gl_active_program(ctx);
     int p_idx = (prog && prog->pos_loc >= 0 && prog->pos_loc < GL_MAX_ATTRIBS) ? prog->pos_loc : 0;
@@ -3317,48 +3496,75 @@ static void gl_draw_elements_common(GLenum mode, GLsizei count, GLenum type, con
     }
     int elem_sz = (type == GL_UNSIGNED_BYTE) ? 1 : ((type == GL_UNSIGNED_SHORT) ? 2 : 4);
     int use_mat = (ctx->current_program == 0) ? 1 : 0;
-    int step = gl_chunk_step(mode);
-    int chunk = (step > 0) ? step : GL_MAX_IMM_VERTS;
-    int max_total = (step > 0) ? count : (count > GL_MAX_IMM_VERTS ? GL_MAX_IMM_VERTS : count);
-    for (int off = 0; off < max_total; off += chunk)
+    const int piece = gl_piece_size(mode);
+    GlVert first_vert;
+    gl_memzero(&first_vert, sizeof(first_vert));
+    int n = 0;
+    int pieces = 0;
+    for (int i = 0; i < count; ++i)
     {
-        int n = max_total - off;
-        if (n > chunk)
-            n = chunk;
-        int actual = 0;
-        for (int i = 0; i < n; ++i)
+        SIZE_T elem_i = (SIZE_T)i;
+        if ((elem_i + 1) * (SIZE_T)elem_sz > idx_limit)
+            break; /* the index buffer ends here: draw what it named */
+        int vidx = 0;
+        const BYTE* p = idx_base + elem_i * (SIZE_T)elem_sz;
+        if (elem_sz == 1)
+            vidx = (int)p[0];
+        else if (elem_sz == 2)
         {
-            SIZE_T elem_i = (SIZE_T)(off + i);
-            if ((elem_i + 1) * (SIZE_T)elem_sz > idx_limit)
-                break;
-            int vidx = 0;
-            const BYTE* p = idx_base + elem_i * (SIZE_T)elem_sz;
-            if (elem_sz == 1)
-                vidx = (int)p[0];
-            else if (elem_sz == 2)
-            {
-                unsigned short u16;
-                gl_memcpy(&u16, p, 2);
-                vidx = (int)u16;
-            }
-            else
-            {
-                unsigned int u32;
-                gl_memcpy(&u32, p, 4);
-                vidx = (int)u32;
-            }
-            vidx += basevertex;
-            if (vidx < 0)
-                vidx = 0;
-            gl_fetch_vertex(ctx, vidx, &g_imm_verts[actual++]);
+            unsigned short u16;
+            gl_memcpy(&u16, p, 2);
+            vidx = (int)u16;
         }
-        if (actual > 0)
-            gl_draw_prim_list(ctx, mode, g_imm_verts, actual, use_mat);
+        else
+        {
+            unsigned int u32;
+            gl_memcpy(&u32, p, 4);
+            vidx = (int)u32;
+        }
+        vidx = (int)((unsigned)vidx + (unsigned)basevertex);
+        if (vidx < 0)
+            vidx = 0;
+        if (n >= piece)
+        {
+            n = gl_draw_piece(ctx, mode, n, use_mat);
+            ++pieces;
+        }
+        gl_fetch_vertex(ctx, vidx, &ctx->imm_verts[n]);
+        if (i == 0)
+            first_vert = ctx->imm_verts[0];
+        ++n;
     }
+    gl_draw_last_piece(ctx, mode, n, pieces, &first_vert, use_mat);
+}
+
+__declspec(dllexport) void glDrawArrays(GLenum mode, GLint first, GLsizei count)
+{
+    GlContext* ctx = gl_current();
+    if (!ctx || count <= 0 || DuetGlRecordDraw(ctx, mode, first, count, 0u, NULL))
+        return;
+    DuetGlLockShared();
+    gl_draw_arrays_locked(ctx, mode, first, count);
+    DuetGlUnlockShared();
+}
+
+static void gl_draw_elements_common(GLenum mode, GLsizei count, GLenum type, const GLvoid* indices, GLint basevertex)
+{
+    GlContext* ctx = gl_current();
+    if (!ctx || count <= 0)
+        return;
+    DuetGlLockShared();
+    gl_draw_elements_locked(ctx, mode, count, type, indices, basevertex);
+    DuetGlUnlockShared();
 }
 
 __declspec(dllexport) void glDrawElements(GLenum mode, GLsizei count, GLenum type, const GLvoid* indices)
 {
+    GlContext* ctx = gl_current();
+    /* GAP: with an index buffer bound the call is carried out at once and not
+     * recorded -- revisit with a program that mixes buffers and lists. */
+    if (ctx && indices && !ctx->bound_elem_buf && DuetGlRecordDraw(ctx, mode, 0, count, type, indices))
+        return;
     gl_draw_elements_common(mode, count, type, indices, 0);
 }
 
@@ -3368,6 +3574,7 @@ __declspec(dllexport) void glGenTextures(GLsizei n, GLuint* textures)
 {
     if (!textures || n <= 0)
         return;
+    DuetGlLock();
     for (GLsizei i = 0; i < n; ++i)
     {
         textures[i] = 0;
@@ -3383,12 +3590,14 @@ __declspec(dllexport) void glGenTextures(GLsizei n, GLuint* textures)
             }
         }
     }
+    DuetGlUnlock();
 }
 
 __declspec(dllexport) void glDeleteTextures(GLsizei n, const GLuint* textures)
 {
     if (!textures || n <= 0)
         return;
+    DuetGlLock();
     for (GLsizei i = 0; i < n; ++i)
     {
         GLuint id = textures[i];
@@ -3398,6 +3607,7 @@ __declspec(dllexport) void glDeleteTextures(GLsizei n, const GLuint* textures)
             gl_memzero(&g_textures[id - 1], sizeof(g_textures[id - 1]));
         }
     }
+    DuetGlUnlock();
 }
 
 __declspec(dllexport) GLboolean glIsTexture(GLuint texture)
@@ -3409,16 +3619,22 @@ __declspec(dllexport) GLboolean glIsTexture(GLuint texture)
 
 __declspec(dllexport) void glBindTexture(GLenum target, GLuint texture)
 {
+    DUET_GL_RECORD(DUET_GL_OP_BIND_TEXTURE, target, texture);
     (void)target;
-    if (!g_cur_ctx)
+    if (!gl_current())
         return;
-    if (texture > 0 && texture <= GL_MAX_TEXTURES && !g_textures[texture - 1].in_use)
+    if (texture > 0 && texture <= GL_MAX_TEXTURES)
     {
-        gl_memzero(&g_textures[texture - 1], sizeof(g_textures[texture - 1]));
-        g_textures[texture - 1].in_use = 1;
-        gl_tex_init_defaults(&g_textures[texture - 1]);
+        DuetGlLock();
+        if (!g_textures[texture - 1].in_use)
+        {
+            gl_memzero(&g_textures[texture - 1], sizeof(g_textures[texture - 1]));
+            g_textures[texture - 1].in_use = 1;
+            gl_tex_init_defaults(&g_textures[texture - 1]);
+        }
+        DuetGlUnlock();
     }
-    g_cur_ctx->bound_tex2d[g_cur_ctx->active_tex_unit] = texture;
+    gl_current()->bound_tex2d[gl_current()->active_tex_unit] = texture;
 }
 
 /* Layout of client pixels, or raise the GL error and return 0: the caller must
@@ -3427,7 +3643,7 @@ static int gl_pixel_layout(GLenum format, GLenum type, DuetGlLayout* out)
 {
     const GLenum err = DuetGlPixelLayout(format, type, out);
     if (err != DUET_GL_NO_ERROR)
-        g_cur_ctx->error_code = err;
+        gl_current()->error_code = err;
     return err == DUET_GL_NO_ERROR;
 }
 
@@ -3439,7 +3655,7 @@ static int gl_upload_layout(GLenum format, GLenum type, DuetGlLayout* out)
         return 0;
     if (out->chan[0] != DUET_GL_CH_DEPTH)
         return 1;
-    g_cur_ctx->error_code = GL_INVALID_OPERATION;
+    gl_current()->error_code = GL_INVALID_OPERATION;
     return 0;
 }
 
@@ -3477,63 +3693,85 @@ __declspec(dllexport) void glTexImage2D(GLenum target, GLint level, GLint intern
     (void)target;
     (void)internalformat;
     (void)border;
-    GlContext* ctx = g_cur_ctx;
+    GlContext* ctx = gl_current();
     if (!ctx || level != 0 || width <= 0 || height <= 0 || width > 2048 || height > 2048)
         return;
     /* Without data the pair describes nothing we store, so any is accepted. */
     DuetGlLayout layout;
     if (pixels && !gl_upload_layout(format, type, &layout))
         return;
+    const uint32_t head[6] = {target,          (uint32_t)level,  (uint32_t)internalformat,
+                              (uint32_t)width, (uint32_t)height, (uint32_t)border};
+    if (DuetGlRecordTexels(ctx, DUET_GL_OP_TEX_IMAGE, &head, width, height, pixels ? &layout : NULL, pixels))
+        return;
     GLuint tid = ctx->bound_tex2d[ctx->active_tex_unit];
     if (tid == 0 || tid > GL_MAX_TEXTURES)
         return;
-    GlTexture* tex = &g_textures[tid - 1];
-    tex->in_use = 1;
-    if (tex->rgba)
-        gl_vfree(tex->rgba);
+    /* The new image is made first and swapped in under the lock: another thread
+     * may be drawing with the old one. */
+    GlTexture image;
+    gl_memzero(&image, sizeof(image));
     SIZE_T npx = (SIZE_T)width * (SIZE_T)height;
-    tex->rgba = (DWORD*)gl_valloc(npx * sizeof(DWORD));
-    if (!tex->rgba)
+    image.rgba = (DWORD*)gl_valloc(npx * sizeof(DWORD));
+    if (!image.rgba)
     {
-        tex->width = 0;
-        tex->height = 0;
+        ctx->error_code = GL_OUT_OF_MEMORY;
         return;
     }
-    tex->width = width;
-    tex->height = height;
+    image.width = width;
+    image.height = height;
     if (pixels)
     {
-        gl_upload_tex_rows(tex, 0, 0, width, height, &layout, (const BYTE*)pixels, ctx->unpack_align);
+        gl_upload_tex_rows(&image, 0, 0, width, height, &layout, (const BYTE*)pixels, ctx->unpack_align);
     }
     else
     {
         for (SIZE_T i = 0; i < npx; ++i)
-            tex->rgba[i] = 0xFFFFFFFFu;
+            image.rgba[i] = 0xFFFFFFFFu;
     }
+    GlTexture* tex = &g_textures[tid - 1];
+    DuetGlLock();
+    DWORD* old = tex->rgba;
+    tex->in_use = 1;
+    tex->rgba = image.rgba;
+    tex->width = width;
+    tex->height = height;
+    DuetGlUnlock();
+    gl_vfree(old);
 }
 
 __declspec(dllexport) void glTexSubImage2D(GLenum target, GLint level, GLint xoff, GLint yoff, GLsizei width,
                                            GLsizei height, GLenum format, GLenum type, const GLvoid* pixels)
 {
     (void)target;
-    GlContext* ctx = g_cur_ctx;
+    GlContext* ctx = gl_current();
     if (!ctx || level != 0 || !pixels || width <= 0 || height <= 0)
         return;
+    if (width > 2048 || height > 2048) /* GL_MAX_TEXTURE_SIZE: larger than any texture */
+    {
+        ctx->error_code = GL_INVALID_VALUE;
+        return;
+    }
     DuetGlLayout layout;
     if (!gl_upload_layout(format, type, &layout))
+        return;
+    const uint32_t head[6] = {target,         (uint32_t)level, (uint32_t)xoff,
+                              (uint32_t)yoff, (uint32_t)width, (uint32_t)height};
+    if (DuetGlRecordTexels(ctx, DUET_GL_OP_TEX_SUB_IMAGE, &head, width, height, &layout, pixels))
         return;
     GLuint tid = ctx->bound_tex2d[ctx->active_tex_unit];
     if (tid == 0 || tid > GL_MAX_TEXTURES)
         return;
     GlTexture* tex = &g_textures[tid - 1];
-    if (!tex->in_use || !tex->rgba)
-        return;
-    gl_upload_tex_rows(tex, xoff, yoff, width, height, &layout, (const BYTE*)pixels, ctx->unpack_align);
+    DuetGlLock();
+    if (tex->in_use && tex->rgba)
+        gl_upload_tex_rows(tex, xoff, yoff, width, height, &layout, (const BYTE*)pixels, ctx->unpack_align);
+    DuetGlUnlock();
 }
 
 static GlTexture* gl_bound_tex2d(void)
 {
-    GlContext* ctx = g_cur_ctx;
+    GlContext* ctx = gl_current();
     if (!ctx)
         return NULL;
     GLuint tid = ctx->bound_tex2d[ctx->active_tex_unit];
@@ -3542,12 +3780,10 @@ static GlTexture* gl_bound_tex2d(void)
     return &g_textures[tid - 1];
 }
 
-__declspec(dllexport) void glCopyTexSubImage2D(GLenum target, GLint level, GLint xoff, GLint yoff, GLint x, GLint y,
-                                               GLsizei w, GLsizei h)
+/* With the lock held exclusively. */
+static void gl_copy_tex_sub_locked(GlContext* ctx, GLenum target, GLint level, GLint xoff, GLint yoff, GLint x, GLint y,
+                                   GLsizei w, GLsizei h)
 {
-    GlContext* ctx = g_cur_ctx;
-    if (!ctx)
-        return;
     if (target != GL_TEXTURE_2D)
     {
         ctx->error_code = GL_INVALID_ENUM;
@@ -3589,13 +3825,27 @@ __declspec(dllexport) void glCopyTexSubImage2D(GLenum target, GLint level, GLint
     }
 }
 
+__declspec(dllexport) void glCopyTexSubImage2D(GLenum target, GLint level, GLint xoff, GLint yoff, GLint x, GLint y,
+                                               GLsizei w, GLsizei h)
+{
+    DUET_GL_RECORD(DUET_GL_OP_COPY_TEX_SUB_IMAGE, target, (uint32_t)level, (uint32_t)xoff, (uint32_t)yoff, (uint32_t)x,
+                   (uint32_t)y, (uint32_t)w, (uint32_t)h);
+    GlContext* ctx = gl_current();
+    if (!ctx)
+        return;
+    DuetGlLock();
+    gl_copy_tex_sub_locked(ctx, target, level, xoff, yoff, x, y, w, h);
+    DuetGlUnlock();
+}
+
 __declspec(dllexport) void glTexParameteri(GLenum target, GLenum pname, GLint param)
 {
-    if (!g_cur_ctx)
+    DUET_GL_RECORD(DUET_GL_OP_TEX_PARAMETERI, target, pname, (uint32_t)param);
+    if (!gl_current())
         return;
     if (target != GL_TEXTURE_2D)
     {
-        g_cur_ctx->error_code = GL_INVALID_ENUM;
+        gl_current()->error_code = GL_INVALID_ENUM;
         return;
     }
     GlTexture* tex = gl_bound_tex2d();
@@ -3608,28 +3858,28 @@ __declspec(dllexport) void glTexParameteri(GLenum target, GLenum pname, GLint pa
             v == GL_NEAREST_MIPMAP_LINEAR || v == GL_LINEAR_MIPMAP_LINEAR)
             tex->min_filter = v;
         else
-            g_cur_ctx->error_code = GL_INVALID_ENUM;
+            gl_current()->error_code = GL_INVALID_ENUM;
     }
     else if (pname == GL_TEXTURE_MAG_FILTER)
     {
         if (v == GL_NEAREST || v == GL_LINEAR)
             tex->mag_filter = v;
         else
-            g_cur_ctx->error_code = GL_INVALID_ENUM;
+            gl_current()->error_code = GL_INVALID_ENUM;
     }
     else if (pname == GL_TEXTURE_WRAP_S)
     {
         if (v == GL_REPEAT || v == GL_CLAMP_TO_EDGE || v == GL_CLAMP || v == GL_MIRRORED_REPEAT)
             tex->wrap_s = v;
         else
-            g_cur_ctx->error_code = GL_INVALID_ENUM;
+            gl_current()->error_code = GL_INVALID_ENUM;
     }
     else if (pname == GL_TEXTURE_WRAP_T)
     {
         if (v == GL_REPEAT || v == GL_CLAMP_TO_EDGE || v == GL_CLAMP || v == GL_MIRRORED_REPEAT)
             tex->wrap_t = v;
         else
-            g_cur_ctx->error_code = GL_INVALID_ENUM;
+            gl_current()->error_code = GL_INVALID_ENUM;
     }
 }
 
@@ -3653,11 +3903,18 @@ __declspec(dllexport) void glTexParameterfv(GLenum target, GLenum pname, const G
 
 __declspec(dllexport) void glTexEnvi(GLenum target, GLenum pname, GLint param)
 {
-    if (!g_cur_ctx || target != GL_TEXTURE_ENV || pname != GL_TEXTURE_ENV_MODE)
+    DUET_GL_RECORD(DUET_GL_OP_TEX_ENVI, target, pname, (uint32_t)param);
+    if (!gl_current() || target != GL_TEXTURE_ENV || pname != GL_TEXTURE_ENV_MODE)
         return;
     GLenum m = (GLenum)param;
     if (m == GL_MODULATE || m == GL_REPLACE || m == GL_DECAL || m == GL_ADD)
-        g_cur_ctx->tex_env_mode = m;
+        gl_current()->tex_env_mode = m;
+}
+
+__declspec(dllexport) void glTexEnviv(GLenum target, GLenum pname, const GLint* params)
+{
+    if (params)
+        glTexEnvi(target, pname, params[0]);
 }
 
 __declspec(dllexport) void glTexEnvf(GLenum target, GLenum pname, GLfloat param)
@@ -3666,10 +3923,16 @@ __declspec(dllexport) void glTexEnvf(GLenum target, GLenum pname, GLfloat param)
         glTexEnvi(target, pname, (GLint)param);
 }
 
+__declspec(dllexport) void glTexEnvfv(GLenum target, GLenum pname, const GLfloat* params)
+{
+    if (params)
+        glTexEnvf(target, pname, params[0]);
+}
+
 __declspec(dllexport) void glReadPixels(GLint x, GLint y, GLsizei width, GLsizei height, GLenum format, GLenum type,
                                         GLvoid* data)
 {
-    GlContext* ctx = g_cur_ctx;
+    GlContext* ctx = gl_current();
     if (!ctx || !ctx->color_buf || !data || width <= 0 || height <= 0)
         return;
     DuetGlLayout layout;
@@ -3697,21 +3960,88 @@ __declspec(dllexport) void glReadPixels(GLint x, GLint y, GLsizei width, GLsizei
     }
 }
 
+/* --- The rest of OpenGL 1.1, shared with the 32-bit DLL --- */
+
+static DuetGlCtx* DuetGlCurrent(void)
+{
+    return gl_current();
+}
+
+static void DuetGlError(DuetGlCtx* ctx, GLenum code)
+{
+    ctx->error_code = code;
+}
+
+static int DuetGlInBegin(const DuetGlCtx* ctx)
+{
+    return ctx->in_begin;
+}
+
+static DuetGlListState* DuetGlLists(DuetGlCtx* ctx)
+{
+    return &ctx->lists;
+}
+
+static DuetGlListTable* DuetGlTable(DuetGlCtx* ctx)
+{
+    return &ctx->share->lists;
+}
+
+static int* DuetGlUnpackAlign(DuetGlCtx* ctx)
+{
+    return &ctx->unpack_align;
+}
+
+static int DuetGlBoundTexture(DuetGlCtx* ctx, DuetGlTextureView* view)
+{
+    (void)ctx;
+    const GlTexture* tex = gl_bound_tex2d();
+    if (!tex)
+        return 0;
+    view->width = tex->width;
+    view->height = tex->height;
+    view->texels = tex->rgba;
+    view->min_filter = tex->min_filter;
+    view->mag_filter = tex->mag_filter;
+    view->wrap_s = tex->wrap_s;
+    view->wrap_t = tex->wrap_t;
+    return 1;
+}
+
+static void DuetGlEmitElement(DuetGlCtx* ctx, GLint i)
+{
+    float pos[4], col[4], uv[4];
+    DuetGlLockShared();
+    const int has_uv = gl_read_attrib_f(&ctx->legacy_tex, i, uv, 0.0f, 0.0f, 0.0f, 1.0f);
+    const int has_col = gl_read_attrib_f(&ctx->legacy_col, i, col, 0.0f, 0.0f, 0.0f, 1.0f);
+    const int has_pos = gl_read_attrib_f(&ctx->legacy_pos, i, pos, 0.0f, 0.0f, 0.0f, 1.0f);
+    DuetGlUnlockShared();
+    if (has_uv)
+        glTexCoord2f(uv[0], uv[1]);
+    if (has_col)
+        glColor4f(col[0], col[1], col[2], col[3]);
+    if (has_pos)
+        glVertex4f(pos[0], pos[1], pos[2], pos[3]);
+}
+
+#include "../common/duet_gl11.h"
+
 /* --- Modern GL 1.3..3.3+ functions (exposed via wglGetProcAddress) --- */
 
 static void glActiveTexture_impl(GLenum texture)
 {
-    if (!g_cur_ctx)
+    if (!gl_current())
         return;
     int unit = (int)(texture - GL_TEXTURE0);
     if (unit >= 0 && unit < GL_MAX_TEX_UNITS)
-        g_cur_ctx->active_tex_unit = unit;
+        gl_current()->active_tex_unit = unit;
 }
 
 static void glGenVertexArrays_impl(GLsizei n, GLuint* arrays)
 {
     if (!arrays || n <= 0)
         return;
+    DuetGlLock();
     for (GLsizei i = 0; i < n; ++i)
     {
         arrays[i] = 0;
@@ -3726,33 +4056,37 @@ static void glGenVertexArrays_impl(GLsizei n, GLuint* arrays)
             }
         }
     }
+    DuetGlUnlock();
 }
 
 static void glDeleteVertexArrays_impl(GLsizei n, const GLuint* arrays)
 {
     if (!arrays || n <= 0)
         return;
+    DuetGlLock();
     for (GLsizei i = 0; i < n; ++i)
     {
         GLuint id = arrays[i];
         if (id > 0 && id <= GL_MAX_VAOS)
             gl_memzero(&g_vaos[id - 1], sizeof(g_vaos[id - 1]));
     }
+    DuetGlUnlock();
 }
 
 static void glBindVertexArray_impl(GLuint array)
 {
-    if (!g_cur_ctx)
+    if (!gl_current())
         return;
-    g_cur_ctx->bound_vao = array;
+    gl_current()->bound_vao = array;
     if (array > 0 && array <= GL_MAX_VAOS && g_vaos[array - 1].in_use)
-        g_cur_ctx->bound_elem_buf = g_vaos[array - 1].element_buffer;
+        gl_current()->bound_elem_buf = g_vaos[array - 1].element_buffer;
 }
 
 static void glGenBuffers_impl(GLsizei n, GLuint* buffers)
 {
     if (!buffers || n <= 0)
         return;
+    DuetGlLock();
     for (GLsizei i = 0; i < n; ++i)
     {
         buffers[i] = 0;
@@ -3767,12 +4101,14 @@ static void glGenBuffers_impl(GLsizei n, GLuint* buffers)
             }
         }
     }
+    DuetGlUnlock();
 }
 
 static void glDeleteBuffers_impl(GLsizei n, const GLuint* buffers)
 {
     if (!buffers || n <= 0)
         return;
+    DuetGlLock();
     for (GLsizei i = 0; i < n; ++i)
     {
         GLuint id = buffers[i];
@@ -3782,31 +4118,37 @@ static void glDeleteBuffers_impl(GLsizei n, const GLuint* buffers)
             gl_memzero(&g_buffers[id - 1], sizeof(g_buffers[id - 1]));
         }
     }
+    DuetGlUnlock();
 }
 
 static void glBindBuffer_impl(GLenum target, GLuint buffer)
 {
-    if (!g_cur_ctx)
+    if (!gl_current())
         return;
-    if (buffer > 0 && buffer <= GL_MAX_BUFFERS && !g_buffers[buffer - 1].in_use)
+    if (buffer > 0 && buffer <= GL_MAX_BUFFERS)
     {
-        gl_memzero(&g_buffers[buffer - 1], sizeof(g_buffers[buffer - 1]));
-        g_buffers[buffer - 1].in_use = 1;
+        DuetGlLock();
+        if (!g_buffers[buffer - 1].in_use)
+        {
+            gl_memzero(&g_buffers[buffer - 1], sizeof(g_buffers[buffer - 1]));
+            g_buffers[buffer - 1].in_use = 1;
+        }
+        DuetGlUnlock();
     }
     if (target == GL_ARRAY_BUFFER)
-        g_cur_ctx->bound_array_buf = buffer;
+        gl_current()->bound_array_buf = buffer;
     else if (target == GL_ELEMENT_ARRAY_BUFFER)
     {
-        g_cur_ctx->bound_elem_buf = buffer;
-        gl_active_vao(g_cur_ctx)->element_buffer = buffer;
+        gl_current()->bound_elem_buf = buffer;
+        gl_active_vao(gl_current())->element_buffer = buffer;
     }
 }
 
 static GlBuffer* gl_target_buffer(GLenum target)
 {
-    if (!g_cur_ctx)
+    if (!gl_current())
         return NULL;
-    GLuint id = (target == GL_ELEMENT_ARRAY_BUFFER) ? g_cur_ctx->bound_elem_buf : g_cur_ctx->bound_array_buf;
+    GLuint id = (target == GL_ELEMENT_ARRAY_BUFFER) ? gl_current()->bound_elem_buf : gl_current()->bound_array_buf;
     if (id == 0 || id > GL_MAX_BUFFERS || !g_buffers[id - 1].in_use)
         return NULL;
     return &g_buffers[id - 1];
@@ -3818,32 +4160,37 @@ static void glBufferData_impl(GLenum target, GLsizeiptr size, const GLvoid* data
     GlBuffer* buf = gl_target_buffer(target);
     if (!buf || size < 0 || size > 16 * 1024 * 1024)
         return;
-    if (buf->data)
+    BYTE* store = NULL;
+    if (size != 0)
     {
-        gl_vfree(buf->data);
-        buf->data = NULL;
-        buf->size = 0;
+        store = (BYTE*)gl_valloc((SIZE_T)size);
+        if (!store)
+        {
+            gl_current()->error_code = GL_OUT_OF_MEMORY;
+            return;
+        }
+        if (data)
+            gl_memcpy(store, data, (SIZE_T)size);
+        else
+            gl_memzero(store, (SIZE_T)size);
     }
-    if (size == 0)
-        return;
-    buf->data = (BYTE*)gl_valloc((SIZE_T)size);
-    if (!buf->data)
-        return;
+    DuetGlLock();
+    BYTE* old = buf->data;
+    buf->data = store;
     buf->size = (SIZE_T)size;
-    if (data)
-        gl_memcpy(buf->data, data, (SIZE_T)size);
-    else
-        gl_memzero(buf->data, (SIZE_T)size);
+    DuetGlUnlock();
+    gl_vfree(old);
 }
 
 static void glBufferSubData_impl(GLenum target, GLintptr offset, GLsizeiptr size, const GLvoid* data)
 {
     GlBuffer* buf = gl_target_buffer(target);
-    if (!buf || !buf->data || !data || offset < 0 || size <= 0)
+    if (!buf || !data || offset < 0 || size <= 0)
         return;
-    if ((SIZE_T)offset + (SIZE_T)size > buf->size)
-        return;
-    gl_memcpy(buf->data + (SIZE_T)offset, data, (SIZE_T)size);
+    DuetGlLock();
+    if (buf->data && (SIZE_T)offset + (SIZE_T)size <= buf->size)
+        gl_memcpy(buf->data + (SIZE_T)offset, data, (SIZE_T)size);
+    DuetGlUnlock();
 }
 
 static void* glMapBuffer_impl(GLenum target, GLenum access)
@@ -3871,15 +4218,15 @@ static GLboolean glUnmapBuffer_impl(GLenum target)
 static void glVertexAttribPointer_impl(GLuint index, GLint size, GLenum type, GLboolean normalized, GLsizei stride,
                                        const GLvoid* pointer)
 {
-    if (!g_cur_ctx || index >= GL_MAX_ATTRIBS)
+    if (!gl_current() || index >= GL_MAX_ATTRIBS)
         return;
-    GlVao* vao = gl_active_vao(g_cur_ctx);
+    GlVao* vao = gl_active_vao(gl_current());
     vao->attribs[index].size = size;
     vao->attribs[index].type = type;
     vao->attribs[index].normalized = normalized;
     vao->attribs[index].stride = stride;
     vao->attribs[index].offset_or_ptr = (unsigned long long)pointer;
-    vao->attribs[index].buffer = g_cur_ctx->bound_array_buf;
+    vao->attribs[index].buffer = gl_current()->bound_array_buf;
 }
 
 static void glVertexAttribIPointer_impl(GLuint index, GLint size, GLenum type, GLsizei stride, const GLvoid* pointer)
@@ -3889,16 +4236,16 @@ static void glVertexAttribIPointer_impl(GLuint index, GLint size, GLenum type, G
 
 static void glEnableVertexAttribArray_impl(GLuint index)
 {
-    if (!g_cur_ctx || index >= GL_MAX_ATTRIBS)
+    if (!gl_current() || index >= GL_MAX_ATTRIBS)
         return;
-    gl_active_vao(g_cur_ctx)->attribs[index].enabled = 1;
+    gl_active_vao(gl_current())->attribs[index].enabled = 1;
 }
 
 static void glDisableVertexAttribArray_impl(GLuint index)
 {
-    if (!g_cur_ctx || index >= GL_MAX_ATTRIBS)
+    if (!gl_current() || index >= GL_MAX_ATTRIBS)
         return;
-    gl_active_vao(g_cur_ctx)->attribs[index].enabled = 0;
+    gl_active_vao(gl_current())->attribs[index].enabled = 0;
 }
 
 static void glVertexAttribDivisor_impl(GLuint index, GLuint divisor)
@@ -3909,23 +4256,29 @@ static void glVertexAttribDivisor_impl(GLuint index, GLuint divisor)
 
 static GLuint glCreateShader_impl(GLenum type)
 {
-    for (int i = 0; i < GL_MAX_SHADERS; ++i)
+    GLuint name = 0;
+    DuetGlLock();
+    for (int i = 0; i < GL_MAX_SHADERS && name == 0; ++i)
     {
         if (!g_shaders[i].in_use)
         {
             g_shaders[i].in_use = 1;
             g_shaders[i].type = type;
             g_shaders[i].compiled = 0;
-            return (GLuint)(i + 1);
+            name = (GLuint)(i + 1);
         }
     }
-    return 0;
+    DuetGlUnlock();
+    return name;
 }
 
 static void glDeleteShader_impl(GLuint shader)
 {
-    if (shader > 0 && shader <= GL_MAX_SHADERS)
-        gl_memzero(&g_shaders[shader - 1], sizeof(g_shaders[shader - 1]));
+    if (shader == 0 || shader > GL_MAX_SHADERS)
+        return;
+    DuetGlLock();
+    gl_memzero(&g_shaders[shader - 1], sizeof(g_shaders[shader - 1]));
+    DuetGlUnlock();
 }
 
 static void glShaderSource_impl(GLuint shader, GLsizei count, const GLchar* const* string, const GLint* length)
@@ -3972,12 +4325,12 @@ static void glGetShaderInfoLog_impl(GLuint shader, GLsizei max_len, GLsizei* len
 
 static void glVertexAttrib4f_impl(GLuint index, GLfloat x, GLfloat y, GLfloat z, GLfloat w)
 {
-    if (!g_cur_ctx || index >= GL_MAX_ATTRIBS)
+    if (!gl_current() || index >= GL_MAX_ATTRIBS)
         return;
-    g_cur_ctx->default_attrib[index][0] = x;
-    g_cur_ctx->default_attrib[index][1] = y;
-    g_cur_ctx->default_attrib[index][2] = z;
-    g_cur_ctx->default_attrib[index][3] = w;
+    gl_current()->default_attrib[index][0] = x;
+    gl_current()->default_attrib[index][1] = y;
+    gl_current()->default_attrib[index][2] = z;
+    gl_current()->default_attrib[index][3] = w;
 }
 
 static void glVertexAttrib4fv_impl(GLuint index, const GLfloat* v)
@@ -3988,7 +4341,9 @@ static void glVertexAttrib4fv_impl(GLuint index, const GLfloat* v)
 
 static GLuint glCreateProgram_impl(void)
 {
-    for (int i = 0; i < GL_MAX_PROGRAMS; ++i)
+    GLuint name = 0;
+    DuetGlLock();
+    for (int i = 0; i < GL_MAX_PROGRAMS && name == 0; ++i)
     {
         if (!g_programs[i].in_use)
         {
@@ -4007,16 +4362,20 @@ static GLuint glCreateProgram_impl(void)
             p->uv_loc = -1;
             p->norm_loc = -1;
             p->col_loc = -1;
-            return (GLuint)(i + 1);
+            name = (GLuint)(i + 1);
         }
     }
-    return 0;
+    DuetGlUnlock();
+    return name;
 }
 
 static void glDeleteProgram_impl(GLuint program)
 {
-    if (program > 0 && program <= GL_MAX_PROGRAMS)
-        gl_memzero(&g_programs[program - 1], sizeof(g_programs[program - 1]));
+    if (program == 0 || program > GL_MAX_PROGRAMS)
+        return;
+    DuetGlLock();
+    gl_memzero(&g_programs[program - 1], sizeof(g_programs[program - 1]));
+    DuetGlUnlock();
 }
 
 static void glAttachShader_impl(GLuint program, GLuint shader)
@@ -4072,11 +4431,13 @@ static void glGetProgramInfoLog_impl(GLuint program, GLsizei max_len, GLsizei* l
 
 static void glUseProgram_impl(GLuint program)
 {
-    if (g_cur_ctx)
-        g_cur_ctx->current_program = program;
+    if (gl_current())
+        gl_current()->current_program = program;
 }
 
-static GLint glGetUniformLocation_impl(GLuint program, const GLchar* name)
+/* The two functions that add a name to a program, with the lock held: two
+ * threads must not get the same free entry, nor one past the last. */
+static GLint gl_uniform_location_locked(GLuint program, const GLchar* name)
 {
     if (!name || program == 0 || program > GL_MAX_PROGRAMS || !g_programs[program - 1].in_use)
         return -1;
@@ -4097,6 +4458,14 @@ static GLint glGetUniformLocation_impl(GLuint program, const GLchar* name)
     }
     p->uniform_names[idx][j] = '\0';
     return idx;
+}
+
+static GLint glGetUniformLocation_impl(GLuint program, const GLchar* name)
+{
+    DuetGlLock();
+    const GLint loc = gl_uniform_location_locked(program, name);
+    DuetGlUnlock();
+    return loc;
 }
 
 static void gl_classify_attrib(GlProgram* p, const char* name, int idx)
@@ -4166,7 +4535,7 @@ static GLint glGetAttribLocation_impl(GLuint program, const GLchar* name)
     return -1;
 }
 
-static void glBindAttribLocation_impl(GLuint program, GLuint index, const GLchar* name)
+static void gl_bind_attrib_locked(GLuint program, GLuint index, const GLchar* name)
 {
     if (!name || program == 0 || program > GL_MAX_PROGRAMS || !g_programs[program - 1].in_use)
         return;
@@ -4194,6 +4563,13 @@ static void glBindAttribLocation_impl(GLuint program, GLuint index, const GLchar
     }
 }
 
+static void glBindAttribLocation_impl(GLuint program, GLuint index, const GLchar* name)
+{
+    DuetGlLock();
+    gl_bind_attrib_locked(program, index, name);
+    DuetGlUnlock();
+}
+
 static const char* gl_uniform_name_for_loc(GlProgram* p, GLint loc)
 {
     if (!p || loc < 0 || loc >= p->uniform_count)
@@ -4203,7 +4579,7 @@ static const char* gl_uniform_name_for_loc(GlProgram* p, GLint loc)
 
 static void glUniformMatrix4fv_impl(GLint loc, GLsizei count, GLboolean transpose, const GLfloat* value)
 {
-    GlProgram* p = gl_active_program(g_cur_ctx);
+    GlProgram* p = gl_active_program(gl_current());
     const char* name = gl_uniform_name_for_loc(p, loc);
     if (!p || !name || !value || count <= 0)
         return;
@@ -4250,7 +4626,7 @@ static void glUniformMatrix4fv_impl(GLint loc, GLsizei count, GLboolean transpos
 
 static void glUniform4f_impl(GLint loc, GLfloat v0, GLfloat v1, GLfloat v2, GLfloat v3)
 {
-    GlProgram* p = gl_active_program(g_cur_ctx);
+    GlProgram* p = gl_active_program(gl_current());
     const char* name = gl_uniform_name_for_loc(p, loc);
     if (!p || !name)
         return;
@@ -4284,7 +4660,7 @@ static void glUniform3fv_impl(GLint loc, GLsizei count, const GLfloat* value)
 
 static void glUniform1i_impl(GLint loc, GLint v0)
 {
-    GlProgram* p = gl_active_program(g_cur_ctx);
+    GlProgram* p = gl_active_program(gl_current());
     const char* name = gl_uniform_name_for_loc(p, loc);
     if (!p || !name)
         return;
@@ -4312,6 +4688,7 @@ static void glGenFramebuffers_impl(GLsizei n, GLuint* fbs)
 {
     if (!fbs || n <= 0)
         return;
+    DuetGlLock();
     for (GLsizei i = 0; i < n; ++i)
     {
         fbs[i] = 0;
@@ -4325,24 +4702,27 @@ static void glGenFramebuffers_impl(GLsizei n, GLuint* fbs)
             }
         }
     }
+    DuetGlUnlock();
 }
 
 static void glDeleteFramebuffers_impl(GLsizei n, const GLuint* fbs)
 {
     if (!fbs || n <= 0)
         return;
+    DuetGlLock();
     for (GLsizei i = 0; i < n; ++i)
     {
         if (fbs[i] > 0 && fbs[i] <= GL_MAX_FBOS)
             g_fbo_used[fbs[i] - 1] = 0;
     }
+    DuetGlUnlock();
 }
 
 static void glBindFramebuffer_impl(GLenum target, GLuint fb)
 {
     (void)target;
-    if (g_cur_ctx)
-        g_cur_ctx->bound_fbo = fb;
+    if (gl_current())
+        gl_current()->bound_fbo = fb;
 }
 
 static GLenum glCheckFramebufferStatus_impl(GLenum target)
@@ -4393,8 +4773,10 @@ static void glGenRenderbuffers_impl(GLsizei n, GLuint* rbs)
 {
     if (!rbs || n <= 0)
         return;
+    DuetGlLock();
     for (GLsizei i = 0; i < n; ++i)
         rbs[i] = g_next_rbo++;
+    DuetGlUnlock();
 }
 
 static void glDeleteRenderbuffers_impl(GLsizei n, const GLuint* rbs)
@@ -4406,8 +4788,8 @@ static void glDeleteRenderbuffers_impl(GLsizei n, const GLuint* rbs)
 static void glBindRenderbuffer_impl(GLenum target, GLuint rb)
 {
     (void)target;
-    if (g_cur_ctx)
-        g_cur_ctx->bound_rbo = rb;
+    if (gl_current())
+        gl_current()->bound_rbo = rb;
 }
 
 static void glRenderbufferStorage_impl(GLenum target, GLenum fmt, GLsizei w, GLsizei h)
@@ -4422,16 +4804,20 @@ static void glGenSamplers_impl(GLsizei n, GLuint* samplers)
 {
     if (!samplers || n <= 0)
         return;
+    DuetGlLock();
     for (GLsizei i = 0; i < n; ++i)
         samplers[i] = g_next_sampler++;
+    DuetGlUnlock();
 }
 
 static void glGenQueries_impl(GLsizei n, GLuint* ids)
 {
     if (!ids || n <= 0)
         return;
+    DuetGlLock();
     for (GLsizei i = 0; i < n; ++i)
         ids[i] = g_next_query++;
+    DuetGlUnlock();
 }
 
 static void glGetQueryObjectuiv_impl(GLuint id, GLenum pname, GLuint* params)
@@ -4467,28 +4853,28 @@ static GLenum glClientWaitSync_impl(GLsync sync, GLbitfield flags, GLuint64 time
 
 static void glBlendFuncSeparate_impl(GLenum srgb, GLenum drgb, GLenum sa, GLenum da)
 {
-    if (!g_cur_ctx)
+    if (!gl_current())
         return;
-    g_cur_ctx->blend_src_rgb = srgb;
-    g_cur_ctx->blend_dst_rgb = drgb;
-    g_cur_ctx->blend_src_a = sa;
-    g_cur_ctx->blend_dst_a = da;
+    gl_current()->blend_src_rgb = srgb;
+    gl_current()->blend_dst_rgb = drgb;
+    gl_current()->blend_src_a = sa;
+    gl_current()->blend_dst_a = da;
 }
 
 static void glBlendEquation_impl(GLenum mode)
 {
-    if (!g_cur_ctx)
+    if (!gl_current())
         return;
-    g_cur_ctx->blend_eq_rgb = mode;
-    g_cur_ctx->blend_eq_a = mode;
+    gl_current()->blend_eq_rgb = mode;
+    gl_current()->blend_eq_a = mode;
 }
 
 static void glBlendEquationSeparate_impl(GLenum mode_rgb, GLenum mode_a)
 {
-    if (!g_cur_ctx)
+    if (!gl_current())
         return;
-    g_cur_ctx->blend_eq_rgb = mode_rgb;
-    g_cur_ctx->blend_eq_a = mode_a;
+    gl_current()->blend_eq_rgb = mode_rgb;
+    gl_current()->blend_eq_a = mode_a;
 }
 
 static void glDrawArraysInstanced_impl(GLenum mode, GLint first, GLsizei count, GLsizei primcount)
@@ -4693,44 +5079,6 @@ static void glGetShaderSource_impl(GLuint shader, GLsizei bufSize, GLsizei* leng
         *length = 0;
     if (source && bufSize > 0)
         source[0] = '\0';
-}
-
-static void glGetTexParameteriv_impl(GLenum target, GLenum pname, GLint* params)
-{
-    if (!params)
-        return;
-    *params = 0;
-    if (target != GL_TEXTURE_2D)
-        return;
-    GlTexture* tex = gl_bound_tex2d();
-    if (!tex)
-        return;
-    if (pname == GL_TEXTURE_MIN_FILTER)
-        *params = (GLint)tex->min_filter;
-    else if (pname == GL_TEXTURE_MAG_FILTER)
-        *params = (GLint)tex->mag_filter;
-    else if (pname == GL_TEXTURE_WRAP_S)
-        *params = (GLint)tex->wrap_s;
-    else if (pname == GL_TEXTURE_WRAP_T)
-        *params = (GLint)tex->wrap_t;
-}
-
-static void glGetTexParameterfv_impl(GLenum target, GLenum pname, GLfloat* params)
-{
-    if (!params)
-        return;
-    GLint iv = 0;
-    glGetTexParameteriv_impl(target, pname, &iv);
-    *params = (GLfloat)iv;
-}
-
-static void glGetTexLevelParam_zero(GLenum target, GLint level, GLenum pname, GLint* params)
-{
-    (void)target;
-    (void)level;
-    (void)pname;
-    if (params)
-        *params = 0;
 }
 
 static void glGetUniform_zero(GLuint program, GLint location, GLint* params)
@@ -4966,9 +5314,9 @@ static const WglProcEntry kWglProcs[] = {
     {"glGetAttachedShaders", (PROC)glGetAttachedShaders_impl},
     {"glGetShaderSource", (PROC)glGetShaderSource_impl},
     {"glGetTexImage", (PROC)gl_void_nop},
-    {"glGetTexLevelParameteriv", (PROC)glGetTexLevelParam_zero},
-    {"glGetTexParameterfv", (PROC)glGetTexParameterfv_impl},
-    {"glGetTexParameteriv", (PROC)glGetTexParameteriv_impl},
+    {"glGetTexLevelParameteriv", (PROC)glGetTexLevelParameteriv},
+    {"glGetTexParameterfv", (PROC)glGetTexParameterfv},
+    {"glGetTexParameteriv", (PROC)glGetTexParameteriv},
     {"glGetUniformfv", (PROC)glGetUniform_zero},
     {"glGetUniformiv", (PROC)glGetUniform_zero},
     {"glGetUniformuiv", (PROC)glGetUniform_zero},

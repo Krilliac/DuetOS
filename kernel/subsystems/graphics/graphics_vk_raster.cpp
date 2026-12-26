@@ -218,13 +218,6 @@ inline constexpr u32 kTopologyTriangleList = 3;
 inline constexpr u32 kTopologyTriangleStrip = 4;
 inline constexpr u32 kTopologyTriangleFan = 5;
 
-// Vulkan spec values for VkCullModeFlagBits / VkFrontFace.
-inline constexpr u32 kCullNone = 0;
-inline constexpr u32 kCullFront = 1;
-inline constexpr u32 kCullBack = 2;
-inline constexpr u32 kCullBoth = 3;
-inline constexpr u32 kFrontFaceCounterClockwise = 0;
-
 inline constexpr u32 kCompareAlways = 7;
 
 inline constexpr u64 kStrideV0 = 8;
@@ -326,21 +319,7 @@ ClippedBBox ComputeClippedBBox(i32 x0, i32 y0, i32 x1, i32 y1, i32 x2, i32 y2, c
         max_x = surface_w - 1;
     if (max_y >= surface_h)
         max_y = surface_h - 1;
-    if (st.has_scissor)
-    {
-        const i32 sx0 = st.scissor.offset.x;
-        const i32 sy0 = st.scissor.offset.y;
-        const i32 sx1 = sx0 + static_cast<i32>(st.scissor.extent.width);
-        const i32 sy1 = sy0 + static_cast<i32>(st.scissor.extent.height);
-        if (sx0 > min_x)
-            min_x = sx0;
-        if (sy0 > min_y)
-            min_y = sy0;
-        if (sx1 - 1 < max_x)
-            max_x = sx1 - 1;
-        if (sy1 - 1 < max_y)
-            max_y = sy1 - 1;
-    }
+    ClipBoxToScissor(st, &min_x, &min_y, &max_x, &max_y);
     return ClippedBBox{min_x, min_y, max_x, max_y, (min_x > max_x || min_y > max_y)};
 }
 
@@ -357,15 +336,8 @@ void RasterizePoint(const VertexV0& v, const RasterState& st, const RasterTarget
     const i32 py = v.y_px;
     if (px < 0 || py < 0 || px >= surface_w || py >= surface_h)
         return;
-    if (st.has_scissor)
-    {
-        const i32 sx0 = st.scissor.offset.x;
-        const i32 sy0 = st.scissor.offset.y;
-        const i32 sx1 = sx0 + static_cast<i32>(st.scissor.extent.width);
-        const i32 sy1 = sy0 + static_cast<i32>(st.scissor.extent.height);
-        if (px < sx0 || py < sy0 || px >= sx1 || py >= sy1)
-            return;
-    }
+    if (ComputeClippedBBox(px, py, px, py, px, py, st, surface_w, surface_h).empty)
+        return;
     TargetWriteColor(tgt, st, static_cast<u32>(px), static_cast<u32>(py), v.argb);
     TargetAddDamage(tgt, static_cast<u32>(px), static_cast<u32>(py), 1, 1);
 }
@@ -380,22 +352,11 @@ void RasterizeLine(const VertexV0& v0, const VertexV0& v1, const RasterState& st
         return;
     const i32 surface_w = SurfaceW(tgt, st);
     const i32 surface_h = SurfaceH(tgt, st);
-    i32 sx0 = 0, sy0 = 0, sx1 = surface_w, sy1 = surface_h;
-    if (st.has_scissor)
-    {
-        sx0 = st.scissor.offset.x;
-        sy0 = st.scissor.offset.y;
-        sx1 = sx0 + static_cast<i32>(st.scissor.extent.width);
-        sy1 = sy0 + static_cast<i32>(st.scissor.extent.height);
-        if (sx0 < 0)
-            sx0 = 0;
-        if (sy0 < 0)
-            sy0 = 0;
-        if (sx1 > surface_w)
-            sx1 = surface_w;
-        if (sy1 > surface_h)
-            sy1 = surface_h;
-    }
+    // The visible box, its far sides exclusive.
+    i32 sx0 = 0, sy0 = 0, sx1 = surface_w - 1, sy1 = surface_h - 1;
+    ClipBoxToScissor(st, &sx0, &sy0, &sx1, &sy1);
+    ++sx1;
+    ++sy1;
     i32 x0 = v0.x_px, y0 = v0.y_px;
     i32 x1 = v1.x_px, y1 = v1.y_px;
     i32 dx = x1 - x0;
@@ -446,31 +407,6 @@ void RasterizeLine(const VertexV0& v0, const VertexV0& v1, const RasterState& st
     if (min_x <= max_x && min_y <= max_y)
         TargetAddDamage(tgt, static_cast<u32>(min_x), static_cast<u32>(min_y), static_cast<u32>(max_x - min_x + 1),
                         static_cast<u32>(max_y - min_y + 1));
-}
-
-// Decide whether a triangle is culled by the current CullMode +
-// FrontFace state. Returns true when the triangle should be
-// dropped.
-bool TriangleCulled(i64 area2, const RasterState& st)
-{
-    if (st.cull_mode == kCullNone)
-        return false;
-    if (st.cull_mode == kCullBoth)
-        return true;
-    // Sign of `area2` decides screen-space orientation:
-    //   area2 > 0  -> the (v0, v1, v2) order is CCW in framebuffe
-    //                 coordinates (Y-down).
-    //   area2 < 0  -> CW.
-    // VkFrontFace::CounterClockwise (0): CCW is front.
-    // VkFrontFace::Clockwise (1): CW is front.
-    const bool ccw = area2 > 0;
-    const bool front_is_ccw = (st.front_face == kFrontFaceCounterClockwise);
-    const bool is_front = (ccw == front_is_ccw);
-    if (st.cull_mode == kCullFront)
-        return is_front;
-    if (st.cull_mode == kCullBack)
-        return !is_front;
-    return false;
 }
 
 void RasterizeOne(const VertexV0& v0, const VertexV0& v1, const VertexV0& v2, const RasterState& st,
@@ -530,7 +466,7 @@ void RasterizeOne(const VertexV0& v0, const VertexV0& v1, const VertexV0& v2, co
     const u32 depth_op = (st.depth_compare == 0u && !depth_enabled) ? kCompareAlways : st.depth_compare;
     const bool depth_write = st.depth_write;
 
-    const bool is_front_face = (ccw == (st.front_face == kFrontFaceCounterClockwise));
+    const bool is_front_face = (ccw == (st.front_face == 0u));
     const vk_depth::StencilOpState& stencil_st = is_front_face ? st.stencil_front : st.stencil_back;
     if (st.stencil_test && (static_cast<u32>(stencil_st.compare_op) > 7u ||
                             !vk_depth::IsValidStencilOp(static_cast<u32>(stencil_st.fail_op)) ||
@@ -635,52 +571,6 @@ void RasterizeOne(const VertexV0& v0, const VertexV0& v1, const VertexV0& v2, co
     }
     TargetAddDamage(tgt, static_cast<u32>(bb.min_x), static_cast<u32>(bb.min_y),
                     static_cast<u32>(bb.max_x - bb.min_x + 1), static_cast<u32>(bb.max_y - bb.min_y + 1));
-}
-
-// The bound index buffer, resolved once per draw. `base` points into memory the
-// submit has pinned, as the vertex buffer's does; not owned.
-struct IndexSource
-{
-    const u8* base = nullptr;
-    u64 count = 0; // whole indices from the bound offset to the buffer's end
-    bool wide = false;
-};
-
-bool ResolveIndexBuffer(const RasterState& st, IndexSource& out)
-{
-    if (!st.has_index_buffer)
-        return false;
-    BufferRecord ib{};
-    if (!SnapshotBufferRecord(st.index_buffer, CurrentOwnerPid(), &ib) || ib.backing == nullptr)
-        return false;
-    if (st.index_offset > ib.size)
-        return false;
-    out.wide = (st.index_type == VkIndexType::Uint32);
-    out.base = static_cast<const u8*>(ib.backing) + st.index_offset;
-    out.count = (ib.size - st.index_offset) / (out.wide ? 4u : 2u);
-    return true;
-}
-
-// Fetch one index, UINT16 zero-extended. False past the end of the buffer.
-bool FetchIndex(const IndexSource& src, u64 index_pos, u32& out)
-{
-    if (index_pos >= src.count)
-        return false;
-    const u8* p = src.base + index_pos * (src.wide ? 4u : 2u);
-    out = static_cast<u32>(p[0]) | (static_cast<u32>(p[1]) << 8);
-    if (src.wide)
-        out |= (static_cast<u32>(p[2]) << 16) | (static_cast<u32>(p[3]) << 24);
-    return true;
-}
-
-// `count` elements from `first`, cut to the `available` ones a buffer holds: a
-// primitive that needs a missing element is not drawn, so the rest is no work.
-// The count is the program's number; without the cut a draw of 0xFFFFFFFF
-// vertices would step through all of them.
-u32 ClampDrawCount(u32 first, u32 count, u64 available)
-{
-    const u64 rest = (available > first) ? available - first : 0u;
-    return (count < rest) ? count : static_cast<u32>(rest);
 }
 
 // Resolve the bound render-target image into a RasterTarget.

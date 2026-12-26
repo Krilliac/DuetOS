@@ -2220,6 +2220,14 @@ bool RecordInRootDir(const Volume& v, u64 lba)
 // (Fat32ReleaseChain) frees and the stream reader reads.
 constexpr u64 kMaxAppendClusters = 65536u;
 
+// The file at `loc` is about to change (Fat32NotifyFileChanged). An unlinked
+// file has no name left that a cached copy could be found by.
+void NoteFileChanging(const Volume& v, const RecordLoc& loc)
+{
+    if (loc.orphan == kNoOrphan)
+        Fat32NotifyFileChanged(v, Fat32SlotPosition(v, loc.lba, loc.off));
+}
+
 // Append `len` bytes of `buf` (zeros when null) to the file whose record is at
 // `loc` (an on-disk SFN record or an orphan row). Shared by the name-addressed
 // AppendInDir, the identity-addressed Fat32AppendAtSlot, growing truncates and
@@ -2260,6 +2268,7 @@ i64 AppendAtLoc(const Volume* v, const RecordLoc& loc, const void* buf, u64 len,
     const u64 bound = max_clusters < volume_clusters ? max_clusters : volume_clusters;
     if (need > bound)
         return -1;
+    NoteFileChanging(*v, loc);
 
     // Walk to the real end of the chain. A link read error is not the end:
     // linking there would cut the chain behind it. The chain may be longer than
@@ -2401,6 +2410,7 @@ i64 TruncateAtLoc(const Volume* v, const RecordLoc& loc, u64 new_size)
     // A chain the mount scan found owned by several records is frozen.
     if (Fat32ChainShared(*v, e->first_cluster))
         return -1;
+    NoteFileChanging(*v, loc);
 
     if (new_size > old_size)
     {
@@ -2531,6 +2541,9 @@ bool OverwriteInFile(const Volume& v, const DirEntry& e, u64 offset, const u8* s
     const u64 clusters = (offset + len - 1u) / cluster_bytes - skip + 1u;
     if (e.first_cluster < 2 || skip + clusters > data_clusters)
         return false;
+    // Bytes in a chain that several records own (as the mount scan found)
+    // change under all of them.
+    Fat32NotifyFileChanged(v, Fat32ChainShared(v, e.first_cluster) ? 0 : e.slot_pos);
     u32 cluster = e.first_cluster;
     for (u64 i = 0; i < skip; ++i)
     {
@@ -2580,6 +2593,7 @@ i64 Fat32WriteInPlace(const Volume* v, const DirEntry* e, u64 offset, const void
             return -1;
         if (Fat32ReservedSlotRefused(*v, loc))
             return -1;
+        live.slot_pos = loc.orphan == kNoOrphan ? Fat32SlotPosition(*v, loc.lba, loc.off) : e->slot_pos;
         e = &live;
     }
     else if (Fat32ReservedUnidentifiedRefused(*v))

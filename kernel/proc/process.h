@@ -10,6 +10,7 @@
 #include "proc/authorization_context.h"
 #include "proc/credentials.h"
 #include "proc/linux_sigqueue.h"
+#include "proc/path_grants.h"
 #include "proc/resource_domain.h"
 #include "proc/tls_layout_gate.h"
 #include "proc/user_stack.h"
@@ -162,7 +163,8 @@ enum Cap : u32
     // SYS_WIN_GET_KEYSTATE + SYS_WIN_GET_CURSOR async-input
     // family — the syscalls a Win32 keylogger or click-
     // recorder polls. Without this cap, GetKeyState reports
-    // "key up" for every code and GetCursorPos reports (0,0)
+    // "key up" for every code unless the caller owns the active
+    // window (ForegroundInputAllowed), and GetCursorPos reports (0,0)
     // — the same shape a process gets when no input has ever
     // been delivered, so callers don't trip on a novel error
     // path. Trusted profile holds the cap; kProfileSandbox
@@ -438,6 +440,13 @@ struct Process
     // Value of the global user-input epoch when the grant was minted
     // (ProcessUserInputEpoch). The grant is void once the epoch moves.
     u64 foreground_grant_epoch;
+    // The turn at the desktop that launched this program or an ancestor of it
+    // (proc/desktop_turn.h); 0 = a system program, never ended at a user
+    // switch. Set while Private, constant afterwards: read without a lock.
+    u64 desktop_turn;
+    // When the user-switch worker may kill it (MonotonicNs); 0 = not asked to
+    // close yet. Only that worker touches it.
+    u64 desktop_close_by_ns;
     // Exact, independently synchronized security owners. Credentials are ABI
     // identity metadata; authorization is DuetOS kernel policy. They are
     // intentionally separate and remain valid through terminal runtime drain.
@@ -467,6 +476,11 @@ struct Process
     fs::VfsNode root_node;
     bool has_custom_vfs_root;
     u8 _vfs_root_pad[7];
+    // Folders the launcher opened to this sandboxed process (its own folder,
+    // its data folder). Set while Private by ProcessSetPathGrantsBeforePublish
+    // or copied from the parent by ProcessCreate, constant afterwards: read
+    // without a lock.
+    PathGrantTable path_grants;
     // ASLR — randomised per process at spawn time. The payload
     // bytes installed in the user code page are patched to embed
     // these VAs, so two processes running "the same" user code
@@ -701,6 +715,11 @@ struct Process
     // description but resets FD_CLOEXEC on the new fd, which is why
     // this flag lives inline here, not in the OFD.
     static constexpr u8 kLinuxFdFlagCloexec = 0x04;
+    // The file was empty when this descriptor was opened (created, cut by
+    // O_TRUNC, or empty already), so nothing written through it destroys old
+    // content: the mass-overwrite guard counts it as FsChange::NewData. Set
+    // at open and never changed; copied by dup / fork / SCM_RIGHTS.
+    static constexpr u8 kLinuxFdFlagFreshFile = 0x08;
     // Serializes fd-slot transitions and snapshots. KObject/OFD cleanup must
     // run only after this lock and every handle-table lock are gone.
     sync::SpinLock linux_fd_lock;
@@ -848,7 +867,8 @@ struct Process
 
     // Inter-module dependency edges (`parent -> child` import references) and
     // active ring-3 LoadLibrary attach batches. Bounded fixed tables avoid
-    // allocation under `dll_image_lock`.
+    // allocation under `dll_image_lock`. No edge leads to a DLL that was pinned
+    // when it was imported; with the edge table full, the child is pinned.
     struct DllDepEdge
     {
         u32 parent_id;
@@ -860,6 +880,7 @@ struct Process
         u64 owner_tid;
     };
     static constexpr u64 kDllDepEdgeCap = 128;
+    static constexpr u64 kDllForwarderNameMax = 256;
     static constexpr u64 kDllActiveBatchCap = 24;
     DllDepEdge dll_dep_edges[kDllDepEdgeCap];
     u64 dll_dep_edge_count;
@@ -1013,6 +1034,19 @@ struct Process
         // the write call) still trips the wall. Stamped once at
         // open; never cleared (handles are short-lived).
         bool is_canary;
+        // What the mass-overwrite guard knows of the file behind this handle
+        // (RecordFsChange). A file that was created or empty at open, or that
+        // this handle cut to nothing, is Fresh: its bytes are new data. Any
+        // other file counts as one destroyed file at the handle's first write
+        // or cut, and not again. Copied with the row; set at open, and by the
+        // write and truncate paths under the slot mutex.
+        enum class GuardState : u8
+        {
+            Existing = 0,
+            ExistingCounted,
+            Fresh,
+        };
+        GuardState guard_state;
         // Granted-access mask (fs/win32_file_access.h): normalized FILE_*
         // rights with kWin32FileAccessTracked, stamped by SYS_FILE_OPEN
         // before the row is published and checked on every read / write /
@@ -2195,6 +2229,12 @@ struct Process
     // (dpi_syscall.cpp), with __atomic builtins.
     u8 win32_dpi_state = 0;
 
+    // SeBackupPrivilege / SeRestorePrivilege switched off by the program
+    // (kTokenBackupOff / kTokenRestoreOff, subsystems/win32/token_syscall.cpp).
+    // Reported state only: no access check reads it, and the file capabilities
+    // do not follow it. __atomic; a child process starts with both on.
+    u8 win32_privileges_off = 0;
+
     u64 refcount;
 };
 
@@ -2330,16 +2370,13 @@ inline constexpr u64 kSandboxDenialKillThreshold = kAuthorizationDenialThreshold
 
 // FS write-rate windows (multi-tier). One row per window level; indexes match
 // the corresponding arrays in AuthorizationContextSnapshot. All three checks
-// run on every successful write; first cap-cross kills the caller.
+// run on every reported change; first cap-cross kills the caller.
 //
-// Tick rate is 100 Hz (kernel/time/tick.h kTickHz). Tuning
-// principle: each row's byte_cap / window_ticks is the
-// MAXIMUM legitimate sustained throughput tolerated. The burst
-// row is generous (16 MiB/s — a typical installer's peak
-// extraction rate); sustained narrows that to ~850 KiB/s; long
-// to ~580 KiB/s. Legitimate userland workloads (text editing,
-// cache writes, compile output) sit at ~10s of KiB/s averaged
-// across a session.
+// Tick rate is 100 Hz (kernel/time/tick.h kTickHz). The byte caps bound
+// throughput only for a process that destroys old content: bytes written over
+// it, or any bytes once more than kAuthorizationFsExistingFileCap existing
+// files went in the window. Editing, cache writes and compile output overwrite
+// tens of KiB/s averaged over a session; copies and unpacks write new files.
 inline constexpr const auto& kFsWriteWindowTicksByLevel = kAuthorizationFsWriteWindowTicks;
 inline constexpr const auto& kFsWriteWindowByteCapByLevel = kAuthorizationFsWriteWindowByteCaps;
 inline constexpr const char* kFsWriteWindowLabels[kAuthorizationFsWriteWindowCount] = {
@@ -2398,6 +2435,28 @@ bool ProcessHasCustomVfsRoot(const Process* proc);
 /// `proc->root`), and optionally `*out_ramfs`.
 bool ProcessSnapshotVfsRoot(const Process* proc, fs::VfsNode* out_node, bool* out_has_custom,
                             const fs::RamfsNode** out_ramfs = nullptr);
+
+/// Give a process its path grants (proc/path_grants.h). Only on a Private,
+/// exclusively owned process in the plain sandbox root that has none yet and
+/// holds no kCapFsWrite; false (nothing changed) otherwise.
+bool ProcessSetPathGrantsBeforePublish(Process* process, const PathGrantTable& grants);
+
+/// True for a process with a write grant: whatever it changes on disk must lie
+/// inside that grant, and VfsMapPathForProcess reports every other target as
+/// read-only to it.
+inline bool ProcessWritesLimitedToGrants(const Process* process)
+{
+    return process != nullptr && PathGrantTableHasWrite(process->path_grants);
+}
+
+/// True for an open file row (`Win32FileHandle::granted_access`) of a write
+/// grant that is no longer current: nothing may be written through it. That is
+/// a program of the account before, in the seconds it has to close
+/// (proc/desktop_turn.h) or while its kill waits for a call in the kernel.
+inline bool ProcessWriteRowLapsed(const Process* process, u32 granted_access)
+{
+    return (granted_access & kPathGrantWriteRow) != 0 && process != nullptr && !PathGrantsCurrent(process->path_grants);
+}
 
 /// Copy `src`'s namespace root (`root`, `root_node`, `has_custom_vfs_root`)
 /// onto `dst` for `fork`/`spawn` without holding two process locks at once.
@@ -2928,42 +2987,42 @@ const char* CapName(Cap c);
 /// argument is just for the log line; no functional effect.
 u64 RecordSandboxDenial(Cap cap);
 
-/// FS write rate-limit hook. Call from every successful
-/// file-write syscall site (Win32 SYS_FILE_WRITE, Linux
-/// sys_write to a regular file) AFTER the bytes have actually
-/// landed on backing storage. Bumps per-process counters,
-/// rolls the rate-limit window, and on threshold crossing:
-///   1) bumps the global `MassFsWriteRate` health counter,
+/// Mass-overwrite guard hook. Every path that changes a file for a process
+/// calls it AFTER the change landed on the backing store: a write with its
+/// bytes (Overwrite or NewData, by what the handle knows of its file), and an
+/// unlink, a rename over a file, a truncate that cuts, or an open that cuts or
+/// that will write in place with ExistingFile, once per handle: a Win32 handle
+/// at its first write or cut, a Linux descriptor when it is opened for writing
+/// (LinuxFdNoteOpenForGuard). It charges the process's windows and, on a
+/// crossing (kAuthorizationFsExistingFileCap has the rule):
+///   1) bumps the global `MassFsWriteRate*` health counter,
 ///   2) flags the calling task for kill via FlagCurrentForKill
 ///      with `KillReason::FsWriteRateExceeded`.
 ///
-/// Idempotent past the threshold — repeated calls keep
-/// counting and re-flagging, but the kill flag is itself
-/// idempotent so the cost is just one extra log line per
-/// over-cap call (which is desirable: the operator wants to
-/// see how badly the rogue process pushed past the cap).
+/// Idempotent past the threshold: repeated calls keep counting and
+/// re-flagging, and cost one log line each, which shows the operator how far
+/// the process went past the cap.
 ///
-/// `bytes == 0` is a no-op (matches `write(2)` semantics where
-/// a zero-length write is a query, not a transfer). `p ==
-/// nullptr` is a no-op for kernel-only paths that don't have a
-/// Process attached.
-void RecordFsWrite(Process* p, u64 bytes);
+/// `amount == 0` is a no-op, and so is `p == nullptr` (kernel-only paths).
+void RecordFsChange(Process* p, FsChange kind, u64 amount);
 
-/// Pure-bookkeeping variant of RecordFsWrite. Updates every
-/// per-process window's running counter + rolls each one's
-/// timestamp, and returns true if any window crossed its cap.
-/// Does NOT bump global counters and does NOT flag the current
-/// task for kill — useful for the attacker-simulation suite
-/// where we want to verify the threshold logic without killing
-/// the kernel main task that's running the test.
-bool RecordFsWriteCheck(Process* p, u64 bytes);
+/// The accounting half of RecordFsChange: charges the windows and returns the
+/// INDEX of the first one that tripped (0..kAuthorizationFsWriteWindowCount-1)
+/// or -1. Bumps no global counter and flags no task.
+i32 RecordFsChangeCheckLevel(Process* p, FsChange kind, u64 amount);
 
-/// Same as RecordFsWriteCheck but returns the INDEX of the
-/// first window level that tripped (0..kFsWriteWindowCount-1)
-/// or -1 if every window is still under cap. Lets test paths
-/// distinguish which timescale fired without re-deriving from
-/// raw bytes.
-i32 RecordFsWriteCheckLevel(Process* p, u64 bytes);
+/// Finish the payload of a regular-file descriptor before it is bound: an
+/// empty file has nothing to lose (kLinuxFdFlagFreshFile); any other one that
+/// is opened for writing counts as an existing file about to be changed. Here
+/// and not at the first write, because a descriptor's flags never change, and
+/// a few bytes are enough to ruin a file.
+inline void LinuxFdNoteOpenForGuard(Process* p, Process::LinuxFd* payload, bool writable)
+{
+    if (payload->size == 0)
+        payload->flags = static_cast<u8>(payload->flags | Process::kLinuxFdFlagFreshFile);
+    else if (writable)
+        RecordFsChange(p, FsChange::ExistingFile, 1);
+}
 
 /// Rate-limit predicate for denial log output. Call sites check
 /// this after incrementing the counter (see
@@ -2987,6 +3046,21 @@ bool ShouldLogDenial(u64 denial_index);
 /// backing buffer; the buffer must stay alive for the Process's
 /// lifetime.
 bool ProcessRegisterDllImage(Process* proc, const DllImage& image);
+
+/// Empty the DLL table and drop each image's reference on a side-by-side file
+/// copy (loader/sxs_dll.h). Process teardown only: it does not unmap anything.
+/// Task context.
+void ProcessReleaseDllImages(Process* proc);
+
+/// The export name of a DLL, cut to what fits; empty if it has none.
+struct DllImageName
+{
+    char text[64];
+};
+
+/// Copy an image's export name out of its file bytes. For a row of
+/// `proc->dll_images` call it under `dll_image_lock`, which keeps the bytes.
+DllImageName DllImageNameCopy(const DllImage& image);
 
 /// Resolve an export name against every DLL registered on
 /// `proc`. Returns the absolute VA on the first hit, or 0 on
@@ -3099,7 +3173,11 @@ u64 ProcessFindModuleBaseByVa(const Process* proc, u64 va);
 /// count exceeds `Process::kDllImageCap`. Copies up to `capacity` entries into
 /// `out_images` and writes the copied count to `*out_count`. Safe from panic
 /// and crash-dump paths (no allocation, no blocking, no logging, no panic).
-bool ProcessTrySnapshotDllImagesForPanic(const Process* proc, DllImage* out_images, u64 capacity, u64* out_count);
+/// After it returns another thread may unload a DLL and its file bytes may be
+/// freed, so never follow a copied row's `file` or `exports`: take the names
+/// from `out_names` (same capacity; may be null).
+bool ProcessTrySnapshotDllImagesForPanic(const Process* proc, DllImage* out_images, DllImageName* out_names,
+                                         u64 capacity, u64* out_count);
 
 /// Current count of live Process objects. Diagnostic-only; the
 /// scheduler's task counters remain the source of truth for thread

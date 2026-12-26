@@ -19,6 +19,8 @@
 #include "apps/calculator.h"
 #include "apps/calendar.h"
 #include "apps/files.h"
+#include "apps/hexview.h"
+#include "apps/imageview.h"
 #include "apps/notes.h"
 #include "apps/notify_center.h"
 #include "apps/terminal.h"
@@ -34,6 +36,7 @@
 #include "drivers/video/quick_launcher.h"
 #include "drivers/video/widget.h"
 #include "net/cookies.h"
+#include "proc/path_grants.h"
 #include "security/auth.h"
 #include "security/login.h"
 #include "shell/shell.h"
@@ -170,6 +173,14 @@ namespace files
 {
 void FilesResetForLogout() {}
 } // namespace files
+namespace hexview
+{
+void HexViewResetForLogout() {}
+} // namespace hexview
+namespace imageview
+{
+void ImageViewResetForLogout() {}
+} // namespace imageview
 namespace calendar
 {
 void CalendarResetForLogout() {}

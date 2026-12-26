@@ -14,12 +14,13 @@
 #include "smoke_common.h"
 
 static int g_mon_count = 0;
+static RECT g_mon_rect;
 static BOOL CALLBACK mon_cb(HMONITOR h, HDC dc, LPRECT r, LPARAM p)
 {
     (void)h;
     (void)dc;
-    (void)r;
     (void)p;
+    g_mon_rect = *r;
     ++g_mon_count;
     return TRUE;
 }
@@ -49,6 +50,28 @@ void __cdecl mainCRTStartup(void)
         HMONITOR m = MonitorFromPoint(pt, MONITOR_DEFAULTTOPRIMARY);
         SmokeOut("[multimon_smoke] MonitorFromPoint     = ");
         SmokeExpect(m != NULL, "PASS\r\n", "FAIL\r\n");
+    }
+
+    /* The monitor is the size of the current mode, and the work area is what
+     * a maximised window gets: SPI_GETWORKAREA must agree. */
+    {
+        POINT pt = {0, 0};
+        MONITORINFO mi;
+        RECT spi = {0, 0, 0, 0};
+        mi.cbSize = sizeof(mi);
+        BOOL r = GetMonitorInfoW(MonitorFromPoint(pt, MONITOR_DEFAULTTOPRIMARY), &mi);
+        SmokeOut("[multimon_smoke] GetMonitorInfoW = GetSystemMetrics = ");
+        SmokeExpect(r && mi.rcMonitor.left == 0 && mi.rcMonitor.top == 0 && mi.rcMonitor.right == cx &&
+                        mi.rcMonitor.bottom == cy && g_mon_count == 1 && g_mon_rect.right == cx &&
+                        g_mon_rect.bottom == cy,
+                    "PASS\r\n", "FAIL\r\n");
+        SystemParametersInfoW(SPI_GETWORKAREA, 0, &spi, 0);
+        SmokeOut("[multimon_smoke] work area            = ");
+        SmokeExpect(r && mi.rcWork.left >= 0 && mi.rcWork.top >= 0 && mi.rcWork.right <= cx && mi.rcWork.bottom <= cy &&
+                        mi.rcWork.left < mi.rcWork.right && mi.rcWork.top < mi.rcWork.bottom &&
+                        spi.left == mi.rcWork.left && spi.top == mi.rcWork.top && spi.right == mi.rcWork.right &&
+                        spi.bottom == mi.rcWork.bottom,
+                    "PASS\r\n", "FAIL\r\n");
     }
 
     /* EnumDisplayDevicesW. */

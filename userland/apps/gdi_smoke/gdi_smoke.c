@@ -23,32 +23,27 @@ void __cdecl mainCRTStartup(void)
 
     /* GetDC(NULL) — desktop DC. */
     HDC hdc_screen = GetDC(NULL);
-    SmokeOut("[gdi_smoke] GetDC(NULL)         = ");
-    SmokeExpect(hdc_screen != NULL, "PASS\r\n", "FAIL\r\n");
+    SmokeCheck("[gdi_smoke] GetDC(NULL)         = ", hdc_screen != NULL, "PASS\r\n", "FAIL\r\n");
 
     /* CreateCompatibleDC. */
     HDC mem_dc = CreateCompatibleDC(hdc_screen);
-    SmokeOut("[gdi_smoke] CreateCompatibleDC  = ");
-    SmokeExpect(mem_dc != NULL, "PASS\r\n", "FAIL\r\n");
+    SmokeCheck("[gdi_smoke] CreateCompatibleDC  = ", mem_dc != NULL, "PASS\r\n", "FAIL\r\n");
 
     /* CreateCompatibleBitmap 32x32. */
     HBITMAP bmp = CreateCompatibleBitmap(hdc_screen, 32, 32);
-    SmokeOut("[gdi_smoke] CreateCompatibleBitmap = ");
-    SmokeExpect(bmp != NULL, "PASS\r\n", "FAIL\r\n");
+    SmokeCheck("[gdi_smoke] CreateCompatibleBitmap = ", bmp != NULL, "PASS\r\n", "FAIL\r\n");
 
     /* SelectObject. */
     if (mem_dc != NULL && bmp != NULL)
     {
         HBITMAP prev = (HBITMAP)SelectObject(mem_dc, bmp);
-        SmokeOut("[gdi_smoke] SelectObject(bitmap)= ");
-        SmokeExpect(prev != NULL, "PASS\r\n", "FAIL\r\n");
+        SmokeCheck("[gdi_smoke] SelectObject(bitmap)= ", prev != NULL, "PASS\r\n", "FAIL\r\n");
     }
 
     /* GetStockObject. */
     {
         HBRUSH br = (HBRUSH)GetStockObject(WHITE_BRUSH);
-        SmokeOut("[gdi_smoke] GetStockObject(WHITE_BRUSH) = ");
-        SmokeExpect(br != NULL, "PASS\r\n", "FAIL\r\n");
+        SmokeCheck("[gdi_smoke] GetStockObject(WHITE_BRUSH) = ", br != NULL, "PASS\r\n", "FAIL\r\n");
     }
 
     /* GetDeviceCaps. */
@@ -56,8 +51,7 @@ void __cdecl mainCRTStartup(void)
     {
         int w = GetDeviceCaps(hdc_screen, HORZRES);
         int h = GetDeviceCaps(hdc_screen, VERTRES);
-        SmokeOut("[gdi_smoke] GetDeviceCaps HORZRES/VERTRES = ");
-        SmokeExpect(w > 0 && h > 0, "PASS\r\n", "FAIL\r\n");
+        SmokeCheck("[gdi_smoke] GetDeviceCaps HORZRES/VERTRES = ", w > 0 && h > 0, "PASS\r\n", "FAIL\r\n");
     }
 
     /* ExtTextOutA with three clip-rect probes against the desktop DC.
@@ -73,20 +67,17 @@ void __cdecl mainCRTStartup(void)
         const char* msg = "ABC";
         /* (a) no clip flag → just draw, must succeed. */
         BOOL r1 = ExtTextOutA(hdc_screen, 0, 0, 0, NULL, msg, 3, NULL);
-        SmokeOut("[gdi_smoke] ExtTextOutA(no-clip)  = ");
-        SmokeExpect(!r1, "PASS (stub-contract)\r\n", "FAIL\r\n");
+        SmokeCheck("[gdi_smoke] ExtTextOutA(no-clip)  = ", !r1, "PASS (stub-contract)\r\n", "FAIL\r\n");
         /* (b) ETO_CLIPPED with rect that fully rejects → return TRUE,
          *     drew nothing. Rect right < x means no horizontal room. */
         RECT rj = {0, 0, 0, 0};
         BOOL r2 = ExtTextOutA(hdc_screen, 100, 100, 0x4 /* ETO_CLIPPED */, &rj, msg, 3, NULL);
-        SmokeOut("[gdi_smoke] ExtTextOutA(reject)   = ");
-        SmokeExpect(!r2, "PASS (stub-contract)\r\n", "FAIL\r\n");
+        SmokeCheck("[gdi_smoke] ExtTextOutA(reject)   = ", !r2, "PASS (stub-contract)\r\n", "FAIL\r\n");
         /* (c) ETO_CLIPPED with rect that admits 2 of 3 cells (16 px wide
          *     starting at x=0) → return TRUE, draws the first two chars. */
         RECT rt = {0, 0, 16, 16};
         BOOL r3 = ExtTextOutA(hdc_screen, 0, 0, 0x4, &rt, msg, 3, NULL);
-        SmokeOut("[gdi_smoke] ExtTextOutA(trunc)    = ");
-        SmokeExpect(!r3, "PASS (stub-contract)\r\n", "FAIL\r\n");
+        SmokeCheck("[gdi_smoke] ExtTextOutA(trunc)    = ", !r3, "PASS (stub-contract)\r\n", "FAIL\r\n");
     }
 
     /* Path curve recording, FlattenPath, WidenPath, FillPath, and Arc. */
@@ -145,14 +136,10 @@ void __cdecl mainCRTStartup(void)
                 DeleteObject(wide_pen);
         }
 
-        SmokeOut("[gdi_smoke] Path PolyBezier/GetPath = ");
-        SmokeExpect(ok_bez_rec, "PASS\r\n", "FAIL\r\n");
-        SmokeOut("[gdi_smoke] Path FlattenPath        = ");
-        SmokeExpect(ok_flatten, "PASS\r\n", "FAIL\r\n");
-        SmokeOut("[gdi_smoke] Path WidenPath          = ");
-        SmokeExpect(ok_widen, "PASS\r\n", "FAIL\r\n");
-        SmokeOut("[gdi_smoke] Path FillPath(widened)  = ");
-        SmokeExpect(ok_fill, "PASS\r\n", "FAIL\r\n");
+        SmokeCheck("[gdi_smoke] Path PolyBezier/GetPath = ", ok_bez_rec, "PASS\r\n", "FAIL\r\n");
+        SmokeCheck("[gdi_smoke] Path FlattenPath        = ", ok_flatten, "PASS\r\n", "FAIL\r\n");
+        SmokeCheck("[gdi_smoke] Path WidenPath          = ", ok_widen, "PASS\r\n", "FAIL\r\n");
+        SmokeCheck("[gdi_smoke] Path FillPath(widened)  = ", ok_fill, "PASS\r\n", "FAIL\r\n");
 
         /* (2) BeginPath -> Arc -> EndPath -> FlattenPath -> StrokePath. */
         int ok_arc = 0;
@@ -171,30 +158,57 @@ void __cdecl mainCRTStartup(void)
                 AbortPath(hdc_screen);
             }
         }
-        SmokeOut("[gdi_smoke] Path Arc/Flatten/Stroke = ");
-        SmokeExpect(ok_arc, "PASS\r\n", "FAIL\r\n");
+        SmokeCheck("[gdi_smoke] Path Arc/Flatten/Stroke = ", ok_arc, "PASS\r\n", "FAIL\r\n");
 
         path_ok = (ok_bez_rec && ok_flatten && ok_widen && ok_fill && ok_arc);
+    }
+
+    /* FillRect into the memory DC: the brush's own colour lands in the
+     * bitmap, and only inside the rectangle. */
+    if (mem_dc != NULL && bmp != NULL)
+    {
+        HBRUSH bg = CreateSolidBrush(RGB(10, 20, 30));
+        HBRUSH red = CreateSolidBrush(RGB(220, 30, 40));
+        RECT all = {0, 0, 32, 32};
+        RECT part = {4, 4, 12, 12};
+        int r1 = FillRect(mem_dc, &all, bg);
+        int r2 = FillRect(mem_dc, &part, red);
+        SmokeOut("[gdi_smoke] FillRect(memory DC) = ");
+        /* GetPixel has no read-back here, so read the bitmap itself. */
+        static DWORD px[32 * 32];
+        static BITMAPINFO bi;
+        bi.bmiHeader.biSize = sizeof(bi.bmiHeader);
+        bi.bmiHeader.biWidth = 32;
+        bi.bmiHeader.biHeight = -32; /* top-down */
+        bi.bmiHeader.biPlanes = 1;
+        bi.bmiHeader.biBitCount = 32;
+        bi.bmiHeader.biCompression = BI_RGB;
+        int rows = GetDIBits(mem_dc, bmp, 0, 32, px, &bi, DIB_RGB_COLORS);
+        SmokeExpect(r1 && r2 && rows == 32 && (px[6 * 32 + 6] & 0xFFFFFFu) == 0xDC1E28u &&
+                        (px[20 * 32 + 20] & 0xFFFFFFu) == 0x0A141Eu,
+                    "PASS\r\n", "FAIL\r\n");
+        /* The desktop DC has no window to paint: FillRect must say so. */
+        SmokeCheck("[gdi_smoke] FillRect(desktop DC)= ", !FillRect(hdc_screen, &part, (HBRUSH)(COLOR_WINDOW + 1)),
+                   "PASS (stub-contract)\r\n", "FAIL\r\n");
+        DeleteObject(red);
+        DeleteObject(bg);
     }
 
     /* DeleteObject + DeleteDC + ReleaseDC. */
     if (bmp != NULL)
     {
         BOOL d = DeleteObject(bmp);
-        SmokeOut("[gdi_smoke] DeleteObject        = ");
-        SmokeExpect(d, "PASS\r\n", "FAIL\r\n");
+        SmokeCheck("[gdi_smoke] DeleteObject        = ", d, "PASS\r\n", "FAIL\r\n");
     }
     if (mem_dc != NULL)
     {
         BOOL d = DeleteDC(mem_dc);
-        SmokeOut("[gdi_smoke] DeleteDC            = ");
-        SmokeExpect(d, "PASS\r\n", "FAIL\r\n");
+        SmokeCheck("[gdi_smoke] DeleteDC            = ", d, "PASS\r\n", "FAIL\r\n");
     }
     if (hdc_screen != NULL)
     {
         int r = ReleaseDC(NULL, hdc_screen);
-        SmokeOut("[gdi_smoke] ReleaseDC           = ");
-        SmokeExpect(r != 0, "PASS\r\n", "FAIL\r\n");
+        SmokeCheck("[gdi_smoke] ReleaseDC           = ", r != 0, "PASS\r\n", "FAIL\r\n");
     }
 
     SmokeOut("[gdi_smoke] done\r\n");

@@ -51,6 +51,7 @@
 #include "drivers/video/bsp_tiling.h"
 #include "drivers/video/calendar.h"
 #include "drivers/video/chrome_text.h"
+#include "drivers/video/clipboard_utf8.h"
 #include "drivers/video/console.h"
 #include "drivers/video/contrast.h"
 #include "drivers/video/cursor.h"
@@ -1178,6 +1179,8 @@ void WakeWindowMsgWaitersNow()
 // from the ring directly — so this table is effectively a Win32
 // compat shim.
 constinit u8 g_vk_state[kWindowVkStateSize / 8] = {};
+// The held keys whose press went to an overlay (the launcher, the quake shell).
+constinit u8 g_vk_overlay[kWindowVkStateSize / 8] = {};
 
 // Last KeyEvent modifier bitmask. Updated by the kbd-reader
 // thread after every event so peripheral consumers (wheel
@@ -1996,6 +1999,8 @@ void WindowRaise(WindowHandle h)
     // Activation tracks the raise even when the window is
     // already topmost — a click on the single-window desktop
     // still confirms focus.
+    // GAP: a click or Alt+Tab tells neither window (no WM_KILLFOCUS, WM_SETFOCUS or WM_ACTIVATE) -- revisit
+    // when a program needs to know; a held key's WM_KEYUP still goes to the window that got the press (WindowHeldKeys).
     g_active_window = h;
     // Find `h` in the z-order, shift everything above it down
     // by one, place `h` at the top. O(count) — fine for tiny
@@ -2800,6 +2805,15 @@ void WindowSnapToZone(WindowHandle h, SnapTargetZone zone)
 }
 
 } // namespace
+
+void WindowWorkArea(u32* left, u32* top, u32* right, u32* bottom)
+{
+    const SnapRect wa = CurrentWorkAreaRect();
+    *left = wa.x;
+    *top = wa.y;
+    *right = wa.x + wa.w;
+    *bottom = wa.y + wa.h;
+}
 
 void WindowMaximize(WindowHandle h)
 {
@@ -3715,6 +3729,12 @@ bool CompositorHeldByCurrentTask()
     return current != nullptr && __atomic_load_n(&g_compositor_mutex.owner, __ATOMIC_RELAXED) == current;
 }
 
+void CompositorUnlockOnly()
+{
+    duetos::i18n::UiLeaveAudioCueDefer();
+    duetos::sched::MutexUnlock(&g_compositor_mutex);
+}
+
 void CompositorUnlock()
 {
     const bool wake_messages = g_msg_wake_pending;
@@ -3729,8 +3749,7 @@ void CompositorUnlock()
         g_pending_present_free[i] = nullptr;
     }
     g_pending_present_free_count = 0;
-    duetos::i18n::UiLeaveAudioCueDefer();
-    duetos::sched::MutexUnlock(&g_compositor_mutex);
+    CompositorUnlockOnly();
     for (u32 i = 0; i < free_count; ++i)
     {
         duetos::mm::KFree(to_free[i]);
@@ -4393,6 +4412,27 @@ u32 WindowReapByOwner(u64 pid)
     // consolidated and drained by CompositorUnlock.
     WindowMsgWakeAll();
     return reaped;
+}
+
+u32 WindowPostCloseByOwner(u64 pid)
+{
+    if (pid == 0)
+    {
+        return 0; // the kernel's own windows
+    }
+    constexpr u32 kWmClose = 0x0010;
+    u32 asked = 0;
+    CompositorLock();
+    for (WindowHandle h = 0; h < WindowRegistryCount(); ++h)
+    {
+        if (WindowIsAlive(h) && WindowOwnerPid(h) == pid && WindowGetParent(h) == kWindowInvalid &&
+            WindowPostMessage(h, kWmClose, 0, 0))
+        {
+            ++asked;
+        }
+    }
+    CompositorUnlock();
+    return asked;
 }
 
 u64 WindowMsgSequenceSnapshot()
@@ -5497,15 +5537,27 @@ void WindowInputTrackKey(u16 code, bool down)
 {
     const u32 idx = code & 0xFF;
     const u32 byte = idx / 8;
-    const u32 bit = idx % 8;
-    if (down)
+    const u8 mask = static_cast<u8>(1u << (idx % 8));
+    if (!down)
     {
-        g_vk_state[byte] |= static_cast<u8>(1u << bit);
+        g_vk_state[byte] &= static_cast<u8>(~mask);
+        g_vk_overlay[byte] &= static_cast<u8>(~mask);
+        return;
     }
-    else
+    // The first press says whose the key is; the repeats that follow do not.
+    if ((g_vk_state[byte] & mask) == 0 && OverlayKeyboardOwner() != OverlaySurface::Desktop)
     {
-        g_vk_state[byte] &= static_cast<u8>(~(1u << bit));
+        g_vk_overlay[byte] |= mask;
     }
+    g_vk_state[byte] |= mask;
+}
+
+void WindowInputReleaseAllKeys()
+{
+    for (u8& keys : g_vk_state)
+        keys = 0;
+    for (u8& keys : g_vk_overlay)
+        keys = 0;
 }
 
 bool WindowKeyIsDown(u16 code)
@@ -5514,6 +5566,12 @@ bool WindowKeyIsDown(u16 code)
     const u32 byte = idx / 8;
     const u32 bit = idx % 8;
     return (g_vk_state[byte] & (1u << bit)) != 0;
+}
+
+bool WindowKeyIsOverlays(u16 code)
+{
+    const u32 idx = code & 0xFF;
+    return (g_vk_overlay[idx / 8] & (1u << (idx % 8))) != 0;
 }
 
 void WindowSetModifierState(u8 modifiers)
@@ -5735,7 +5793,9 @@ void ClipboardStore(const char* text, bool remote)
     {
         ClipboardHistoryPushFront(prev, prev_len, prev_remote);
     }
+    ClipboardScrub(prev, prev_len); // may be a password; do not leave it on the stack
     g_clipboard_remote = remote;
+    g_clipboard_utf8.Wipe();
 }
 
 } // namespace
@@ -5768,6 +5828,7 @@ void WindowClipboardClear()
         clip[i] = '\0';
     g_clipboard_len = 0;
     g_clipboard_remote = false;
+    g_clipboard_utf8.Wipe();
     for (u32 s = 0; s < kWindowClipboardHistoryDepth; ++s)
     {
         volatile char* text = g_clipboard_hist[s].text;
@@ -5794,6 +5855,11 @@ u32 WindowClipboardGetText(char* dst, u32 cap)
     }
     dst[n] = '\0';
     return n;
+}
+
+u32 WindowClipboardLength()
+{
+    return g_clipboard_len;
 }
 
 u32 WindowClipboardHistoryCount()
@@ -5850,6 +5916,7 @@ bool WindowClipboardHistoryRotate()
         g_clipboard[i] = g_clipboard_hist[0].text[i];
     g_clipboard[nl] = '\0';
     g_clipboard_len = nl;
+    g_clipboard_utf8.Wipe();
 
     // Shift the rest of the ring down, freeing the tail slot.
     for (u32 i = 0; i + 1 < kWindowClipboardHistoryDepth; ++i)
@@ -5868,6 +5935,7 @@ bool WindowClipboardHistoryRotate()
     {
         ClipboardHistoryPushFront(old_active, old_active_len, old_active_remote);
     }
+    ClipboardScrub(old_active, old_active_len);
     return true;
 }
 

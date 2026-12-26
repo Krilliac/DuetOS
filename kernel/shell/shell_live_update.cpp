@@ -74,6 +74,7 @@
 #include "log/klog.h"
 #include "mm/address_space.h"
 #include "proc/checkpoint_io.h"
+#include "proc/desktop_turn.h"
 #include "proc/process.h"
 #include "proc/spawn.h"
 #include "sched/sched.h"
@@ -244,6 +245,10 @@ bool ResolveImage(const char* path, char* tmp_scratch, u32 tmp_cap, const u8** b
     {
         u32 n = 0;
         if (!duetos::fs::TmpFsReadCopy(tmp_leaf, tmp_scratch, tmp_cap, &n))
+            return false;
+        // A pipe file can be longer than the scratch: refuse, never a prefix.
+        u32 size = 0;
+        if (!duetos::fs::TmpFsRead(tmp_leaf, nullptr, &size) || size > n)
             return false;
         *bytes_out = reinterpret_cast<const u8*>(tmp_scratch);
         *len_out = n;
@@ -425,9 +430,13 @@ void SubcmdReload(u32 argc, char** argv)
     if (slot != nullptr)
         RetirePriorPid(slot);
 
+    u64 turn = ShellDesktopTurn();
     const u64 new_pid =
-        is_elf ? duetos::core::SpawnElfFile(leaf, bytes, len, caps, root, frames, duetos::core::kTickBudgetTrusted)
-               : duetos::core::SpawnPeFile(leaf, bytes, len, caps, root, frames, duetos::core::kTickBudgetTrusted);
+        is_elf ? duetos::core::SpawnElfFile(leaf, bytes, len, caps, root, frames, duetos::core::kTickBudgetTrusted,
+                                            caps, &duetos::core::DesktopTurnPrepareChild, &turn)
+               : duetos::core::SpawnPeFile(leaf, bytes, len, caps, root, frames, duetos::core::kTickBudgetTrusted, caps,
+                                           /*origin_volume=*/0, /*origin_path=*/nullptr, /*origin_incarnation=*/0,
+                                           &duetos::core::DesktopTurnPrepareChild, &turn);
     if (new_pid == 0)
     {
         // An existing slot stays bound to its name with last_pid 0 (its

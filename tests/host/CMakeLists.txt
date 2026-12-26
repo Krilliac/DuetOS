@@ -224,6 +224,12 @@ add_test(
 )
 
 add_test(
+    NAME fuzz_campaign_contract
+    COMMAND Python3::Interpreter -B
+            "${CMAKE_SOURCE_DIR}/../../tools/test/test-fuzz-campaign-contract.py"
+)
+
+add_test(
     NAME serial_sentinel_line_atomicity_contract
     COMMAND Python3::Interpreter -B
             "${CMAKE_SOURCE_DIR}/../../tools/test/test-serial-sentinel-line-atomicity-contract.py"
@@ -1026,6 +1032,59 @@ set_property(
     TARGET test_net_protocol_state_smp
     APPEND PROPERTY LINK_DEPENDS "${DUETOS_NET_PARSERS_HOST_STATICLIB}"
 )
+
+# fuzz_net_flow has to start every input from the same state (see the test).
+# The harness and the stack are built as tests/fuzz/Makefile builds them, with edge
+# counters where the compiler has them; the driver itself is not counted.
+set(_net_flow_fuzz_dir "${CMAKE_SOURCE_DIR}/../fuzz")
+add_library(fuzz_net_flow_objects OBJECT
+    "${_net_flow_fuzz_dir}/fuzz_net_flow.cpp"
+    "${_net_flow_fuzz_dir}/host_shim/netflow/stack_forget.cpp" # includes kernel/net/stack.cpp
+    "${CMAKE_SOURCE_DIR}/../../kernel/net/dns_cache.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/net/firewall.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/net/socket.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/net/tcp.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/net/tcp_segment.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/net/tcp_timer.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/net/tcp_cubic.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/net/tcp_bbr.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/net/tcp_sack.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/net/ipv6.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/net/ipv6_wire.cpp"
+    "${_net_flow_fuzz_dir}/host_shim/net_stubs.cpp"
+    "${_net_flow_fuzz_dir}/host_shim/fs_stubs.cpp"
+)
+target_include_directories(fuzz_net_flow_objects BEFORE PRIVATE
+    "${_net_flow_fuzz_dir}/host_shim/netflow" "${_net_flow_fuzz_dir}/host_shim")
+target_include_directories(fuzz_net_flow_objects PRIVATE
+    "${CMAKE_SOURCE_DIR}/../../kernel/net/parsers_rust/include")
+target_compile_definitions(fuzz_net_flow_objects PRIVATE
+    DUETOS_HOST_TEST=1 DUETOS_NET_STUBS_EXTERNAL_SCHED DUETOS_ENABLE_IPV6_WIRE_HOOK)
+target_compile_options(fuzz_net_flow_objects PRIVATE
+    -Wno-conversion -Wno-sign-conversion -Wno-shadow -Wno-unused-variable -Wno-unused-parameter
+    -Wno-unused-but-set-variable)
+add_executable(test_fuzz_net_flow_order test_fuzz_net_flow_order.cpp)
+target_link_libraries(test_fuzz_net_flow_order PRIVATE host_test_helper)
+target_include_directories(test_fuzz_net_flow_order BEFORE PRIVATE "${_net_flow_fuzz_dir}/host_shim")
+set(_net_flow_seed_dir "${CMAKE_CURRENT_BINARY_DIR}/net_flow_seeds")
+add_test(NAME fuzz_net_flow_order COMMAND test_fuzz_net_flow_order "${_net_flow_seed_dir}")
+if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+    target_compile_options(fuzz_net_flow_objects PRIVATE -fsanitize-coverage=inline-8bit-counters,pc-table)
+    target_compile_definitions(test_fuzz_net_flow_order PRIVATE DUETOS_ORDER_COUNTS_EDGES)
+endif()
+add_dependencies(test_fuzz_net_flow_order duetos_net_parsers_host_rust)
+target_link_libraries(test_fuzz_net_flow_order PRIVATE
+    fuzz_net_flow_objects "${DUETOS_NET_PARSERS_HOST_STATICLIB}")
+add_custom_command(
+    TARGET test_fuzz_net_flow_order POST_BUILD
+    COMMAND "${CMAKE_COMMAND}" -E rm -rf "${_net_flow_seed_dir}"
+    COMMAND Python3::Interpreter -B "${_net_flow_fuzz_dir}/seeds/gen_net_flow_seeds.py" "${_net_flow_seed_dir}"
+    VERBATIM
+)
+set_property(TARGET test_fuzz_net_flow_order APPEND PROPERTY LINK_DEPENDS
+    "${DUETOS_NET_PARSERS_HOST_STATICLIB}" "${_net_flow_fuzz_dir}/seeds/gen_net_flow_seeds.py"
+    "${_net_flow_fuzz_dir}/seeds/_seeds.py")
+set_property(TEST fuzz_net_flow_order PROPERTY TIMEOUT 300)
 
 # Hosted NTFS + ext4 read-path hardening test: builds the real no_std
 # duetos_ntfs and duetos_ext4 Rust crates into a combined panic=abort
@@ -2222,15 +2281,6 @@ target_sources(test_sxs_reloc PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/loader/d
 # Side-by-side DLLs whose names differ only after the 63rd character are two DLLs.
 add_host_test(sxs_long_names)
 # The side-by-side DLL cache gives up unused files before it refuses a DLL for want of memory.
-add_host_test(sxs_cache_memory)
-host_kernel_function(sxs_cache_memory loader/sxs_dll.cpp "bool CacheDetachOneLruUnusedLocked" sxs_cache_detach_one)
-host_kernel_function(sxs_cache_memory loader/sxs_dll.cpp "bool CacheDetachRoomLocked" sxs_cache_detach_room)
-host_kernel_function(sxs_cache_memory loader/sxs_dll.cpp "CacheEntry* CacheFindLocked" sxs_cache_find)
-host_kernel_function(sxs_cache_memory loader/sxs_dll.cpp "bool CachePlaceLocked" sxs_cache_place)
-host_kernel_function(sxs_cache_memory loader/sxs_dll.cpp "void FreeDetachedBuffers" sxs_cache_free_detached)
-host_kernel_function(sxs_cache_memory loader/sxs_dll.cpp "bool ReadCached" sxs_cache_read_cached)
-host_kernel_function(sxs_cache_memory loader/sxs_dll.cpp "u32 SxsCacheEvictUnused" sxs_cache_evict_unused)
-host_kernel_function(sxs_cache_memory loader/sxs_dll.cpp "void SxsCacheRelease" sxs_cache_release)
 add_host_test(fat32_write_bounds)
 add_host_test(fat32_geometry)
 add_host_test(owned_write_registry)
@@ -2485,9 +2535,15 @@ target_sources(test_web_engine PRIVATE
     "${CMAKE_SOURCE_DIR}/../../kernel/web/js/parser.cpp"
     "${CMAKE_SOURCE_DIR}/../../kernel/web/js/value.cpp"
     "${CMAKE_SOURCE_DIR}/../../kernel/web/js/convert.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/web/js/coroutine.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/web/js/date_text.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/web/js/number.cpp"
     "${CMAKE_SOURCE_DIR}/../../kernel/web/js/object.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/util/soft_double.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/util/soft_double_text.cpp"
     "${CMAKE_SOURCE_DIR}/../../kernel/web/js/builtins.cpp"
     "${CMAKE_SOURCE_DIR}/../../kernel/web/js/promise.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/web/js/collections.cpp"
     "${CMAKE_SOURCE_DIR}/../../kernel/web/js/regexp.cpp"
     "${CMAKE_SOURCE_DIR}/../../kernel/web/js/regexp_exec.cpp"
     "${CMAKE_SOURCE_DIR}/../../kernel/web/js/interp.cpp"
@@ -2496,6 +2552,7 @@ target_sources(test_web_engine PRIVATE
     "${CMAKE_SOURCE_DIR}/../../kernel/web/css_selftest.cpp"
     "${CMAKE_SOURCE_DIR}/../../kernel/web/js_dom.cpp"
     "${CMAKE_SOURCE_DIR}/../../kernel/web/js_dom_cssom.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/web/js_dom_props.cpp"
     "${CMAKE_SOURCE_DIR}/../../kernel/web/js_dom_selftest.cpp"
     "${CMAKE_SOURCE_DIR}/../../kernel/util/soft_float.cpp"
 )
@@ -2510,9 +2567,15 @@ target_sources(test_js_regexp_uy PRIVATE
     "${CMAKE_SOURCE_DIR}/../../kernel/web/js/parser.cpp"
     "${CMAKE_SOURCE_DIR}/../../kernel/web/js/value.cpp"
     "${CMAKE_SOURCE_DIR}/../../kernel/web/js/convert.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/web/js/coroutine.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/web/js/date_text.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/web/js/number.cpp"
     "${CMAKE_SOURCE_DIR}/../../kernel/web/js/object.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/util/soft_double.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/util/soft_double_text.cpp"
     "${CMAKE_SOURCE_DIR}/../../kernel/web/js/builtins.cpp"
     "${CMAKE_SOURCE_DIR}/../../kernel/web/js/promise.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/web/js/collections.cpp"
     "${CMAKE_SOURCE_DIR}/../../kernel/web/js/regexp.cpp"
     "${CMAKE_SOURCE_DIR}/../../kernel/web/js/regexp_exec.cpp"
     "${CMAKE_SOURCE_DIR}/../../kernel/web/js/interp.cpp"
@@ -2533,9 +2596,15 @@ target_sources(test_web_js_wave12 PRIVATE
     "${CMAKE_SOURCE_DIR}/../../kernel/web/js/parser.cpp"
     "${CMAKE_SOURCE_DIR}/../../kernel/web/js/value.cpp"
     "${CMAKE_SOURCE_DIR}/../../kernel/web/js/convert.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/web/js/coroutine.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/web/js/date_text.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/web/js/number.cpp"
     "${CMAKE_SOURCE_DIR}/../../kernel/web/js/object.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/util/soft_double.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/util/soft_double_text.cpp"
     "${CMAKE_SOURCE_DIR}/../../kernel/web/js/builtins.cpp"
     "${CMAKE_SOURCE_DIR}/../../kernel/web/js/promise.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/web/js/collections.cpp"
     "${CMAKE_SOURCE_DIR}/../../kernel/web/js/regexp.cpp"
     "${CMAKE_SOURCE_DIR}/../../kernel/web/js/regexp_exec.cpp"
     "${CMAKE_SOURCE_DIR}/../../kernel/web/js/interp.cpp"
@@ -3091,7 +3160,7 @@ set(_dlc_proc_funcs
     "u64 AssignNextBatchIdLocked:dlc_assign_next_batch_id"
     "u64 FindImageIndexByBaseLocked:dlc_find_idx_by_base"
     "u64 FindImageIndexByIdLocked:dlc_find_idx_by_id"
-    "bool AddDepEdgeLocked:dlc_add_dep_edge"
+    "void AddDependencyLocked:dlc_add_dependency"
     "void RemoveEdgesForModuleLocked:dlc_remove_edges"
     "void RemoveImageByIndexLocked:dlc_remove_img_by_idx"
     "DllLifecycleEntry BuildLifecycleEntryLocked:dlc_build_entry"
@@ -3105,6 +3174,7 @@ set(_dlc_proc_funcs
     "u64 ProcessResolveDllExportByBase:dlc_resolve_export_base"
     "u64 ProcessCurrentLoadBatchId:dlc_cur_batch"
     "u64 ProcessBeginDllLoadBatch:dlc_begin_batch"
+    "void RecordForwarderTargets:dlc_record_forwarders"
     "bool ProcessRecordDllDependencies:dlc_record_deps"
     "void ProcessFinalizeBatchDependencyRefcounts:dlc_finalize_refs"
     "u64 ProcessQueryPendingDllBatch:dlc_query_pending"
@@ -3211,6 +3281,33 @@ if(NOT MSVC)
     )
     set_property(
         TARGET test_ntfs_write
+        APPEND PROPERTY LINK_DEPENDS "${DUETOS_FS_NTFS_EXT4_HOST_STATICLIB}"
+    )
+
+    # What the NTFS driver accepts as "this file": sequence, in-use bit, link count and
+    # directory entry are checked in the lock hold that uses them; damaged volumes are
+    # refused before anything is written.
+    add_host_test(ntfs_reference_checks)
+    target_compile_definitions(test_ntfs_reference_checks PRIVATE DUETOS_HOST_TEST=1 DUETOS_KDBG_OFF=1)
+    target_include_directories(
+        test_ntfs_reference_checks
+        PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/fs/ntfs_rust/include"
+    )
+    target_sources(
+        test_ntfs_reference_checks
+        PRIVATE
+            "${CMAKE_SOURCE_DIR}/../../kernel/fs/ntfs.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/fs/ntfs_write.cpp"
+    )
+    add_dependencies(test_ntfs_reference_checks duetos_fs_ntfs_ext4_host_rust)
+    target_link_libraries(
+        test_ntfs_reference_checks
+        PRIVATE
+            "${DUETOS_FS_NTFS_EXT4_HOST_STATICLIB}"
+            Threads::Threads
+    )
+    set_property(
+        TARGET test_ntfs_reference_checks
         APPEND PROPERTY LINK_DEPENDS "${DUETOS_FS_NTFS_EXT4_HOST_STATICLIB}"
     )
 
@@ -3812,6 +3909,8 @@ target_sources(
     PRIVATE
         "${CMAKE_SOURCE_DIR}/../../kernel/subsystems/graphics/vk_depth_rt.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/subsystems/graphics/d2d_bridge.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/subsystems/graphics/d2d_glyph.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/video/ttf.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/subsystems/graphics/d2d_dwrite.cpp"
 )
 
@@ -4042,9 +4141,15 @@ target_sources(
         "${CMAKE_SOURCE_DIR}/../../kernel/web/js/parser.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/web/js/value.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/web/js/convert.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/web/js/coroutine.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/web/js/date_text.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/web/js/number.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/web/js/object.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/util/soft_double.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/util/soft_double_text.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/web/js/builtins.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/web/js/promise.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/web/js/collections.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/web/js/regexp.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/web/js/regexp_exec.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/web/js/interp.cpp"
@@ -4146,6 +4251,8 @@ target_sources(
     PRIVATE
         "${CMAKE_SOURCE_DIR}/../../kernel/subsystems/graphics/d2d_syscall.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/subsystems/graphics/d2d_bridge.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/subsystems/graphics/d2d_glyph.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/video/ttf.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/subsystems/graphics/d2d_dwrite.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/subsystems/graphics/vk_depth_rt.cpp"
 )
@@ -4398,9 +4505,15 @@ target_sources(
         "${CMAKE_SOURCE_DIR}/../../kernel/web/js/parser.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/web/js/value.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/web/js/convert.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/web/js/coroutine.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/web/js/date_text.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/web/js/number.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/web/js/object.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/util/soft_double.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/util/soft_double_text.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/web/js/builtins.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/web/js/promise.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/web/js/collections.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/web/js/regexp.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/web/js/regexp_exec.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/web/js/interp.cpp"
@@ -4766,6 +4879,8 @@ target_sources(
     PRIVATE
         "${CMAKE_SOURCE_DIR}/../../kernel/subsystems/graphics/vk_depth_rt.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/subsystems/graphics/d2d_bridge.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/subsystems/graphics/d2d_glyph.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/video/ttf.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/subsystems/graphics/d2d_dwrite.cpp"
 )
 
@@ -4788,9 +4903,15 @@ target_sources(
         "${CMAKE_SOURCE_DIR}/../../kernel/web/js/parser.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/web/js/value.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/web/js/convert.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/web/js/coroutine.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/web/js/date_text.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/web/js/number.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/web/js/object.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/util/soft_double.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/util/soft_double_text.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/web/js/builtins.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/web/js/promise.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/web/js/collections.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/web/js/regexp.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/web/js/regexp_exec.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/web/js/interp.cpp"
@@ -4904,9 +5025,15 @@ set(DUETOS_HOST_WEB_JS_SOURCES
         "${CMAKE_SOURCE_DIR}/../../kernel/web/js/parser.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/web/js/value.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/web/js/convert.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/web/js/coroutine.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/web/js/date_text.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/web/js/number.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/web/js/object.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/util/soft_double.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/util/soft_double_text.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/web/js/builtins.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/web/js/promise.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/web/js/collections.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/web/js/regexp.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/web/js/regexp_exec.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/web/js/interp.cpp"
@@ -4927,9 +5054,15 @@ set(DUETOS_HOST_WEB_ENGINE_NOSELFTEST_SOURCES
         "${CMAKE_SOURCE_DIR}/../../kernel/web/js/parser.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/web/js/value.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/web/js/convert.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/web/js/coroutine.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/web/js/date_text.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/web/js/number.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/web/js/object.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/util/soft_double.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/util/soft_double_text.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/web/js/builtins.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/web/js/promise.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/web/js/collections.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/web/js/regexp.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/web/js/regexp_exec.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/web/js/interp.cpp"
@@ -4937,6 +5070,7 @@ set(DUETOS_HOST_WEB_ENGINE_NOSELFTEST_SOURCES
         "${CMAKE_SOURCE_DIR}/../../kernel/util/soft_float.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/web/js_dom.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/web/js_dom_cssom.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/web/js_dom_props.cpp"
 )
 # Per-CPU LAPIC timer calibration/arming math (kernel/arch/x86_64/timer.h).
 add_host_test(timer_percpu_lapic)
@@ -5093,6 +5227,42 @@ if(NOT MSVC)
     target_compile_options(test_web_js_es6 PRIVATE -Wno-conversion -Wno-sign-conversion)
 endif()
 
+# Integer-only binary64 (util/soft_double.h) against the host's double.
+add_host_test(soft_double)
+target_sources(
+    test_soft_double
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/util/soft_double.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/util/soft_double_selftest.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/util/soft_double_text.cpp"
+)
+if(NOT MSVC)
+    target_compile_options(test_soft_double PRIVATE -Wno-conversion -Wno-sign-conversion)
+endif()
+
+# JS numbers: binary64 arithmetic, shortest round-trip text, toFixed, Math, Date sums.
+add_host_test(web_js_numbers)
+target_sources(test_web_js_numbers PRIVATE ${DUETOS_HOST_WEB_JS_SOURCES})
+if(NOT MSVC)
+    target_compile_options(test_web_js_numbers PRIVATE -Wno-conversion -Wno-sign-conversion)
+endif()
+
+# JS Date: copy and invalid dates, the text forms, Date.parse of those forms.
+add_host_test(web_js_date)
+target_sources(test_web_js_date PRIVATE ${DUETOS_HOST_WEB_JS_SOURCES})
+if(NOT MSVC)
+    target_compile_options(test_web_js_date PRIVATE -Wno-conversion -Wno-sign-conversion)
+endif()
+
+# JS generators and async functions (web/js/coroutine.h). Released arena memory
+# is overwritten, so a suspended body that kept a pointer into it is seen.
+add_host_test(web_js_coroutines)
+target_sources(test_web_js_coroutines PRIVATE ${DUETOS_HOST_WEB_JS_SOURCES})
+target_compile_definitions(test_web_js_coroutines PRIVATE DUETOS_JS_ARENA_POISON_RELEASE=1)
+if(NOT MSVC)
+    target_compile_options(test_web_js_coroutines PRIVATE -Wno-conversion -Wno-sign-conversion)
+endif()
+
 # WHATWG named character references + html/js_dom entity handling.
 add_host_test(web_dom_entities)
 target_sources(
@@ -5226,6 +5396,8 @@ target_sources(
     PRIVATE
         ${DUETOS_HOST_WEB_ENGINE_NOSELFTEST_SOURCES}
 )
+# Released script memory is overwritten, so a value kept without a barrier is loud.
+target_compile_definitions(test_web_js_timers PRIVATE DUETOS_JS_ARENA_POISON_RELEASE=1)
 if(NOT MSVC)
     target_compile_options(test_web_js_timers PRIVATE -Wno-conversion -Wno-sign-conversion)
 endif()
@@ -5278,6 +5450,23 @@ target_sources(
 )
 if(NOT MSVC)
     target_compile_options(test_web_js_promise PRIVATE -Wno-conversion -Wno-sign-conversion)
+endif()
+
+# What the browser delivers to a page's listeners (kernel/web/js_dom.cpp): key events.
+add_host_test(web_js_page_events)
+target_sources(test_web_js_page_events PRIVATE ${DUETOS_HOST_WEB_ENGINE_NOSELFTEST_SOURCES})
+# Released script memory is overwritten, so a value kept without a barrier is loud.
+target_compile_definitions(test_web_js_page_events PRIVATE DUETOS_JS_ARENA_POISON_RELEASE=1)
+if(NOT MSVC)
+    target_compile_options(test_web_js_page_events PRIVATE -Wno-conversion -Wno-sign-conversion)
+endif()
+
+# Mirrored properties, event handlers, node facts and insertion methods of page elements.
+add_host_test(web_js_dom_props)
+target_sources(test_web_js_dom_props PRIVATE ${DUETOS_HOST_WEB_ENGINE_NOSELFTEST_SOURCES})
+target_compile_definitions(test_web_js_dom_props PRIVATE DUETOS_JS_ARENA_POISON_RELEASE=1)
+if(NOT MSVC)
+    target_compile_options(test_web_js_dom_props PRIVATE -Wno-conversion -Wno-sign-conversion)
 endif()
 
 # js_dom.cpp host-object kind tags (D-S1: cross-kind `this` / arguments via
@@ -6129,6 +6318,16 @@ add_tcp_wire_test(tcp_rwin_scale)
 add_tcp_wire_test(net_dns_cache DUETOS_NET_STUBS_EXTERNAL_SCHED=1 DUETOS_NET_STUBS_EXTERNAL_WAIT=1 DUETOS_HOST_SPIN_HOOK=1)
 target_sources(test_net_dns_cache PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/net/dns_resolve.cpp")
 set_tests_properties(net_dns_cache PROPERTIES TIMEOUT 60)
+
+# Security re-audit of the network stack: firewall tracking, mapped addresses, SLAAC, one-copy ingress, slot reuse.
+add_tcp_wire_test(net_cve_reaudit DUETOS_NET_STUBS_EXTERNAL_PIPES=1 DUETOS_ENABLE_IPV6_WIRE_HOOK=1)
+target_sources(
+    test_net_cve_reaudit
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/ipv6_wire.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/subsystems/win32/sock_iocp.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/util/string.cpp"
+)
 endif()
 
 # w2h (U7): HPET disable paths zero the period with the MMIO window, and the
@@ -6597,6 +6796,7 @@ host_kernel_function(system_reserved_w2r fs/installer.cpp "bool WriteFileReplaci
 host_kernel_function(system_reserved_w2r fs/installer.cpp "bool EnsureEspDir" w2r_inst_ensure_esp_dir)
 host_kernel_function(system_reserved_w2r fs/installer.cpp "bool WriteEspBootSkeleton" w2r_inst_write_esp_boot_skeleton)
 host_kernel_function(system_reserved_w2r fs/installer.cpp "bool StageFileVerified" w2r_inst_stage_file_verified)
+host_kernel_function(system_reserved_w2r fs/installer.cpp "bool StageFileWithProgress" w2r_inst_stage_file_with_progress)
 host_kernel_function(system_reserved_w2r fs/installer.cpp "bool HasBootLayout" w2r_inst_has_boot_layout)
 host_kernel_function(system_reserved_w2r fs/installer.cpp "u64 GenerateGrubCfg" w2r_inst_generate_grub_cfg)
 host_kernel_function(system_reserved_w2r fs/installer.cpp "bool PersistSlotStateWithRoot" w2r_inst_persist_slot_state_with_root)
@@ -6928,9 +7128,15 @@ target_sources(test_web_js_scoped_arena PRIVATE
     "${CMAKE_SOURCE_DIR}/../../kernel/web/js/parser.cpp"
     "${CMAKE_SOURCE_DIR}/../../kernel/web/js/value.cpp"
     "${CMAKE_SOURCE_DIR}/../../kernel/web/js/convert.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/web/js/coroutine.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/web/js/date_text.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/web/js/number.cpp"
     "${CMAKE_SOURCE_DIR}/../../kernel/web/js/object.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/util/soft_double.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/util/soft_double_text.cpp"
     "${CMAKE_SOURCE_DIR}/../../kernel/web/js/builtins.cpp"
     "${CMAKE_SOURCE_DIR}/../../kernel/web/js/promise.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/web/js/collections.cpp"
     "${CMAKE_SOURCE_DIR}/../../kernel/web/js/regexp.cpp"
     "${CMAKE_SOURCE_DIR}/../../kernel/web/js/regexp_exec.cpp"
     "${CMAKE_SOURCE_DIR}/../../kernel/web/js/interp.cpp"
@@ -6951,9 +7157,15 @@ target_sources(test_web_js_arena_loop_scope PRIVATE
     "${CMAKE_SOURCE_DIR}/../../kernel/web/js/parser.cpp"
     "${CMAKE_SOURCE_DIR}/../../kernel/web/js/value.cpp"
     "${CMAKE_SOURCE_DIR}/../../kernel/web/js/convert.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/web/js/coroutine.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/web/js/date_text.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/web/js/number.cpp"
     "${CMAKE_SOURCE_DIR}/../../kernel/web/js/object.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/util/soft_double.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/util/soft_double_text.cpp"
     "${CMAKE_SOURCE_DIR}/../../kernel/web/js/builtins.cpp"
     "${CMAKE_SOURCE_DIR}/../../kernel/web/js/promise.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/web/js/collections.cpp"
     "${CMAKE_SOURCE_DIR}/../../kernel/web/js/regexp.cpp"
     "${CMAKE_SOURCE_DIR}/../../kernel/web/js/regexp_exec.cpp"
     "${CMAKE_SOURCE_DIR}/../../kernel/web/js/interp.cpp"
@@ -7040,6 +7252,7 @@ host_kernel_function(auth_snapshot_as shell/shell_security.cpp "bool RequireCap"
 host_kernel_function(auth_snapshot_as shell/shell_security.cpp "void CmdElevate" as_cmd_elevate)
 # `logout` follows `elevate`'s owner rule: the real CmdLogout, a non-owning line must not end the session.
 host_kernel_function(auth_snapshot_as shell/shell_security.cpp "void CmdLogout" as_cmd_logout)
+host_kernel_function(auth_snapshot_as shell/shell_security.cpp "u64 ShellDesktopTurn" as_shell_desktop_turn)
 # CmdElevate's helpers are optional so a RED build against the pre-fix TU (which has none) still configures; the
 # fixed CmdElevate does not compile without them, so a missing helper still fails the build.
 host_kernel_function_optional(auth_snapshot_as shell/shell_security.cpp "bool ParseElevateTarget" as_parse_elevate_target)
@@ -7309,6 +7522,13 @@ host_kernel_function_optional(auth_gui_logout_gl security/login.cpp "DesktopLogo
 host_kernel_function_optional(auth_gui_logout_gl security/login.cpp "void ReopenGateIn" gl_login_reopen_gate_in)
 host_kernel_function_optional(auth_gui_logout_gl security/login.cpp "LoginMode GateModeForDisplay" gl_login_gate_mode_for_display)
 host_kernel_function(auth_gui_logout_gl apps/settings.cpp "void DoLogOut" gl_settings_do_log_out)
+host_kernel_function(auth_gui_logout_gl security/login.cpp "void BindDesktopToSession" gl_login_bind_desktop)
+host_kernel_function(auth_gui_logout_gl security/login.cpp "void HandDesktopTo" gl_login_hand_desktop)
+host_kernel_function(auth_gui_logout_gl security/login.cpp "bool LoginDesktopFollowSession" gl_login_follow_session)
+host_kernel_function(auth_gui_logout_gl apps/user_scope.cpp "bool DesktopSessionUser" gl_desktop_session_user)
+host_kernel_function(auth_gui_logout_gl shell/shell_security.cpp "void CmdSu" gl_shell_cmd_su)
+host_kernel_function(auth_gui_logout_gl shell/shell_exec.cpp "void ShellUserLaunchInit" gl_shell_launch_init)
+host_kernel_function_optional(auth_gui_logout_gl shell/shell_security.cpp "u64 ShellDesktopTurn" gl_shell_desktop_turn)
 target_sources(
     test_auth_gui_logout_gl
     PRIVATE
@@ -7331,6 +7551,21 @@ if(NOT MSVC)
     target_compile_options(test_auth_gui_logout_gl PRIVATE -Wno-conversion -Wno-sign-conversion)
 endif()
 target_link_libraries(test_auth_gui_logout_gl PRIVATE Threads::Threads)
+# owner-choices, OD-30: which session changes end the desktop's programs (auth_desktop_turn_cases.h).
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../../kernel/core/desktop_logout.cpp")
+    target_sources(test_auth_gui_logout_gl PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/core/desktop_logout.cpp")
+endif()
+# owner-choices, OD-30: how those programs are ended, and one that starts during the switch.
+add_host_test(desktop_turn)
+target_compile_definitions(test_desktop_turn PRIVATE DUETOS_HOST_TEST=1)
+target_link_libraries(test_desktop_turn PRIVATE Threads::Threads)
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../../kernel/proc/desktop_turn.cpp")
+    target_compile_definitions(test_desktop_turn PRIVATE DESKTOP_TURN_BUILT=1)
+    target_sources(test_desktop_turn PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/proc/desktop_turn.cpp")
+    host_kernel_function(desktop_turn proc/process.cpp "bool ProcessRunPublicationGateAtSchedulerPublication" dtn_publication_gate)
+    host_kernel_function(desktop_turn drivers/video/widget.cpp "u32 WindowPostCloseByOwner" dtn_post_close)
+endif()
+add_test(NAME desktop_turn_launch_contract COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/../../tools/test/test-desktop-turn-launch-contract.py")
 
 # dp20-core: DP-20 per-device IOMMU DMA domains. kernel/mm/dma.cpp per-device
 # registry (attach/map/unmap/detach, unmap-before-free, quarantine, fault
@@ -7444,6 +7679,88 @@ function(fuvm_extract_span target source begin_marker end_marker output)
     file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/${output}.inc" CONTENT "${body}\n")
     target_include_directories(test_${target} PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
 endfunction()
+# v-cve-win32: one import lookup has a bound of its own, however many loaded images share a module name
+# (the forwarder resolver of pe_loader.cpp, whole, over counted export tables).
+add_host_test(pe_forwarder_budget)
+host_kernel_function(pe_forwarder_budget loader/pe_loader.cpp "inline char AsciiToLower" pfb_ascii_to_lower)
+host_kernel_function(pe_forwarder_budget loader/pe_loader.cpp "inline u64 DllNameBaseLen" pfb_name_base_len)
+host_kernel_function(pe_forwarder_budget loader/pe_loader.cpp "bool DllNameEqCI" pfb_name_eq)
+fuvm_extract_span(pe_forwarder_budget loader/pe_loader.cpp "constexpr u64 kMaxForwarderDllLen" "\n};" pfb_forwarder_types)
+host_kernel_function(pe_forwarder_budget loader/pe_loader.cpp "bool ParseForwarder" pfb_parse_forwarder)
+fuvm_extract_span(pe_forwarder_budget loader/pe_loader.cpp "constexpr u32 kMaxForwarderDepth"
+    "// Resolve ONE import symbol to the VA" pfb_resolver)
+# v-cve-win32: two programs loading at once each get the list of their own unresolved imports. The loader's list
+# code is lifted; DUETOS_IAT_MISS_PER_LOAD says that the list belongs to one load (pe_loader.h has the type).
+add_host_test(pe_iat_miss_owner)
+target_link_libraries(test_pe_iat_miss_owner PRIVATE Threads::Threads)
+file(READ "${CMAKE_CURRENT_SOURCE_DIR}/../../kernel/loader/pe_loader.h" _pim_header)
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/../../kernel/loader/pe_loader.h")
+if(_pim_header MATCHES "struct PeIatMissTable")
+    target_compile_definitions(test_pe_iat_miss_owner PRIVATE DUETOS_IAT_MISS_PER_LOAD=1)
+else()
+    fuvm_extract_span(pe_iat_miss_owner loader/pe_loader.cpp "struct StagedMiss\n{" "    g_staged_miss_dropped = 0;\n}" pim_shared_list)
+endif()
+host_kernel_function(pe_iat_miss_owner loader/pe_loader.cpp "void StagedMissAppend" pim_append)
+host_kernel_function(pe_iat_miss_owner loader/pe_loader.cpp "void PeLoadDrainIatMisses" pim_drain)
+# v-cve-win32: a cached side-by-side DLL file is held only while a program has it loaded, and a file that changed
+# on the disk is read again (kernel/loader/sxs_dll.cpp, whole).
+add_host_test(sxs_cache_refs)
+target_link_libraries(test_sxs_cache_refs PRIVATE Threads::Threads)
+# v-cve-win32: the DLL file cache (sxs_dll.cpp, from its table to its reader) against a heap that runs out.
+add_host_test(sxs_cache_memory)
+fuvm_extract_span(sxs_cache_memory loader/sxs_dll.cpp "constexpr u32 kCacheSlots" "// ---- end of the file cache ----" sxs_cache_span)
+host_kernel_function(sxs_cache_memory loader/sxs_dll.cpp "void SxsCacheRelease" sxs_cache_release)
+host_kernel_function(sxs_cache_memory loader/sxs_dll.cpp "u64 SxsCacheUnusedBytes" sxs_cache_unused_bytes)
+host_kernel_function(sxs_cache_memory loader/sxs_dll.cpp "u64 SxsCacheEvictUnused" sxs_cache_evict_unused)
+target_sources(test_sxs_cache_memory PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../../kernel/mm/reclaim.cpp")
+target_compile_definitions(test_sxs_cache_memory PRIVATE DUETOS_HOST_TEST=1)
+# v-cve-win32: the same cache over the real FAT32 driver: every way to change a file is seen by the next load.
+add_host_test(sxs_cache_fat32)
+target_compile_definitions(test_sxs_cache_fat32 PRIVATE DUETOS_HOST_TEST=1 DUETOS_KDBG_OFF=1)
+target_sources(
+    test_sxs_cache_fat32
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32_dir.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32_lookup.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32_read.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32_write.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32_create.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32_format.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/system_reserved.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/system_volume.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/util/crc32.cpp"
+)
+target_link_libraries(test_sxs_cache_fat32 PRIVATE Threads::Threads)
+# v-cve-win32: unreadable entries in an export name table neither hide the others nor make a lookup slow.
+add_host_test(pe_export_damaged_names)
+target_sources(test_pe_export_damaged_names PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/loader/pe_exports.cpp")
+# v-cve-win32: the system-wide locale needs the registry's capability, the serial dumps of SYS_WIN32_CUSTOM the
+# console's (translate.cpp setters and the DoCustom branches, lifted).
+add_host_test(win32_cap_gates)
+host_kernel_function_optional(win32_cap_gates subsystems/translation/translate.cpp "bool CallerMaySetSystemLocale" wcg_may_set_locale)
+host_kernel_function(win32_cap_gates subsystems/translation/translate.cpp "i64 NtDoQueryDefaultLocale" wcg_query_locale)
+host_kernel_function(win32_cap_gates subsystems/translation/translate.cpp "i64 NtDoSetDefaultLocale" wcg_set_locale)
+host_kernel_function(win32_cap_gates subsystems/translation/translate.cpp "i64 NtDoQueryDefaultUILanguage" wcg_query_lang)
+host_kernel_function(win32_cap_gates subsystems/translation/translate.cpp "i64 NtDoSetDefaultUILanguage" wcg_set_lang)
+host_kernel_function(win32_cap_gates subsystems/win32/custom.cpp "const char* PolicyName" wcg_policy_name)
+host_kernel_function(win32_cap_gates subsystems/win32/custom.cpp "void DumpExitDiagnostics" wcg_exit_dump)
+fuvm_extract_span(win32_cap_gates subsystems/win32/custom.cpp "u32 FindWaitEdge(u64 waiter_tid)"
+    "SerialWrite(\"    ... (truncated)\\n\");\n}" wcg_wait_graph)
+host_kernel_function(win32_cap_gates subsystems/win32/custom.cpp "bool OnMutexWaitStart" wcg_wait_start)
+host_kernel_function(win32_cap_gates subsystems/win32/custom.cpp "void OnMutexWaitEnd" wcg_wait_end)
+fuvm_extract_span(win32_cap_gates subsystems/win32/custom.cpp "    case kOpSetPolicy:" "        frame->rax = 0;\n        return;\n    }" wcg_custom_ops)
+# v-cve-win32: a thread that is killed while it waits for its popup menu leaves the wait, and the one popup
+# slot of the system is free again (the tail of DoWinTrackPopup, lifted).
+add_host_test(track_popup_cancel)
+host_kernel_function(track_popup_cancel subsystems/win32/window_syscall.cpp "void TrackPopupMenuCancelled" tpc_menu_cancelled)
+host_kernel_function(track_popup_cancel subsystems/win32/window_syscall.cpp "void TrackPopupCompleteFromKernel" tpc_complete)
+fuvm_extract_span(track_popup_cancel subsystems/win32/window_syscall.cpp
+    "    // Wait for the dispatcher (mouse-reader / kbd-reader) or owner-exit" "    frame->rax = action;\n" tpc_wait)
+# v-cve-win32: SYS_TOKEN_ADJUST changes nothing when it fails (SysTokenAdjust and its helpers, lifted).
+add_host_test(token_adjust)
+fuvm_extract_span(token_adjust subsystems/win32/token_syscall.cpp "// LUID_AND_ATTRIBUTES is a 12-byte struct" "\n} // namespace" tka_helpers)
+host_kernel_function(token_adjust subsystems/win32/token_syscall.cpp "i64 SysTokenAdjust" tka_adjust)
 # A Win32 call on a pipe handle belongs to the session in which it was made, also while it waits for the handle's lock, and nothing that a DLL asks before the transfer waits for that lock.
 add_host_test(win32_pipe_sessions)
 target_compile_definitions(test_win32_pipe_sessions PRIVATE DUETOS_HOST_TEST=1)
@@ -7452,6 +7769,13 @@ target_link_libraries(test_win32_pipe_sessions PRIVATE Threads::Threads)
 set_tests_properties(win32_pipe_sessions PROPERTIES TIMEOUT 120)
 host_kernel_function(win32_pipe_sessions proc/process.cpp "u64 EncodeWin32FileHandle" wps_encode_handle)
 host_kernel_function(win32_pipe_sessions proc/process.cpp "bool DecodeWin32FileHandle" wps_decode_handle)
+# subsystems-2: a handle duplicated into its own process (kWin32ExtFileDuplicate), on the real handle table.
+host_kernel_function(win32_pipe_sessions proc/process.cpp "bool ProcessReserveWin32FileHandle" wps_reserve_handle)
+host_kernel_function(win32_pipe_sessions proc/process.cpp "bool ProcessPublishWin32FileHandle" wps_publish_handle)
+host_kernel_function(win32_pipe_sessions proc/process.cpp "void ProcessAbortWin32FileHandle" wps_abort_handle)
+host_kernel_function(win32_pipe_sessions proc/process.cpp "bool ProcessDetachWin32FileHandle" wps_detach_handle)
+host_kernel_function(win32_pipe_sessions fs/file_route.cpp "::duetos::drivers::tty::DevPtsHandle DevPtsHandleOf" wps_devpts_handle_of)
+host_kernel_function(win32_pipe_sessions fs/file_route.cpp "u64 DuplicateForChild" wps_duplicate)
 host_kernel_function(win32_pipe_sessions fs/file_route.cpp "bool IsLiveFileKind" wps_is_live_file_kind)
 fuvm_extract_span(win32_pipe_sessions fs/file_route.cpp "class HandleSlotGuard final" "\n};" wps_slot_guard)
 fuvm_extract_span(win32_pipe_sessions fs/file_route.cpp "class HandleOperation final" "\n};" wps_operation)
@@ -8290,6 +8614,7 @@ host_kernel_function(w3u_bd_ramvol_wiring fs/file_route.cpp "u64 CreateForProces
 add_host_test(linux_clone_w3ubh)
 target_compile_definitions(test_linux_clone_w3ubh PRIVATE DUETOS_HOST_TEST=1)
 host_kernel_function(linux_clone_w3ubh subsystems/linux/syscall_clone.cpp "i64 DoClone" bh_do_clone)
+host_kernel_function(linux_clone_w3ubh subsystems/linux/syscall_clone.cpp "i64 DoClone3" bh_do_clone3)
 # w3u-d5 held patch (BS41): shell_wget ParseUrl stops host at '?'/'#' and drops fragments.
 add_host_test(shell_wget_url_w3ud5)
 target_compile_definitions(test_shell_wget_url_w3ud5 PRIVATE DUETOS_HOST_TEST=1)
@@ -8449,13 +8774,10 @@ if(NOT MSVC)
                 -Wno-unused-parameter
     )
     # The harness calls the DLL through raw vtable slots (as dx_demo does), which
-    # -fsanitize=function rejects by design, and the PSO desc is read at a byte
-    # offset (348) that is not pointer-aligned; objects live until process exit.
+    # -fsanitize=function rejects by design; objects live until process exit.
     # -fsanitize=function is clang-only; GCC rejects it in -fno-sanitize=.
     if(CMAKE_C_COMPILER_ID MATCHES "Clang")
-        target_compile_options(test_l25_d3d12_draw PRIVATE -fno-sanitize=function,alignment)
-    else()
-        target_compile_options(test_l25_d3d12_draw PRIVATE -fno-sanitize=alignment)
+        target_compile_options(test_l25_d3d12_draw PRIVATE -fno-sanitize=function)
     endif()
     add_test(NAME l25_d3d12_draw COMMAND test_l25_d3d12_draw)
     set_tests_properties(l25_d3d12_draw PROPERTIES ENVIRONMENT "ASAN_OPTIONS=detect_leaks=0")
@@ -9605,9 +9927,15 @@ target_sources(test_lg_priv_fs_limits PRIVATE
     "${CMAKE_SOURCE_DIR}/../../kernel/web/js/parser.cpp"
     "${CMAKE_SOURCE_DIR}/../../kernel/web/js/value.cpp"
     "${CMAKE_SOURCE_DIR}/../../kernel/web/js/convert.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/web/js/coroutine.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/web/js/date_text.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/web/js/number.cpp"
     "${CMAKE_SOURCE_DIR}/../../kernel/web/js/object.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/util/soft_double.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/util/soft_double_text.cpp"
     "${CMAKE_SOURCE_DIR}/../../kernel/web/js/builtins.cpp"
     "${CMAKE_SOURCE_DIR}/../../kernel/web/js/promise.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/web/js/collections.cpp"
     "${CMAKE_SOURCE_DIR}/../../kernel/web/js/regexp.cpp"
     "${CMAKE_SOURCE_DIR}/../../kernel/web/js/regexp_exec.cpp"
     "${CMAKE_SOURCE_DIR}/../../kernel/web/js/interp.cpp"
@@ -9625,6 +9953,12 @@ add_test(
     NAME ntfs_write_size_before_contract
     COMMAND Python3::Interpreter -B
             "${CMAKE_SOURCE_DIR}/../../tools/test/test-ntfs-write-size-before-contract.py"
+)
+# v-cve-fs: the FAT32 mount trace prints names from the disk as untrusted text.
+add_test(
+    NAME fat32_mount_log_untrusted_contract
+    COMMAND Python3::Interpreter -B
+            "${CMAKE_SOURCE_DIR}/../../tools/test/test-fat32-mount-log-untrusted-contract.py"
 )
 
 # mDNS legacy-unicast replies (RFC 6762 6.7): echo ID + question, cap TTL at 10 s (lane L13a).
@@ -10677,7 +11011,7 @@ host_kernel_function(authz_time_sampling proc/process.cpp "bool ProcessInspectAu
 host_kernel_function(authz_time_sampling proc/process.cpp "bool ProcessCapsGrantLease" ats_process_grant_lease)
 host_kernel_function(authz_time_sampling proc/process.cpp "CapSet ProcessCapsDisableMask" ats_process_disable_mask)
 host_kernel_function(authz_time_sampling proc/process.cpp "CapSet ProcessCapsDropMask" ats_process_drop_mask)
-host_kernel_function(authz_time_sampling proc/process.cpp "i32 RecordFsWriteCheckLevel" ats_record_fs_write_level)
+host_kernel_function(authz_time_sampling proc/process.cpp "i32 RecordFsChangeCheckLevel" ats_record_fs_write_level)
 
 # LG-ramvol-vfs-quota: S12 (RamNode + symlink-target quota charging & caps),
 # S17/B21 (shrink zeroes partial last frame), B10 (node-id-pinned Linux RamVol
@@ -11391,6 +11725,15 @@ if(NOT MSVC)
     target_compile_options(test_dp_win32_ntdll PRIVATE ${_dp_win32_c_flags})
     add_test(NAME dp_win32_ntdll COMMAND test_dp_win32_ntdll)
 
+    # v-cve-win32: a PreviousState that is too small is reported as such by both advapi32 DLLs.
+    add_executable(test_win32_token_prev_small test_win32_token_prev_small.c)
+    target_compile_options(test_win32_token_prev_small PRIVATE ${_dp_win32_c_flags})
+    add_test(NAME win32_token_prev_small COMMAND test_win32_token_prev_small)
+    add_executable(test_win32_token_prev_small_32 test_win32_token_prev_small.c)
+    target_compile_definitions(test_win32_token_prev_small_32 PRIVATE TOKEN_TEST_32=1)
+    target_compile_options(test_win32_token_prev_small_32 PRIVATE ${_dp_win32_c_flags})
+    add_test(NAME win32_token_prev_small_32 COMMAND test_win32_token_prev_small_32)
+
     add_executable(test_ntdll_object_names test_ntdll_object_names.c)
     target_compile_options(test_ntdll_object_names PRIVATE ${_dp_win32_c_flags})
     add_test(NAME ntdll_object_names COMMAND test_ntdll_object_names)
@@ -11561,12 +11904,151 @@ endif()
 # verbatim from kernel/shell/shell_filesystem.cpp.
 add_host_test(shell_cat_foreign_rofs)
 target_compile_definitions(test_shell_cat_foreign_rofs PRIVATE DUETOS_HOST_TEST=1)
-host_kernel_function(shell_cat_foreign_rofs shell/shell_filesystem.cpp "bool CatMustEnd" scf_cat_must_end)
+host_kernel_function(shell_cat_foreign_rofs shell/shell_filesystem.cpp "ShellReadStatus VfsStreamNode" scf_stream_node)
+host_kernel_function(shell_cat_foreign_rofs shell/shell_fsio.cpp "ShellReadStatus ShellStreamFat32File" scf_stream_fat32_file)
 host_kernel_function(shell_cat_foreign_rofs shell/shell_filesystem.cpp "bool VfsCatNode" scf_vfs_cat_node)
 host_kernel_function(shell_cat_foreign_rofs shell/shell_fsio.cpp "bool ShellStreamFat32" scf_stream_fat32)
 host_kernel_function(shell_cat_foreign_rofs shell/shell_filesystem.cpp "void CmdFatcat" scf_cmd_fatcat)
 fuvm_extract_span(shell_cat_foreign_rofs shell/shell_wget.cpp "void WriteHex2Lower(u8 b)" "bool XxdChunkCb(const u8* data, u64 len, void* ctx)" scf_xxd_rows)
 host_kernel_function(shell_cat_foreign_rofs shell/shell_wget.cpp "bool XxdChunkCb" scf_xxd_chunk)
+
+# FL-1222-shell-512: no shell command acts on part of a file without saying so.
+# The commands and the readers under them, extracted verbatim, over a fake mount
+# table. A part that may not exist in a given design is extracted only if found.
+function(swf_span source begin_marker end_marker output)
+    set(path "${CMAKE_CURRENT_SOURCE_DIR}/../../kernel/${source}")
+    file(READ "${path}" contents)
+    string(FIND "${contents}" "${begin_marker}" start)
+    if(start LESS 0)
+        set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${path}")
+        file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/${output}.inc" CONTENT "\n")
+        target_include_directories(test_shell_whole_file PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
+    else()
+        fuvm_extract_span(shell_whole_file ${source} "${begin_marker}" "${end_marker}" ${output})
+    endif()
+endfunction()
+add_host_test(shell_whole_file)
+target_compile_definitions(test_shell_whole_file PRIVATE DUETOS_HOST_TEST=1)
+if(NOT MSVC)
+    target_compile_options(test_shell_whole_file PRIVATE -Wno-conversion -Wno-sign-conversion -Wno-unused-function)
+endif()
+target_sources(
+    test_shell_whole_file
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha256.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/util/crc32.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/shell/shell_pathutil.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/shell/shell_depth.cpp"
+)
+target_link_libraries(test_shell_whole_file PRIVATE Threads::Threads)
+host_kernel_function(shell_whole_file shell/shell_script.cpp "u32 ScriptSplitLines" swf_script_split)
+host_kernel_function(shell_whole_file shell/shell_fsio.cpp "u32 ReadFileToBuf" swf_read_file_to_buf)
+host_kernel_function(shell_whole_file shell/shell_fsio.cpp "bool ShellStreamFat32" swf_stream_fat32)
+host_kernel_function(shell_whole_file shell/shell_fsio.cpp "u32 SliceLines" swf_slice_lines)
+host_kernel_function_optional(shell_whole_file shell/shell_fsio.cpp "ShellReadStatus ShellStreamFat32File" swf_stream_fat32_file)
+host_kernel_function_optional(shell_whole_file shell/shell_fsio.cpp "ShellReadStatus ShellStreamFile" swf_stream_file)
+host_kernel_function_optional(shell_whole_file shell/shell_fsio.cpp "void ShellReportRead" swf_report_read)
+host_kernel_function_optional(shell_whole_file shell/shell_fsio.cpp "ShellFileBody::~ShellFileBody" swf_body_dtor)
+host_kernel_function_optional(shell_whole_file shell/shell_fsio.cpp "ShellAppend ShellFileBody::Append" swf_body_append)
+host_kernel_function_optional(shell_whole_file shell/shell_fsio.cpp "bool ShellFileBody::Load" swf_body_load)
+host_kernel_function_optional(shell_whole_file shell/shell_fsio.cpp "bool ShellPrintBytes" swf_print_bytes)
+host_kernel_function_optional(shell_whole_file shell/shell_fsio.cpp "ShellLineTable::~ShellLineTable" swf_table_dtor)
+host_kernel_function_optional(shell_whole_file shell/shell_fsio.cpp "bool ShellLineTable::Build" swf_table_build)
+host_kernel_function_optional(shell_whole_file shell/shell_filesystem.cpp "ShellReadStatus VfsStreamNode" swf_stream_node)
+host_kernel_function(shell_whole_file shell/shell_filesystem.cpp "u32 ParseLineCount" swf_line_count)
+host_kernel_function(shell_whole_file shell/shell_filesystem.cpp "bool SubstringPresent" swf_substring)
+host_kernel_function(shell_whole_file shell/shell_filesystem.cpp "int LineCompare" swf_line_compare)
+swf_span(shell/shell_filesystem.cpp "struct HeadCtx" "\n};" swf_head_ctx)
+host_kernel_function_optional(shell_whole_file shell/shell_filesystem.cpp "bool HeadChunkCb" swf_head_cb)
+host_kernel_function(shell_whole_file shell/shell_filesystem.cpp "void CmdHead" swf_cmd_head)
+host_kernel_function(shell_whole_file shell/shell_filesystem.cpp "void CmdSort" swf_cmd_sort)
+host_kernel_function(shell_whole_file shell/shell_filesystem.cpp "void CmdUniq" swf_cmd_uniq)
+swf_span(shell/shell_filesystem.cpp "struct GrepCtx" "\n};" swf_grep_ctx)
+host_kernel_function_optional(shell_whole_file shell/shell_filesystem.cpp "void GrepFlushLine" swf_grep_flush)
+host_kernel_function_optional(shell_whole_file shell/shell_filesystem.cpp "bool GrepChunkCb" swf_grep_cb)
+host_kernel_function(shell_whole_file shell/shell_filesystem.cpp "void CmdGrep" swf_cmd_grep)
+swf_span(shell/shell_utilities.cpp "static u32 Fnv1a32" "\n}" swf_fnv)
+host_kernel_function_optional(shell_whole_file shell/shell_utilities.cpp "bool ChecksumChunkCb" swf_checksum_cb)
+host_kernel_function(shell_whole_file shell/shell_utilities.cpp "void CmdChecksum" swf_cmd_checksum)
+host_kernel_function(shell_whole_file shell/shell_utilities.cpp "void CmdTac" swf_cmd_tac)
+host_kernel_function(shell_whole_file shell/shell_dispatch.cpp "void CmdSource" swf_cmd_source)
+host_kernel_function(shell_whole_file shell/shell_wget.cpp "void WriteHexLower" swf_hex_lower)
+swf_span(shell/shell_wget.cpp "struct Sha256StreamCtx" "\n};" swf_sha_ctx)
+host_kernel_function(shell_whole_file shell/shell_wget.cpp "bool Sha256ChunkCb" swf_sha_cb)
+host_kernel_function(shell_whole_file shell/shell_wget.cpp "void CmdSha256Sum" swf_cmd_sha)
+swf_span(shell/shell_wget.cpp "struct WcCtx" "\n};" swf_wc_ctx)
+host_kernel_function(shell_whole_file shell/shell_wget.cpp "void WcAccumulate" swf_wc_accumulate)
+host_kernel_function(shell_whole_file shell/shell_wget.cpp "bool WcChunkCb" swf_wc_cb)
+host_kernel_function(shell_whole_file shell/shell_wget.cpp "void CmdWc" swf_cmd_wc)
+host_kernel_function_optional(shell_whole_file shell/shell_wget.cpp "u8* ReadAnyFile" swf_read_any)
+swf_span(shell/shell_wget.cpp "struct CrcStreamCtx" "\n};" swf_crc_ctx)
+host_kernel_function(shell_whole_file shell/shell_wget.cpp "bool CrcChunkCb" swf_crc_cb)
+host_kernel_function(shell_whole_file shell/shell_wget.cpp "void CmdCrc32" swf_cmd_crc)
+host_kernel_function(shell_whole_file shell/shell_wget.cpp "void CmdCmp" swf_cmd_cmp)
+host_kernel_function(shell_whole_file shell/shell_filesystem.cpp "void CmdTail" swf_cmd_tail)
+swf_span(shell/shell_utilities.cpp "struct NlCtx" "\n};" swf_nl_ctx)
+host_kernel_function(shell_whole_file shell/shell_utilities.cpp "void NlNumber" swf_nl_number)
+host_kernel_function(shell_whole_file shell/shell_utilities.cpp "bool NlChunkCb" swf_nl_cb)
+host_kernel_function(shell_whole_file shell/shell_utilities.cpp "void CmdNl" swf_cmd_nl)
+host_kernel_function(shell_whole_file shell/shell_utilities.cpp "void CmdRev" swf_cmd_rev)
+host_kernel_function(shell_whole_file shell/shell_utilities.cpp "void CmdHexdump" swf_cmd_hexdump)
+host_kernel_function(shell_whole_file shell/shell_utilities.cpp "void CmdMan" swf_cmd_man)
+host_kernel_function(shell_whole_file shell/shell_extra.cpp "void CmdDu" swf_cmd_du)
+swf_span(shell/shell_wget.cpp "constexpr char kB64Alphabet" "\";" swf_b64_alphabet)
+host_kernel_function(shell_whole_file shell/shell_wget.cpp "i32 B64DecodeChar" swf_b64_char)
+host_kernel_function(shell_whole_file shell/shell_wget.cpp "u32 Base64Encode" swf_b64_encode)
+host_kernel_function(shell_whole_file shell/shell_wget.cpp "u32 Base64Decode" swf_b64_decode)
+host_kernel_function(shell_whole_file shell/shell_wget.cpp "void CmdBase64" swf_cmd_base64)
+host_kernel_function(shell_whole_file shell/shell_wget.cpp "void WriteHex2Lower" swf_hex2)
+host_kernel_function(shell_whole_file shell/shell_wget.cpp "void WriteHex8Lower" swf_hex8)
+host_kernel_function(shell_whole_file shell/shell_wget.cpp "void DumpXxdRow" swf_xxd_row)
+swf_span(shell/shell_wget.cpp "struct XxdStreamCtx" "\n};" swf_xxd_ctx)
+host_kernel_function(shell_whole_file shell/shell_wget.cpp "bool XxdChunkCb" swf_xxd_cb)
+host_kernel_function(shell_whole_file shell/shell_wget.cpp "void CmdXxd" swf_cmd_xxd)
+host_kernel_function(shell_whole_file shell/shell_wget.cpp "bool ContainsByte" swf_contains_byte)
+host_kernel_function(shell_whole_file shell/shell_wget.cpp "i32 IndexOfByte" swf_index_of_byte)
+host_kernel_function(shell_whole_file shell/shell_wget.cpp "void CmdTr" swf_cmd_tr)
+host_kernel_function(shell_whole_file shell/shell_wget.cpp "void CmdDd" swf_cmd_dd)
+host_kernel_function(shell_whole_file shell/shell_wget.cpp "void CmdTee" swf_cmd_tee)
+# Script block nesting is capped per chain (real shell_script.cpp).
+add_host_test(shell_script_depth)
+target_compile_definitions(test_shell_script_depth PRIVATE DUETOS_HOST_TEST=1)
+target_sources(
+    test_shell_script_depth
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/shell/shell_script.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/shell/shell_depth.cpp"
+)
+host_kernel_function(shell_script_depth shell/shell_interrupt.cpp "bool ShellInterruptRequested" ssd_interrupt_requested)
+host_kernel_function(shell_script_depth shell/shell_extra.cpp "void CmdPause" ssd_cmd_pause)
+# drsh ends a running command when its session stops or the peer closes.
+add_host_test(shell_drsh_stop)
+target_compile_definitions(test_shell_drsh_stop PRIVATE DUETOS_HOST_TEST=1)
+target_sources(test_shell_drsh_stop PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/shell/shell_depth.cpp")
+target_link_libraries(test_shell_drsh_stop PRIVATE Threads::Threads)
+host_kernel_function(shell_drsh_stop shell/shell_interrupt.cpp "bool ShellStopRequested" sds_stop_requested)
+fuvm_extract_span(shell_drsh_stop net/drsh/drsh_internal.h "struct DrshTransport" "\n};" sds_transport)
+fuvm_extract_span(shell_drsh_stop net/drsh/drsh_shell.cpp "struct RemoteStop" "\n};" sds_remote_stop)
+host_kernel_function(shell_drsh_stop net/drsh/drsh_shell.cpp "bool RemoteStopRequested" sds_remote_stop_fn)
+
+# FL-1223-drsh-fin: a closed client ends a running command, a half-closed one gets its result.
+add_host_test(drsh_fin_probe)
+target_compile_definitions(test_drsh_fin_probe PRIVATE DUETOS_HOST_TEST=1)
+target_sources(test_drsh_fin_probe PRIVATE
+    "${CMAKE_SOURCE_DIR}/../../kernel/net/drsh/drsh_auth.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/net/drsh/drsh_crypto.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/net/drsh/drsh_shell.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/net/drsh/drsh_transport.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/shell/shell_depth.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/crypto/p256.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/crypto/spake2plus.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/crypto/hkdf.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/crypto/aes.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/crypto/hmac.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/crypto/pbkdf2.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha1.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha256.cpp"
+)
 
 # FIX-dp-fat32-ntfs-route: file_route read-only mount enforcement (gm:s23:00),
 # canary/persistence + DuetFS inode canary tracking (gm:s23:01), and RamVol
@@ -11731,11 +12213,12 @@ if(NOT MSVC)
     )
     target_compile_options(test_dp_sec_pe_sched_bp PRIVATE -Wno-conversion -Wno-sign-conversion -Wno-shadow -Wno-unused-function -Wno-unused-variable)
 endif()
+fuvm_extract_span(dp_sec_pe_sched_bp loader/pe_loader.cpp "struct ForwarderBudget\n{" "    --budget.left;\n    return true;\n}" dp_sec_pe_resolve_budget)
 host_kernel_function(dp_sec_pe_sched_bp loader/pe_loader.cpp "bool TryResolveViaPreloadedDllsImpl" dp_sec_pe_resolve_name)
 fuvm_extract_span(
     dp_sec_pe_sched_bp
     loader/pe_loader.cpp
-    "bool TryResolveViaPreloadedDllsByOrdinalImpl(const char* dll_name, u32 ordinal, const DllImage* dlls, u64 count,\n                                             u32 depth, u64* out_va)\n{"
+    "bool TryResolveViaPreloadedDllsByOrdinalImpl(const char* dll_name, u32 ordinal, const DllImage* dlls, u64 count,\n                                             u32 depth, ForwarderBudget& budget, u64* out_va)\n{"
     "    const char* canon = CanonicalizeDllAlias(dll_name);\n    if (canon != nullptr && canon != dll_name)\n        return try_target(canon);\n    return false;\n}"
     dp_sec_pe_resolve_ord
 )
@@ -11818,6 +12301,7 @@ fuvm_extract_span(
 )
 host_kernel_function(dp_sec_win32_cfg_input subsystems/win32/window_syscall.cpp "void DoGdiBitBlt" dp_sec_win_bitblt)
 host_kernel_function(dp_sec_win32_cfg_input subsystems/win32/window_syscall.cpp "void DoWinGetKeyState" dp_sec_win_get_keystate)
+host_kernel_function(dp_sec_win32_cfg_input subsystems/win32/window_syscall.cpp "bool CallerMayUseInputLocked" dp_sec_win_caller_may)
 fuvm_extract_span(
     dp_sec_win32_cfg_input
     core/boot_tasks.cpp
@@ -11827,6 +12311,18 @@ fuvm_extract_span(
 )
 host_kernel_function(dp_sec_win32_cfg_input core/boot_tasks.cpp "void PostKeyUpLocked" dp_sec_boot_key_up)
 host_kernel_function(dp_sec_win32_cfg_input core/boot_tasks.cpp "void LetGoWindowKeysLocked" dp_sec_boot_keys_let_go)
+host_kernel_function(dp_sec_win32_cfg_input core/boot_tasks.cpp "void LetGoWindowKeys" dp_sec_boot_keys_let_go_all)
+fuvm_extract_span(
+    dp_sec_win32_cfg_input
+    core/boot_tasks.cpp
+    "        if (ev.code == kKeySecureAttention)"
+    "        // Per-event diagnostic (DEBUG-gated)"
+    dp_sec_boot_secure_attention
+)
+host_kernel_function(dp_sec_win32_cfg_input drivers/video/widget.cpp "void WindowInputTrackKey" dp_sec_track_key)
+host_kernel_function(dp_sec_win32_cfg_input drivers/video/widget.cpp "void WindowInputReleaseAllKeys" dp_sec_release_all_keys)
+host_kernel_function(dp_sec_win32_cfg_input drivers/video/widget.cpp "bool WindowKeyIsDown" dp_sec_key_is_down)
+host_kernel_function(dp_sec_win32_cfg_input drivers/video/widget.cpp "bool WindowKeyIsOverlays" dp_sec_key_is_overlays)
 
 add_test(
     NAME dp_sec_core_diag_contract
@@ -12056,6 +12552,7 @@ host_kernel_function(win_timer_loop drivers/video/widget.cpp "bool WindowAnimate
 host_kernel_function(win_timer_loop drivers/video/widget.cpp "bool AnyWindowAnimating" wtl_any_animating)
 host_kernel_function(win_timer_loop drivers/video/widget.cpp "bool WindowAnimateAdvance" wtl_animate_advance)
 host_kernel_function(win_timer_loop drivers/video/widget.cpp "void CompositorUnlock" wtl_unlock)
+host_kernel_function(win_timer_loop drivers/video/widget.cpp "void CompositorUnlockOnly" wtl_unlock_only)
 host_kernel_function(win_timer_loop drivers/video/widget.cpp "bool CaretLiveRect" wtl_caret_live_rect)
 host_kernel_function(win_timer_loop drivers/video/widget.cpp "void CaretComposePaint" wtl_caret_compose_paint)
 host_kernel_function(win_timer_loop drivers/video/widget.cpp "bool CaretFlipDirect" wtl_caret_flip_direct)
@@ -12650,6 +13147,17 @@ host_kernel_function(shell_overlay_guard drivers/video/widget.cpp "void WidgetTo
 # fx-shell review: a path chosen in the start menu or the Quick Launcher is split into the folder names Files walks
 # (kernel/apps/files_path.h); anything the breadcrumb cannot hold exactly is refused. The walk is the kernel's own
 # FilesOpenPath and its helpers, run over a fake volume served through duetfs_readdir.
+# Listing a DuetFS directory: few large pages, because every page checks the whole directory.
+add_host_test(duetfs_listing_calls)
+target_compile_definitions(test_duetfs_listing_calls PRIVATE DUETOS_HOST_TEST=1)
+host_kernel_function(duetfs_listing_calls fs/dir_snapshot.cpp "i64 SnapshotDuetFs" dlc_snapshot_duetfs)
+host_kernel_function(duetfs_listing_calls fs/mount.cpp "void StrCopyCapped" dlc_str_copy)
+host_kernel_function(duetfs_listing_calls fs/mount.cpp "bool CopyBoundedSubpath" dlc_copy_bounded)
+host_kernel_function(duetfs_listing_calls fs/mount.cpp "bool DuetFsLookupFromNode" dlc_duetfs_lookup_from_node)
+host_kernel_function(duetfs_listing_calls shell/shell_filesystem.cpp "bool SubstringPresent" dlc_substring_present)
+host_kernel_function(duetfs_listing_calls shell/shell_filesystem.cpp "void VfsLsDir" dlc_vfs_ls_dir)
+host_kernel_function(duetfs_listing_calls shell/shell_filesystem.cpp "bool FindDuetFs" dlc_find_duetfs)
+
 add_host_test(files_open_path)
 host_kernel_function(files_open_path apps/files.cpp "void RescanDuetFs" fop_rescan_duetfs)
 host_kernel_function(files_open_path apps/files.cpp "void EnterDriveRoot" fop_enter_drive_root)
@@ -13164,6 +13672,49 @@ target_sources(
 )
 target_link_libraries(test_vk_draw_scope PRIVATE Threads::Threads)
 
+# w-gl-vk: small golden pictures. The shipping vulkan-1.dll source calls
+# DoVkCall, which drives the in-kernel ICD. Off MSVC because the DLL source uses
+# GNU attributes.
+set(VK_ICD_SOURCES
+    "${CMAKE_SOURCE_DIR}/../../kernel/subsystems/graphics/graphics_vk.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/subsystems/graphics/graphics_vk_commands.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/subsystems/graphics/graphics_vk_depth.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/subsystems/graphics/graphics_vk_descriptors.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/subsystems/graphics/graphics_vk_misc.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/subsystems/graphics/graphics_vk_raster.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/subsystems/graphics/graphics_vk_shaderraster.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/subsystems/graphics/graphics_vk_spirv_parse.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/subsystems/graphics/graphics_vk_spirv_exec.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/subsystems/graphics/graphics_vk_wsi.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/subsystems/graphics/vk_depth_rt.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/util/soft_float.cpp"
+)
+if(NOT MSVC)
+    add_host_test(vulkan_program_pixels)
+    target_compile_definitions(
+        test_vulkan_program_pixels PRIVATE DUETOS_HOST_TEST=1 DUETOS_VK_REPLAY_WORK_PER_SUBMIT=0x400000
+    )
+    target_sources(
+        test_vulkan_program_pixels
+        PRIVATE ${VK_ICD_SOURCES} "${CMAKE_SOURCE_DIR}/../../kernel/syscall/syscall_vk.cpp" vulkan_1_host.c
+    )
+    set_source_files_properties(vulkan_1_host.c PROPERTIES COMPILE_OPTIONS "-w")
+    target_link_libraries(test_vulkan_program_pixels PRIVATE Threads::Threads)
+endif()
+
+# w-gl-vk: the scratch memory and the image lookups of a shaded draw are per
+# draw, not per pixel.
+add_host_test(vk_draw_arena)
+target_compile_definitions(test_vk_draw_arena PRIVATE DUETOS_HOST_TEST=1)
+target_sources(test_vk_draw_arena PRIVATE ${VK_ICD_SOURCES})
+target_link_libraries(test_vk_draw_arena PRIVATE Threads::Threads)
+
+# w-gl-vk: a command pool owns its command buffers.
+add_host_test(vk_command_pools)
+target_compile_definitions(test_vk_command_pools PRIVATE DUETOS_HOST_TEST=1)
+target_sources(test_vk_command_pools PRIVATE ${VK_ICD_SOURCES})
+target_link_libraries(test_vk_command_pools PRIVATE Threads::Threads)
+
 # s-draw-scope: the console line of a message box.
 add_host_test(win_msgbox_console)
 target_compile_definitions(test_win_msgbox_console PRIVATE DUETOS_HOST_TEST=1)
@@ -13221,7 +13772,8 @@ fuvm_extract_span(
 )
 # The production address_space.cpp on the hosted frame allocator and heap (host_mm_world above).
 function(host_as_world name)
-    host_mm_world(${name} frame_allocator.cpp kheap.cpp slab.cpp address_space.cpp)
+    # reclaim.cpp: page tables reclaim before they give up (AllocateTable).
+    host_mm_world(${name} frame_allocator.cpp kheap.cpp slab.cpp address_space.cpp reclaim.cpp)
     target_sources(test_${name} PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/sched/task_irq_window.cpp")
     target_compile_options(test_${name} PRIVATE "SHELL:-include ${CMAKE_CURRENT_SOURCE_DIR}/mm_as_cpu_shim.h")
 endfunction()
@@ -13464,6 +14016,8 @@ endif()
 # Bold text on the 8x8 themes: ChromeTextDraw's second pass must not erase the
 # first. The function is lifted out of chrome_text.cpp and paints into a buffer.
 add_host_test(chrome_text_bold)
+fuvm_extract_span(chrome_text_bold drivers/video/chrome_text.cpp "constexpr u32 kBitmapCutBytes = 256;" "\n}" ctb_bitmap_cut)
+host_kernel_function(chrome_text_bold drivers/video/chrome_text.cpp "void DrawImpl" ctb_draw_impl)
 host_kernel_function(chrome_text_bold drivers/video/chrome_text.cpp "void ChromeTextDraw" ctb_draw)
 
 # fx-toolbar-launcher: an app's window is titled as the launcher lists the app
@@ -13713,6 +14267,7 @@ add_host_test(security_event_dump)
 target_compile_definitions(test_security_event_dump PRIVATE DUETOS_HOST_TEST=1)
 target_sources(test_security_event_dump PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/security/event_ring.cpp")
 host_kernel_function(security_event_dump shell/shell_security.cpp "void CmdSecEvents" sed_cmd_secevents)
+host_kernel_function(security_event_dump shell/shell_security.cpp "void CmdCaplog" sed_cmd_caplog)
 
 # fx-theme-restore: a theme read back from SESSION.CFG (or named again in the
 # shell) is published to every surface that keeps its own colours. Real
@@ -13790,6 +14345,10 @@ host_kernel_function(sched_enumerate sched/sched.cpp "void SchedEnumerate" sched
 
 # A JS String value never wraps a failed allocation (kernel/web).
 add_test(NAME js_string_producer_contract COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/../../tools/test/test-js-string-producer-contract.py")
+
+# CI installs packages through one script, without the recommendations that a slow mirror turned into killed jobs.
+add_test(NAME ci_apt_install_contract COMMAND ${Python3_EXECUTABLE} "${CMAKE_SOURCE_DIR}/../../tools/test/test-ci-apt-install-contract.py")
+add_test(NAME boot_flavor_reader COMMAND ${Python3_EXECUTABLE} "${CMAKE_SOURCE_DIR}/../../tools/test/test-boot-flavor-reader.py")
 
 # n-usb-smokes: the QEMU smokes take values only out of finished log lines.
 add_test(NAME guest_log_reading_contract COMMAND ${Python3_EXECUTABLE} "${CMAKE_SOURCE_DIR}/../../tools/test/test-guest-log-reading-contract.py")
@@ -14216,9 +14775,15 @@ host_kernel_function(shell_child_wait shell/shell_dispatch.cpp "void KillPipelin
 host_kernel_function(shell_child_wait shell/shell_dispatch.cpp "bool DrainPipeToBufferOrConsole" shell_drain_pipe)
 host_kernel_function(shell_child_wait shell/shell_dispatch.cpp "void WaitForPipelineChildren" shell_wait_children)
 host_kernel_function(shell_child_wait shell/shell_dispatch.cpp "i32 ShellDrainAndWaitChild" shell_drain_and_wait)
+# w-gl-vk: both opengl32.dll builds export the OpenGL 1.1 API.
+add_test(NAME gl11_exports_contract COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/../../tools/test/test-gl11-exports-contract.py")
+
 # d-d3d: the shipping DirectX / OpenGL DLL sources compiled as C against dx_host_env.h, which replaces only their int-0x80 wrappers. Off MSVC because the sources use GNU attributes.
 if(NOT MSVC)
-    foreach(_dd3d d3d11_vk_tape gl_pixel_formats32 gl_pixel_formats64 d3d11_texture_storage d3d11_rendered_copy dx_present_crop d3d11_hidden_depth dxbc_opcodes)
+    foreach(_dd3d d3d11_vk_tape gl_pixel_formats32 gl_pixel_formats64 gl_long_primitives32 gl_long_primitives64 gl_current_thread32 gl_current_thread64 gl_display_lists32 gl_display_lists64
+                   d3d11_texture_storage d3d11_rendered_copy dx_present_crop d3d11_hidden_depth dxbc_opcodes
+                   dxbc_signature_link d3d11_vertex_input dxbc_predecode d3d9_depth_texture vk_clear_colour
+                   d3d_odd_colours dxbc_random_programs)
         add_executable(test_${_dd3d} test_${_dd3d}.c)
         target_compile_options(
             test_${_dd3d}
@@ -14226,7 +14791,15 @@ if(NOT MSVC)
                     -Wno-unused-function -Wno-unused-variable -Wno-pointer-to-int-cast -Wno-int-to-pointer-cast
                     -Wno-unused-parameter -Wno-missing-field-initializers
         )
+        if(DUETOS_HOST_TESTS_SANITIZERS) # a colour, depth or LOD off its range is a program's to give; not in `undefined`
+            target_compile_options(test_${_dd3d} PRIVATE -fsanitize=float-cast-overflow
+                                                         -fno-sanitize-recover=float-cast-overflow)
+            target_link_options(test_${_dd3d} PRIVATE -fsanitize=float-cast-overflow)
+        endif()
         add_test(NAME ${_dd3d} COMMAND test_${_dd3d})
+    endforeach()
+    foreach(_glt gl_current_thread32 gl_current_thread64 gl_display_lists32 gl_display_lists64)
+        target_link_libraries(test_${_glt} PRIVATE Threads::Threads)
     endforeach()
 endif()
 
@@ -14349,6 +14922,7 @@ host_kernel_function_optional(browser_address_bar apps/browser.cpp "bool BarName
 host_kernel_function(browser_address_bar apps/browser.cpp "ParsedUrl ParseUrl" ab_parse_url)
 host_kernel_function(browser_address_bar apps/browser.cpp "bool BookmarkContains" ab_bookmark_contains)
 host_kernel_function(browser_address_bar apps/browser.cpp "void BookmarkCurrent" ab_bookmark_current)
+host_kernel_function_optional(browser_address_bar apps/browser.cpp "bool PageHearsKeys" ab_page_hears_keys)
 host_kernel_function(browser_address_bar apps/browser.cpp "BrowserKeyState CurrentKeyState" ab_current_key_state)
 host_kernel_function(browser_address_bar apps/browser.cpp "bool ShowStartPage" ab_show_start_page)
 host_kernel_function(browser_address_bar apps/browser.cpp "bool BrowserFeedChar" ab_feed_char)
@@ -14574,6 +15148,8 @@ if(UNIX)
     target_link_libraries(test_web_js_native_stack PRIVATE Threads::Threads)
 endif()
 add_test(NAME js_engine_stack_contract COMMAND ${Python3_EXECUTABLE} "${CMAKE_SOURCE_DIR}/../../tools/test/test-js-engine-stack-contract.py")
+# v-ci: the report that those margins cite keeps two functions of one name apart.
+add_test(NAME native_recursion_report_contract COMMAND ${Python3_EXECUTABLE} "${CMAKE_SOURCE_DIR}/../../tools/test/test-native-recursion-report-contract.py")
 # What indexing a non-ASCII string costs a page script.
 add_host_test(web_js_string_index)
 target_sources(test_web_js_string_index PRIVATE ${DUETOS_HOST_WEB_JS_SOURCES})
@@ -14699,6 +15275,7 @@ host_kernel_function(shell_local_interrupt drivers/input/ps2kbd.cpp "KeyEvent Re
 host_kernel_function(shell_local_interrupt drivers/input/ps2kbd.cpp "KeyEvent Ps2KeyboardReadEvent" sli_read_event)
 host_kernel_function(shell_local_interrupt drivers/input/ps2kbd.cpp "void KeyboardInjectEvent" sli_inject_event)
 host_kernel_function(shell_local_interrupt drivers/input/ps2kbd.cpp "bool KeyboardLookAhead" sli_look_ahead)
+host_kernel_function(shell_local_interrupt drivers/input/ps2kbd.cpp "Ps2Stats Ps2KeyboardStats" sli_stats)
 host_kernel_function(shell_local_interrupt drivers/input/ps2kbd.cpp "void KeyboardUnreadEvent" sli_unread_event)
 target_compile_definitions(test_shell_local_interrupt PRIVATE DUETOS_HOST_TEST=1)
 target_sources(test_shell_local_interrupt PRIVATE
@@ -14723,7 +15300,7 @@ target_sources(test_shell_pipeline_interrupt PRIVATE
     "${CMAKE_SOURCE_DIR}/../../kernel/shell/shell_interrupt.cpp"
     "${CMAKE_SOURCE_DIR}/../../kernel/drivers/video/console_capture.cpp"
 )
-fuvm_extract_span(shell_pipeline_interrupt shell/shell_dispatch.cpp "constexpr u32 kMaxPipelineStages = 8;" "char capture_buf[duetos::fs::kTmpFsContentMax];\n};" spi_scratch)
+fuvm_extract_span(shell_pipeline_interrupt shell/shell_dispatch.cpp "constexpr u32 kMaxPipelineStages = 8;" "char capture_buf[duetos::fs::kTmpFsPrivateContentMax + 2];\n};" spi_scratch)
 host_kernel_function(shell_pipeline_interrupt shell/shell_dispatch.cpp "u32 Tokenize" spi_tokenize)
 host_kernel_function(shell_pipeline_interrupt shell/shell_dispatch.cpp "void ExpandStageAlias" spi_expand_alias)
 host_kernel_function(shell_pipeline_interrupt shell/shell_dispatch.cpp "void FormatShellLastExit" spi_format_exit)
@@ -14732,6 +15309,7 @@ host_kernel_function(shell_pipeline_interrupt shell/shell_dispatch.cpp "void Kil
 host_kernel_function(shell_pipeline_interrupt shell/shell_dispatch.cpp "bool DrainPipeToBufferOrConsole" spi_drain)
 host_kernel_function(shell_pipeline_interrupt shell/shell_dispatch.cpp "void WaitForPipelineChildren" spi_wait)
 host_kernel_function(shell_pipeline_interrupt shell/shell_dispatch.cpp "void ExecuteMultiAbiPipeline" spi_execute)
+host_kernel_function(shell_pipeline_interrupt shell/shell_extra.cpp "void CmdScript" spi_cmd_script)
 
 # n-audit-screen: the whole shipped framebuffer.cpp over exact-size surfaces
 # (framebuffer_surface_fixture.h), with the shipped DesktopCompose and image
@@ -15026,3 +15604,604 @@ host_kernel_function(shell_wget_transfer shell/shell_wget.cpp "void MkdirParents
 fuvm_extract_span(shell_wget_transfer shell/shell_wget.cpp "void WriteLocation(" "    ShellSetExit(0);\n}" wget_xfer_finish)
 host_kernel_function(shell_wget_transfer shell/shell_wget.cpp "void DoHttpsFetch" wget_xfer_https)
 host_kernel_function(shell_wget_transfer shell/shell_wget.cpp "void CmdWget" wget_xfer_cmd)
+
+# ShellStopRequested asks the chain's stop hook, so every test linking
+# shell_interrupt.cpp links the chain table too.
+foreach(interrupt_test shell_local_interrupt serial_input_interrupt shell_pipeline_interrupt w3s_e2_shell)
+    target_sources(test_${interrupt_test} PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/shell/shell_depth.cpp")
+endforeach()
+# b1-launch-time: launch phase clock (proc/launch_timing.h).
+add_host_test(launch_timing)
+# b1-launch-time: which built-in DLLs a launch maps (proc/dll_preload_policy.h).
+add_host_test(dll_preload_policy)
+target_sources(test_dll_preload_policy PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/loader/apiset_static.cpp")
+host_kernel_function(dll_preload_policy loader/pe_loader.cpp "u64 FindPreloadedDllBaseForDelayHmod" dll_preload_policy_delay_hmod)
+# b1-launch-time: a dependency named by its API set, against the real contract table.
+target_sources(test_runtime_dll_lifecycle PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/loader/apiset_static.cpp")
+# b1-launch-time: export lookups use the header shape kept by PeParseExports.
+add_host_test(pe_exports_shape)
+target_sources(test_pe_exports_shape PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/loader/pe_exports.cpp")
+# b1-launch-time: a launched image is hashed once. Uses GNU assembler syntax to
+# stand in for the linker script's .rodata bounds.
+if(NOT MSVC)
+    add_host_test(loader_single_hash)
+    target_sources(
+        test_loader_single_hash
+        PRIVATE
+            "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha256.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/loader/builtin_image.cpp"
+    )
+    target_compile_options(test_loader_single_hash PRIVATE -Wno-conversion -Wno-sign-conversion -Wno-shadow)
+    host_kernel_function(loader_single_hash loader/pe_loader.cpp "bool MapSectionsStream" loader_single_hash_map)
+    host_kernel_function(loader_single_hash loader/pe_loader.cpp "bool MapStreamThenAdmit" loader_single_hash_admit)
+endif()
+# b1-launch-time: a crash in a boot log fails every tool that reads boot logs.
+find_package(Python3 COMPONENTS Interpreter REQUIRED)
+add_test(NAME boot_log_crash_filter_contract
+    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/../../tools/test/test-boot-log-crash-filter-contract.py")
+# b1-launch-time: side-by-side DLL lookup and file cache, the real loader/sxs_dll.cpp.
+add_host_test(sxs_dll)
+target_sources(test_sxs_dll PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/loader/sxs_dll.cpp")
+host_kernel_function(sxs_dll syscall/syscall.cpp "void DiscardStagedDlls" sxs_dll_discard_staged)
+host_kernel_function(sxs_dll syscall/syscall.cpp "u64 StageBuiltinDll" sxs_dll_stage_builtin)
+
+# A zeroed spinlock has no owner: CPU 0 must not mistake another CPU's first acquisition for its own.
+add_host_test(spinlock_unowned_init)
+target_link_libraries(test_spinlock_unowned_init PRIVATE Threads::Threads)
+host_kernel_function(spinlock_unowned_init sync/spinlock.cpp "inline bool LockIsHeld" sui_held)
+host_kernel_function(spinlock_unowned_init sync/spinlock.cpp "inline bool HeldBySelf" sui_held_by_self)
+host_kernel_function(spinlock_unowned_init sync/spinlock.cpp "IrqFlags SpinLockAcquire" sui_acquire)
+host_kernel_function(spinlock_unowned_init sync/spinlock.cpp "void SpinLockRelease" sui_release)
+host_kernel_function(spinlock_unowned_init sync/spinlock.cpp "core::Result<IrqFlags> TryAcquireImpl" sui_try_impl)
+host_kernel_function(spinlock_unowned_init sync/spinlock.cpp "core::Result<IrqFlags> SpinLockTryAcquire" sui_try)
+
+# Its rmdir test runs a second CPU on a thread.
+target_link_libraries(test_linux_cgroup_rt_wave22 PRIVATE Threads::Threads)
+# A native or Win32 spawn keeps the child in its creator's cgroup (the shared last step of the spawn paths).
+host_kernel_function(linux_cgroup_rt_wave22 proc/spawn.cpp "bool SpawnCallerCgroupAllowsChild" lcr_spawn_allows)
+host_kernel_function(linux_cgroup_rt_wave22 proc/spawn.cpp "sched::TaskCreateResult SpawnPublishPrimaryTask" lcr_spawn_publish)
+
+# The SYS_READ and SYS_STAT cases, compiled verbatim: /proc diagnostic nodes need kCapDiag, paths are escaped in the log.
+add_host_test(native_fs_path_syscalls)
+target_compile_definitions(test_native_fs_path_syscalls PRIVATE DUETOS_HOST_TEST=1)
+fuvm_extract_case(native_fs_path_syscalls SYS_READ nfp_sys_read)
+fuvm_extract_case(native_fs_path_syscalls SYS_STAT nfp_sys_stat)
+
+# ElfAdmit, lifted: what can refuse an ELF before execve gives up the caller's image.
+add_host_test(elf_admission)
+target_compile_definitions(test_elf_admission PRIVATE DUETOS_HOST_TEST=1)
+fuvm_extract_span(elf_admission loader/elf_loader.cpp "constexpr u64 kMaxSegmentSpanBytes = " "constexpr u64 kMaxStackPages = 512;" ead_limits)
+fuvm_extract_span(elf_admission loader/elf_loader.cpp "struct MinVaddrCtx" "// Format and W^X for one image" ead_layout)
+host_kernel_function(elf_admission loader/elf_loader.cpp "ElfAdmitStatus AdmitImageFormat" ead_admit_image_format)
+host_kernel_function(elf_admission loader/elf_loader.cpp "ElfAdmitStatus ElfAdmit" ead_elf_admit)
+# Both execve paths ask ElfAdmit before they tear the caller's image down.
+add_test(NAME execve_admission_order_contract COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/../../tools/test/test-execve-admission-order-contract.py")
+
+# tidy-3: a program's or a DLL's name cannot forge a field or a line of the launch log.
+add_host_test(launch_log_names)
+fuvm_extract_span(launch_log_names proc/spawn.cpp "struct PendingLaunch" "\n};" lln_pending_launch)
+fuvm_extract_span(launch_log_names proc/spawn.cpp "struct LaunchLine" "\n};" lln_launch_line)
+host_kernel_function(launch_log_names proc/spawn.cpp "void ReportFirstRing3Entry" lln_first_entry)
+host_kernel_function(launch_log_names proc/spawn.cpp "void ReportLaunchSlots" lln_slots)
+
+# Lane b1-power-audio: power snapshot cache, power events, chipset watchdog.
+add_host_test(power_snapshot_cache)
+target_compile_definitions(test_power_snapshot_cache PRIVATE DUETOS_HOST_TEST=1)
+target_sources(test_power_snapshot_cache PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/drivers/power/power.cpp")
+target_link_libraries(test_power_snapshot_cache PRIVATE Threads::Threads)
+add_host_test(power_event_actions)
+target_compile_definitions(test_power_event_actions PRIVATE DUETOS_HOST_TEST=1)
+target_sources(
+    test_hda_audible_path
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/audio/hda.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/audio/hda_hdmi.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/audio/hda_pcm.cpp"
+)
+target_link_libraries(test_hda_audible_path PRIVATE Threads::Threads)
+add_host_test(chipset_watchdog)
+target_compile_definitions(test_chipset_watchdog PRIVATE DUETOS_HOST_TEST=1)
+host_kernel_function(chipset_watchdog drivers/watchdog/watchdog.cpp "bool FindHardware" cw_find_hardware)
+fuvm_extract_span(chipset_watchdog drivers/watchdog/watchdog.cpp "enum State : u32" "};" cw_state_enum)
+host_kernel_function(chipset_watchdog drivers/watchdog/watchdog.cpp "void ReloadNote" cw_reload_note)
+host_kernel_function(chipset_watchdog drivers/watchdog/watchdog.cpp "u64 ReadMaxReloadGapMs" cw_read_gap)
+host_kernel_function(chipset_watchdog drivers/watchdog/watchdog.cpp "void WatchdogPanicDone" cw_panic_done)
+host_kernel_function(chipset_watchdog drivers/watchdog/watchdog.cpp "bool WatchdogResetsAfterPanic" cw_resets_after)
+host_kernel_function(chipset_watchdog drivers/watchdog/watchdog.cpp "void WatchdogTick" cw_tick)
+host_kernel_function(chipset_watchdog drivers/watchdog/watchdog.cpp "bool Arm" cw_arm)
+host_kernel_function(chipset_watchdog drivers/watchdog/watchdog.cpp "power::SuspendVerdict SuspendPrepare" cw_suspend_prepare)
+host_kernel_function(chipset_watchdog drivers/watchdog/watchdog.cpp "void SuspendResume" cw_suspend_resume)
+host_kernel_function(chipset_watchdog drivers/watchdog/watchdog.cpp "void WatchdogInit" cw_init)
+host_kernel_function(chipset_watchdog drivers/watchdog/watchdog.cpp "void WatchdogPet" cw_pet)
+host_kernel_function(chipset_watchdog drivers/watchdog/watchdog.cpp "void WatchdogDisarm" cw_disarm)
+host_kernel_function(chipset_watchdog drivers/watchdog/watchdog.cpp "void WatchdogPause" cw_pause)
+# The endings of a panic outside core::Panic, and the key that its screen asks for.
+if(NOT MSVC) # privileged instructions are caught with POSIX signals
+    add_host_test(panic_endings)
+    target_link_libraries(test_panic_endings PRIVATE Threads::Threads)
+    host_kernel_function(panic_endings arch/x86_64/traps.cpp "bool PanicInProgress" pe_in_progress)
+    host_kernel_function(panic_endings arch/x86_64/traps.cpp "bool PanicInProgressMark" pe_mark)
+    host_kernel_function(panic_endings arch/x86_64/traps.cpp "bool PanicOwnedByThisCpu" pe_owned)
+    host_kernel_function(panic_endings arch/x86_64/traps.cpp "void HaltOnRecursiveFault" pe_recursive_fault)
+    fuvm_extract_span(panic_endings arch/x86_64/traps.cpp
+        "if (frame->vector == 8)" "// Kernel-stack guard-page hit." pe_double_fault)
+    fuvm_extract_span(panic_endings arch/x86_64/traps.cpp
+        "const bool kmode = (frame->cs & 3) == 0;" "// DIAG: capture the interrupted kernel-mode RIP" pe_wild_rip)
+    fuvm_extract_span(panic_endings arch/x86_64/traps.cpp
+        "// Cross-CPU panic broadcast (or any unclaimed NMI)." "// #DF (Double Fault, vector 8)." pe_nmi_halt)
+    fuvm_extract_span(panic_endings drivers/watchdog/watchdog.cpp "enum State : u32" "};" pe_state_enum)
+    host_kernel_function(panic_endings drivers/watchdog/watchdog.cpp "void WatchdogPanicDone" pe_panic_done)
+    host_kernel_function(panic_endings diag/panic_wait.cpp "void PanicWaitForDebugger" pe_wait)
+endif()
+add_host_test(panic_screen_key)
+host_kernel_function(panic_screen_key diag/bsod.cpp "bool Read8042Byte" psk_read_byte)
+host_kernel_function(panic_screen_key diag/bsod.cpp "[[noreturn]] void WaitForKeyAndReset" psk_wait)
+host_kernel_function(panic_screen_key diag/bsod.cpp "void BsodWaitForKey" psk_wait_for_key)
+host_kernel_function(panic_screen_key diag/bsod.cpp "const char* FooterText" psk_footer)
+add_host_test(lid_lock)
+host_kernel_function(lid_lock env/power_actions.cpp "bool LockForLid" ll_lock_for_lid)
+add_host_test(tpm_after_shutdown)
+target_compile_definitions(test_tpm_after_shutdown PRIVATE DUETOS_HOST_TEST=1)
+host_kernel_function(tpm_after_shutdown drivers/tpm/tpm.cpp "Result<u32> Transact" tas_transact)
+host_kernel_function(tpm_after_shutdown drivers/tpm/tpm.cpp "void TpmShutdownThread" tas_shutdown_thread)
+# The TCO's bases from the LPC bridge are believed only when they fit the machine.
+add_host_test(watchdog_map_tco)
+fuvm_extract_span(watchdog_map_tco drivers/watchdog/watchdog.cpp "constexpr u8 kPciCommand" "// from PMBASE\n" wmt_constants)
+host_kernel_function(watchdog_map_tco drivers/watchdog/watchdog.cpp "bool MapTco" wmt_map_tco)
+# A power button press is judged by when it happened, not by when it is drained.
+add_host_test(power_button_wake)
+host_kernel_function(power_button_wake env/power_actions.cpp "void NoteWakePass" pbw_note_wake)
+host_kernel_function(power_button_wake env/power_actions.cpp "power::SuspendVerdict SleepBegins" pbw_sleep_begins)
+host_kernel_function(power_button_wake env/power_actions.cpp "void SleepEnded" pbw_sleep_ended)
+host_kernel_function(power_button_wake env/power_actions.cpp "void PowerButtonPressed" pbw_pressed)
+# Sleep hooks registered from several tasks at once all land in the table.
+add_host_test(suspend_register_race)
+target_link_libraries(test_suspend_register_race PRIVATE Threads::Threads)
+fuvm_extract_span(suspend_register_race power/suspend.cpp "constexpr u32 kMaxParticipants" "constinit u32 g_veto_count = 0;\n" srr_tables)
+host_kernel_function(suspend_register_race power/suspend.cpp "bool PowerSuspendRegister" srr_register)
+if(NOT MSVC)
+    add_test(NAME watchdog_smoke_time_limit COMMAND ${Python3_EXECUTABLE} "${CMAKE_SOURCE_DIR}/../../tools/test/test-watchdog-smoke-time-limit.py")
+    add_test(NAME acpi_battery_smoke_sampling COMMAND ${Python3_EXECUTABLE} "${CMAKE_SOURCE_DIR}/../../tools/test/test-acpi-battery-smoke-sampling.py")
+endif()
+
+# b1-install: the real installer.cpp + boot_slot.cpp over an in-memory disk
+# (installer_host_world.h): what is refused before the first write.
+foreach(_b1_installer_test installer_no_kernel_refused installer_target_refused)
+    add_host_test(${_b1_installer_test})
+    target_compile_definitions(test_${_b1_installer_test} PRIVATE DUETOS_HOST_TEST=1)
+    target_sources(
+        test_${_b1_installer_test}
+        PRIVATE
+            "${CMAKE_SOURCE_DIR}/../../kernel/fs/installer.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/fs/boot_slot.cpp"
+    )
+endforeach()
+# b1-install: disk list / confirmation rules and progress / result text (pure headers).
+add_host_test(installer_plan)
+add_host_test(installer_report_text)
+# b1-install: the real formatter on a sparse 500 GB disk (batched FAT writes).
+add_host_test(fat32_format_large)
+target_compile_definitions(test_fat32_format_large PRIVATE DUETOS_HOST_TEST=1 DUETOS_KDBG_OFF=1)
+target_sources(
+    test_fat32_format_large
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32_dir.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32_lookup.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32_read.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32_write.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32_create.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32_format.cpp"
+)
+target_link_libraries(test_fat32_format_large PRIVATE Threads::Threads)
+add_test(
+    NAME doc_qemu_command_contract
+    COMMAND Python3::Interpreter -B
+            "${CMAKE_SOURCE_DIR}/../../tools/test/test-doc-qemu-command-contract.py"
+)
+# b1-install: `mount -t` rows whose mount an install took away.
+add_host_test(mount_attach_stale)
+target_compile_definitions(test_mount_attach_stale PRIVATE DUETOS_HOST_TEST=1)
+# The network attach paths, the only users of two helpers, are compiled out here.
+if(NOT MSVC)
+    target_compile_options(test_mount_attach_stale PRIVATE -Wno-unused-function)
+endif()
+target_sources(test_mount_attach_stale PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/shell/shell_netfs_mount.cpp")
+
+# c-msi: msi.dll's portable core against packages generated at build time.
+set(_msi_fixture_dir "${CMAKE_CURRENT_BINARY_DIR}/msi_fixture")
+add_custom_command(
+    OUTPUT "${_msi_fixture_dir}/msi_fixture.h"
+    COMMAND Python3::Interpreter -B "${CMAKE_SOURCE_DIR}/../../tools/build/make-msi-fixture.py"
+            --header "${_msi_fixture_dir}/msi_fixture.h"
+    DEPENDS "${CMAKE_SOURCE_DIR}/../../tools/build/make-msi-fixture.py"
+    VERBATIM)
+add_custom_target(msi_fixture_header DEPENDS "${_msi_fixture_dir}/msi_fixture.h")
+# msi_installer: the engine; msi_binding: msi.c over an in-memory Win32.
+foreach(_t msi_installer msi_binding)
+    add_host_test(${_t})
+    add_dependencies(test_${_t} msi_fixture_header)
+    target_include_directories(test_${_t} PRIVATE "${_msi_fixture_dir}")
+endforeach()
+# msi.c writes for Win32, where DWORD (unsigned long) has 32 bits.
+target_compile_options(test_msi_binding PRIVATE $<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-Wno-conversion -Wno-shorten-64-to-32>)
+# msiexec's argument handling, its source compiled against stub imports.
+add_host_test(msiexec_cmdline)
+
+# Lane b1-win32-gui-basics: the shipping user32.c / comctl32.c against a fake
+# kernel (int80_shim.h turns `int $0x80` into a call). Needs a GNU-style
+# x86-64 assembler; the DLLs are LLP64 freestanding C, hence -w.
+if(NOT MSVC AND CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64")
+    foreach(
+        _b1
+        win32_keystate_denied
+        user32_clipboard
+        user32_fillrect
+        user32_menu_insert
+        user32_msgbox
+        comctl32_taskdialog
+        user32_monitor
+        d3d9_swapchain
+        ddraw_surface
+        gdi32_window_blit
+        duet_term_paste
+        d3d12_refcount_threads
+    )
+        add_executable(test_${_b1} test_${_b1}.c)
+        set_target_properties(test_${_b1} PROPERTIES C_EXTENSIONS ON)
+        target_compile_options(test_${_b1} PRIVATE -w -mno-red-zone)
+        if(CMAKE_C_COMPILER_ID STREQUAL "GNU")
+            target_compile_options(test_${_b1} PRIVATE -fno-toplevel-reorder)
+        endif()
+        add_test(NAME ${_b1} COMMAND test_${_b1})
+    endforeach()
+    # COM methods are called through table slots with the caller's types.
+    if(CMAKE_C_COMPILER_ID MATCHES "Clang")
+        target_compile_options(test_d3d9_swapchain PRIVATE -fno-sanitize=function)
+        target_compile_options(test_ddraw_surface PRIVATE -fno-sanitize=function)
+        target_compile_options(test_w2n_d3d12 PRIVATE -fno-sanitize=function)
+        target_compile_options(test_d3d12_refcount_threads PRIVATE -fno-sanitize=function)
+    endif()
+    find_package(Threads REQUIRED)
+    target_link_libraries(test_d3d12_refcount_threads PRIVATE Threads::Threads)
+    # After the system headers: only <duet/...> comes from the DuetOS libc.
+    target_compile_options(
+        test_duet_term_paste
+        PRIVATE "SHELL:-idirafter ${CMAKE_SOURCE_DIR}/../../userland/libc/include"
+    )
+endif()
+add_host_test(win32_input_access)
+target_compile_definitions(test_win32_input_access PRIVATE DUETOS_HOST_TEST=1)
+host_kernel_function_optional(win32_input_access subsystems/win32/window_syscall.cpp "bool CallerMayUseInputLocked" win32_input_access_caller_may)
+host_kernel_function(win32_input_access subsystems/win32/window_syscall.cpp "void DoWinGetKeyState" win32_input_access_keystate)
+host_kernel_function(win32_input_access subsystems/win32/window_syscall.cpp "void DoWinClipSetText" win32_input_access_clip_set)
+host_kernel_function(win32_input_access subsystems/win32/window_syscall.cpp "void DoWinClipGetText" win32_input_access_clip_get)
+add_host_test(win32_first_paint)
+host_kernel_function(win32_first_paint subsystems/win32/window_syscall.cpp "void DoWinShow" win32_first_paint_show)
+add_host_test(clipboard_smoke_gate)
+target_include_directories(test_clipboard_smoke_gate BEFORE PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/fake_win" "${CMAKE_SOURCE_DIR}/../../userland/apps")
+add_host_test(pe_compat_skip)
+host_kernel_function(pe_compat_skip proc/ring3_smoke.cpp "void PeCompatSmokeObserve" pe_compat_skip_observe)
+
+# g-win-draw: the Windows drawing and theme DLLs draw, or say that they do not. Each test compiles the shipping DLL source
+# with its int-0x80 helpers replaced by recorders; GNU inline asm keeps them off MSVC, like the w3eg4 loop above.
+if(NOT MSVC)
+    foreach(_gwd theme_dwm gdiplus gdiplus_load)
+        add_executable(test_gwd_${_gwd} test_gwd_${_gwd}.c)
+        target_compile_options(
+            test_gwd_${_gwd}
+            PRIVATE -Wno-conversion -Wno-sign-conversion -Wno-shadow -Wno-pedantic -Wno-incompatible-pointer-types
+                    -Wno-unused-function -Wno-unused-variable -Wno-pointer-to-int-cast -Wno-int-to-pointer-cast
+                    -Wno-unused-parameter -Wno-missing-field-initializers
+        )
+        add_test(NAME gwd_${_gwd} COMMAND test_gwd_${_gwd})
+    endforeach()
+endif()
+# BitBlt with a window DC as its source, which gdiplus.dll needs to blend with what the window shows.
+add_host_test(gwd_window_read)
+host_kernel_function_optional(gwd_window_read subsystems/win32/gdi_objects.cpp "bool ReadWindowDcBlock" gwd_read_window_dc_block)
+host_kernel_function(gwd_window_read subsystems/win32/gdi_objects.cpp "void DoGdiBitBltDC" gwd_bitblt_dc)
+# Direct2D: d2d1.dll in front of the real kernel renderer, for a window larger than 256 x 256.
+if(NOT MSVC)
+    add_executable(
+        test_gwd_d2d1
+        test_gwd_d2d1.c
+        gwd_d2d_kernel.cpp
+        "${CMAKE_SOURCE_DIR}/../../kernel/subsystems/graphics/d2d_syscall.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/subsystems/graphics/d2d_bridge.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/subsystems/graphics/d2d_glyph.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/video/ttf.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/subsystems/graphics/d2d_dwrite.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/subsystems/graphics/vk_depth_rt.cpp"
+    )
+    target_include_directories(test_gwd_d2d1 PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel")
+    target_compile_definitions(test_gwd_d2d1 PRIVATE DUETOS_HOST_TEST=1
+                                                     DUETOS_SOURCE_DIR="${CMAKE_SOURCE_DIR}/../..")
+    target_compile_options(
+        test_gwd_d2d1
+        PRIVATE
+            -Wno-conversion -Wno-sign-conversion -Wno-shadow -Wno-pedantic -Wno-unused-function -Wno-unused-variable
+            -Wno-unused-parameter
+            $<$<COMPILE_LANGUAGE:C>:-Wno-incompatible-pointer-types -Wno-pointer-to-int-cast -Wno-int-to-pointer-cast>
+    )
+    add_test(NAME gwd_d2d1 COMMAND test_gwd_d2d1)
+endif()
+# version.dll reads the version resource of the file it is asked about: the 64-bit and the i386 DLL.
+if(NOT MSVC)
+    foreach(_gwd version version_32)
+        add_executable(test_gwd_${_gwd} test_gwd_version.c)
+        target_compile_options(
+            test_gwd_${_gwd}
+            PRIVATE -Wno-conversion -Wno-sign-conversion -Wno-shadow -Wno-pedantic -Wno-unused-function
+                    -Wno-unused-variable -Wno-unused-parameter -Wno-pointer-to-int-cast -Wno-int-to-pointer-cast
+        )
+        add_test(NAME gwd_${_gwd} COMMAND test_gwd_${_gwd})
+    endforeach()
+    target_compile_definitions(test_gwd_version_32 PRIVATE GWD_VERSION_32=1)
+endif()
+# What a Direct2D shape or a line of text costs, counted in pixels.
+add_host_test(gwd_d2d_cost)
+target_compile_definitions(test_gwd_d2d_cost PRIVATE DUETOS_HOST_TEST=1)
+target_sources(
+    test_gwd_d2d_cost
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/subsystems/graphics/d2d_syscall.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/subsystems/graphics/d2d_bridge.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/subsystems/graphics/d2d_glyph.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/video/ttf.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/subsystems/graphics/d2d_dwrite.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/subsystems/graphics/vk_depth_rt.cpp"
+)
+# Kernel pages held for a process and its mapped pages share one budget.
+add_host_test(gwd_page_budget)
+host_kernel_function(gwd_page_budget mm/address_space.cpp "bool AddressSpaceChargeKernelPages" gwd_charge_kernel_pages)
+host_kernel_function(gwd_page_budget mm/address_space.cpp "void AddressSpaceUnchargeKernelPages" gwd_uncharge_kernel_pages)
+host_kernel_function(gwd_page_budget mm/address_space.cpp "u64 AddressSpaceFrameBudgetFree" gwd_frame_budget_free)
+host_kernel_function(gwd_page_budget mm/address_space.cpp "u64 AddressSpaceNewImageBudget" gwd_new_image_budget)
+
+# b1-high-memory (MEM-02): the second kernel map of RAM above 1 GiB.
+add_host_test(mm_high_alias)
+target_sources(test_mm_high_alias PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../../kernel/mm/page.cpp")
+target_compile_definitions(test_mm_high_alias PRIVATE DUETOS_HOST_TEST=1)
+if(UNIX AND NOT MSVC)
+    # MEM-02: high frames go to AllocateUserFrame only.
+    host_mm_world(mm_high_frames frame_allocator.cpp kheap.cpp slab.cpp page_ref.cpp)
+    # MEM-07: caches give memory back when frames or the heap run out.
+    host_mm_world(mm_reclaim frame_allocator.cpp kheap.cpp slab.cpp page_ref.cpp page_cache.cpp reclaim.cpp)
+    fuvm_extract_span(mm_reclaim loader/sxs_dll.cpp "constexpr u32 kCacheSlots" "// ---- end of the file cache ----"
+        mm_reclaim_cache)
+    host_kernel_function(mm_reclaim loader/sxs_dll.cpp "void SxsCacheRelease" mm_reclaim_release)
+    host_kernel_function(mm_reclaim loader/sxs_dll.cpp "u64 SxsCacheUnusedBytes" mm_reclaim_unused_bytes)
+    host_kernel_function(mm_reclaim loader/sxs_dll.cpp "u64 SxsCacheEvictUnused" mm_reclaim_evict_unused)
+endif()
+
+# MEM-07: the last image of a side-by-side DLL gives its cached file bytes back.
+target_sources(test_runtime_dll_lifecycle PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/../../kernel/loader/sxs_dll.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/../../kernel/loader/dll_place.cpp")
+host_kernel_function(runtime_dll_lifecycle proc/process.cpp "void ProcessReleaseDllImages" dlc_release_images)
+# v-cve-win32: a spawn gives back the files of the images it did not register; crash dumps copy the names.
+fuvm_extract_span(runtime_dll_lifecycle proc/spawn.cpp "    struct ScopedPreloadArray" "\n    };" dlc_spawn_guard)
+fuvm_extract_span(runtime_dll_lifecycle proc/spawn.cpp
+    "        for (u64 i = 0; i < preloaded_count; ++i)\n        {\n            if (!ProcessRegisterDllImage"
+    "preloaded_guard.handed_over = i + 1;\n        }" dlc_spawn_register)
+host_kernel_function(runtime_dll_lifecycle proc/process.cpp "DllImageName DllImageNameCopy" dlc_image_name_copy)
+host_kernel_function(runtime_dll_lifecycle proc/process.cpp "bool ProcessTrySnapshotDllImagesForPanic" dlc_snapshot_for_panic)
+
+# MEM-07: the wallpaper shrinker leaves other people's deferred work alone.
+add_host_test(wallpaper_shrink_unlock)
+host_kernel_function(wallpaper_shrink_unlock drivers/video/widget.cpp "void CompositorLock" wsu_lock)
+host_kernel_function(wallpaper_shrink_unlock drivers/video/widget.cpp "bool CompositorTryLock" wsu_try_lock)
+host_kernel_function(wallpaper_shrink_unlock drivers/video/widget.cpp "void CompositorUnlock" wsu_unlock)
+host_kernel_function(wallpaper_shrink_unlock drivers/video/widget.cpp "void CompositorUnlockOnly" wsu_unlock_only)
+host_kernel_function(wallpaper_shrink_unlock drivers/video/wallpaper_aurora.cpp "u64 AuroraWallpaperReleaseUnused" wsu_release_unused)
+host_kernel_function(wallpaper_shrink_unlock drivers/video/wallpaper_aurora.cpp "u64 AuroraWallpaperUnusedBytes" wsu_unused_bytes)
+host_kernel_function(wallpaper_shrink_unlock drivers/video/wallpaper_aurora.cpp "u64 AuroraWallpaperShrink" wsu_shrink)
+
+# b1-data-isolation: an app started by the user reads its own folder, writes its
+# private data folder and reaches nothing else. The kernel's own path mapping,
+# file routes, syscall gate and launch policy against an in-memory FAT32 tree.
+add_host_test(app_path_grants)
+target_compile_definitions(test_app_path_grants PRIVATE DUETOS_HOST_TEST=1 DUETOS_KDBG_OFF=1)
+host_kernel_function(app_path_grants fs/vfs.cpp "bool FillTargetFromMount" apg_fill_target)
+host_kernel_function(app_path_grants fs/vfs.cpp "bool MapPathByRoot" apg_map_by_root)
+host_kernel_function(app_path_grants fs/vfs.cpp "bool MapPathThroughGrant" apg_map_through_grant)
+host_kernel_function(app_path_grants fs/vfs.cpp "bool VfsMapPathForProcess" apg_vfs_map)
+host_kernel_function(app_path_grants fs/vfs.cpp "VfsNode VfsResolveForProcess" apg_vfs_resolve)
+host_kernel_function(app_path_grants fs/vfs.cpp "VfsNode VfsResolve" apg_vfs_resolve_root)
+host_kernel_function(app_path_grants fs/file_route.cpp "u32 ApplyReadOnlyMountAccess" apg_ro_access)
+host_kernel_function(app_path_grants fs/file_route.cpp "bool CheckOrNoteCanaryDuetNode" apg_canary_node)
+host_kernel_function(app_path_grants fs/file_route.cpp "bool ParseDiskPath" apg_parse_disk)
+host_kernel_function(app_path_grants fs/file_route.cpp "bool ParseDuetFsPathForOp" apg_parse_duetfs)
+host_kernel_function(app_path_grants fs/file_route.cpp "bool DuetFsResolvedMatchesPin" apg_duetfs_pin)
+host_kernel_function(app_path_grants fs/file_route.cpp "bool ParseRamVolPath" apg_parse_ramvol)
+host_kernel_function(app_path_grants fs/file_route.cpp "bool ParseNtfsPath" apg_parse_ntfs)
+host_kernel_function(app_path_grants fs/file_route.cpp "bool ParseExfatPath" apg_parse_exfat)
+host_kernel_function(app_path_grants fs/file_route.cpp "bool AllowRenameEndpoints" apg_rename_endpoints)
+host_kernel_function(app_path_grants fs/file_route.cpp "u64 OpenForProcess" apg_open)
+host_kernel_function(app_path_grants fs/file_route.cpp "bool FileWriteKindRequiresFsWriteCap" apg_write_kind)
+host_kernel_function(app_path_grants fs/file_route.cpp "static u64 WriteForProcessImpl" apg_write_impl)
+host_kernel_function(app_path_grants fs/file_route.cpp "u64 WriteForProcessSyscall" apg_write_syscall)
+host_kernel_function(app_path_grants fs/file_route.cpp "u64 WriteAtForProcess" apg_write_at)
+host_kernel_function(app_path_grants fs/file_route.cpp "u64 TruncateForProcess" apg_truncate_handle)
+host_kernel_function(app_path_grants fs/file_route.cpp "u64 CreateForProcess" apg_create)
+host_kernel_function(app_path_grants fs/file_route.cpp "bool UnlinkForProcess" apg_unlink)
+host_kernel_function(app_path_grants fs/file_route.cpp "bool RenameForProcess" apg_rename)
+host_kernel_function(app_path_grants fs/file_route.cpp "bool MkdirForProcess" apg_mkdir)
+host_kernel_function(app_path_grants fs/file_route.cpp "bool StatPathForProcess" apg_stat)
+host_kernel_function(app_path_grants syscall/cap_gate.cpp "Cap FirstMissingCap" apg_first_missing_cap)
+host_kernel_function(app_path_grants syscall/cap_gate.cpp "bool GrantCoversGate" apg_grant_covers_gate)
+host_kernel_function(app_path_grants syscall/cap_gate.cpp "u64 RequiredCapMask" apg_required_mask)
+host_kernel_function(app_path_grants syscall/cap_gate.cpp "Result<void> SyscallGate" apg_syscall_gate)
+host_kernel_function(app_path_grants proc/process.cpp "bool ProcessSetPathGrantsBeforePublish" apg_set_grants)
+host_kernel_function(app_path_grants proc/process.cpp "Process* ProcessCreate" apg_process_create)
+host_kernel_function(app_path_grants fs/file_route.cpp "u64 DuplicateForChild" apg_duplicate_for_child)
+host_kernel_function(app_path_grants subsystems/win32/file_syscall.cpp "void DoFileUnlink" apg_do_file_unlink)
+host_kernel_function(app_path_grants security/auth.cpp "void LocalAccountOpenedLocked" apg_local_account_opened)
+host_kernel_function(app_path_grants shell/shell_exec.cpp "void ShellUserLaunchInit" apg_shell_launch_init)
+host_kernel_function(app_path_grants proc/desktop_turn.cpp "bool DesktopTurnPrepareChild" apg_turn_prepare_child)
+target_sources(test_app_path_grants PRIVATE
+    "${CMAKE_SOURCE_DIR}/../../kernel/proc/user_launch.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha256.cpp")
+
+# b1-data-isolation: DP-09, a user switch leaves no file content in HexView, ImageView or Quick Look.
+add_host_test(app_logout_scrub)
+target_compile_definitions(test_app_logout_scrub PRIVATE DUETOS_HOST_TEST=1)
+fuvm_extract_span(app_logout_scrub apps/hexview.cpp "constexpr u32 kMaxFiles" "constinit State g_state = {kWindowInvalid, {}, 0, 0, nullptr, 0, 0, 0, {}, false};" als_hex_state)
+host_kernel_function(app_logout_scrub apps/hexview.cpp "void StatusSet" als_hex_status_set)
+host_kernel_function(app_logout_scrub apps/hexview.cpp "void StatusAppendStr" als_hex_status_append)
+host_kernel_function(app_logout_scrub apps/hexview.cpp "void StatusAppendDec" als_hex_status_dec)
+host_kernel_function_optional(app_logout_scrub apps/hexview.cpp "void WipeAndFree" als_hex_wipe_free)
+host_kernel_function(app_logout_scrub apps/hexview.cpp "void FreeBytes" als_hex_free)
+host_kernel_function(app_logout_scrub apps/hexview.cpp "void RescanRoot" als_hex_rescan)
+host_kernel_function(app_logout_scrub apps/hexview.cpp "bool LoadCurrent" als_hex_load)
+host_kernel_function(app_logout_scrub apps/hexview.cpp "void OnOpenDialogResult" als_hex_open)
+host_kernel_function_optional(app_logout_scrub apps/hexview.cpp "void HexViewResetForLogout" als_hex_reset)
+fuvm_extract_span(app_logout_scrub apps/imageview.cpp "constexpr u32 kMaxFiles" "constexpr u32 kStatusCap = 96;" als_img_caps)
+fuvm_extract_span(app_logout_scrub apps/imageview.cpp "constexpr u32 kZoomMin" "constinit State g_state = {kWindowInvalid, {}, 0, 0, nullptr, 0, 0, 0, 0, {}, false, kZoomFit, 0, 0, {}};" als_img_state)
+host_kernel_function(app_logout_scrub apps/imageview.cpp "void CommitRootImages" als_img_commit_root)
+host_kernel_function(app_logout_scrub apps/imageview.cpp "bool SelectByNameLocked" als_img_select)
+host_kernel_function(app_logout_scrub apps/imageview.cpp "void OpenDropPathLocked" als_img_open_drop)
+host_kernel_function(app_logout_scrub apps/imageview.cpp "void FreePixels" als_img_free)
+fuvm_extract_span(app_logout_scrub apps/imageview.cpp "enum class ImageFormat" "    Jpeg = 4,\n};" als_img_format)
+host_kernel_function(app_logout_scrub apps/imageview.cpp "void RescanRoot" als_img_rescan)
+host_kernel_function(app_logout_scrub apps/imageview.cpp "bool DecodeCurrent" als_img_decode)
+host_kernel_function(app_logout_scrub apps/imageview.cpp "void ImageViewInit" als_img_init)
+host_kernel_function(app_logout_scrub apps/imageview.cpp "void ImageViewClose" als_img_close)
+host_kernel_function_optional(app_logout_scrub apps/imageview.cpp "void ImageViewResetForLogout" als_img_reset)
+fuvm_extract_span(app_logout_scrub apps/files.cpp "struct FilesClip" "constinit FilesClip g_clip = {};" als_files_clip)
+fuvm_extract_span(app_logout_scrub apps/files.cpp "struct QuickLookCacheKey" "constinit QuickLookCacheKey g_ql_cache = {};" als_files_ql_key)
+host_kernel_function(app_logout_scrub apps/files.cpp "void FilesResetForLogout" als_files_reset)
+host_kernel_function(app_logout_scrub apps/notes.cpp "bool NotesOnDrop" als_notes_drop)
+fuvm_extract_span(app_logout_scrub security/login.cpp "struct DesktopScrubHook" "&duetos::drivers::video::ConsoleResetForLogout},\n};" als_scrub_table)
+host_kernel_function(app_logout_scrub security/login.cpp "void ScrubDesktopAppState" als_scrub_run)
+add_test(
+    NAME app_scrub_hook_contract
+    COMMAND Python3::Interpreter -B "${CMAKE_SOURCE_DIR}/../../tools/test/test-app-scrub-hook-contract.py"
+)
+
+# b1-type-chrome: the shared UI pieces (metrics table, cap-band centring,
+# colour roles, kerned text, one scrollbar painter, boot splash). These link
+# the real theme tables through tests/host/ui_theme_host.h.
+set(_b1tc_video "${CMAKE_SOURCE_DIR}/../../kernel/drivers/video")
+add_host_test(ui_metrics)
+target_sources(test_ui_metrics PRIVATE
+    "${_b1tc_video}/theme.cpp"
+    "${_b1tc_video}/chrome_text.cpp"
+    "${_b1tc_video}/chrome_text_layout.cpp"
+    "${_b1tc_video}/ui_metrics.cpp"
+    "${_b1tc_video}/ttf.cpp"
+    "${_b1tc_video}/ttf_raster.cpp"
+    "${_b1tc_video}/glyph_cache.cpp"
+    "${_b1tc_video}/app_widgets/app_label.cpp"
+    "${_b1tc_video}/app_widgets/app_button.cpp"
+    "${_b1tc_video}/app_widgets/app_palette.cpp"
+)
+target_compile_definitions(test_ui_metrics PRIVATE DUETOS_SOURCE_DIR="${CMAKE_SOURCE_DIR}/../..")
+
+add_host_test(ttf_kerning)
+target_sources(test_ttf_kerning PRIVATE
+    "${_b1tc_video}/ttf.cpp"
+    "${_b1tc_video}/ttf_raster.cpp"
+    "${_b1tc_video}/glyph_cache.cpp"
+)
+target_compile_definitions(test_ttf_kerning PRIVATE DUETOS_SOURCE_DIR="${CMAKE_SOURCE_DIR}/../..")
+
+add_host_test(scrollbar_theme)
+target_sources(test_scrollbar_theme PRIVATE
+    "${_b1tc_video}/theme.cpp"
+    "${_b1tc_video}/scrollbar.cpp"
+    "${_b1tc_video}/ui_metrics.cpp"
+    "${_b1tc_video}/app_widgets/app_scrollbar.cpp"
+)
+
+add_host_test(splash_layout)
+target_sources(test_splash_layout PRIVATE
+    "${_b1tc_video}/theme.cpp"
+    "${_b1tc_video}/splash.cpp"
+    "${_b1tc_video}/chrome_text.cpp"
+    "${_b1tc_video}/chrome_text_layout.cpp"
+    "${_b1tc_video}/ui_metrics.cpp"
+    "${_b1tc_video}/ttf.cpp"
+    "${_b1tc_video}/ttf_raster.cpp"
+    "${_b1tc_video}/glyph_cache.cpp"
+)
+
+# test_app_palette (registered further up) reads the client fills from the
+# real theme tables.
+target_sources(test_app_palette PRIVATE
+    "${_b1tc_video}/theme.cpp"
+    "${_b1tc_video}/app_widgets/app_palette.cpp"
+)
+
+# b1-type-chrome: shell layouts that hold text follow the UI metrics step
+# (dock reserve, gadget card heights), and nobody tells the font path from a
+# role height.
+add_host_test(ui_step_layout)
+add_test(NAME app_button_hover_wash_contract COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/../../tools/test/test-app-button-hover-wash-contract.py")
+add_test(NAME chrome_text_size_literal_contract COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/../../tools/test/test-chrome-text-size-literal-contract.py")
+
+# b1-type-chrome: each letter's ink sits where the font puts it (pen plus
+# left side bearing, to a quarter pixel), measured on the rendered coverage.
+add_host_test(ttf_subpixel)
+target_sources(test_ttf_subpixel PRIVATE
+    "${_b1tc_video}/ttf.cpp"
+    "${_b1tc_video}/ttf_raster.cpp"
+    "${_b1tc_video}/glyph_cache.cpp"
+)
+target_compile_definitions(test_ttf_subpixel PRIVATE DUETOS_SOURCE_DIR="${CMAKE_SOURCE_DIR}/../..")
+
+# b1-type-chrome: hover and pressed fills of the shared app key follow the
+# UI metrics table's state washes.
+add_host_test(app_button_states)
+target_sources(test_app_button_states PRIVATE
+    "${_b1tc_video}/theme.cpp"
+    "${_b1tc_video}/ui_metrics.cpp"
+    "${_b1tc_video}/chrome_text.cpp"
+    "${_b1tc_video}/chrome_text_layout.cpp"
+    "${_b1tc_video}/ttf.cpp"
+    "${_b1tc_video}/ttf_raster.cpp"
+    "${_b1tc_video}/glyph_cache.cpp"
+    "${_b1tc_video}/app_widgets/app_button.cpp"
+    "${_b1tc_video}/app_widgets/app_palette.cpp"
+)
+target_compile_definitions(test_app_button_states PRIVATE DUETOS_SOURCE_DIR="${CMAKE_SOURCE_DIR}/../..")
+
+# The accent as text reads on every client fill of every theme.
+add_host_test(accent_text_contrast)
+target_sources(test_accent_text_contrast PRIVATE
+    "${_b1tc_video}/theme.cpp"
+    "${_b1tc_video}/ui_metrics.cpp"
+    "${_b1tc_video}/chrome_text.cpp"
+    "${_b1tc_video}/chrome_text_layout.cpp"
+    "${_b1tc_video}/ttf.cpp"
+    "${_b1tc_video}/ttf_raster.cpp"
+    "${_b1tc_video}/glyph_cache.cpp"
+    "${_b1tc_video}/app_widgets/app_palette.cpp"
+    "${_b1tc_video}/app_widgets/app_text.cpp"
+)
+
+# b1-glass-wallpaper: when the Aurora wallpaper's pictures are built, by whom,
+# and when their memory goes back. Real wallpaper_aurora.cpp over stand-ins.
+if(NOT MSVC)
+add_host_test(wallpaper_release)
+target_compile_definitions(test_wallpaper_release PRIVATE DUETOS_HOST_TEST=1)
+target_sources(test_wallpaper_release PRIVATE
+    "${CMAKE_SOURCE_DIR}/../../kernel/drivers/video/wallpaper_aurora.cpp"
+)
+target_link_libraries(test_wallpaper_release PRIVATE Threads::Threads)
+target_compile_options(test_wallpaper_release PRIVATE
+    -Wno-conversion -Wno-sign-conversion -Wno-shadow)
+endif()
+
+# b1-glass-wallpaper: the desktop gadget cards use the pre-blurred wallpaper,
+# say plain things and hold their text. Real desktop_gadgets.cpp.
+if(NOT MSVC)
+add_host_test(gadget_glass_path)
+target_compile_definitions(test_gadget_glass_path PRIVATE DUETOS_HOST_TEST=1)
+target_sources(test_gadget_glass_path PRIVATE
+    "${CMAKE_SOURCE_DIR}/../../kernel/drivers/video/desktop_gadgets.cpp"
+)
+target_compile_options(test_gadget_glass_path PRIVATE
+    -Wno-conversion -Wno-sign-conversion -Wno-shadow)
+endif()

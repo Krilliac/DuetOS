@@ -12,6 +12,7 @@
 #include "host_test_helper.h"
 
 #include "crypto_host_shims.h"
+#include "gl_host_threads.h"
 #include "subsystems/graphics/d2d_bridge.h"
 #include "subsystems/graphics/d2d_dwrite.h"
 

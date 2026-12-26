@@ -1,10 +1,8 @@
 // DuetOS - SMB2/SMB3 client response decoder + NTLMSSP CHALLENGE fuzz harness.
 //
 // kernel/net/smb2.cpp and smb2_auth.cpp parse every byte a file server
-// sends. Only Smb2SelfTest drives the client today (no production mount
-// connects to a real server), so this harness lands ahead of that
-// wiring: the decoders must survive arbitrary bytes before any share is
-// mounted from the network.
+// sends; mounting a share from the shell (smb2_tcp.cpp) puts them in front
+// of whatever answers at that address, before and after the login.
 //
 // Input byte 0 selects the entry point (mode = b % 10); p = data + 1:
 //   0 Smb2DecodeHeader + Smb2DecodeNetbiosHeader
@@ -19,10 +17,10 @@
 //   9 transport drive: an Smb2Client over a SliceStream issues one public
 //     request whose responses are the fuzz stream, reaching
 //     RecvSmb2Packet's NetBIOS framing, interim / oplock-break skipping,
-//     AsyncId matching and (optionally) the signature gate. The drive uses
-//     one fixed 16-byte signing key, so a fuzzed response cannot pass
-//     Smb2VerifyPacketSignature: with signing on, the code after a verified
-//     signature is not reached; it is reached only on the signing-off path.
+//     AsyncId matching and (optionally) the signature gate. With signing
+//     on (flags bit 0), flags bit 3 signs every packet of the stream with
+//     the session's fixed key first, as the real server would: the code
+//     behind a verified signature is otherwise out of a fuzzer's reach.
 //
 // Every (pointer, length) a decoder returns must lie inside the packet
 // and is read byte by byte; inputs are exact-size heap copies so a 1-byte
@@ -36,6 +34,7 @@
 #include "debug/probes.h"
 #include "net/smb2.h"
 #include "net/smb2_auth.h"
+#include "net/smb2_sign.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -106,6 +105,21 @@ void FuzzChallenge(const u8* p, usize n)
     }
 }
 
+// Sign every whole SMB2 packet of a NetBIOS-framed stream in place.
+void SignStream(std::vector<u8>* v, const Smb2Client& client)
+{
+    usize off = 0;
+    u32 len = 0;
+    while (v->size() - off > kSmb2NetbiosHeaderBytes && Smb2DecodeNetbiosHeader(v->data() + off, &len))
+    {
+        off += kSmb2NetbiosHeaderBytes;
+        if (len > v->size() - off)
+            return;
+        (void)Smb2SignPacket(client.signing_alg, client.signing_key, v->data() + off, len, &client.signing_cmac);
+        off += len;
+    }
+}
+
 void FuzzTransport(const u8* p, usize n)
 {
     fuzzin::Cursor cur{p, n};
@@ -114,8 +128,9 @@ void FuzzTransport(const u8* p, usize n)
     fuzzin::SliceStream s{};
     for (u32 i = 0; i < 4; ++i)
         s.sched[i] = cur.U8();
-    s.p = cur.p;
-    s.n = cur.n;
+    std::vector<u8> stream(cur.p, cur.p + cur.n);
+    s.p = stream.data();
+    s.n = stream.size();
     s.fail_at = -1;
 
     static const u16 kDialects[4] = {kDialectSmb210, kDialectSmb300, kDialectSmb302, kDialectSmb311};
@@ -144,6 +159,8 @@ void FuzzTransport(const u8* p, usize n)
         if (client.signing_alg == Smb2SigningAlg::kAesCmac)
             duetos::crypto::AesCmac128Init(client.signing_cmac, client.signing_key);
         client.signing_active = true;
+        if ((flags & 8u) != 0)
+            SignStream(&stream, client);
     }
 
     Smb2FileId fid{0x11u, 0x22u};

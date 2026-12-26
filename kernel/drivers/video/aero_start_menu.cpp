@@ -4,6 +4,7 @@
 #include "drivers/input/ps2kbd.h"
 #include "drivers/video/blend_math.h"
 #include "drivers/video/chrome_text.h"
+#include "drivers/video/contrast.h"
 #include "drivers/video/framebuffer.h"
 #include "drivers/video/shadow.h"
 #include "drivers/video/start_menu_apps.h"
@@ -458,7 +459,7 @@ void AeroStartMenuRedraw()
         const u32 bw = ChromeTextMeasure(ChromeTextRole::Caption, badge);
         const u32 b_bg = BlendOver(row_bg, abi_rgb, 0x34u);
         ChromeTextDraw(ChromeTextRole::Caption, bx + ((kBadgeW > bw) ? (kBadgeW - bw) / 2u : 2u), by + 2u, badge,
-                       abi_rgb, b_bg);
+                       ReadableTint(abi_rgb, b_bg), b_bg);
 
         // App name on left.
         FramebufferFillRect(ar.x + 8u, ar.y + ar.h / 2u - 2u, 4u, 4u, abi_rgb);

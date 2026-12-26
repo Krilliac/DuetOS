@@ -175,7 +175,8 @@ bool AuroraWallpaperHasPreblurred() noexcept
     return g_fix_preblurred;
 }
 
-void AuroraWallpaperBlitPreblurredGlass(u32 x, u32 y, u32 w, u32 h, u32 tint_argb, u8 glass_alpha) noexcept
+void AuroraWallpaperBlitPreblurredGlass(u32 x, u32 y, u32 w, u32 h, u32 tint_argb, u8 glass_alpha,
+                                        u32 /*corner_radius*/) noexcept
 {
     g_calls.push_back({PaintKind::PreblurGlass, x, y, w, h, tint_argb, glass_alpha});
     FixEachPixel(x, y, w, h,

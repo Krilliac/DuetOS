@@ -4,6 +4,7 @@
 #include "fs/ramfs.h"
 #include "mm/address_space.h"
 #include "mm/kheap.h"
+#include "proc/desktop_turn.h"
 #include "proc/process.h"
 #include "proc/spawn.h"
 
@@ -214,11 +215,15 @@ duetos::i64 PrivSpawnExec(const char* canonPath, const char* const* argv, duetos
     // existing SpawnPeFile / SpawnElfFile entry points (preserving their ABI).
     constexpr duetos::u64 kBrokeredSpawnFrames = 512;
     const duetos::fs::RamfsNode* childRoot = duetos::fs::RamfsSandboxRoot();
-    const duetos::u64 pid = is_pe
-                                ? duetos::core::SpawnPeFile(canonPath, staging, entry.size_bytes, childCaps, childRoot,
-                                                            kBrokeredSpawnFrames, duetos::core::kTickBudgetSandbox)
-                                : duetos::core::SpawnElfFile(canonPath, staging, entry.size_bytes, childCaps, childRoot,
-                                                             kBrokeredSpawnFrames, duetos::core::kTickBudgetSandbox);
+    duetos::u64 turn = duetos::core::DesktopTurnNow();
+    const duetos::u64 pid =
+        is_pe ? duetos::core::SpawnPeFile(canonPath, staging, entry.size_bytes, childCaps, childRoot,
+                                          kBrokeredSpawnFrames, duetos::core::kTickBudgetSandbox, childCaps,
+                                          /*origin_volume=*/0, /*origin_path=*/nullptr, /*origin_incarnation=*/0,
+                                          &duetos::core::DesktopTurnPrepareChild, &turn)
+              : duetos::core::SpawnElfFile(canonPath, staging, entry.size_bytes, childCaps, childRoot,
+                                           kBrokeredSpawnFrames, duetos::core::kTickBudgetSandbox, childCaps,
+                                           &duetos::core::DesktopTurnPrepareChild, &turn);
 
     // Spawn*File copies the bytes into the child's AS during load, so the
     // staging buffer is free to release regardless of spawn success.

@@ -154,6 +154,10 @@ core::Result<PhysAddr> AllocateFrame()
     g_w.live_frames[phys] = std::make_unique<u8[]>(kPage);
     return phys;
 }
+core::Result<PhysAddr> AllocateUserFrame()
+{
+    return AllocateFrame();
+}
 void KFree(void*) {}
 void FreeFrame(PhysAddr frame)
 {

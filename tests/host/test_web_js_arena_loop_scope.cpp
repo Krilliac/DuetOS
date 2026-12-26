@@ -15,6 +15,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <string>
 
 #include "arch/x86_64/serial.h"
 #include "debug/probes.h"
@@ -462,6 +463,41 @@ void TestArraySort()
 
 } // namespace
 
+// Map and Set store what a call hands them (collections.cpp): keys, values and
+// replaced tables must outlive the scopes they were made in (released memory
+// reads as 0xDD in this build), and a collection that stays local is released.
+void TestCollectionsKeep()
+{
+    const char* churn = "function pure(i){ var s='item-'+i; var o={a:s,b:[i,i+1]}; return (o.a+o.b[1]).length; }"
+                        "function churn(){ var q=0; while(q<400){ pure(q); q=q+1; } }";
+    std::string src = std::string(churn) +
+                      "var m=new Map(), s=new Set(); function put(i){ m.set('k'+i, 'v'+i); s.add('s'+i); pure(i); }"
+                      "var i=0; while(i<100){ put(i); i=i+1; } churn(); var ok=0; i=0;"
+                      "while(i<100){ if (m.get('k'+i)==='v'+i && s.has('s'+i)) ok=ok+1; i=i+1; }"
+                      "ok+':'+m.size+':'+s.size";
+    RunResult kept = Run(src.c_str());
+    CHECK(kept.ok && core::StrEqual(kept.text, "100:100:100"));
+
+    src = std::string(churn) + "var s=new Set(['a']); var it=s.values(); function more(i){ s.add('n'+i); pure(i); }"
+                               "var i=0; while(i<100){ more(i); i=i+1; } churn(); var n=0, last=''; var r=it.next();"
+                               "while(!r.done){ n=n+1; last=r.value; r=it.next(); } n+':'+last";
+    RunResult iter = Run(src.c_str());
+    CHECK(iter.ok && core::StrEqual(iter.text, "101:n99"));
+
+    src = "function count(n){ var seen=new Set(); for (var j=0;j<n;j++) seen.add('w'+(j%7)); return seen.size; }"
+          "var t=0, i=0; while(i<2000){ t=t+count(20); i=i+1; } t";
+    RunResult local = Run(src.c_str());
+    CHECK(local.ok && core::StrEqual(local.text, "14000"));
+    CHECK(local.used < kArenaBytes / 2);
+
+    // A map that grows until the arena is full: the table that could not be
+    // replaced is reported as OutOfMemory (never caught), nothing is overrun.
+    RunResult full =
+        Run("var m=new Map(), s=new Set(); var i=0; try { while(true){ m.set(i, 'v'+i); s.add('k'+i); i=i+1; } }"
+            "catch (e) { i=-1; } i");
+    CHECK(!full.ok && full.err == ErrorCode::OutOfMemory);
+}
+
 int main()
 {
     TestBounded();
@@ -469,6 +505,7 @@ int main()
     TestVarScoping();
     TestForLetPerIterationBindings();
     TestArraySort();
+    TestCollectionsKeep();
     if (g_failures)
     {
         std::fprintf(stderr, "test_web_js_arena_loop_scope: %d failure(s)\n", g_failures);

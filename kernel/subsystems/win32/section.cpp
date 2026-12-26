@@ -431,7 +431,7 @@ bool SectionCreate(core::ResourceDomainKey domain, u64 size_bytes, u32 page_prot
     }
     for (u32 page = 0; page < num_pages; ++page)
     {
-        auto frame_result = mm::AllocateFrame();
+        auto frame_result = mm::AllocateUserFrame();
         if (!frame_result)
         {
             FreeFrameVector(frames, num_pages);

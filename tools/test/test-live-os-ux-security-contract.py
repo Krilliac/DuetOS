@@ -264,7 +264,6 @@ class LiveSuiteParserAndImageTests(unittest.TestCase):
         clean_serial = (
             "[smp] online=4/4\n"
             "[video/fb] online 1024x768\n"
-            "[elf-test] deliberate PANIC: sanity line in selftest\n"
             "  LOCKDEP          LOCK-ORDER VALIDATOR STATUS / PANIC MODE\n"
             "LOCKDEP: USAGE: LOCKDEP PANIC ON|OFF\n"
             "LOCKDEP PANIC: ARG MUST BE ON OR OFF\n"

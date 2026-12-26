@@ -95,13 +95,13 @@ void NotifySocketPollWake()
     }
 }
 
-void NotifySocketClose(u32 idx)
+void NotifySocketClose(u32 idx, u64 generation)
 {
     for (u32 i = 0; i < kSocketCloseHookCap; ++i)
     {
         const SocketCloseHookFn fn = __atomic_load_n(&g_close_hooks[i], __ATOMIC_ACQUIRE);
         if (fn != nullptr)
-            fn(idx);
+            fn(idx, generation);
     }
 }
 
@@ -430,6 +430,7 @@ u16 AllocEphemeralUdpPort()
 struct SocketTeardown
 {
     u32 idx = kSocketPoolCap;
+    u64 generation = 0;
     tcp::TcbId tcb = tcp::kInvalidTcbId;
     tcp::TcbId tcb6 = tcp::kInvalidTcbId;
     i32 loopback_pipe_recv_idx = -1;
@@ -773,6 +774,7 @@ bool TakeSocketTeardownLocked(Socket& s, SocketTeardown& out)
     sched::WaitQueueWakeAll(&s.read_wq);
     sched::WaitQueueWakeAll(&s.accept_wq);
     out.idx = static_cast<u32>(&s - &g_pool[0]);
+    out.generation = s.generation;
     out.tcb = s.tcb;
     out.tcb6 = s.tcb6;
     out.loopback_pipe_recv_idx = s.loopback_pipe_recv_idx;
@@ -833,7 +835,7 @@ void FinishSocketTeardown(const SocketTeardown& td)
     if (!td.taken)
         return;
     if (td.idx < kSocketPoolCap)
-        NotifySocketClose(td.idx);
+        NotifySocketClose(td.idx, td.generation);
     if (td.udp_rx != nullptr)
         mm::KFree(td.udp_rx);
     if (td.tcb != tcp::kInvalidTcbId)
@@ -1167,7 +1169,7 @@ u64 SocketOwnerOf(u32 idx)
     return (s.in_use && !s.closing && s.native_handle) ? s.owner_pid : 0;
 }
 
-bool SocketOwnedBy(u32 idx, u64 pid)
+bool SocketOwnedBy(u32 idx, u64 pid, u64* out_generation)
 {
     if (idx >= kSocketPoolCap)
         return false;
@@ -1175,6 +1177,8 @@ bool SocketOwnedBy(u32 idx, u64 pid)
     const Socket& s = g_pool[idx];
     if (!s.in_use || s.closing)
         return false;
+    if (out_generation != nullptr)
+        *out_generation = s.generation;
     return (pid != 0) ? (s.native_handle && s.owner_pid == pid) : !s.native_handle;
 }
 
@@ -1212,13 +1216,14 @@ bool SocketReleaseOwned(u32 idx, u64 pid)
         sched::WaitQueueWakeAll(&s.read_wq);
         sched::WaitQueueWakeAll(&s.accept_wq);
     }
+    const u64 generation = s.generation;
     SocketTeardown td;
     (void)TakeSocketTeardownLocked(s, td);
     sync::SpinLockRelease(g_sock_lock, flags);
     if (became_closing && !td.taken)
     {
         WakePinnedStreamWaiters(idx);
-        NotifySocketClose(idx);
+        NotifySocketClose(idx, generation);
         NotifySocketPollWake();
     }
     FinishSocketTeardown(td);
@@ -1264,6 +1269,7 @@ void SocketReleaseByOwner(u64 pid)
                 sched::WaitQueueWakeAll(&s.accept_wq);
             }
         }
+        const u64 generation = s.generation;
         SocketTeardown td;
         if (match)
             (void)TakeSocketTeardownLocked(s, td);
@@ -1277,7 +1283,7 @@ void SocketReleaseByOwner(u64 pid)
             if (became_closing && !td.taken)
             {
                 WakePinnedStreamWaiters(i);
-                NotifySocketClose(i);
+                NotifySocketClose(i, generation);
                 NotifySocketPollWake();
             }
             FinishSocketTeardown(td);
@@ -1305,13 +1311,14 @@ void SocketRelease(u32 idx)
         sched::WaitQueueWakeAll(&s.read_wq);
         sched::WaitQueueWakeAll(&s.accept_wq);
     }
+    const u64 generation = s.generation;
     SocketTeardown td;
     (void)TakeSocketTeardownLocked(s, td);
     sync::SpinLockRelease(g_sock_lock, flags);
     if (became_closing && !td.taken)
     {
         WakePinnedStreamWaiters(idx);
-        NotifySocketClose(idx);
+        NotifySocketClose(idx, generation);
         NotifySocketPollWake();
     }
     FinishSocketTeardown(td);
@@ -2903,6 +2910,31 @@ bool SocketPeerClosed(u32 idx)
     if (state.connected && !state.loopback_paired && state.tcb != tcp::kInvalidTcbId)
         return tcp::PeerClosed(state.tcb);
     return false;
+}
+
+bool SocketConnectionGone(u32 idx)
+{
+    if (idx >= kSocketPoolCap)
+        return true;
+    SocketOperationPin pin(idx);
+    if (!pin)
+        return true;
+    // A retired TCB leaves both directions shut.
+    (void)ReconcileRetiredStreamTcb(pin);
+    SocketSnapshot state;
+    {
+        sync::SpinLockGuard guard(g_sock_lock);
+        const Socket& s = *pin.socket;
+        if (!s.in_use || s.closing)
+            return true;
+        state = SnapshotSocketLocked(s);
+    }
+    if ((state.shutdown_flags & 0x3) == 0x3)
+        return true;
+    // Closed is a reset or a timed-out connection; a peer's FIN alone leaves
+    // the TCB in CloseWait.
+    return state.connected && !state.loopback_paired && state.tcb != tcp::kInvalidTcbId &&
+           tcp::GetState(state.tcb) == tcp::State::Closed;
 }
 
 bool SocketPollStateRead(u32 idx, SocketPollState* out)

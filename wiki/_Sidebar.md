@@ -58,6 +58,7 @@
 - [Input](drivers/Input.md)
 - [VirtIO Devices](drivers/Virtio.md)
 - [Power Management](drivers/Power-Management.md)
+- [Hardware Watchdog](drivers/Watchdog.md)
 
 ### Graphics
 - [GPU Graphics Techniques Part 1](graphics/GPU-Graphics-Techniques-Part1.md)
@@ -69,6 +70,7 @@
 - [PE Resources (.rsrc)](subsystems/PE-Resources.md)
 - [Win32 DLLs](subsystems/Win32-DLLs.md)
 - [Win32 Registry](subsystems/Win32-Registry.md)
+- [Windows Installer](subsystems/Windows-Installer.md)
 - [Linux ABI](subsystems/Linux-ABI.md)
 - [ABI Translation Layer](subsystems/Translation-Layer.md)
 - [Compositor and Window Manager](subsystems/Compositor.md)

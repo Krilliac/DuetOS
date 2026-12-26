@@ -372,15 +372,25 @@ SXS_FIXTURE_DIR="${BUILD_DIR}/sxs-fixture"
 if [[ -z "${DUETOS_NO_SXS_FIXTURE:-}" \
       && -f "${SXS_FIXTURE_DIR}/SXSTEST.EXE" && -f "${SXS_FIXTURE_DIR}/SXSLIB.DLL" ]]; then
     SXS_SPEC="SXSTEST.EXE=${SXS_FIXTURE_DIR}/SXSTEST.EXE;SXSLIB.DLL=${SXS_FIXTURE_DIR}/SXSLIB.DLL"
+    # SXSHOST.EXE loads SXSPLUG.DLL at run time, which imports a built-in DLL.
+    SXS_SPEC+=";SXSHOST.EXE=${SXS_FIXTURE_DIR}/SXSHOST.EXE;SXSPLUG.DLL=${SXS_FIXTURE_DIR}/SXSPLUG.DLL"
+    # A file with a built-in DLL's name in the same folder: never to be bound.
+    SXS_SPEC+=";OLEAUT32.DLL=${SXS_FIXTURE_DIR}/oleaut32.dll"
+    # Copies under one name more than the kernel's DLL file cache has slots.
+    for i in $(seq -f '%03g' 0 $(($(cat "${SXS_FIXTURE_DIR}/many-files") - 1))); do
+        SXS_SPEC+=";SXSMANY/D${i}.DLL=${SXS_FIXTURE_DIR}/SXSPLUG.DLL"
+    done
     if [[ -n "${DUETOS_STAGE_FILES:-}" ]]; then
         export DUETOS_STAGE_FILES="${DUETOS_STAGE_FILES};${SXS_SPEC}"
     else
         export DUETOS_STAGE_FILES="${SXS_SPEC}"
     fi
-    echo "[run.sh] staging side-by-side DLL fixture (SXSTEST.EXE + SXSLIB.DLL)" >&2
+    echo "[run.sh] staging side-by-side DLL fixtures (SXSTEST.EXE + SXSLIB.DLL, SXSHOST.EXE + SXSPLUG.DLL)" >&2
 fi
 
-python3 "${SCRIPT_DIR}/make-gpt-image.py" "${NVME_IMAGE}"
+# DUETOS_NVME_CRASHDUMP=1 gives the NVMe image the 4 MiB crash-dump partition
+# of an installed disk. Without it a panic writes no dump to any disk.
+DUETOS_IMAGE_CRASHDUMP="${DUETOS_NVME_CRASHDUMP:-}" python3 "${SCRIPT_DIR}/make-gpt-image.py" "${NVME_IMAGE}"
 # DUETOS_STAGE_SATA=0 keeps the caller's staged files off the SATA image, for
 # a fixture that must sit on exactly one disk (a boot-slot record on two
 # disks is ambiguous to the system-volume selection, fs/system_volume.cpp).
@@ -634,10 +644,18 @@ if [[ "${DUETOS_TPM:-0}" != "0" ]]; then
     fi
     TPM_STATE_DIR="${DUETOS_TPM_STATE_DIR:-$(mktemp -d -t duetos-swtpm-XXXXXX)}"
     mkdir -p "${TPM_STATE_DIR}"
+    # From 0.8 swtpm sends TPM2_Shutdown itself when it stops, which would hide
+    # a kernel that never does. Older versions have neither that nor the flag.
+    TPM_FLAGS=()
+    if swtpm socket --print-capabilities 2>/dev/null | grep -q flags-opt-disable-auto-shutdown; then
+        TPM_FLAGS=(--flags disable-auto-shutdown)
+    fi
+    # A socket left by an earlier run with this state dir would look bound.
+    rm -f "${TPM_STATE_DIR}/swtpm-sock"
     swtpm socket \
         --tpmstate "dir=${TPM_STATE_DIR}" \
         --ctrl "type=unixio,path=${TPM_STATE_DIR}/swtpm-sock" \
-        --tpm2 --daemon \
+        --tpm2 --daemon --terminate ${TPM_FLAGS[@]+"${TPM_FLAGS[@]}"} \
         --log "file=${TPM_STATE_DIR}/swtpm.log,level=1"
     # swtpm --daemon returns before the socket is necessarily bound.
     for _ in $(seq 1 50); do

@@ -1251,8 +1251,6 @@ duetos::apps::settings::AppThemeSurface CalcSurface()
 void ApplyPalette()
 {
     using duetos::drivers::video::BlendOver;
-    using duetos::drivers::video::app_widgets::HasFlag;
-    using duetos::drivers::video::app_widgets::WidgetStateFlags;
 
     const auto p = Palette();
     const auto surf = CalcSurface();
@@ -1274,7 +1272,6 @@ void ApplyPalette()
     for (u32 i = 0; i < kIdCount; ++i)
     {
         const char k = kButtonKeys[i];
-        const bool hovered = HasFlag(buttons[i]->state.flags, WidgetStateFlags::Hover);
         if (!p.aurora)
         {
             const KeyColours c = ColoursFor(k);
@@ -1302,9 +1299,7 @@ void ApplyPalette()
             btn_fg = p.ink;
             break;
         }
-        if (hovered)
-            btn_bg = BlendOver(btn_bg, surf.header_fg, 32U);
-        buttons[i]->bg_rgb = btn_bg;
+        buttons[i]->bg_rgb = btn_bg; // AppButton adds the hover wash
         buttons[i]->fg_rgb = btn_fg;
         buttons[i]->weight = ChromeTextWeight::Regular;
     }

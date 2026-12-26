@@ -22,6 +22,7 @@
 #include "core/init.h"
 #include "core/panic.h"
 #include "debug/inspect.h"
+#include "diag/kstat.h"
 #include "fs/duetfs.h"
 #include "fs/duetfs/include/duetfs.h"
 #include "fs/exfat.h"
@@ -36,8 +37,10 @@
 #include "ipc/pipe_pool.h"
 #include "mm/kheap.h"
 #include "loader/apiset_static.h"
+#include "loader/builtin_image.h"
 #include "loader/dll_loader.h"
 #include "loader/elf_loader.h"
+#include "loader/loader_trace.h"
 #include "loader/manifest.h"
 #include "loader/pe_loader.h"
 #include "loader/sxs_dll.h"
@@ -46,15 +49,23 @@
 #include "mm/frame_allocator.h"
 #include "mm/page.h"
 #include "mm/paging.h"
+#include "mm/reclaim.h"
 #include "mm/uaccess_bounds.h"
 #include "mm/vdso_vvar.h"
+#include "proc/cgroup.h"
+#include "proc/dll_preload_policy.h"
+#include "proc/launch_timing.h"
 #include "proc/process.h"
 #include "sched/sched.h"
 #include "security/guard_exploit_load.h"
 #include "subsystems/win32/dpi_awareness_policy.h"
 #include "subsystems/win32/heap.h"
 #include "subsystems/win32/thunk_retirement_policy.h"
+#include "sync/spinlock.h"
 #include "test/smoke_profile.h"
+#include "time/timekeeper.h"
+#include "util/build_config.h"
+#include "util/cmdline.h"
 #include "util/random.h"
 
 // Embedded Linux vDSO blob — kernel/subsystems/linux/vdso/vdso.S
@@ -63,13 +74,14 @@
 // reserved slot. Mapped into every Linux ELF process at spawn.
 #include "generated_linux_vdso.h"
 
-// Win32 DLL preload table — every Win32-imports PE gets these
-// pre-loaded into its AS BEFORE PeLoad runs so ResolveImports
-// can walk their EATs. The list is authoritative; adding a new
-// preload DLL is a one-line append once the blob is embedded via
-// CMake.
+// The built-in Win32 DLLs. A launch maps the essential ones and
+// those the program needs into its AS BEFORE PeLoad runs so
+// ResolveImports can walk their EATs; LoadLibrary finds the rest.
+// The list is authoritative; adding a new DLL is a one-line append
+// once the blob is embedded via CMake.
 #include "generated_advapi32_dll.h"
 #include "generated_advapi32_32_dll.h"
+#include "generated_msi_dll.h"
 #include "generated_avrt_dll.h"
 #include "generated_bcrypt_dll.h"
 #include "generated_bcrypt_32_dll.h"
@@ -175,6 +187,174 @@ namespace duetos::core
 // Exposed via spawn.h so non-ring3 callers (syscall dispatch,
 // shell `exec`, the desktop launcher) can hand it to
 // SchedCreateUser too.
+namespace
+{
+
+// Launch bookkeeping between publication and the first ring-3 entry. The
+// spawning task fills a slot before the child is runnable; the child's first
+// kernel instruction stream takes it out again. A child that never runs just
+// leaves a slot to be overwritten, so nothing can leak.
+struct PendingLaunch
+{
+    u64 pid = 0;
+    LaunchTiming timing;
+    u64 serial_start = 0;
+    u64 lookups = 0;
+    u64 slots = 0;
+    u64 misses = 0;
+    u32 dlls = 0;
+    char name[48] = {};
+};
+
+constexpr u32 kPendingLaunches = 16;
+constinit PendingLaunch g_pending_launches[kPendingLaunches] = {};
+constinit u32 g_pending_next = 0;
+constinit sync::SpinLock g_pending_lock{};
+
+// Boot options, written once by ConfigureLaunchFromCmdline before any launch.
+constinit bool g_dll_preload_full = false; // dll-preload=full
+constinit u32 g_launch_slot_dump = 0;      // 1: digest per image, 2: every slot too
+constinit LaunchPhase g_launch_delay_phase = LaunchPhase::Count;
+
+void PublishPendingLaunch(const PendingLaunch& launch)
+{
+    sync::SpinLockGuard guard(g_pending_lock);
+    g_pending_launches[g_pending_next] = launch;
+    g_pending_next = (g_pending_next + 1) % kPendingLaunches;
+}
+
+bool TakePendingLaunch(u64 pid, PendingLaunch& out)
+{
+    sync::SpinLockGuard guard(g_pending_lock);
+    for (PendingLaunch& slot : g_pending_launches)
+    {
+        if (slot.pid == pid && pid != 0)
+        {
+            out = slot;
+            slot.pid = 0;
+            return true;
+        }
+    }
+    return false;
+}
+
+struct LaunchLine
+{
+    char text[400];
+    u32 used = 0;
+
+    void Text(const char* value)
+    {
+        while (*value != '\0' && used + 1 < sizeof(text))
+            text[used++] = *value++;
+    }
+    // A name off a disk: any bytes, so none may end the field or the line.
+    void Untrusted(const char* value)
+    {
+        while (*value != '\0' && used + 1 < sizeof(text))
+            text[used++] = arch::SerialUntrustedChar(*value++);
+    }
+    void Number(const char* key, u64 value)
+    {
+        char digits[20];
+        u32 count = 0;
+        do
+        {
+            digits[count++] = static_cast<char>('0' + value % 10);
+            value /= 10;
+        } while (value != 0);
+        Text(" ");
+        Text(key);
+        Text("=");
+        while (count != 0 && used + 1 < sizeof(text))
+            text[used++] = digits[--count];
+    }
+};
+
+// One line per launch, printed at the first ring-3 entry. tools/qemu/lat-bench.sh
+// parses it. Counters taken from kernel-wide totals (lookups, bound, misses,
+// serial_bytes) include whatever another CPU did in the same window.
+void ReportFirstRing3Entry(u64 pid)
+{
+    PendingLaunch launch;
+    if (!TakePendingLaunch(pid, launch))
+        return;
+    (void)launch.timing.Switch(LaunchPhase::Other); // charges Enter
+    const u64 serial_bytes = arch::SerialBytesWritten() - launch.serial_start;
+    LaunchLine line;
+    line.Text("[launch] name=\"");
+    line.Untrusted(launch.name);
+    line.Text("\"");
+    line.Number("pid", pid);
+    line.Number("total_us", launch.timing.TotalNs() / 1000);
+    for (u32 i = 0; i < kLaunchPhaseCount; ++i)
+    {
+        const auto phase = static_cast<LaunchPhase>(i);
+        line.Number(LaunchPhaseName(phase), launch.timing.Ns(phase) / 1000);
+    }
+    line.Number("dlls", launch.dlls);
+    line.Number("bound", launch.slots);
+    line.Number("misses", launch.misses);
+    line.Number("lookups", launch.lookups);
+    line.Number("bytes_read", launch.timing.counters.bytes_read);
+    line.Number("bytes_hashed", launch.timing.counters.bytes_hashed);
+    line.Number("serial_bytes", serial_bytes);
+    line.Text("\n");
+    line.text[line.used] = '\0';
+    arch::SerialLineGuard guard;
+    arch::SerialWrite(line.text);
+}
+
+// The bound import slots of one image of a launch (launch-slots=).
+void ReportLaunchSlots(const char* program, const char* image, u32 slots, u64 digest)
+{
+    arch::SerialLineGuard guard;
+    arch::SerialWrite("[launch-slots] name=\"");
+    arch::SerialWriteUntrusted(program);
+    arch::SerialWrite("\" image=\"");
+    arch::SerialWriteUntrusted(image);
+    arch::SerialWrite("\" slots=");
+    arch::SerialWriteHex(slots);
+    arch::SerialWrite(" digest=");
+    arch::SerialWriteHex(digest);
+    arch::SerialWrite("\n");
+}
+
+} // namespace
+
+void ConfigureLaunchFromCmdline(const char* cmdline)
+{
+    using diag::KstatKind;
+    (void)diag::KstatRegister(
+        "loader", "export_lookups", KstatKind::Counter, [](void*) -> u64 { return PeExportLookupNameCount(); },
+        nullptr);
+    (void)diag::KstatRegister(
+        "loader", "imports_bound", KstatKind::Counter, [](void*) -> u64 { return PeBindTotalsRead().slots; }, nullptr);
+    (void)diag::KstatRegister(
+        "loader", "imports_missed", KstatKind::Counter, [](void*) -> u64 { return PeBindTotalsRead().misses; },
+        nullptr);
+    char value[16];
+    g_loader_trace = ::duetos::test::SmokeProfileGet() != ::duetos::test::SmokeProfile::None ||
+                     (CmdlineGet(cmdline, "launch-trace", value, sizeof(value)) && value[0] == '1');
+    g_dll_preload_full = CmdlineGet(cmdline, "dll-preload", value, sizeof(value)) && value[0] == 'f' &&
+                         value[1] == 'u' && value[2] == 'l' && value[3] == 'l' && value[4] == '\0';
+    if (CmdlineGet(cmdline, "launch-slots", value, sizeof(value)))
+        g_launch_slot_dump = value[0] == '2' ? 2 : (value[0] == '1' ? 1 : 0);
+    // Slows every launch down on purpose: test kernels only.
+    if (kLabBuild && CmdlineGet(cmdline, "launch-delay", value, sizeof(value)))
+    {
+        for (u32 i = 0; i < kLaunchPhaseCount; ++i)
+        {
+            const char* want = LaunchPhaseName(static_cast<LaunchPhase>(i));
+            u32 k = 0;
+            while (want[k] != '\0' && want[k] == value[k])
+                ++k;
+            if (want[k] == '\0' && value[k] == '\0')
+                g_launch_delay_phase = static_cast<LaunchPhase>(i);
+        }
+    }
+}
+
 [[noreturn]] void Ring3UserEntry(void*)
 {
     using arch::SerialWrite;
@@ -230,6 +410,7 @@ namespace duetos::core
         }
         SerialWrite("\n");
     }
+    ReportFirstRing3Entry(proc->pid);
 
     if (proc->user_is_pe32)
     {
@@ -264,6 +445,47 @@ void PreparePrimaryUserStackTask(sched::Task* task, void* raw_context)
     if (context->start_suspended)
         sched::SchedPrepareInitialSuspend(task);
     context->primary_tid = sched::TaskId(task);
+}
+
+// A process started with SYS_SPAWN / SYS_PROCESS_SPAWN* stays in the cgroup of
+// the process that asked for it, as a fork child does. Otherwise one spawn
+// leaves pids.max, cpu.max, memory.max and io.max behind. Boot, the shell and
+// the service manager spawn from kernel threads: no creator, nothing placed.
+// Checked before the image is loaded so a full cgroup costs no load.
+bool SpawnCallerCgroupAllowsChild()
+{
+    const Process* creator = CurrentProcess();
+    return creator == nullptr || ::duetos::proc::cgroup::CgroupCanForkPid(static_cast<u32>(creator->pid));
+}
+
+// Last step of every spawn path: the child joins its creator's cgroup while
+// it is still private, then its first task is published. A refusal consumes
+// the caller's Process reference, as a failed task creation does.
+sched::TaskCreateResult SpawnPublishPrimaryTask(Process* proc, sched::TaskPrepareFn prepare, void* prepare_context)
+{
+    using ::duetos::proc::cgroup::CgroupStatus;
+    const Process* creator = CurrentProcess();
+    const u32 child_pid = static_cast<u32>(proc->pid);
+    // NotFound: the creator is in no cgroup, so the child is in none.
+    const CgroupStatus joined = creator == nullptr
+                                    ? CgroupStatus::NotFound
+                                    : ::duetos::proc::cgroup::CgroupForkPid(static_cast<u32>(creator->pid), child_pid);
+    if (joined != CgroupStatus::Ok && joined != CgroupStatus::NotFound)
+    {
+        // GAP: a refusal here is counted in the cgroup table's pids_limit_rejects but not in
+        // pids.events "max", which the Linux cgroup layer keeps - revisit when the event
+        // counters move into proc/cgroup. No log line: a program can repeat this at will.
+        ProcessRelease(proc);
+        return sched::TaskCreateResult{false, 0};
+    }
+    const sched::TaskCreateResult result =
+        prepare != nullptr
+            ? sched::SchedCreateUserPrepared(&Ring3UserEntry, nullptr, proc->name, proc, prepare, prepare_context)
+            : sched::SchedCreateUser(&Ring3UserEntry, nullptr, proc->name, proc);
+    // A Private teardown skips the exit hooks, so take the row back here.
+    if (!result.created && joined == CgroupStatus::Ok)
+        (void)::duetos::proc::cgroup::CgroupDetachPid(child_pid);
+    return result;
 }
 
 bool WriteUserRangeToAddressSpace(mm::AddressSpace* as, u64 user_va, const u8* src, u64 len)
@@ -303,7 +525,7 @@ bool ReadResolvedVfsFile(const fs::VfsNode& v, u8** out_buf, u64* out_len, u64 m
     const u64 sz = fs::VfsNodeSize(v);
     if (sz == 0 || sz > max_bytes)
         return false;
-    u8* buf = static_cast<u8*>(mm::KMalloc(sz));
+    u8* buf = static_cast<u8*>(mm::KMallocReclaim(sz));
     if (buf == nullptr)
         return false;
 
@@ -363,24 +585,13 @@ bool ReadResolvedVfsFile(const fs::VfsNode& v, u8** out_buf, u64* out_len, u64 m
     else if (v.backend == VfsBackend::Ntfs)
     {
         const fs::ntfs::Volume* vol = fs::ntfs::NtfsVolumeByHandle(v.ntfs_block_handle);
-        if (vol != nullptr && vol->mft_record_size > 0 && vol->mft_record_size <= fs::ntfs::kMaxMftRecordSize)
+        u64 got = 0;
+        // The record must still hold the file that was looked up.
+        if (vol != nullptr &&
+            fs::ntfs::NtfsReadByReference(*vol, v.ntfs_mft_reference, v.ntfs_sequence, 0, buf, sz, &got) && got == sz &&
+            vol->block_generation == v.expected_block_generation)
         {
-            auto* rec = static_cast<u8*>(mm::KMalloc(vol->mft_record_size));
-            if (rec != nullptr)
-            {
-                if (fs::ntfs::NtfsReadMftRecord(*vol, v.ntfs_mft_reference, rec))
-                {
-                    fs::ntfs::DataLocation data{};
-                    u64 got = 0;
-                    if (fs::ntfs::NtfsResolveData(*vol, rec, &data) && data.valid &&
-                        fs::ntfs::NtfsReadFile(*vol, rec, data, 0, buf, sz, &got) && got == sz &&
-                        vol->block_generation == v.expected_block_generation)
-                    {
-                        ok = true;
-                    }
-                }
-                mm::KFree(rec);
-            }
+            ok = true;
         }
     }
     else if (v.backend == VfsBackend::Exfat)
@@ -421,7 +632,7 @@ bool MapLinuxVdso(::duetos::mm::AddressSpace* as, Process* proc, u64 base_va)
 
     static_assert(sizeof(kBinLinuxVdsoBytes) <= kPageSize, "Linux vDSO blob must fit in one 4 KiB page");
 
-    auto frame_r = AllocateFrame();
+    auto frame_r = AllocateUserFrame();
     if (!frame_r)
         return false;
     const PhysAddr frame = frame_r.value();
@@ -441,7 +652,7 @@ bool MapLinuxVdso(::duetos::mm::AddressSpace* as, Process* proc, u64 base_va)
     bool vvar_mapped = AddressSpaceMapSharedUserFrame(as, vvar_va, VvarFrame(), kVvarFlags);
     if (!vvar_mapped)
     {
-        auto zero_r = AllocateFrame();
+        auto zero_r = AllocateUserFrame();
         if (zero_r)
         {
             auto* z = static_cast<u8*>(PhysToVirt(zero_r.value()));
@@ -724,7 +935,7 @@ u64 SpawnElfFile(const char* name, const u8* elf_bytes, u64 elf_len, CapSet caps
     using arch::SerialWriteHex;
     using namespace duetos::mm;
 
-    if (elf_bytes == nullptr || elf_len == 0 || root == nullptr)
+    if (elf_bytes == nullptr || elf_len == 0 || root == nullptr || !SpawnCallerCgroupAllowsChild())
     {
         return 0;
     }
@@ -748,6 +959,7 @@ u64 SpawnElfFile(const char* name, const u8* elf_bytes, u64 elf_len, CapSet caps
     }
     ElfLoadOptions load_opts{};
     load_opts.stack_pages = ComputeNativeStackPagesForBudget(frame_budget);
+    load_opts.image_name = name;
     const ElfLoadResult r = ElfLoadEx(elf_bytes, elf_len, as, load_opts);
     if (!r.ok)
     {
@@ -799,7 +1011,7 @@ u64 SpawnElfFile(const char* name, const u8* elf_bytes, u64 elf_len, CapSet caps
         SerialWrite("\n");
     }
     const u64 pid = proc->pid;
-    if (sched::SchedCreateUser(&Ring3UserEntry, nullptr, proc->name, proc) == nullptr)
+    if (SpawnPublishPrimaryTask(proc, nullptr, nullptr) == nullptr)
         return 0;
     return pid;
 }
@@ -827,7 +1039,7 @@ u64 SpawnElfLinux(const char* name, const u8* elf_bytes, u64 elf_len, CapSet cap
     using arch::SerialWriteHex;
     using namespace duetos::mm;
 
-    if (elf_bytes == nullptr || elf_len == 0 || root == nullptr)
+    if (elf_bytes == nullptr || elf_len == 0 || root == nullptr || !SpawnCallerCgroupAllowsChild())
     {
         return 0;
     }
@@ -863,6 +1075,8 @@ u64 SpawnElfLinux(const char* name, const u8* elf_bytes, u64 elf_len, CapSet cap
     load_opts.interp_bytes = interp_buf;
     load_opts.interp_len = interp_len;
     load_opts.interp_base = kElfInterpDefaultBase;
+    load_opts.image_name = name;
+    load_opts.interp_name = interp_path;
 
     const ElfLoadResult r = ElfLoadEx(elf_bytes, elf_len, as, load_opts);
     if (interp_buf != nullptr)
@@ -968,20 +1182,20 @@ u64 SpawnElfLinux(const char* name, const u8* elf_bytes, u64 elf_len, CapSet cap
         SerialWrite("\n");
     }
     const u64 pid = proc->pid;
-    if (sched::SchedCreateUser(&Ring3UserEntry, nullptr, proc->name, proc) == nullptr)
+    if (SpawnPublishPrimaryTask(proc, nullptr, nullptr) == nullptr)
         return 0;
     return pid;
 }
 
 
-// PE64 preload table -- the authoritative list of DLLs every 64-bit
-// Win32-imports PE gets pre-loaded into its AS. Adding a new DLL is
+// PE64 preload table -- the authoritative list of the built-in 64-bit
+// DLLs. `essential` rows are mapped into every PE with imports, the rest
+// when something needs them (dll_preload_policy.h). Adding a new DLL is
 // a one-line append once the blob is embedded via CMake. Exposed via
 // spawn.h so ramfs /lib/ population stays in sync automatically.
 const PreloadEntry kPreloadTable[] = {
-    // customdll{,2}.dll — fixtures for ring3-customdll-test,
-    // which is itself gated under !emulator. Skip the preload
-    // when the consumer isn't going to spawn.
+    // customdll{,2}.dll: fixtures for ring3-customdll-test and
+    // ring3-module-smoke; nothing else imports them.
     {"customdll.dll", fs::generated::kBinCustomDllBytes, fs::generated::kBinCustomDllBytes_len,
      /*essential=*/false},
     {"customdll2.dll", fs::generated::kBinCustomDll2Bytes, fs::generated::kBinCustomDll2Bytes_len,
@@ -1065,7 +1279,7 @@ const PreloadEntry kPreloadTable[] = {
     // COM-vtable implementations of the Clear-and-Present
     // pipeline (see userland/libs/d3d*/). Marked essential so
     // the d3d{9,11,12}_smoke + dxgi_smoke PEs find their
-    // exports under the emulator preload trim. SYS_GFX_TRACE
+    // exports under the preload trim. SYS_GFX_TRACE
     // counters tick from inside each Present.
     {"d3d9.dll", fs::generated::kBinD3d9DllBytes, fs::generated::kBinD3d9DllBytes_len,
      /*essential=*/true},
@@ -1131,7 +1345,7 @@ const PreloadEntry kPreloadTable[] = {
      /*essential=*/false},
     // DirectX peripheral DLLs v0 — input/audio/2D-blit/Direct2D/
     // DirectWrite. Marked essential so the matching smoke PEs find
-    // their exports under the emulator preload trim.
+    // their exports under the preload trim.
     {"dinput8.dll", fs::generated::kBinDinput8DllBytes, fs::generated::kBinDinput8DllBytes_len,
      /*essential=*/true},
     {"xinput1_4.dll", fs::generated::kBinXinput1_4DllBytes, fs::generated::kBinXinput1_4DllBytes_len,
@@ -1185,6 +1399,8 @@ const PreloadEntry kPreloadTable[] = {
     // UI Automation accessibility). Demand-loaded when imported directly or via
     // api-ms-win-shcore-scaling-l1*.
     {"shcore.dll", fs::generated::kBinShcoreDllBytes, fs::generated::kBinShcoreDllBytes_len,
+     /*essential=*/false},
+    {"msi.dll", fs::generated::kBinMsiDllBytes, fs::generated::kBinMsiDllBytes_len,
      /*essential=*/false},
     {"avrt.dll", fs::generated::kBinAvrtDllBytes, fs::generated::kBinAvrtDllBytes_len,
      /*essential=*/false},
@@ -1249,9 +1465,10 @@ const PreloadEntry kPreloadTablePe32[] = {
     {"wininet.dll", fs::generated::kBinWininet_32DllBytes, fs::generated::kBinWininet_32DllBytes_len,
      /*essential=*/true},
     // DCOM transport for ole32.dll (string bindings, NDR, ncacn_ip_tcp).
-    // Loaded on demand like any import; not essential for non-COM images.
+    // Essential because the 32-bit LoadLibrary only finds mapped DLLs, so a
+    // row left out here would be out of reach for the life of the process.
     {"rpcrt4.dll", fs::generated::kBinRpcrt4_32DllBytes, fs::generated::kBinRpcrt4_32DllBytes_len,
-     /*essential=*/false},
+     /*essential=*/true},
     // Clean-room offline Steamworks shim (PE32). Same `steam_shim=1` policy
     // as PE64 `steam_api64.dll` above.
     {"steam_api.dll", fs::generated::kBinSteamApi_32DllBytes, fs::generated::kBinSteamApi_32DllBytes_len,
@@ -1282,7 +1499,7 @@ namespace
 u64 SpawnPeCommon(const char* name, const u8* pe_bytes, u64 pe_len, const PeByteSource* stream_src, CapSet caps,
                   const fs::RamfsNode* root, u64 frame_budget, u64 tick_budget, CapSet cap_ceiling, u32 origin_volume,
                   const char* origin_path, u64 origin_incarnation, SpawnPrepareCallback prepare, void* prepare_context,
-                  const char* cmdline, u64* out_primary_tid)
+                  const char* cmdline, u64* out_primary_tid, LaunchTiming& timing)
 {
     using arch::SerialWrite;
     using arch::SerialWriteHex;
@@ -1290,7 +1507,8 @@ u64 SpawnPeCommon(const char* name, const u8* pe_bytes, u64 pe_len, const PeByte
 
     const bool streaming = (stream_src != nullptr);
     const u64 total_file_len = streaming ? stream_src->file_len : pe_len;
-    if (pe_bytes == nullptr || pe_len == 0 || root == nullptr || total_file_len < pe_len)
+    if (pe_bytes == nullptr || pe_len == 0 || root == nullptr || total_file_len < pe_len ||
+        !SpawnCallerCgroupAllowsChild())
     {
         return 0;
     }
@@ -1320,6 +1538,9 @@ u64 SpawnPeCommon(const char* name, const u8* pe_bytes, u64 pe_len, const PeByte
         SerialWrite(step);
         SerialWrite("\n");
     };
+    const u64 serial_start = arch::SerialBytesWritten();
+    const u64 lookups_start = PeExportLookupNameCount();
+    const PeBindTotals bind_start = PeBindTotalsRead();
     spawn_trace("begin");
 
     duetos::debug::InspectOnSpawn(name, pe_bytes, pe_len);
@@ -1327,8 +1548,7 @@ u64 SpawnPeCommon(const char* name, const u8* pe_bytes, u64 pe_len, const PeByte
     // under a hypervisor and under streaming mode (which holds only
     // the <= 64 KiB header prefix rather than a full contiguous buffer).
     static constinit u32 s_pe_reports = 0;
-    const bool emulator_pe_report = ::duetos::arch::IsEmulator();
-    if (!streaming && !emulator_pe_report && s_pe_reports < 3)
+    if (!streaming && !::duetos::arch::IsEmulator() && s_pe_reports < 3)
     {
         ++s_pe_reports;
         {
@@ -1459,50 +1679,26 @@ u64 SpawnPeCommon(const char* name, const u8* pe_bytes, u64 pe_len, const PeByte
         (void)PeStreamEnumImportDlls(*stream_src, pe_bytes, pe_len, collect_cb, stream_imports_guard.ptr);
     }
 
-    auto exe_imports_or_alias = [&](const char* canonical_target) -> bool
-    {
-        if (canonical_target == nullptr)
-            return false;
-        if (!streaming)
-            return PeImportsDllOrAlias(pe_bytes, pe_len, canonical_target);
-        const StreamImportList* list = stream_imports_guard.ptr;
-        if (list == nullptr)
-            return false;
-        for (u32 idx = 0; idx < list->count; ++idx)
-        {
-            const char* imp = list->names[idx];
-            if (detail::DllNameStemEqCi(imp, canonical_target))
-                return true;
-            const char* aliased = CanonicalizeDllAlias(imp);
-            if (aliased != nullptr && aliased != imp && detail::DllNameStemEqCi(aliased, canonical_target))
-                return true;
-            const char* apiset_host = nullptr;
-            if (::duetos::loader::ApiSetResolveStatic(imp, &apiset_host) && apiset_host != nullptr &&
-                detail::DllNameStemEqCi(apiset_host, canonical_target))
-            {
-                return true;
-            }
-        }
-        return false;
-    };
-
     // Pre-load the per-spawn DLL set into
     // `as` BEFORE PeLoad runs so ResolveImports can consult
-    // their EATs. Each DllImage lives on this stack frame for
-    // the duration of PeLoad; after ProcessCreate we copy them
+    // their EATs. The DllImages live in an array owned by this
+    // call for the duration of PeLoad; after ProcessCreate we copy them
     // into the Process's permanent dll_images[] table. Only
     // preload when the PE has imports (vs == ImportsPresent) —
     // freestanding PEs don't need DLLs and would pay the frame
     // cost for nothing.
     //
-    // The table below is the authoritative list of DLLs that
-    // every Win32-imports PE gets pre-loaded. Adding a new DLL
-    // here is a one-line append once the blob is embedded via
-    // CMake. `kPreloadSlotCap` caps the stack-local array size;
-    // bump if the list grows past it.
+    // `kPreloadTable` lists the built-in DLLs. A launch maps the
+    // essential rows and those that an image it maps needs
+    // (dll_preload_policy.h); LoadLibrary maps the others. Adding
+    // a DLL is a one-line append to the table once the blob is
+    // embedded via CMake. `kPreloadSlotCap` caps the array; bump
+    // it if the list grows past it.
     constexpr u64 kPreloadSlotCap = 96;
     static_assert(kPreloadSlotCap <= Process::kDllImageCap, "Preload slot cap exceeds Process::kDllImageCap");
     static_assert(kPreloadTableCount <= kPreloadSlotCap, "Preload DLL list exceeds slot cap");
+    static_assert(kPreloadTableCount <= kPreloadRowCap && kPreloadTablePe32Count <= kPreloadRowCap,
+                  "preload list exceeds the PreloadRows flags");
     static_assert(kPreloadTablePe32Count <= kPreloadSlotCap, "PE32 preload list exceeds cap");
     // The DLL picker's keep-out windows (loader/dll_base_picker.h) are this layout.
     static_assert(::duetos::loader::kDllBaseLowArenas.base == Process::kCompatAutoVmBase &&
@@ -1519,16 +1715,52 @@ u64 SpawnPeCommon(const char* name, const u8* pe_bytes, u64 pe_len, const PeByte
     // Pick the bitness-correct list.
     const PreloadEntry* active_set = pe_is_pe32 ? kPreloadTablePe32 : kPreloadTable;
     const u64 active_count = pe_is_pe32 ? kPreloadTablePe32Count : kPreloadTableCount;
+    const bool trim_dlls = DllPreloadTrims(g_dll_preload_full);
+
+    // Which table rows the EXE imports, and which any image mapped so far
+    // needs (see the closure loop after the side-by-side scan).
+    struct PreloadWants
+    {
+        const PreloadEntry* table;
+        u64 count;
+        PreloadRows rows;
+    };
+    const PeImportDllFn mark_import = [](const char* dll_name, void* raw_ctx) -> bool
+    {
+        auto* wants = static_cast<PreloadWants*>(raw_ctx);
+        (void)MarkPreloadRowsForImport(wants->table, wants->count, dll_name, wants->rows.wanted);
+        return true;
+    };
+    PreloadWants exe_wants{active_set, active_count, {}};
+    if (!streaming)
+    {
+        (void)PeEnumImportDlls(pe_bytes, pe_len, mark_import, &exe_wants);
+    }
+    else if (stream_imports_guard.ptr != nullptr)
+    {
+        for (u32 idx = 0; idx < stream_imports_guard.ptr->count; ++idx)
+            (void)mark_import(stream_imports_guard.ptr->names[idx], &exe_wants);
+    }
 
     // Heap-allocate the preload ledger so raising kPreloadSlotCap to 96
     // (~11.5 KiB) does not eat into the kernel boot/syscall stack.
+    // Rows from `handed_over` on still belong to this function: on every way
+    // out they give back their reference on a side-by-side file copy.
     struct ScopedPreloadArray
     {
         DllImage* ptr;
+        u64 count = 0;
+        u64 handed_over = 0;
+        explicit ScopedPreloadArray(DllImage* images) : ptr(images) {}
+        ScopedPreloadArray(const ScopedPreloadArray&) = delete;
+        ScopedPreloadArray& operator=(const ScopedPreloadArray&) = delete;
         ~ScopedPreloadArray()
         {
-            if (ptr != nullptr)
-                mm::KFree(ptr);
+            if (ptr == nullptr)
+                return;
+            for (u64 i = handed_over; i < count; ++i)
+                ::duetos::loader::SxsCacheRelease(ptr[i].file);
+            mm::KFree(ptr);
         }
     };
     ScopedPreloadArray preloaded_guard{static_cast<DllImage*>(mm::KMalloc(sizeof(DllImage) * kPreloadSlotCap))};
@@ -1538,23 +1770,11 @@ u64 SpawnPeCommon(const char* name, const u8* pe_bytes, u64 pe_len, const PeByte
         return 0;
     }
     DllImage* preloaded_dlls = preloaded_guard.ptr;
-    u64 preloaded_count = 0;
-
-    auto ci_eq = [](const char* a, const char* b) -> bool
-    {
-        if (a == nullptr || b == nullptr)
-            return false;
-        auto lower = [](char c) -> char { return (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c; };
-        while (*a != '\0' && *b != '\0')
-        {
-            if (lower(*a++) != lower(*b++))
-                return false;
-        }
-        return *a == '\0' && *b == '\0';
-    };
+    u64& preloaded_count = preloaded_guard.count;
 
     auto load_curated_entry = [&](const PreloadEntry& entry) -> u64
     {
+        LaunchPhaseScope dll_phase(&timing, LaunchPhase::Dll);
         if (preloaded_count >= kPreloadSlotCap)
             return 0;
         if (::duetos::test::SmokeProfileGet() != ::duetos::test::SmokeProfile::None)
@@ -1574,16 +1794,17 @@ u64 SpawnPeCommon(const char* name, const u8* pe_bytes, u64 pe_len, const PeByte
         {
             preloaded_dlls[preloaded_count] = dll.image;
             ++preloaded_count;
-            (void)duetos::core::PeResolveImportsForLoadedImage(dll.image.file, dll.image.file_len, as,
-                                                               dll.image.base_va, preloaded_dlls, preloaded_count - 1);
-            arch::SerialLineGuard guard;
-            SerialWrite("[ring3] pre-loaded ");
-            SerialWrite(entry.name);
-            SerialWrite(" base=");
-            SerialWriteHex(dll.image.base_va);
-            SerialWrite(" aslr_delta=");
-            SerialWriteHex(placed.delta);
-            SerialWrite(" (pre-PeLoad — visible to ResolveImports)\n");
+            if (g_loader_trace)
+            {
+                arch::SerialLineGuard guard;
+                arch::SerialWrite("[ring3] pre-loaded ");
+                arch::SerialWrite(entry.name);
+                arch::SerialWrite(" base=");
+                arch::SerialWriteHex(dll.image.base_va);
+                arch::SerialWrite(" aslr_delta=");
+                arch::SerialWriteHex(placed.delta);
+                arch::SerialWrite(" (pre-PeLoad — visible to ResolveImports)\n");
+            }
             return dll.image.base_va;
         }
         else
@@ -1605,20 +1826,14 @@ u64 SpawnPeCommon(const char* name, const u8* pe_bytes, u64 pe_len, const PeByte
     {
         for (u64 i = 0; i < active_count; ++i)
         {
-            // Under emulator: only preload entries marked essential (plus
-            // non-essential entries directly imported by the EXE; SxS-imported
-            // non-essential entries are demand-loaded right after
-            // SxsResolveImports below). Steamworks shims follow the explicit
+            // Trimmed: only entries marked essential and entries the EXE
+            // imports; what other images import is added by the closure loop
+            // after SxsResolveImports below. Steamworks shims follow the explicit
             // `steam_shim=1` toggle: preloaded before SxS when preferred, or
             // deferred to post-SxS fallback by default.
             const bool is_steam = IsSteamShimDllName(active_set[i].name);
-            bool directly_imported = false;
-            if (!is_steam && emulator_pe_report && !active_set[i].essential)
-            {
-                directly_imported = exe_imports_or_alias(active_set[i].name);
-            }
-            if (!ShouldPreloadCuratedEntryBeforeSxs(active_set[i].name, active_set[i].essential, emulator_pe_report,
-                                                    steam_shim_preferred, directly_imported))
+            if (!ShouldPreloadCuratedEntryBeforeSxs(active_set[i].name, active_set[i].essential, trim_dlls,
+                                                    steam_shim_preferred, exe_wants.rows.wanted[i]))
             {
                 continue;
             }
@@ -1696,10 +1911,9 @@ u64 SpawnPeCommon(const char* name, const u8* pe_bytes, u64 pe_len, const PeByte
                     continue;
                 // The ramfs `/lib` directory also contains every baked-in
                 // curated DLL. Do not let this generic fallback undo the
-                // preload policy above: under emulation, non-essential entries
-                // are deliberately left unmapped so LoadLibrary can exercise
-                // the runtime path, while essential entries were already
-                // handled by the curated loop. The fallback is for genuinely
+                // preload policy above: a non-essential entry nothing imports
+                // stays unmapped until LoadLibrary asks for it, while essential
+                // entries were already handled by the curated loop. The fallback is for genuinely
                 // additional DLLs, not a second pass over either bitness's
                 // built-in table.
                 bool curated_ramfs_entry = false;
@@ -1732,14 +1946,15 @@ u64 SpawnPeCommon(const char* name, const u8* pe_bytes, u64 pe_len, const PeByte
                 {
                     preloaded_dlls[preloaded_count] = dyn.image;
                     ++preloaded_count;
-                    (void)duetos::core::PeResolveImportsForLoadedImage(
-                        dyn.image.file, dyn.image.file_len, as, dyn.image.base_va, preloaded_dlls, preloaded_count - 1);
-                    arch::SerialLineGuard guard;
-                    SerialWrite("[ring3] /lib auto-preload ");
-                    arch::SerialWriteUntrusted(child->name);
-                    SerialWrite(" base=");
-                    SerialWriteHex(dyn.image.base_va);
-                    SerialWrite(" (pre-PeLoad — visible to ResolveImports)\n");
+                    if (g_loader_trace)
+                    {
+                        arch::SerialLineGuard guard;
+                        arch::SerialWrite("[ring3] /lib auto-preload ");
+                        arch::SerialWriteUntrusted(child->name);
+                        arch::SerialWrite(" base=");
+                        arch::SerialWriteHex(dyn.image.base_va);
+                        arch::SerialWrite(" (pre-PeLoad — visible to ResolveImports)\n");
+                    }
                 }
                 else
                 {
@@ -1760,7 +1975,8 @@ u64 SpawnPeCommon(const char* name, const u8* pe_bytes, u64 pe_len, const PeByte
     // budgeted, security-gated and mapped exactly one way:
     //
     //   1. FAT32 `/LIB` on volume 0 — the curated drop-in
-    //      directory. Speculative (every *.dll there is loaded),
+    //      directory. Speculative (every *.dll there is loaded
+    //      unless a built-in DLL has its name),
     //      which is only defensible because an operator owns that
     //      directory. Lets a vendored Windows DLL be installed with
     //      plain shell commands, no kernel rebuild.
@@ -1776,10 +1992,12 @@ u64 SpawnPeCommon(const char* name, const u8* pe_bytes, u64 pe_len, const PeByte
     // and both go through the security guard on the way in — those
     // bytes are guest-writable and end up executing with the
     // process's authority.
-    const u64 pre_sxs_count = preloaded_count;
     {
+        LaunchPhaseScope sxs_phase(&timing, LaunchPhase::Sxs);
+        const BuiltinDllNames builtin_names{active_set, active_count, steam_shim_preferred};
         const ::duetos::loader::DllSet dll_set{
-            preloaded_dlls, &preloaded_count, kPreloadSlotCap, {pe_base_va, pe_img_size}};
+            preloaded_dlls,      &preloaded_count,     kPreloadSlotCap, {pe_base_va, pe_img_size},
+            /*failure=*/nullptr, BuiltinDllComesFirst, &builtin_names};
         if (preloaded_count < kPreloadSlotCap)
         {
             (void)::duetos::loader::SxsLoadDirectory(/*volume=*/0, "/LIB", as, dll_set);
@@ -1810,106 +2028,68 @@ u64 SpawnPeCommon(const char* name, const u8* pe_bytes, u64 pe_len, const PeByte
                     }
                 }
             }
-            arch::SerialLineGuard guard;
-            SerialWrite("[ring3] side-by-side scan dir=\"");
-            SerialWrite(sxs_src.dir);
-            SerialWrite("\" loaded=");
-            SerialWriteHex(n);
-            SerialWrite("\n");
+            if (g_loader_trace)
+            {
+                arch::SerialLineGuard guard;
+                arch::SerialWrite("[ring3] side-by-side scan dir=\"");
+                arch::SerialWrite(sxs_src.dir);
+                arch::SerialWrite("\" loaded=");
+                arch::SerialWriteHex(n);
+                arch::SerialWrite("\n");
+            }
         }
     }
 
-    // Demand-preload any non-essential built-in DLLs imported transitively by
-    // SxS DLLs under emulator trim (e.g. UnityPlayer.dll -> opengl32/hid/imm32,
-    // SDL2.dll -> opengl32, 7z.dll -> oleaut32), plus built-in Steamworks
-    // fallback (`steam_api64.dll` / `steam_api.dll`) when `steam_shim=0`
-    // (default), no on-disk copy was loaded by SxS, and either the EXE or an
-    // SxS DLL imports it.
-    if (has_imports && preloaded_count < kPreloadSlotCap)
+    // Map what the images mapped so far need, and what that adds. Also the
+    // built-in Steamworks fallback (`steam_api64.dll` / `steam_api.dll`) when
+    // `steam_shim=0` (default) and no on-disk copy was loaded.
+    if (has_imports)
     {
-        const u64 sxs_end = preloaded_count;
-        const bool sxs_loaded_any = sxs_end > pre_sxs_count;
-        for (u64 i = 0; i < active_count && preloaded_count < kPreloadSlotCap; ++i)
-        {
-            const bool is_steam = IsSteamShimDllName(active_set[i].name);
-            if (!is_steam &&
-                (!emulator_pe_report || !sxs_loaded_any || active_set[i].essential ||
-                 ci_eq(active_set[i].name, "customdll.dll") || ci_eq(active_set[i].name, "customdll2.dll")))
+        PreloadRows rows = exe_wants.rows;
+        (void)MapNeededBuiltinDlls(
+            active_set, active_count, preloaded_dlls, preloaded_count, /*first=*/0, rows,
+            [&](u64 row) -> bool
             {
-                continue;
-            }
-            if (is_steam && steam_shim_preferred)
-                continue;
-            bool already = false;
-            for (u64 j = 0; j < preloaded_count; ++j)
-            {
-                if (!preloaded_dlls[j].has_exports)
-                    continue;
-                const char* ename = PeExportsDllName(preloaded_dlls[j].exports);
-                if (ename != nullptr && detail::DllNameStemEqCi(ename, active_set[i].name))
+                const PreloadEntry& entry = active_set[row];
+                if (!ShouldDemandLoadCuratedEntryPostSxs(entry.name, entry.essential, trim_dlls, steam_shim_preferred,
+                                                         /*already_loaded=*/false, exe_wants.rows.wanted[row],
+                                                         /*imported_by_sxs=*/true))
                 {
-                    already = true;
-                    break;
+                    return true;
                 }
-            }
-            if (already)
-                continue;
-            const bool imported_by_exe = is_steam && exe_imports_or_alias(active_set[i].name);
-            bool imported_by_sxs = false;
-            if (!imported_by_exe && sxs_loaded_any)
-            {
-                for (u64 j = pre_sxs_count; j < sxs_end; ++j)
-                {
-                    if (preloaded_dlls[j].file != nullptr && preloaded_dlls[j].file_len > 0 &&
-                        PeImportsDllOrAlias(preloaded_dlls[j].file, preloaded_dlls[j].file_len, active_set[i].name))
-                    {
-                        imported_by_sxs = true;
-                        break;
-                    }
-                }
-            }
-            if (ShouldDemandLoadCuratedEntryPostSxs(active_set[i].name, active_set[i].essential, emulator_pe_report,
-                                                    steam_shim_preferred, already, imported_by_exe, imported_by_sxs))
-            {
-                const u64 loaded_base = load_curated_entry(active_set[i]);
-                if (is_steam && loaded_base != 0)
+                const u64 loaded_base = load_curated_entry(entry);
+                if (IsSteamShimDllName(entry.name) && loaded_base != 0)
                 {
                     arch::SerialLineGuard guard;
                     SerialWrite("[steam-shim] fallback-loaded built-in ");
-                    SerialWrite(active_set[i].name);
+                    SerialWrite(entry.name);
                     SerialWrite(" (absent from SxS) base=");
                     SerialWriteHex(loaded_base);
                     SerialWrite("\n");
                 }
-            }
-        }
+                return true; // a DLL that did not map was reported; its imports stay unbound
+            });
     }
 
-
     // ----------------------------------------------------------
-    // Cross-preload reconciliation pass. The per-DLL resolve at
-    // load time above only sees the DLLs preloaded *before* it
-    // (`preloaded_count - 1`), so a preloaded DLL that imports
-    // from a preloaded DLL listed LATER in `preload_set[]` binds
-    // those slots to a catch-all NO-OP. Concretely: vcruntime140
-    // (EH engine) imports `ntdll!NtRaiseException` /
-    // `RtlUnwindEx` / `RtlCaptureContext`, but ntdll is loaded
-    // after vcruntime140 — so MSVC C++ `throw` no-op'd and the
-    // PE faulted (T6-05). Re-resolving every preloaded image
-    // against the now-complete set upgrades those slots to the
-    // real via-DLL stub. Order-independent by construction, so
-    // adding a new preloaded DLL never needs a hand-maintained
-    // dependency ordering. `PeResolveImportsForLoadedImage` is
-    // idempotent — it recomputes each stub VA and re-patches the
-    // IAT fresh, so a slot that already resolved correctly is
-    // rewritten with the identical value.
-    for (u64 i = 0; i < preloaded_count; ++i)
+    // Bind every mapped DLL once, against the complete set.
+    //
+    // Binding each DLL as it was mapped only saw the DLLs mapped before it, so
+    // an import from a later one went to a catch-all NO-OP and had to be bound
+    // again here (T6-05: vcruntime140 imports ntdll!NtRaiseException, and every
+    // C++ throw was a no-op). Nothing runs in this address space before the
+    // process is published, so one pass after the last DLL is enough and does
+    // not depend on the order of the table.
     {
-        const DllImage& img = preloaded_dlls[i];
-        if (img.file == nullptr || img.file_len == 0)
-            continue;
-        (void)duetos::core::PeResolveImportsForLoadedImage(img.file, img.file_len, as, img.base_va, preloaded_dlls,
-                                                           preloaded_count);
+        LaunchPhaseScope bind_phase(&timing, LaunchPhase::Bind);
+        for (u64 i = 0; i < preloaded_count; ++i)
+        {
+            const DllImage& img = preloaded_dlls[i];
+            if (img.file == nullptr || img.file_len == 0)
+                continue;
+            (void)duetos::core::PeResolveImportsForLoadedImage(img.file, img.file_len, as, img.base_va, preloaded_dlls,
+                                                               preloaded_count);
+        }
     }
     // Import-free and TLS-only PEs do not preload any DLLs and remain
     // valid freestanding executables. Imported PE32+ images must prove
@@ -1917,8 +2097,23 @@ u64 SpawnPeCommon(const char* name, const u8* pe_bytes, u64 pe_len, const PeByte
     // EAT before the main image can bind its IAT.
     if (has_imports && !pe_is_pe32)
     {
+        // The answer depends only on the bytes and order of the mapped images,
+        // so a set made of built-in images alone needs the proof once. Any
+        // image read from a volume, or a different set, is checked again.
+        static constinit u64 s_proven_set = 0;
+        u64 set_key = 14695981039346656037ULL;
+        for (u64 i = 0; i < preloaded_count && set_key != 0; ++i)
+        {
+            const DllImage& image = preloaded_dlls[i];
+            set_key = IsBuiltinImage(image.file, image.file_len)
+                          ? (set_key ^ reinterpret_cast<u64>(image.file)) * 1099511628211ULL
+                          : 0;
+        }
+        const bool proven = set_key != 0 && __atomic_load_n(&s_proven_set, __ATOMIC_ACQUIRE) == set_key;
         for (const char* retired : win32::kRetiredKernel32Imports)
         {
+            if (proven)
+                break;
             u64 export_va = 0;
             if (!duetos::core::PeResolveViaDlls("kernel32.dll", retired, preloaded_dlls, preloaded_count, &export_va))
             {
@@ -1930,12 +2125,15 @@ u64 SpawnPeCommon(const char* name, const u8* pe_bytes, u64 pe_len, const PeByte
                 return 0;
             }
         }
+        if (set_key != 0)
+            __atomic_store_n(&s_proven_set, set_key, __ATOMIC_RELEASE);
     }
+    if (g_loader_trace)
     {
         arch::SerialLineGuard guard;
-        SerialWrite("[ring3] preload cross-reconcile complete count=");
-        SerialWriteHex(preloaded_count);
-        SerialWrite("\n");
+        arch::SerialWrite("[ring3] preload cross-reconcile complete count=");
+        arch::SerialWriteHex(preloaded_count);
+        arch::SerialWrite("\n");
     }
 
     const DllImage* dll_array = preloaded_count > 0 ? preloaded_dlls : nullptr;
@@ -1945,10 +2143,21 @@ u64 SpawnPeCommon(const char* name, const u8* pe_bytes, u64 pe_len, const PeByte
     // launcher's display label. PeLoad checks the image set against it and
     // the Process records its identity below for runtime LoadLibrary.
     const char* const eg_host = ::duetos::security::ExploitGuardHostName(origin_path, name);
-    const PeLoadResult r =
-        streaming ? PeLoadStream(*stream_src, pe_bytes, pe_len, as, name, aslr_delta, dll_array, preloaded_count,
-                                 cmdline, eg_host)
-                  : PeLoad(pe_bytes, pe_len, as, name, aslr_delta, dll_array, preloaded_count, cmdline, eg_host);
+    // This load's own list of unresolved imports (two spawns may run at once).
+    // Without memory for it the program runs, and its misses have no names.
+    struct IatMissList
+    {
+        PeIatMissTable* table;
+        ~IatMissList()
+        {
+            if (table != nullptr)
+                mm::KFree(table);
+        }
+    } iat_misses{static_cast<PeIatMissTable*>(mm::KMalloc(sizeof(PeIatMissTable)))};
+    const PeLoadResult r = streaming ? PeLoadStream(*stream_src, pe_bytes, pe_len, as, name, aslr_delta, dll_array,
+                                                    preloaded_count, cmdline, eg_host, iat_misses.table, &timing)
+                                     : PeLoad(pe_bytes, pe_len, as, name, aslr_delta, dll_array, preloaded_count,
+                                              cmdline, eg_host, iat_misses.table, &timing);
     spawn_trace("pe-loaded");
     if (!r.ok)
     {
@@ -2068,7 +2277,7 @@ u64 SpawnPeCommon(const char* name, const u8* pe_bytes, u64 pe_len, const PeByte
     // runtime miss-logger: on the first call to an unstubbed
     // import, SYS_WIN32_MISS_LOG can decode the IAT slot VA back
     // to the function name via this table.
-    PeLoadDrainIatMisses(proc);
+    PeLoadDrainIatMisses(proc, iat_misses.table);
     // Apply the per-PE app-compat sidecar, if any. Looks for
     // `<name>.duetcompat` next to the PE under the process's
     // ramfs root. No-op when the file is absent — the default
@@ -2109,9 +2318,8 @@ u64 SpawnPeCommon(const char* name, const u8* pe_bytes, u64 pe_len, const PeByte
         // that the Process exists, copy each DllImage into its
         // permanent `dll_images[]` table so
         // SYS_DLL_PROC_ADDRESS / ProcessResolveDllExportByBase
-        // can reach them too. The pre-PeLoad slots are stack
-        // locals about to go out of scope; the per-Process copies
-        // are the long-lived record.
+        // can reach them too. The preload array ends with this
+        // call; the per-Process copies are the long-lived record.
         for (u64 i = 0; i < preloaded_count; ++i)
         {
             if (!ProcessRegisterDllImage(proc, preloaded_dlls[i]))
@@ -2122,15 +2330,19 @@ u64 SpawnPeCommon(const char* name, const u8* pe_bytes, u64 pe_len, const PeByte
                 SerialWrite("\" (table full?)\n");
                 break;
             }
+            preloaded_guard.handed_over = i + 1;
         }
         if (preloaded_count > 0)
         {
-            arch::SerialLineGuard guard;
-            SerialWrite("[ring3] registered ");
-            SerialWriteHex(preloaded_count);
-            SerialWrite(" DLL(s) pid=");
-            SerialWriteHex(proc->pid);
-            SerialWrite("\n");
+            if (g_loader_trace)
+            {
+                arch::SerialLineGuard guard;
+                arch::SerialWrite("[ring3] registered ");
+                arch::SerialWriteHex(preloaded_count);
+                arch::SerialWrite(" DLL(s) pid=");
+                arch::SerialWriteHex(proc->pid);
+                arch::SerialWrite("\n");
+            }
         }
     }
     if (prepare != nullptr && !prepare(proc, prepare_context))
@@ -2155,14 +2367,61 @@ u64 SpawnPeCommon(const char* name, const u8* pe_bytes, u64 pe_len, const PeByte
         SerialWriteHex(r.stack_top);
         SerialWrite("\n");
     }
+    if (g_launch_slot_dump != 0)
+    {
+        const auto dump = [&](const char* image, const u8* file, u64 file_len, u64 base)
+        {
+            u64 digest = 0;
+            const u32 slots = PeDigestImportSlots(file, file_len, as, base, dll_array, preloaded_count,
+                                                  g_launch_slot_dump == 2, &digest);
+            ReportLaunchSlots(name, image, slots, digest);
+        };
+        for (u64 i = 0; i < preloaded_count; ++i)
+        {
+            const DllImage& img = preloaded_dlls[i];
+            const char* image = img.has_exports ? PeExportsDllName(img.exports) : nullptr;
+            dump(image != nullptr ? image : "<unnamed>", img.file, img.file_len, img.base_va);
+        }
+        if (!streaming)
+            dump("<exe>", pe_bytes, pe_len, r.image_base);
+    }
     const u64 pid = proc->pid;
+    {
+        const PeBindTotals bound = PeBindTotalsRead();
+        PendingLaunch launch;
+        launch.pid = pid;
+        launch.serial_start = serial_start;
+        launch.lookups = PeExportLookupNameCount() - lookups_start;
+        launch.slots = bound.slots - bind_start.slots;
+        launch.misses = bound.misses - bind_start.misses;
+        launch.dlls = static_cast<u32>(preloaded_count);
+        for (u32 i = 0; name != nullptr && name[i] != '\0' && i + 1 < sizeof(launch.name); ++i)
+            launch.name[i] = name[i];
+        (void)timing.Switch(LaunchPhase::Enter);
+        launch.timing = timing;
+        PublishPendingLaunch(launch);
+    }
     PrimaryUserStackPrepareContext stack_context{r.stack, r.stack_reservation, proc->spawn_suspended, 0};
-    if (sched::SchedCreateUserPrepared(&Ring3UserEntry, nullptr, proc->name, proc, &PreparePrimaryUserStackTask,
-                                       &stack_context) == nullptr)
+    if (SpawnPublishPrimaryTask(proc, &PreparePrimaryUserStackTask, &stack_context) == nullptr)
         return 0;
     if (out_primary_tid != nullptr)
         *out_primary_tid = stack_context.primary_tid;
     return pid;
+}
+
+// The TSC is cheap but has no rate on a machine without an invariant one;
+// the monotonic clock is always right but may cost a device read.
+u64 LaunchClockNs()
+{
+    return time::TscCalibrated() ? time::TscToNanos(time::ReadTsc()) : time::MonotonicNs();
+}
+
+LaunchTiming StartLaunchTiming()
+{
+    LaunchTiming timing(&LaunchClockNs);
+    if (g_launch_delay_phase != LaunchPhase::Count)
+        timing.InjectDelay(g_launch_delay_phase, 1'000'000); // 1 ms
+    return timing;
 }
 
 } // namespace
@@ -2185,9 +2444,10 @@ u64 SpawnPeFile(const char* name, const u8* pe_bytes, u64 pe_len, CapSet caps, c
                 u64 origin_incarnation, SpawnPrepareCallback prepare, void* prepare_context, const char* cmdline,
                 u64* out_primary_tid)
 {
+    LaunchTiming timing = StartLaunchTiming();
     return SpawnPeCommon(name, pe_bytes, pe_len, /*stream_src=*/nullptr, caps, root, frame_budget, tick_budget,
                          cap_ceiling, origin_volume, origin_path, origin_incarnation, prepare, prepare_context, cmdline,
-                         out_primary_tid);
+                         out_primary_tid, timing);
 }
 
 u64 SpawnPeFromFat32(const char* name, u32 origin_volume, const char* origin_path, u64 origin_incarnation, CapSet caps,
@@ -2197,6 +2457,7 @@ u64 SpawnPeFromFat32(const char* name, u32 origin_volume, const char* origin_pat
     namespace fat = fs::fat32;
     if (name == nullptr || origin_path == nullptr || origin_path[0] == '\0' || root == nullptr)
         return 0;
+    LaunchTiming timing = StartLaunchTiming();
 
     const fat::Volume* vol = fat::Fat32Volume(origin_volume);
     if (vol == nullptr)
@@ -2223,16 +2484,22 @@ u64 SpawnPeFromFat32(const char* name, u32 origin_volume, const char* origin_pat
     // if kheap is pressured.
     if (!ShouldStreamPeFromFat32(file_bytes))
     {
-        auto* buf = static_cast<u8*>(mm::KMalloc(file_bytes));
+        auto* buf = static_cast<u8*>(mm::KMallocReclaim(file_bytes));
         if (buf != nullptr)
         {
-            const i64 got = fat::Fat32ReadFile(vol, &entry, buf, file_bytes);
+            i64 got = 0;
+            {
+                LaunchPhaseScope read_phase(&timing, LaunchPhase::Read);
+                got = fat::Fat32ReadFile(vol, &entry, buf, file_bytes);
+            }
+            if (got > 0)
+                timing.counters.bytes_read += static_cast<u64>(got);
             if (got == static_cast<i64>(file_bytes))
             {
                 const u64 pid =
                     SpawnPeCommon(name, buf, file_bytes, /*stream_src=*/nullptr, caps, root, frame_budget, tick_budget,
                                   cap_ceiling, origin_volume, origin_path, entry.mount_incarnation, prepare,
-                                  prepare_context, cmdline, out_primary_tid);
+                                  prepare_context, cmdline, out_primary_tid, timing);
                 mm::KFree(buf);
                 return pid;
             }
@@ -2253,7 +2520,11 @@ u64 SpawnPeFromFat32(const char* name, u32 origin_volume, const char* origin_pat
     if (hdr_buf == nullptr)
         return 0;
 
-    const i64 hdr_got = fat::Fat32ReadAt(vol, &entry, 0, hdr_buf, hdr_len);
+    i64 hdr_got = 0;
+    {
+        LaunchPhaseScope read_phase(&timing, LaunchPhase::Read);
+        hdr_got = fat::Fat32ReadAt(vol, &entry, 0, hdr_buf, hdr_len);
+    }
     if (hdr_got != static_cast<i64>(hdr_len))
     {
         mm::KFree(hdr_buf);
@@ -2264,12 +2535,15 @@ u64 SpawnPeFromFat32(const char* name, u32 origin_volume, const char* origin_pat
     {
         const fat::Volume* vol;
         fat::DirEntry entry;
+        LaunchTiming* timing;
     };
-    Fat32StreamCtx fctx{vol, entry};
+    Fat32StreamCtx fctx{vol, entry, &timing};
+    timing.counters.bytes_read += hdr_len;
 
     PeByteSource src{};
     src.file_len = file_bytes;
     src.ctx = &fctx;
+    src.timing = &timing;
     src.read_at = [](void* raw_ctx, u64 offset, void* dst, u64 len) -> bool
     {
         const auto* c = static_cast<const Fat32StreamCtx*>(raw_ctx);
@@ -2277,6 +2551,8 @@ u64 SpawnPeFromFat32(const char* name, u32 origin_volume, const char* origin_pat
             return false;
         if (len == 0)
             return true;
+        LaunchPhaseScope read_phase(c->timing, LaunchPhase::Read);
+        c->timing->counters.bytes_read += len;
         const i64 n = fat::Fat32ReadAt(c->vol, &c->entry, offset, dst, len);
         return n == static_cast<i64>(len);
     };
@@ -2285,7 +2561,24 @@ u64 SpawnPeFromFat32(const char* name, u32 origin_volume, const char* origin_pat
         const auto* c = static_cast<const Fat32StreamCtx*>(raw_ctx);
         if (c == nullptr || c->vol == nullptr || cb == nullptr)
             return false;
-        return fat::Fat32ReadFileStream(c->vol, &c->entry, cb, cb_ctx);
+        // Volume time is Read; each chunk handed over is the consumer's (Map).
+        struct Relay
+        {
+            bool (*cb)(const u8* data, u64 len, void* cb_ctx);
+            void* cb_ctx;
+            LaunchTiming* timing;
+        } relay{cb, cb_ctx, c->timing};
+        LaunchPhaseScope read_phase(c->timing, LaunchPhase::Read);
+        return fat::Fat32ReadFileStream(
+            c->vol, &c->entry,
+            [](const u8* data, u64 len, void* raw) -> bool
+            {
+                auto* r = static_cast<Relay*>(raw);
+                LaunchPhaseScope map_phase(r->timing, LaunchPhase::Map);
+                r->timing->counters.bytes_read += len;
+                return r->cb(data, len, r->cb_ctx);
+            },
+            &relay);
     };
 
     {
@@ -2299,7 +2592,7 @@ u64 SpawnPeFromFat32(const char* name, u32 origin_volume, const char* origin_pat
 
     const u64 pid =
         SpawnPeCommon(name, hdr_buf, hdr_len, &src, caps, root, frame_budget, tick_budget, cap_ceiling, origin_volume,
-                      origin_path, entry.mount_incarnation, prepare, prepare_context, cmdline, out_primary_tid);
+                      origin_path, entry.mount_incarnation, prepare, prepare_context, cmdline, out_primary_tid, timing);
     mm::KFree(hdr_buf);
     return pid;
 }

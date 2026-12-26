@@ -77,6 +77,7 @@ struct CgroupLinuxSpinLock
 
 constinit CgroupLinuxSpinLock g_getdents_lock = {};
 constinit CgroupLinuxSpinLock g_ext_lock = {};
+constinit CgroupLinuxSpinLock g_tree_lock = {};
 
 class CgroupLinuxLockGuard
 {
@@ -116,8 +117,22 @@ class CgroupLinuxLockGuard
 #else
 constinit sync::SpinLock g_getdents_lock = {};
 constinit sync::SpinLock g_ext_lock = {};
+constinit sync::SpinLock g_tree_lock = {};
 using CgroupLinuxLockGuard = sync::SpinLockGuard;
 #endif
+
+// g_tree_lock makes "which cgroup owns table slot n" and "whose sidecar state
+// is in g_ext_states[n]" change together. The sidecar (io.max rules, event
+// counters) is keyed by slot number, and a removed cgroup's slot is the first
+// one the next mkdir gets. Held by mkdir, by rmdir across the removal and the
+// sidecar reset, and by an io.max write across its path lookup and the store.
+// Taken first: the cgroup table lock and g_ext_lock nest inside it, never the
+// other way round. Nothing under it sleeps or looks up a process.
+
+// How many cgroups have left each table slot, under g_tree_lock. A slot number
+// and a path both name the successor of a removed cgroup; with this count they
+// name one cgroup, for a caller that has to drop the lock in between.
+constinit u64 g_slot_removals[proc::cgroup::kCgroupMaxNodes] = {};
 
 // Static BSS scratch buffers so kernel stack frames stay strictly < 2 KiB.
 constinit proc::cgroup::CgroupFsDirEntry g_getdents_entries[proc::cgroup::kCgroupFsMaxDirEntries] = {};
@@ -161,6 +176,10 @@ struct CgroupExtendedState
 };
 
 constinit CgroupExtendedState g_ext_states[proc::cgroup::kCgroupMaxNodes] = {};
+
+#if defined(DUETOS_HOSTED_TEST) || defined(DUETOS_HOST_TEST)
+constinit void (*g_rmdir_midpoint_hook_for_test)() = nullptr;
+#endif
 
 // Number of active io.max rules across all cgroups. Mutated solely under
 // g_ext_lock via RecountActiveIoRulesLocked; LinuxCgroupChargePidIo reads it
@@ -1377,6 +1396,21 @@ bool CallerMayPopulateCgroup(const core::Process* caller, u32 cgroup_id)
     return CallerMayLimitCgroup(caller, scope_id, false);
 }
 
+// The cgroup whose io.max `rel_path` names now: its slot, and the slot's
+// removal count, which tells it from a successor.
+bool ResolveIoMaxSlot(const char* rel_path, u32* out_cgroup_id, u64* out_removals)
+{
+    CgroupLinuxLockGuard tree(g_tree_lock);
+    ExtControlFile kind = ExtControlFile::None;
+    if (!ResolveExtendedControlFile(rel_path, &kind, out_cgroup_id) || kind != ExtControlFile::IoMax ||
+        *out_cgroup_id >= proc::cgroup::kCgroupMaxNodes)
+    {
+        return false;
+    }
+    *out_removals = g_slot_removals[*out_cgroup_id];
+    return true;
+}
+
 i64 WriteCgroupRelPathValidated(const core::Process* caller, const char* rel_path, const char* kernel_src, usize len)
 {
     // Every write reaches here on behalf of a user process (write, pwrite,
@@ -1400,9 +1434,25 @@ i64 WriteCgroupRelPathValidated(const core::Process* caller, const char* rel_pat
     {
         if (ext_kind == ExtControlFile::IoMax)
         {
+            u64 removals = 0;
+            if (!ResolveIoMaxSlot(rel_path, &ext_cg_id, &removals))
+            {
+                return kErrNoEnt;
+            }
             if (!CallerMayLimitCgroup(caller, ext_cg_id, false))
             {
                 return kErrAcces;
+            }
+            // The permission check looked processes up, so it ran unlocked.
+            // Look the path up again under the tree lock: the rule goes to
+            // the cgroup the caller was checked against, or nowhere. The same
+            // slot with another removal count is another cgroup.
+            CgroupLinuxLockGuard tree(g_tree_lock);
+            u32 locked_cg_id = proc::cgroup::kCgroupInvalidId;
+            if (!ResolveExtendedControlFile(rel_path, &ext_kind, &locked_cg_id) || ext_kind != ExtControlFile::IoMax ||
+                locked_cg_id != ext_cg_id || g_slot_removals[ext_cg_id] != removals)
+            {
+                return kErrNoEnt;
             }
             return ApplyIoMaxWrite(ext_cg_id, kernel_src, len);
         }
@@ -1453,6 +1503,17 @@ i64 WriteCgroupRelPathValidated(const core::Process* caller, const char* rel_pat
         if (wr_rc == kErrAgain)
         {
             RecordPidsMaxEventChain(resolved.cgroup_id);
+        }
+        // The pin keeps the Process header, not its place in the table. The
+        // reaper marks a process Exiting and then runs the exit hook once; if
+        // that hook ran between the lookup above and this attach, nobody
+        // would ever remove the row. So a process that is no longer Published
+        // after the attach is taken out here. A hook still to come then finds
+        // nothing, which it tolerates.
+        if (wr_rc >= 0 && core::ProcessLifecycleLoad(target_proc.Get()) != core::ProcessLifecycleState::Published)
+        {
+            LinuxCgroupOnProcessExit(static_cast<u32>(target_pid));
+            return kErrSrch;
         }
         return wr_rc;
     }
@@ -1689,6 +1750,8 @@ i64 LinuxCgroupMkdir(core::Process* p, const char* canon_path)
     {
         return path_rc;
     }
+    // Not before a concurrent rmdir has cleared the slot this may reuse.
+    CgroupLinuxLockGuard tree(g_tree_lock);
     return proc::cgroup::CgroupFsMkdir(nullptr, rel_path, nullptr);
 }
 
@@ -1706,13 +1769,27 @@ i64 LinuxCgroupRmdir(core::Process* p, const char* canon_path)
     {
         return path_rc;
     }
+    // Removal and sidecar reset are one step for mkdir and io.max writers:
+    // otherwise a cgroup created in between gets this slot, and its fresh
+    // io.max rules are cleared below (or it starts with the old ones).
+    CgroupLinuxLockGuard tree(g_tree_lock);
     proc::cgroup::CgroupFsResolvedPath pre_res{};
     const bool had_id = (proc::cgroup::CgroupFsResolvePath(nullptr, rel_path, &pre_res) == 0 &&
                          pre_res.type == proc::cgroup::CgroupFsNodeType::Directory);
     const i64 rm_rc = proc::cgroup::CgroupFsRmdir(nullptr, rel_path);
+#if defined(DUETOS_HOSTED_TEST) || defined(DUETOS_HOST_TEST)
+    if (rm_rc == 0 && g_rmdir_midpoint_hook_for_test != nullptr)
+    {
+        g_rmdir_midpoint_hook_for_test();
+    }
+#endif
     if (rm_rc == 0 && had_id)
     {
         ResetExtStateForId(pre_res.cgroup_id);
+        if (pre_res.cgroup_id < proc::cgroup::kCgroupMaxNodes)
+        {
+            ++g_slot_removals[pre_res.cgroup_id];
+        }
     }
     return rm_rc;
 }
@@ -2335,6 +2412,13 @@ void LinuxCgroupGetThreadChargeStats(LinuxCgroupThreadChargeStats* out)
     out->bound_rows_recount = recount;
     out->exit_scans = g_thread_charge_exit_scans;
 }
+
+#if defined(DUETOS_HOSTED_TEST) || defined(DUETOS_HOST_TEST)
+void LinuxCgroupSetRmdirMidpointHookForTest(void (*hook)())
+{
+    g_rmdir_midpoint_hook_for_test = hook;
+}
+#endif
 
 void LinuxCgroupResetExtendedStateForTest()
 {

@@ -19,7 +19,8 @@
 #
 # Exit code:
 #   0  banner observed
-#   1  banner missing (Phase A regression — the binary built but the
+#   1  a crash in the log, or QEMU ended with an error, or
+#      banner missing (Phase A regression — the binary built but the
 #      firmware didn't run efi_main, or the banner string drifted)
 #   2  prerequisite missing (qemu / OVMF / BOOTX64.EFI)
 
@@ -27,6 +28,8 @@ set -euo pipefail
 
 readonly SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 readonly REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
+# shellcheck source=tools/test/lib-fault-lines.sh
+. "${SCRIPT_DIR}/lib-fault-lines.sh"
 
 PRESET="${DUETOS_PRESET:-x86_64-release}"
 BUILD_DIR="${REPO_ROOT}/build/${PRESET}"
@@ -168,6 +171,18 @@ check_marker "Phase B.2 PT_LOAD/KASLR marker" "${B2_NEEDLE}"
 check_marker "Phase B.3 page-table/ExitBootServices marker" "${B3_NEEDLE}"
 check_marker "Kernel long-mode entry" "${KERNEL_ENTRY_NEEDLE}"
 check_marker "Kernel UEFI handoff verified" "${UEFI_HANDOFF_NEEDLE}"
+
+FAULTS="$(hard_fault_lines "${LOG_FILE}")"
+if [ -n "${FAULTS}" ]; then
+    echo "[uefi-smoke] FAIL (the kernel crashed after the markers; qemu exit=${QEMU_EXIT})"
+    head -8 <<< "${FAULTS}"
+    exit 1
+fi
+# 0 = QEMU stopped by itself, 124 = our time limit.
+if [ "${QEMU_EXIT}" -ne 0 ] && [ "${QEMU_EXIT}" -ne 124 ]; then
+    echo "[uefi-smoke] FAIL (QEMU ended with exit code ${QEMU_EXIT})"
+    exit 1
+fi
 
 echo "[uefi-smoke] PASS (Phase A + B.1 + B.2 + B.3 + kernel UEFI handoff verified; qemu exit=${QEMU_EXIT})"
 exit 0

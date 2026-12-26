@@ -1,9 +1,10 @@
-/* uxtheme.dll — visual styles. No real theme engine, but theme handles
- * are now tracked so a `OpenThemeData / Get* / CloseThemeData` lifecycle
- * round-trips correctly: the open returns a non-NULL handle (real Win32
- * apps gate paint on a non-NULL theme), the close validates and frees
- * the slot, and IsThemePartDefined / queries against an open handle return
- * the same shape as a real engine even though the contents are zero. */
+/* uxtheme.dll — visual styles. There is no theme painter, so themes are
+ * off: IsThemeActive / IsAppThemed say FALSE, OpenThemeData finds no
+ * matching class and returns NULL, and every call that needs a theme
+ * handle answers E_HANDLE. Programs then take their classic GDI path and
+ * draw their controls themselves; a handle with no painter behind it left
+ * those controls blank. Getters still zero the output for callers that
+ * ignore the result. */
 typedef int BOOL;
 typedef unsigned long DWORD;
 typedef int INT;
@@ -13,48 +14,21 @@ typedef unsigned short wchar_t16;
 
 #define S_OK 0UL
 
-#define UX_THEME_SLOTS 16
-#define UX_THEME_HANDLE_BASE 0x07F12000UL
-typedef struct
-{
-    unsigned int in_use;
-    HANDLE wnd;
-} UxThemeSlot;
-static UxThemeSlot g_ux_themes[UX_THEME_SLOTS];
+#define E_HANDLE 0x80070006UL
 
-static int ux_handle_to_slot(HANDLE h)
-{
-    unsigned long long v = (unsigned long long)h;
-    if (v < UX_THEME_HANDLE_BASE || v >= UX_THEME_HANDLE_BASE + UX_THEME_SLOTS)
-        return -1;
-    int idx = (int)(v - UX_THEME_HANDLE_BASE);
-    if (!g_ux_themes[idx].in_use)
-        return -1;
-    return idx;
-}
-
+/* No theme is active, so no class has theme data ("If no match is found
+ * NULL is returned"). */
 __declspec(dllexport) HANDLE OpenThemeData(HANDLE wnd, const wchar_t16* class_list)
 {
+    // GAP: no theme painter, so no class ever matches — revisit when a part/state renderer exists.
+    (void)wnd;
     (void)class_list;
-    for (int i = 1; i < UX_THEME_SLOTS; ++i)
-    {
-        if (!g_ux_themes[i].in_use)
-        {
-            g_ux_themes[i].in_use = 1;
-            g_ux_themes[i].wnd = wnd;
-            return (HANDLE)(unsigned long long)(UX_THEME_HANDLE_BASE + i);
-        }
-    }
     return (HANDLE)0;
 }
 __declspec(dllexport) HRESULT CloseThemeData(HANDLE theme)
 {
-    int idx = ux_handle_to_slot(theme);
-    if (idx < 0)
-        return 0x80070006UL; /* E_HANDLE */
-    g_ux_themes[idx].in_use = 0;
-    g_ux_themes[idx].wnd = (HANDLE)0;
-    return S_OK;
+    (void)theme;
+    return E_HANDLE;
 }
 __declspec(dllexport) BOOL IsThemeActive(void)
 {
@@ -76,7 +50,7 @@ __declspec(dllexport) HRESULT GetThemeSysFont(HANDLE theme, INT font_id, void* l
     (void)theme;
     (void)font_id;
     (void)lf;
-    return S_OK;
+    return E_HANDLE;
 }
 __declspec(dllexport) HRESULT DrawThemeBackground(HANDLE theme, HANDLE dc, INT part, INT state, const void* rect,
                                                   const void* clip)
@@ -87,7 +61,7 @@ __declspec(dllexport) HRESULT DrawThemeBackground(HANDLE theme, HANDLE dc, INT p
     (void)state;
     (void)rect;
     (void)clip;
-    return S_OK;
+    return E_HANDLE;
 }
 __declspec(dllexport) HRESULT DrawThemeText(HANDLE theme, HANDLE dc, INT part, INT state, const wchar_t16* text,
                                             INT char_count, DWORD flags, DWORD flags2, const void* rect)
@@ -101,13 +75,12 @@ __declspec(dllexport) HRESULT DrawThemeText(HANDLE theme, HANDLE dc, INT part, I
     (void)flags;
     (void)flags2;
     (void)rect;
-    return S_OK;
+    return E_HANDLE;
 }
 
 /* GetThemeColor / GetThemeMargins / GetThemeFont / GetThemeMetric:
- * caller queries individual properties. With no theme engine, fill
- * the output with zero/default and return S_OK so paint loops
- * proceed without trapping into "theme broken" fallbacks. */
+ * caller queries individual properties. No theme handle is ever valid,
+ * so the answer is E_HANDLE and the caller uses its own default. */
 __declspec(dllexport) HRESULT GetThemeColor(HANDLE theme, INT part, INT state, INT prop, DWORD* color)
 {
     (void)theme;
@@ -116,7 +89,7 @@ __declspec(dllexport) HRESULT GetThemeColor(HANDLE theme, INT part, INT state, I
     (void)prop;
     if (color)
         *color = 0; /* RGB(0,0,0) */
-    return S_OK;
+    return E_HANDLE;
 }
 
 __declspec(dllexport) HRESULT GetThemeMargins(HANDLE theme, HANDLE dc, INT part, INT state, INT prop, const void* rect,
@@ -134,7 +107,7 @@ __declspec(dllexport) HRESULT GetThemeMargins(HANDLE theme, HANDLE dc, INT part,
         for (int i = 0; i < 16; ++i) /* MARGINS = 4 LONGs */
             m[i] = 0;
     }
-    return S_OK;
+    return E_HANDLE;
 }
 
 __declspec(dllexport) HRESULT GetThemeFont(HANDLE theme, HANDLE dc, INT part, INT state, INT prop, void* lf)
@@ -150,7 +123,7 @@ __declspec(dllexport) HRESULT GetThemeFont(HANDLE theme, HANDLE dc, INT part, IN
         for (int i = 0; i < 92; ++i) /* LOGFONTW size */
             p[i] = 0;
     }
-    return S_OK;
+    return E_HANDLE;
 }
 
 __declspec(dllexport) HRESULT GetThemeMetric(HANDLE theme, HANDLE dc, INT part, INT state, INT prop, INT* val)
@@ -162,7 +135,7 @@ __declspec(dllexport) HRESULT GetThemeMetric(HANDLE theme, HANDLE dc, INT part, 
     (void)prop;
     if (val)
         *val = 0;
-    return S_OK;
+    return E_HANDLE;
 }
 
 __declspec(dllexport) HRESULT GetThemePartSize(HANDLE theme, HANDLE dc, INT part, INT state, const void* rect, int kind,
@@ -180,7 +153,7 @@ __declspec(dllexport) HRESULT GetThemePartSize(HANDLE theme, HANDLE dc, INT part
         for (int i = 0; i < 8; ++i) /* SIZE = 2 LONGs */
             p[i] = 0;
     }
-    return S_OK;
+    return E_HANDLE;
 }
 
 __declspec(dllexport) HRESULT GetCurrentThemeName(wchar_t16* name, int name_max, wchar_t16* color, int color_max,
@@ -243,8 +216,6 @@ __declspec(dllexport) BOOL IsThemeDialogTextureEnabled(HANDLE wnd)
     return 0;
 }
 
-#define E_NOTIMPL 0x80004001UL
-
 /* SetWindowThemeAttribute — modern attribute setter
  * (e.g. WTNCA_NODRAWCAPTION). v0 silently accepts. */
 __declspec(dllexport) HRESULT SetWindowThemeAttribute(HANDLE wnd, int attr, void* data, DWORD size)
@@ -256,9 +227,7 @@ __declspec(dllexport) HRESULT SetWindowThemeAttribute(HANDLE wnd, int attr, void
     return S_OK;
 }
 
-/* GetThemeBitmap — fetch a theme part's bitmap. With no theme
- * engine, return NULL handle + S_OK so the caller treats the
- * part as "no bitmap defined" (the standard fallback). */
+/* GetThemeBitmap — fetch a theme part's bitmap. */
 __declspec(dllexport) HRESULT GetThemeBitmap(HANDLE theme, INT part, INT state, INT prop, DWORD flags, HANDLE* bmp)
 {
     (void)theme;
@@ -268,13 +237,13 @@ __declspec(dllexport) HRESULT GetThemeBitmap(HANDLE theme, INT part, INT state, 
     (void)flags;
     if (bmp)
         *bmp = (HANDLE)0;
-    return S_OK;
+    return E_HANDLE;
 }
 
 /* DrawThemeParentBackground / DrawThemeParentBackgroundEx —
  * paint the parent's background under a transparent control.
- * v0 has no theme paint; succeed quietly so the caller's
- * subsequent foreground paint is correctly stacked. */
+ * They take a window, not a theme handle. */
+// STUB: the parent is not asked to paint, so what was under the control stays.
 __declspec(dllexport) HRESULT DrawThemeParentBackground(HANDLE wnd, HANDLE dc, const void* rect)
 {
     (void)wnd;
@@ -345,8 +314,7 @@ __declspec(dllexport) HRESULT BufferedPaintSetAlpha(HANDLE buffer, const void* r
 }
 
 /* GetThemeInt / GetThemeBool / GetThemeRect — small theme
- * property getters. Return zero / FALSE / empty rect + S_OK so
- * callers proceed with their fallback values. */
+ * property getters. */
 __declspec(dllexport) HRESULT GetThemeInt(HANDLE theme, INT part, INT state, INT prop, INT* val)
 {
     (void)theme;
@@ -355,7 +323,7 @@ __declspec(dllexport) HRESULT GetThemeInt(HANDLE theme, INT part, INT state, INT
     (void)prop;
     if (val)
         *val = 0;
-    return S_OK;
+    return E_HANDLE;
 }
 
 __declspec(dllexport) HRESULT GetThemeBool(HANDLE theme, INT part, INT state, INT prop, BOOL* val)
@@ -366,7 +334,7 @@ __declspec(dllexport) HRESULT GetThemeBool(HANDLE theme, INT part, INT state, IN
     (void)prop;
     if (val)
         *val = 0;
-    return S_OK;
+    return E_HANDLE;
 }
 
 __declspec(dllexport) HRESULT GetThemeRect(HANDLE theme, INT part, INT state, INT prop, void* rect)
@@ -381,7 +349,7 @@ __declspec(dllexport) HRESULT GetThemeRect(HANDLE theme, INT part, INT state, IN
         for (int i = 0; i < 16; ++i) /* RECT = 4 LONGs */
             p[i] = 0;
     }
-    return S_OK;
+    return E_HANDLE;
 }
 
 /* GetThemeBackgroundContentRect — content area inside a part. */
@@ -408,12 +376,12 @@ __declspec(dllexport) HRESULT GetThemeBackgroundContentRect(HANDLE theme, HANDLE
                 p[i] = 0;
         }
     }
-    return S_OK;
+    return E_HANDLE;
 }
 
 /* GetThemeTextExtent / GetThemeTextMetrics — text measurement.
- * v0 returns zero metrics + S_OK so callers fall back to
- * GDI-direct measurement (which we do support). */
+ * E_HANDLE sends callers to GDI measurement, which works; a zero extent
+ * with S_OK would collapse their layout. */
 __declspec(dllexport) HRESULT GetThemeTextExtent(HANDLE theme, HANDLE dc, INT part, INT state, const void* text,
                                                  INT chars, DWORD flags, const void* bound_rect, void* extent_rect)
 {
@@ -431,7 +399,7 @@ __declspec(dllexport) HRESULT GetThemeTextExtent(HANDLE theme, HANDLE dc, INT pa
         for (int i = 0; i < 16; ++i)
             p[i] = 0;
     }
-    return S_OK;
+    return E_HANDLE;
 }
 
 __declspec(dllexport) HRESULT GetThemeTextMetrics(HANDLE theme, HANDLE dc, INT part, INT state, void* metrics)
@@ -446,11 +414,10 @@ __declspec(dllexport) HRESULT GetThemeTextMetrics(HANDLE theme, HANDLE dc, INT p
         for (int i = 0; i < 60; ++i) /* TEXTMETRIC */
             p[i] = 0;
     }
-    return S_OK;
+    return E_HANDLE;
 }
 
-/* HitTestThemeBackground — hit-test a part region. v0 reports
- * "miss" so callers default to client-area dispatch. */
+/* HitTestThemeBackground — hit-test a part region. */
 __declspec(dllexport) HRESULT HitTestThemeBackground(HANDLE theme, HANDLE dc, INT part, INT state, DWORD options,
                                                      const void* rect, HANDLE clip, void* point, unsigned short* code)
 {
@@ -464,11 +431,10 @@ __declspec(dllexport) HRESULT HitTestThemeBackground(HANDLE theme, HANDLE dc, IN
     (void)point;
     if (code)
         *code = 1; /* HTNOWHERE */
-    return S_OK;
+    return E_HANDLE;
 }
 
-/* DrawThemeEdge / DrawThemeIcon — common painters. Succeed
- * silently so paint chains continue. */
+/* DrawThemeEdge / DrawThemeIcon — common painters. */
 __declspec(dllexport) HRESULT DrawThemeEdge(HANDLE theme, HANDLE dc, INT part, INT state, const void* rect,
                                             unsigned int edge, unsigned int flags, void* content_rect)
 {
@@ -480,7 +446,7 @@ __declspec(dllexport) HRESULT DrawThemeEdge(HANDLE theme, HANDLE dc, INT part, I
     (void)edge;
     (void)flags;
     (void)content_rect;
-    return S_OK;
+    return E_HANDLE;
 }
 
 __declspec(dllexport) HRESULT DrawThemeIcon(HANDLE theme, HANDLE dc, INT part, INT state, const void* rect, HANDLE list,
@@ -493,11 +459,10 @@ __declspec(dllexport) HRESULT DrawThemeIcon(HANDLE theme, HANDLE dc, INT part, I
     (void)rect;
     (void)list;
     (void)image_index;
-    return S_OK;
+    return E_HANDLE;
 }
 
-/* GetThemeFilename / GetThemeStream — file-path getters. v0
- * returns empty + S_OK. */
+/* GetThemeFilename / GetThemeStream — file-path getters. */
 __declspec(dllexport) HRESULT GetThemeFilename(HANDLE theme, INT part, INT state, INT prop, wchar_t16* file,
                                                INT file_max)
 {
@@ -507,7 +472,7 @@ __declspec(dllexport) HRESULT GetThemeFilename(HANDLE theme, INT part, INT state
     (void)prop;
     if (file && file_max > 0)
         file[0] = 0;
-    return S_OK;
+    return E_HANDLE;
 }
 
 __declspec(dllexport) HRESULT GetThemeStream(HANDLE theme, INT part, INT state, INT prop, void** stream, DWORD* size,
@@ -522,7 +487,7 @@ __declspec(dllexport) HRESULT GetThemeStream(HANDLE theme, INT part, INT state, 
         *stream = (void*)0;
     if (size)
         *size = 0;
-    return E_NOTIMPL;
+    return E_HANDLE;
 }
 
 /* BeginPanningFeedback / EndPanningFeedback / UpdatePanningFeedback —

@@ -1327,13 +1327,16 @@ void CmdSmbios()
 
 void CmdPower()
 {
-    const auto snap = duetos::drivers::power::PowerSnapshotRead();
+    const auto snap = duetos::drivers::power::PowerSnapshotRefresh();
     ConsoleWrite("CHASSIS:      ");
     ConsoleWriteln(snap.chassis_is_laptop ? "laptop-like" : "desktop/server");
     ConsoleWrite("AC:           ");
     ConsoleWriteln(duetos::drivers::power::AcStateName(snap.ac));
     ConsoleWrite("BATTERY:      ");
     ConsoleWriteln(duetos::drivers::power::BatteryStateName(snap.battery.state));
+    ConsoleWrite("SAMPLES:      ");
+    WriteU64Dec(duetos::drivers::power::PowerRefreshCount());
+    ConsoleWriteln("");
     ConsoleWrite("CPU TEMP:     ");
     if (snap.cpu_temp_valid)
     {
@@ -1423,7 +1426,7 @@ void CmdThermal()
 // Linux at a very rough level.
 void CmdHwmon()
 {
-    const auto snap = duetos::drivers::power::PowerSnapshotRead();
+    const auto snap = duetos::drivers::power::PowerSnapshotRefresh();
     const auto& smbios = duetos::arch::SmbiosGet();
 
     ConsoleWriteln("=== HWMON ===");

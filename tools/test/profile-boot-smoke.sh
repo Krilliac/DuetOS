@@ -272,8 +272,13 @@ printf '%s\n' "${EXIT_RECORD}"
 # +selftests and reached bringup-complete, the deliberate self-test pair
 # must also be present: proof the detector ran.
 LOCKDEP_GATE_ARGS=()
-LOCKDEP_BANNER="$(grep -aF '[boot] DuetOS build flavor:' "${SERIAL_LOG}" | head -1 || true)"
-if [[ "${LOCKDEP_BANNER}" == *"+selftests"* ]] && grep -aqF 'boot : metrics bringup-complete' "${SERIAL_LOG}"; then
+# On, off or unknown, from the flavor banner. Unknown is never read as off: the
+# run fails below, and until then every requirement that self-tests bring stays
+# on.
+# shellcheck source=tools/test/boot-flavor.sh
+source "${REPO_ROOT}/tools/test/boot-flavor.sh"
+read_boot_flavor "${SERIAL_LOG}"
+if [[ "${SELFTESTS}" == on ]] && grep -aqF 'boot : metrics bringup-complete' "${SERIAL_LOG}"; then
     LOCKDEP_GATE_ARGS=(--require "selftest-A selftest-B")
 fi
 if ! bash "${REPO_ROOT}/tools/test/lockdep-pairs.sh" --check "${SERIAL_LOG}" ${LOCKDEP_GATE_ARGS[@]+"${LOCKDEP_GATE_ARGS[@]}"}; then
@@ -328,6 +333,9 @@ forbidden=(
     "[synfs] flock FAIL"
     "VFORK-FAIL"
     "MEMBAR-FAIL"
+    # The mass-overwrite guard ended a program (RecordFsChange). Nothing in
+    # a boot destroys files at that rate, so a trip is a false alarm.
+    "[fsguard] pid="
 )
 
 # `scenario` = the per-profile scenario output (NOT covered by the
@@ -382,6 +390,8 @@ case "${PROFILE}" in
             # failure lines read "<case>: FAIL", which the forbidden
             # "] FAIL" pattern does not match, so the PASS lines are named.
             "[mm/as] no-access leaf self-test OK"
+            # Direct2D targets and mapped pages share one frame budget.
+            "[mm/as] kernel page charge self-test OK"
             "[guard_smoke] guard-exception-delivered: PASS"
             "[guard_smoke] guard-one-shot: PASS"
             "[guard_smoke] read-guard-delivered: PASS"
@@ -397,6 +407,22 @@ case "${PROFILE}" in
             "[dpi_smoke] set-shared-across-dlls: PASS"
             "[dpi_smoke] set-once: PASS"
             "[ring3-dpi-smoke] PASS"
+            # A thread ends with an OpenGL context current and another takes it,
+            # in the 64-bit and the 32-bit opengl32.dll.
+            "[gl_thread_smoke] ended-thread-loses-it = PASS"
+            "[ring3-gl-thread-smoke] PASS"
+            "[pe32_gl_thread] ended-thread-loses-it = PASS"
+            "[ring3-pe32-gl-thread] PASS"
+            # A DLL beside the program, whose own import of a built-in DLL is
+            # not answered by a file of that name in the folder.
+            "[ring3-sxs] PASS"
+            # Run-time loading of DLLs a launch leaves out, from user-launch
+            # caps: a plugin's own import, a built-in by name and by API set.
+            "[sxs_plugin] plugin reaches oleaut32: PASS"
+            "[sxs_plugin] no handle to an unloading DLL: PASS"
+            "[sxs_plugin] reloaded plugin reaches oleaut32: PASS"
+            "[sxs_plugin] more DLL files in turn than cache slots: PASS"
+            "[ring3-sxs-plugin] PASS"
         )
         ;;
     pe-hello)
@@ -742,7 +768,7 @@ forbidden+=("[kpti-selftest] FAIL")
 # reads and still says PASS. The end of its PASS line is one serial write, so
 # this part cannot be torn. If it is missing, look at the
 # [virtio-blk-selftest] line and at sector 0 of <build>/vblk-scratch.img.
-if [[ "${KERNEL_PROFILE}" == "bringup" && "${LOCKDEP_BANNER}" == *"+selftests"* ]]; then
+if [[ "${KERNEL_PROFILE}" == "bringup" && "${SELFTESTS}" != off ]]; then
     scenario+=(" requests, read-write)")
 fi
 
@@ -773,13 +799,13 @@ expected=("${common_expected[@]}" "${scenario[@]}")
 # with DUETOS_BOOT_SELFTESTS=ON. Auto-skip them when the banner
 # doesn't show `+selftests` so this driver runs uniformly across
 # debug, release, and every flavor preset.
-banner=$(grep -aF '[boot] DuetOS build flavor:' "${SERIAL_LOG}" | head -1 || true)
-selftests_on=0
-if [[ "${banner}" == *"+selftests"* ]]; then
-    selftests_on=1
+banner="${FLAVOR_BANNER}"
+selftests_on=1
+if [[ "${SELFTESTS}" == off ]]; then
+    selftests_on=0
 fi
-echo "smoke: profile=${PROFILE} banner=${banner:-<missing>}"
-echo "smoke: selftests_on=${selftests_on}"
+echo "smoke: profile=${PROFILE} banner=${banner:-<missing or torn>}"
+echo "smoke: selftests=${SELFTESTS}"
 
 selftest_sigs=(
     "[string-selftest] PASS"
@@ -804,6 +830,11 @@ selftest_sigs=(
 # ----------------------------------------------------------------------
 fail=0
 missing=()
+if [[ "${SELFTESTS}" == unknown ]]; then
+    missing+=("a whole '[boot] DuetOS build flavor:' line (without it nothing says whether the self-tests were built in)")
+    grep -aF '[boot] DuetOS build flavor:' "${SERIAL_LOG}" | head -3 || true
+    fail=1
+fi
 
 VERDICT_OUTPUT=""
 if ! VERDICT_OUTPUT=$("${PYTHON_BIN}" "${VERDICT_SCRIPT}" "${SERIAL_LOG}" \

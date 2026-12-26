@@ -440,7 +440,7 @@ void TestInstallerPlanLayoutCookieCeiling()
     const u64 max_ok_sectors = kPartitionCookieMaxFirstLba + kCrashDumpSectors + 33ULL;
     EXPECT_TRUE(PlanLayout(max_ok_sectors, &r) == Status::Ok);
     EXPECT_EQ(r.crashdump_first_lba, kPartitionCookieMaxFirstLba);
-    EXPECT_TRUE(PlanLayout(max_ok_sectors + 1ULL, &r) == Status::PartitionRegisterFailed);
+    EXPECT_TRUE(PlanLayout(max_ok_sectors + 1ULL, &r) == Status::DiskTooLarge);
 }
 } // namespace
 

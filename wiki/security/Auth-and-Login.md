@@ -93,7 +93,7 @@ its own status line), the refusal logs at DEBUG and nothing changes. A
 login landing after the snapshot survives the same way (`log out refused:
 session changed; nothing ended`). With no session open the gate goes up
 (GUI) and nothing is ended. `LoginLock` (quick-launch lock, menu LOCK,
-idle auto-lock) and shell `logout` (`LoginReopenGate`) raise the GUI gate
+idle auto-lock, [lid close](../drivers/Power-Management.md#laptop-power-events)) and shell `logout` (`LoginReopenGate`) raise the GUI gate
 too, on the desktop for the same reason and in text mode because the
 console there holds what the session typed and read: the TTY form is only
 appended to that console, so the locked session stayed readable
@@ -102,11 +102,16 @@ before anyone has signed in, and of a machine without a framebuffer. It
 is painted when it comes up and after every key.
 
 **Desktop state follows the session (E-S7).** The per-user desktop state
-(Notes document, undo ring and find query; the browser cookie jar)
+(the browser cookie jar and what the desktop apps hold in memory)
 belongs to one auth session: the session-slot generation it was bound
 to. Each gate admission (`SubmitAndHandOver` -> `HandDesktopTo`, GUI and
-TTY) clears it (`CookieJarClear` + `CookieJarSave`,
-`NotesResetForLogout`) and binds it to the new session. The one
+TTY) clears it (`CookieJarClear` + `CookieJarSave`, then one hook per app)
+and binds it to the new session. `kDesktopScrubHooks` (`login.cpp`) lists the
+hooks: Notes, Files with Quick Look, HexView, ImageView, Calendar, the browser
+with its tabs and history, Terminal, Calculator, the notification centre, the
+clipboard, the start menus, the Quick Launcher, an open dialog and the text
+console. Programs that the account before started, while they still have time
+to close, lose their data folder already when the new account's Local session opens ([Sandboxing](Sandboxing.md)). The one
 exception is the screen lock: when the gate was raised by `LoginLock` on
 the very session that owns the state and the same account unlocks, the
 state is kept. A logout followed by a login, even by the same account,
@@ -117,8 +122,8 @@ clears and rebinds when the slot was written since binding. A Notes save
 after such a change is refused. A Set-Cookie from a fetch that started
 under the previous session is dropped (`OnSetCookie` compares the
 session generation). The first use after an autologin=1 boot binds
-without clearing. GAP: browser tabs, history, bookmarks and the
-clipboard still pass to the next session. The one shared cookie file
+without clearing. The programs of the account before are ended (see
+[Programs at a user switch](#programs-at-a-user-switch)). The one shared cookie file
 means cookies last one session (they do not survive reboot or logout),
 and existing legacy `NOTES.TXT` files are orphaned without automatic
 migration (per-user Notes documents live under `NOTES/<fnv32>.TXT`). A
@@ -568,7 +573,13 @@ The Terminal PASTE menu item (`TerminalPasteClipboard`,
 `core/menu_dispatch.cpp`) feeds marked text on the Remote line, so the shell
 line gets the Remote mark above and a Local Enter runs it bound Remote; when
 the bind fails nothing is pasted. A paste never submits: only printable ASCII
-is fed, so a newline in the clipboard cannot run a command. Side effect: text
+is fed, so a newline in the clipboard cannot run a command. The ring-3
+terminal keeps the same rule by itself (`filter_paste`,
+`userland/native-apps/duet-term/duet-term.c`), because the read syscall hands
+out the bytes as the writer stored them: every paste drops control bytes, and
+line breaks and tabs become blanks unless the program in the terminal turned
+bracketed paste on. Any new clipboard reader that feeds a shell has to do
+this too. Side effect: text
 copied in a Win32 program and pasted into the kernel Terminal runs without the
 console's admin authority; type the command instead. The same holds for an
 address copied in the Browser.
@@ -578,8 +589,9 @@ Known limits (GAP):
 - The clipboard mark is used only by the Terminal PASTE item. Notes pastes
   the text as plain text, the Browser pastes it into its address bar or the
   Assistant's question line (printable ASCII only; a paste never submits,
-  Enter does), and the Win32 read syscall returns it to any process with the
-  input capability, whoever wrote it.
+  Enter does), and the Win32 read syscall returns it, whoever wrote it and
+  text copied in a kernel app included, to any process with the input
+  capability and to the program that owns the active window.
 - The Files copy / cut choice (which file a later PASTE moves) is not tracked
   per line; it is a selection, covered by the next item.
 
@@ -624,7 +636,11 @@ admin-only shell gate (`RequireAdmin`, the admin bypass of `RequireCap`,
   line admin.
 - The disk installer's grant check (`CallerMaySpendInstallGrant`) uses the
   same snapshot and also refuses every Remote session, as does destroying
-  the kept auth store.
+  the kept auth store. The install runs on its own task: that task binds its
+  input channel to the channel of the line that confirmed the erase (an
+  unbound task would count as the keyboard), and passes that line's session
+  generation, so a logout or a new login before the write grant is taken
+  ends the install with `NotAuthorized`.
 
 The same rule covers the other places that act on admin authority:
 
@@ -790,7 +806,7 @@ console (`ShellLineIsAdmin` / `RequireAdmin`).
 | `roles` | list role bundles | open |
 | `roleadd <user> <role>`, `roledel <user> <role>` | assign or remove a role | admin line |
 | `secevents [COUNT] [kind=NAME]` | print the newest security events, all or one kind | admin line |
-| `caplog [count]` | print recent cap denials of every process | open (no check) |
+| `caplog [count]` | print recent cap denials of every process | admin line |
 | `idlelock [show]` | show the idle-lock threshold | open |
 | `idlelock set <seconds>`, `idlelock off` | change the threshold | admin line |
 
@@ -921,6 +937,53 @@ handover (`ShellHistorySecureWipe`). GAP (`terminal.cpp`): the desktop
 Terminal's shell task keeps its cwd across a user switch, and a Terminal tab
 bound to a PTY or a usershell keeps that program attached, so its later output
 is drawn for the next user.
+
+## Programs at a user switch
+
+A program belongs to the *turn at the desktop* that started it
+(`kernel/proc/desktop_turn.h`, `Process::desktop_turn`), and so do its
+children. When the turn is over, the `desktop-turn` worker posts WM_CLOSE to
+the program's top-level windows, as the close button does, and kills it when it
+is still there 5 seconds later (`kDesktopCloseGraceNs`). Nobody waits for that:
+the gate comes up and the next user signs in meanwhile.
+
+| Event | Programs |
+|-------|----------|
+| LOG OUT (menus, Settings), shell `logout` on the console's own line | ended |
+| Another account signs in at the local console: gate, `su`, `login` | ended |
+| The account is deleted, or the account store is replaced | ended |
+| Screen lock, idle lock, Ctrl+Alt+K, "lock" on the secure screen, the Aero menu's Lock, Ctrl+Alt+S (switch user) on the locked gate | kept until another account signs in |
+| The same account signs in again without a logout in between | kept |
+| Login or logout by a command on COM1 or drsh | kept |
+
+- **What counts.** Programs started from Files, the start menus, the browser's
+  package launch and shell lines on the console itself (`peexec`, `linuxexec`,
+  `exec`, pipelines, `live-update`). Turn 0 is nobody's and is never ended:
+  everything started before the boot reached the login step, services, and
+  programs started on a COM1 or drsh line.
+- **Unsaved work.** LOG OUT asks first when programs are open
+  (`kernel/core/desktop_logout.cpp`). The switch-user chord works for anybody
+  in front of a locked screen, so it ends nothing by itself.
+- **A program that starts during the switch.** A launcher reads the turn before
+  the account's name and before it loads the file. The scheduler refuses the
+  first task of a program whose turn is over
+  (`ProcessRunPublicationGateAtSchedulerPublication`), under the lock with which
+  the worker reads the process list. So the worker misses none.
+- **A program stuck in the kernel.** The kill stays pending and takes effect
+  when the call returns; the program can start no further thread.
+- **Until the last one is gone** the write grants' epoch keeps the old programs
+  out of their account's data folder when another account signed in
+  ([Sandboxing](Sandboxing.md)). After a LOG OUT they can still save there.
+- `auth.cpp` moves the turn under its lock and calls the worker's hook
+  (`AuthSetDesktopEndHook`) after dropping it.
+
+GAP: the shell's `spawn` command (built-in test programs, trusted) carries no
+turn, so what it starts runs on.
+
+Tests: `tests/host/test_desktop_turn.cpp` (the worker),
+`tests/host/auth_desktop_turn_cases.h` (which events count),
+`tools/test/test-desktop-turn-launch-contract.py` (every launcher),
+`tools/test/user-switch-live-smoke.sh` (a booted kernel).
 
 ## Known Limits / GAPs
 

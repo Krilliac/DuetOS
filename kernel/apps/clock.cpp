@@ -10,7 +10,6 @@
 #include "drivers/video/app_widgets/app_palette.h"
 #include "drivers/video/app_widgets/app_toolbar.h"
 #include "drivers/video/app_widgets/widget_group.h"
-#include "drivers/video/blend_math.h"
 #include "drivers/video/chrome_text.h"
 #include "drivers/video/dialog.h"
 #include "drivers/video/framebuffer.h"
@@ -228,7 +227,6 @@ AppLabel& ClockFooterLabel()
 // accent so the strip reads as a selector rather than four chips.
 void ApplyClockPalette()
 {
-    using duetos::drivers::video::BlendOver;
     using duetos::drivers::video::ThemeCurrent;
     using duetos::drivers::video::app_widgets::HasFlag;
     using duetos::drivers::video::app_widgets::WidgetStateFlags;
@@ -250,11 +248,9 @@ void ApplyClockPalette()
             btn->fg_rgb = active ? duetos::apps::settings::PickContrastingInk(ac, surf.fg) : 0x00101828U;
             continue;
         }
-        u32 bg = active ? surf.sel_bg : surf.surface_recess;
-        if (hovered && !active)
-            bg = BlendOver(bg, surf.header_fg, 32U);
-        btn->bg_rgb = bg;
-        btn->fg_rgb = active ? surf.sel_fg : (hovered ? surf.fg : surf.fg_muted);
+        btn->bg_rgb = active ? surf.sel_bg : surf.surface_recess; // AppButton adds the hover wash
+        // Under the wash only the full ink reads, on the active tab too.
+        btn->fg_rgb = hovered ? surf.fg : (active ? surf.sel_fg : surf.fg_muted);
     }
 
     auto& footer = ClockFooterLabel();

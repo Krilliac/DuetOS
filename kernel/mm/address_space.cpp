@@ -44,6 +44,7 @@
 #include "mm/page.h"
 #include "mm/page_cache.h"
 #include "mm/page_ref.h"
+#include "mm/reclaim.h"
 #include "mm/sparse_pte_walk.h"
 #include "mm/uaccess_bounds.h"
 #include "sched/task_irq_window.h"
@@ -365,6 +366,7 @@ void ConfirmedUserTlbFlushAll(AddressSpace* as)
 // halt the kernel.
 u64* AllocateTable()
 {
+    ReclaimIfNoLowFrame();
     auto frame_r = AllocateFrame();
     if (!frame_r)
     {
@@ -1084,6 +1086,7 @@ core::Result<AddressSpace*> AddressSpaceCreate(u64 frame_budget)
     }
 
     const bool kpti = arch::KptiActive();
+    ReclaimIfNoLowFrame();
     auto pml4_frame_r = kpti ? AllocateKptiRootPair() : AllocateFrame();
     if (!pml4_frame_r)
     {
@@ -1139,6 +1142,7 @@ core::Result<AddressSpace*> AddressSpaceCreate(u64 frame_budget)
     as->pml4_virt = pml4;
     as->refcount = 1;
     as->frame_budget = frame_budget;
+    as->kernel_pages = 0;
     as->region_count = 0;
     as->region_capacity = init_cap;
     as->regions = regions;
@@ -1161,6 +1165,29 @@ core::Result<AddressSpace*> AddressSpaceCreate(u64 frame_budget)
     }
 
     return as;
+}
+
+bool AddressSpaceChargeKernelPages(AddressSpace* as, u64 pages)
+{
+    if (as == nullptr)
+    {
+        return false;
+    }
+    sync::SpinLockGuard guard(as->regions_lock);
+    const u64 used = as->region_count + as->kernel_pages;
+    if (used > as->frame_budget || pages > as->frame_budget - used)
+    {
+        return false;
+    }
+    as->kernel_pages += pages;
+    return true;
+}
+
+void AddressSpaceUnchargeKernelPages(AddressSpace* as, u64 pages)
+{
+    sync::SpinLockGuard guard(as->regions_lock);
+    KASSERT(pages <= as->kernel_pages, "mm/as", "kernel page charge given back twice");
+    as->kernel_pages -= pages;
 }
 
 bool AddressSpaceReserveUserRange(AddressSpace* as, u64 lo, u64 hi, AddressSpaceReservationToken* out_token)
@@ -1330,7 +1357,7 @@ bool MapOwnedUserPageMutationLocked(AddressSpace* as, u64 virt, PhysAddr frame, 
     {
         sync::SpinLockGuard guard(as->regions_lock);
         region_count = as->region_count;
-        budget_exhausted = region_count >= as->frame_budget;
+        budget_exhausted = region_count + as->kernel_pages >= as->frame_budget;
         if (!budget_exhausted)
         {
             u64* existing = WalkToPteIn(as->pml4_virt, virt, nullptr);
@@ -2102,7 +2129,16 @@ u64 AddressSpaceFrameBudgetFree(const AddressSpace* as)
     if (as == nullptr)
         return 0;
     sync::SpinLockGuard guard(as->regions_lock);
-    return as->region_count < as->frame_budget ? as->frame_budget - as->region_count : 0;
+    const u64 used = as->region_count + as->kernel_pages;
+    return used < as->frame_budget ? as->frame_budget - used : 0;
+}
+
+u64 AddressSpaceNewImageBudget(const AddressSpace* as)
+{
+    if (as == nullptr)
+        return 0;
+    sync::SpinLockGuard guard(as->regions_lock);
+    return as->kernel_pages < as->frame_budget ? as->frame_budget - as->kernel_pages : 0;
 }
 
 UserPageFutexInfo AddressSpaceLookupUserFutexPage(const AddressSpace* as, u64 user_va)
@@ -2436,7 +2472,7 @@ UserFaultResult BreakCowMutationLocked(AddressSpace* as, u64 page)
         break;
     }
 
-    auto copy_r = AllocateFrame();
+    auto copy_r = AllocateUserFrame();
     if (!copy_r)
     {
         return UserFaultResult::OutOfMemory;
@@ -2910,15 +2946,15 @@ u64 AddressSpaceUnmapOwnedRange(AddressSpace* as, u64 lo, u64 hi, u64* jit_pages
     return UnmapOwnedPagesInRangeMutationLocked(as, lo, hi, /*keep_leased=*/true, jit_pages);
 }
 
-u64 AddressSpaceCountOwnedNonFilePages(const AddressSpace* as, u64 lo, u64 hi)
+OwnedPageCounts AddressSpaceCountOwnedPages(const AddressSpace* as, u64 lo, u64 hi)
 {
+    OwnedPageCounts counts{};
     if (as == nullptr || !UserPageRangeValid(lo, hi))
     {
-        return 0;
+        return counts;
     }
     AddressSpaceMutationGuard mutation(*as);
     sync::SpinLockGuard guard(as->regions_lock);
-    u64 count = 0;
     for (u16 i = 0; i < as->region_count; ++i)
     {
         const u64 va = as->regions[i].vaddr;
@@ -2928,11 +2964,19 @@ u64 AddressSpaceCountOwnedNonFilePages(const AddressSpace* as, u64 lo, u64 hi)
         }
         if (FindFileVmaMutationLocked(as, va) != kNoFileVma)
         {
-            continue;
+            ++counts.file;
         }
-        ++count;
+        else
+        {
+            ++counts.non_file;
+        }
     }
-    return count;
+    return counts;
+}
+
+u64 AddressSpaceCountOwnedNonFilePages(const AddressSpace* as, u64 lo, u64 hi)
+{
+    return AddressSpaceCountOwnedPages(as, lo, hi).non_file;
 }
 
 void AddressSpaceRevokeTruncatedFilePages(AddressSpace* as, PageCacheFile* file, u64 first_past_eof_page)
@@ -3529,7 +3573,7 @@ core::Result<AddressSpace*> AddressSpaceForkMutationLocked(const AddressSpace* p
         PhysAddr child_frame = parent_frame;
         if (kind == CowForkKind::DeepCopy || kind == CowForkKind::WipeZero)
         {
-            auto child_frame_r = AllocateFrame();
+            auto child_frame_r = AllocateUserFrame();
             if (!child_frame_r)
             {
                 AddressSpaceRelease(child);
@@ -4888,6 +4932,55 @@ AddressSpaceStats AddressSpaceStatsRead()
     };
 }
 
+namespace
+{
+
+// Pages the kernel holds for a process and the pages it has mapped share one
+// budget: whichever comes second is refused, and fits again once room is given back.
+void KernelPageChargeSelfTest()
+{
+    constexpr u64 kBudget = 4;
+    constexpr u64 kVa = 0x000000005A000000ULL;
+    constexpr u64 kFlags = kPagePresent | kPageWritable | kPageUser | kPageNoExecute;
+    auto as_r = AddressSpaceCreate(kBudget);
+    const PhysAddr first = AllocateFrame().value_or(kNullFrame);
+    const PhysAddr second = AllocateFrame().value_or(kNullFrame);
+    if (!as_r || first == kNullFrame || second == kNullFrame)
+    {
+        PanicAs("self-test: kernel page charge setup failed", kVa);
+    }
+    AddressSpace* as = as_r.value();
+    if (AddressSpaceChargeKernelPages(nullptr, 1) || AddressSpaceChargeKernelPages(as, kBudget + 1) ||
+        AddressSpaceChargeKernelPages(as, ~0ULL) || !AddressSpaceChargeKernelPages(as, kBudget - 1) ||
+        AddressSpaceChargeKernelPages(as, 2) || AddressSpaceChargeKernelPages(as, ~0ULL) ||
+        AddressSpaceFrameBudgetFree(as) != 1)
+    {
+        PanicAs("self-test: kernel pages were charged past the frame budget", as->kernel_pages);
+    }
+    if (!AddressSpaceMapUserPage(as, kVa, first, kFlags))
+    {
+        PanicAs("self-test: the last page of the budget was refused", kVa);
+    }
+    if (AddressSpaceMapUserPage(as, kVa + kPageSize, second, kFlags) || AddressSpaceChargeKernelPages(as, 1))
+    {
+        PanicAs("self-test: a page fitted beside charged kernel pages past the budget", kVa + kPageSize);
+    }
+    AddressSpaceUnchargeKernelPages(as, 1);
+    if (!AddressSpaceMapUserPage(as, kVa + kPageSize, second, kFlags) || AddressSpaceChargeKernelPages(as, 1))
+    {
+        PanicAs("self-test: a page given back was not free for a mapping", kVa + kPageSize);
+    }
+    if (!AddressSpaceUnmapUserPage(as, kVa) || !AddressSpaceChargeKernelPages(as, 1))
+    {
+        PanicAs("self-test: an unmapped page was not free for a charge", kVa);
+    }
+    AddressSpaceUnchargeKernelPages(as, kBudget - 1);
+    AddressSpaceRelease(as);
+    arch::SerialWrite("[mm/as] kernel page charge self-test OK\n");
+}
+
+} // namespace
+
 void AddressSpaceSelfTest()
 {
     KLOG_TRACE_SCOPE("mm/as", "AddressSpaceSelfTest");
@@ -5630,6 +5723,7 @@ void AddressSpaceSelfTest()
 
     AddressSpaceRelease(a);
     AddressSpaceRelease(b);
+    KernelPageChargeSelfTest();
 
     arch::SerialWrite("[mm/as] isolation self-test OK\n");
 }

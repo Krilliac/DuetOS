@@ -189,6 +189,28 @@ int main(void)
     memcpy(&px, sc->bb->pixels, 4);
     W2A_EXPECT(px == 0xFFFF0000u);
 
+    /* A clear and a draw of one colour meet without a seam, on every step and
+     * between two. */
+    const float kShades[] = {0.0f, 0.1f, 0.25f, 0.5f, 0.75f, 32.0f / 255.0f, 254.0f / 255.0f, 1.0f};
+    for (size_t i = 0; i < sizeof(kShades) / sizeof(kShades[0]); ++i)
+    {
+        const float c = kShades[i], col[4] = {c, c, c, 1.0f};
+        const RigVertex half[3] = {
+            {{-1, 1, 0, 1}, {c, c, c, 1}}, {{1, 1, 0, 1}, {c, c, c, 1}}, {{-1, -1, 0, 1}, {c, c, c, 1}}};
+        ID3D11BufferImpl* hb = rig_bind_vertices(half, 3);
+        ctx_ClearRenderTargetView(g_rig_ctx, (ID3D11RTVImpl*)rtv, col);
+        ctx_Draw(g_rig_ctx, 3, 0);
+        W2A_EXPECT(DuetOS_D3D11_PeekBackendKind(sc) == 1);
+        W2A_EXPECT(d3d11sc_Present(sc, 0, 0) == DX_S_OK);
+        DWORD drawn, cleared;
+        memcpy(&drawn, sc->bb->pixels + (10u * kTargetW + 10u) * 4u, 4);
+        memcpy(&cleared, sc->bb->pixels + (470u * kTargetW + 630u) * 4u, 4);
+        if (drawn != cleared)
+            printf("shade %f: drawn %08x, cleared %08x\n", (double)c, (unsigned)drawn, (unsigned)cleared);
+        W2A_EXPECT(drawn == cleared);
+        buf_Release(hb);
+    }
+
     buf_Release(vb);
     rtv_Release((ID3D11RTVImpl*)rtv);
     tx_Release((ID3D11Texture2DImpl*)tex);

@@ -64,6 +64,20 @@ int main()
     CHECK(g_fake_win.exit_code == 1);
     CHECK(g_smoke_failures == 1);
 
+    // SmokeSkip: ONE "[label] SKIP reason" write, exit 0.
+    Reset();
+    SmokeSkip("ring3-s-smoke", "login gate up");
+    CHECK(g_fake_win.writes.size() == 1);
+    CHECK(g_fake_win.writes[0] == "[ring3-s-smoke] SKIP login gate up\r\n");
+    CHECK(g_fake_win.exit_code == 0);
+
+    // A check that failed before the skip is not hidden by it.
+    Reset();
+    SmokeExpect(0, "PASS\r\n", "FAIL\r\n");
+    SmokeSkip("ring3-s-smoke", "login gate up");
+    CHECK(g_fake_win.writes.back() == "[ring3-s-smoke] FAIL\r\n");
+    CHECK(g_fake_win.exit_code == 1);
+
     // SmokeFail counts; SmokeVerdict prints without exiting.
     Reset();
     SmokeFail("[t] x FAIL\r\n");

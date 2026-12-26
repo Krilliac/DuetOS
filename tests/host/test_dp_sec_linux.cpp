@@ -126,17 +126,37 @@ void CopyStr(char* dst, u64 cap, const char* src)
 
 } // namespace
 
+// Every byte the code under test sends to COM1 or hands to the kernel log.
+std::string g_log_sink;
+
 namespace duetos::arch
 {
-void SerialWrite(const char*) {}
-void SerialWriteHex(u64) {}
+void SerialWrite(const char* text)
+{
+    g_log_sink += text;
+}
+void SerialWriteHex(u64)
+{
+    g_log_sink += "<hex>";
+}
 } // namespace duetos::arch
 
 namespace duetos::core
 {
-void Log(LogLevel, const char*, const char*, const char*, u32) {}
-void LogWithValue(LogLevel, const char*, const char*, u64, const char*, u32) {}
-void LogWithString(LogLevel, const char*, const char*, const char*, const char*, const char*, u32) {}
+void Log(LogLevel, const char*, const char* message, const char*, u32)
+{
+    g_log_sink += message;
+}
+void LogWithValue(LogLevel, const char*, const char* message, u64, const char*, u32)
+{
+    g_log_sink += message;
+}
+void LogWithString(LogLevel, const char*, const char* message, const char* label, const char* text, const char*, u32)
+{
+    g_log_sink += message;
+    g_log_sink += label;
+    g_log_sink += text;
+}
 Process* CurrentProcess()
 {
     return g_cur_proc;
@@ -661,6 +681,49 @@ void TestGmS4004KeyringLogonReadDenied()
     LinuxKeyringReleaseProcess(g_proc.pid);
 }
 
+// cve-reaudit keyring-desc-forges-kernel-log -- add_key needs no capability,
+// so nothing the caller chose (type, description) may reach COM1 or the log:
+// a newline in it starts a line that reads like the kernel's own.
+void TestKeyringTextNeverReachesTheLog()
+{
+    ResetAll();
+    LinuxKeyringReleaseProcess(g_proc.pid);
+    g_log_sink.clear();
+
+    const char* forged = "x\n[E] kernel: forged\x1b[2J";
+    const i64 id = DoAddKey(reinterpret_cast<u64>("user"), reinterpret_cast<u64>(forged), reinterpret_cast<u64>(""), 0,
+                            static_cast<u64>(-2));
+    EXPECT_TRUE(id > 0);
+    EXPECT_TRUE(g_log_sink.find("forged") == std::string::npos);
+    EXPECT_TRUE(g_log_sink.find('\n') == std::string::npos);
+    EXPECT_TRUE(g_log_sink.find('\x1b') == std::string::npos);
+
+    // The name of a write-only logon key says what the secret is for.
+    const i64 logon = DoAddKey(reinterpret_cast<u64>("logon"), reinterpret_cast<u64>("vpn:alice@example"),
+                               reinterpret_cast<u64>("pw"), 2, 0);
+    EXPECT_TRUE(logon > 0);
+    EXPECT_TRUE(g_log_sink.find("alice") == std::string::npos);
+
+    // The longest description that fits (63 bytes), every byte a control character.
+    char longest[64];
+    std::memset(longest, '\r', sizeof(longest) - 1);
+    longest[sizeof(longest) - 1] = '\0';
+    EXPECT_TRUE(DoAddKey(reinterpret_cast<u64>("user"), reinterpret_cast<u64>(longest), 0, 0, 0) > 0);
+    EXPECT_TRUE(g_log_sink.find('\r') == std::string::npos);
+
+    // An empty description, and a refused type, print nothing of theirs either.
+    EXPECT_TRUE(DoAddKey(reinterpret_cast<u64>("user"), reinterpret_cast<u64>(""), 0, 0, 0) > 0);
+    EXPECT_TRUE(DoAddKey(reinterpret_cast<u64>("evil\ntype"), reinterpret_cast<u64>("d"), 0, 0, 0) < 0);
+    EXPECT_TRUE(g_log_sink.find("evil") == std::string::npos);
+    EXPECT_TRUE(g_log_sink.find('\n') == std::string::npos);
+
+    // The keys are there all the same.
+    char out[8] = {};
+    EXPECT_EQ(DoKeyctl(11 /*KEYCTL_READ*/, static_cast<u64>(logon), reinterpret_cast<u64>(out), sizeof(out), 0),
+              kEACCES);
+    LinuxKeyringReleaseProcess(g_proc.pid);
+}
+
 // gm:s40:01 -- fanotify requires kCapFsRead, canonicalizes (dirfd, path), and
 // isolates events + publisher_pid across volumes and jailed roots.
 void TestGmS4001FanotifyVolumeAndJailIsolation()
@@ -824,6 +887,7 @@ int main()
 {
     TestGmS4003CachestatSizeAndValidation();
     TestGmS4004KeyringLogonReadDenied();
+    TestKeyringTextNeverReachesTheLog();
     TestGmS4001FanotifyVolumeAndJailIsolation();
     TestGmS4005DuetFsMmapWritebackUsesTrackedWrapper();
     TestGmS4100FallocateBackendsAndLiveSize();

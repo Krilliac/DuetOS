@@ -144,6 +144,8 @@ if(CMAKE_BUILD_TYPE STREQUAL "Debug")
         crypto/pbkdf2.cpp
         crypto/hmac.cpp
         crypto/sha256.cpp
+        util/soft_double.cpp
+        util/soft_double_text.cpp
         acpi/aml_eval.cpp
         APPEND PROPERTY COMPILE_OPTIONS -O2
     )
@@ -159,10 +161,14 @@ if(CMAKE_BUILD_TYPE STREQUAL "Debug")
         web/css_ua.cpp
         web/css_values.cpp
         web/js/builtins.cpp
+        web/js/collections.cpp
         web/js/convert.cpp
+        web/js/coroutine.cpp
+        web/js/date_text.cpp
         web/js/engine.cpp
         web/js/interp.cpp
         web/js/lexer.cpp
+        web/js/number.cpp
         web/js/object.cpp
         web/js/parser.cpp
         web/js/promise.cpp
@@ -398,6 +404,12 @@ duetos_native_app(netd)
 duetos_native_app(netd_probe)
 duetos_native_app(pty_probe)
 duetos_native_app(duet-term)
+duetos_native_app(lat_bench)
+duetos_embed_blob(generated_lat_bench_linux_elf.h
+    SCRIPT  "${CMAKE_SOURCE_DIR}/userland/apps/lat_bench_linux/build.sh"
+    SRC     "${CMAKE_SOURCE_DIR}/userland/apps/lat_bench_linux/lat_bench_linux.c"
+    EXTRA_DEPS "${CMAKE_SOURCE_DIR}/userland/native-apps/lat_bench/lat_bench.h"
+    COMMENT "Compiling + embedding lat_bench_linux (ring-3 latency benchmark, Linux ABI)")
 
 # Build-tree-only service package artifacts.  These binaries are not added to
 # ramfs and this target does not publish or activate a service.  It gives the
@@ -821,8 +833,19 @@ if(MINGW_W64_GCC)
         DEFS_DIR   "${CMAKE_SOURCE_DIR}/userland/apps/pe32_exit"
         EXTRA_DEPS "${CMAKE_SOURCE_DIR}/tools/build/build-pe32-wait.sh"
         COMMENT    "Compiling + embedding /bin/pe32_exit.exe (i386 exit with sound playing)")
+    # pe32_gl_thread.exe - the checks of gl_thread_smoke as an i386 program.
+    duetos_embed_blob(generated_pe32_gl_thread_pe.h
+        SCRIPT     "${CMAKE_SOURCE_DIR}/tools/build/build-pe32-gl-thread.sh"
+        SRC        "${CMAKE_SOURCE_DIR}/userland/apps/pe32_gl_thread/pe32_gl_thread.c"
+        DEFS_DIR   "${CMAKE_SOURCE_DIR}/userland/apps/pe32_gl_thread"
+        EXTRA_DEPS
+            "${CMAKE_SOURCE_DIR}/tools/build/build-pe32-wait.sh"
+            "${CMAKE_SOURCE_DIR}/userland/apps/smoke_common.h"
+            "${CMAKE_SOURCE_DIR}/userland/apps/gl_thread_smoke/gl_thread_tests.h"
+        COMMENT    "Compiling + embedding pe32_gl_thread.exe (i386 OpenGL contexts and threads)")
 else()
-    foreach(_pe32_stub "pe32_wait;kBinPe32WaitBytes" "pe32_exit;kBinPe32ExitBytes")
+    foreach(_pe32_stub "pe32_wait;kBinPe32WaitBytes" "pe32_exit;kBinPe32ExitBytes"
+                       "pe32_gl_thread;kBinPe32GlThreadBytes")
         list(GET _pe32_stub 0 _pe32_app)
         list(GET _pe32_stub 1 _pe32_symbol)
         set(_pe32_header "${CMAKE_CURRENT_BINARY_DIR}/generated_${_pe32_app}_pe.h")
@@ -855,8 +878,12 @@ add_custom_command(
     DEPENDS "${DUETOS_SXS_FIXTURE_SCRIPT}"
             "${CMAKE_SOURCE_DIR}/userland/libs/sxslib/sxslib.c"
             "${CMAKE_SOURCE_DIR}/userland/apps/sxs_test/sxs_test.c"
+            "${CMAKE_SOURCE_DIR}/userland/libs/sxsplug/sxsplug.c"
+            "${CMAKE_SOURCE_DIR}/userland/libs/sxsplug/oleaut32_decoy.c"
+            "${CMAKE_SOURCE_DIR}/userland/apps/sxs_plugin/sxs_plugin.c"
+            "${CMAKE_SOURCE_DIR}/kernel/loader/sxs_dll.cpp" # kCacheSlots
             ${DUETOS_DLL_HEADERS}
-    COMMENT "Compiling side-by-side DLL fixture (SXSTEST.EXE + SXSLIB.DLL)"
+    COMMENT "Compiling side-by-side DLL fixtures (SXSTEST.EXE + SXSLIB.DLL, SXSHOST.EXE + SXSPLUG.DLL)"
     VERBATIM)
 add_custom_target(duetos-sxs-fixture ALL DEPENDS "${DUETOS_SXS_FIXTURE_STAMP}")
 
@@ -1306,6 +1333,7 @@ duetos_embed_smoke_pe(registry_smoke kBinRegistrySmokeBytes)
 duetos_embed_smoke_pe(handle_smoke   kBinHandleSmokeBytes)
 duetos_embed_smoke_pe(process_smoke  kBinProcessSmokeBytes)
 duetos_embed_smoke_pe(module_smoke   kBinModuleSmokeBytes)
+duetos_embed_smoke_pe(dll_trim_smoke kBinDllTrimSmokeBytes)
 duetos_embed_smoke_pe(env_smoke      kBinEnvSmokeBytes)
 duetos_embed_smoke_pe(debug_smoke    kBinDebugSmokeBytes)
 duetos_embed_smoke_pe(codepage_smoke kBinCodepageSmokeBytes)
@@ -1408,6 +1436,7 @@ duetos_embed_smoke_pe(console3_smoke kBinConsole3SmokeBytes)
 duetos_embed_smoke_pe(console4_smoke kBinConsole4SmokeBytes)
 duetos_embed_smoke_pe(xml_smoke      kBinXmlSmokeBytes)
 duetos_embed_smoke_pe(reg3_smoke     kBinReg3SmokeBytes)
+duetos_embed_smoke_pe(msi_smoke      kBinMsiSmokeBytes)
 duetos_embed_smoke_pe(proc3_smoke    kBinProc3SmokeBytes)
 duetos_embed_smoke_pe(com2_smoke     kBinCom2SmokeBytes)
 duetos_embed_smoke_pe(com3_smoke     kBinCom3SmokeBytes)
@@ -1421,6 +1450,7 @@ duetos_embed_smoke_pe(sock_opt_smoke kBinSockOptSmokeBytes)
 duetos_embed_smoke_pe(prio_smoke     kBinPrioSmokeBytes)
 duetos_embed_smoke_pe(debug2_smoke   kBinDebug2SmokeBytes)
 duetos_embed_smoke_pe(guard_smoke    kBinGuardSmokeBytes)
+duetos_embed_smoke_pe(gl_thread_smoke kBinGlThreadSmokeBytes)
 duetos_embed_smoke_pe(dpi_smoke      kBinDpiSmokeBytes)
 # DirectX v0 smoke suite — covers d3d{9,11,12} Clear+Present pipelines
 # plus the new dinput8/xinput/xaudio2/dsound/ddraw/d2d1/dwrite peripheral
@@ -1694,6 +1724,12 @@ macro(duetos_embed_32bit_stub_dll name base_va symbol)
             "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_handle_bands.h"
             "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_nt_object_name.h"
             "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_seh32.h")
+    elseif("${name}" STREQUAL "version")
+        list(APPEND _extra_32_deps
+            "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_version_file.h"
+            "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_version_info.h"
+            "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_file_read.h"
+            "${CMAKE_SOURCE_DIR}/userland/libs/kernel32/kernel32_wpath.h")
     elseif("${name}" STREQUAL "vcruntime140")
         list(APPEND _extra_32_deps
             "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_seh32.h"
@@ -1940,15 +1976,18 @@ macro(duetos_stub_dll name base_va exports)
     elseif("${name}" MATCHES "^(d3d9|d3d11|d3d12|d2d1)$")
         list(APPEND _extra_stub_deps
             "${CMAKE_SOURCE_DIR}/userland/libs/dx_shared.h"
+            "${CMAKE_SOURCE_DIR}/userland/libs/dx_sdk_layout.h"
             "${CMAKE_SOURCE_DIR}/userland/libs/dx_raster.h"
             "${CMAKE_SOURCE_DIR}/userland/libs/dx_dxbc_vm.h"
-            "${CMAKE_SOURCE_DIR}/userland/libs/dx_vk.h") # d3d11 only; harmless for the rest
+            "${CMAKE_SOURCE_DIR}/userland/libs/dx_vertex_input.h" # d3d11 only, like the next; harmless for the rest
+            "${CMAKE_SOURCE_DIR}/userland/libs/dx_vk.h")
     elseif("${name}" STREQUAL "d3dcompiler")
         list(APPEND _extra_stub_deps
             "${CMAKE_SOURCE_DIR}/userland/libs/dx_shared.h"
             "${CMAKE_SOURCE_DIR}/userland/libs/dx_dxbc_vm.h")
     elseif("${name}" MATCHES "^(dxgi|ddraw|dinput8|dsound|dwrite|mmdevapi|xaudio2_8)$")
-        list(APPEND _extra_stub_deps "${CMAKE_SOURCE_DIR}/userland/libs/dx_shared.h")
+        list(APPEND _extra_stub_deps "${CMAKE_SOURCE_DIR}/userland/libs/dx_shared.h"
+            "${CMAKE_SOURCE_DIR}/userland/libs/dx_sdk_layout.h")
         if("${name}" MATCHES "^(dsound|mmdevapi|xaudio2_8)$")
             list(APPEND _extra_stub_deps
                 "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_audio_mix.h"
@@ -1971,6 +2010,19 @@ macro(duetos_stub_dll name base_va exports)
         list(APPEND _extra_stub_deps
             "${CMAKE_SOURCE_DIR}/userland/libs/gdi32/gdi32_fill.h"
             "${CMAKE_SOURCE_DIR}/userland/libs/gdi32/gdi32_path_geom.h")
+    elseif("${name}" STREQUAL "version")
+        list(APPEND _extra_stub_deps
+            "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_version_file.h"
+            "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_version_info.h"
+            "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_file_read.h"
+            "${CMAKE_SOURCE_DIR}/userland/libs/kernel32/kernel32_wpath.h")
+    elseif("${name}" STREQUAL "gdiplus")
+        list(APPEND _extra_stub_deps
+            "${CMAKE_SOURCE_DIR}/userland/libs/gdiplus/gdiplus_draw.h"
+            "${CMAKE_SOURCE_DIR}/userland/libs/gdi32/gdi_ext_abi.h"
+            "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_file_read.h"
+            "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_image_decode.h"
+            "${CMAKE_SOURCE_DIR}/userland/libs/kernel32/kernel32_wpath.h")
     elseif("${name}" STREQUAL "crypt32")
         # CryptoAPI hash objects shared with advapi32.dll.
         list(APPEND _extra_stub_deps
@@ -2091,6 +2143,29 @@ list(APPEND DUETOS_KERNEL_SHARED_SOURCES "${CMAKE_CURRENT_BINARY_DIR}/generated_
 duetos_stub_dll(shcore 0x10530000 "GetDpiForMonitor,SetProcessDpiAwareness,GetProcessDpiAwareness,GetScaleFactorForMonitor,RegisterScaleChangeEvent,UnregisterScaleChangeEvent")
 duetos_stub_dll(avrt 0x10540000 "AvSetMmThreadCharacteristicsW,AvSetMmThreadCharacteristicsA,AvSetMmThreadPriority,AvRevertMmThreadCharacteristics,AvSetMmMaxThreadCharacteristicsW")
 duetos_stub_dll(uiautomationcore 0x10550000 "UiaClientsAreListening,UiaDisconnectAllProviders,UiaDisconnectProvider,UiaHostProviderFromHwnd,UiaReturnRawElementProvider,UiaRaiseAutomationEvent,UiaRaiseAutomationPropertyChangedEvent,UiaRaiseStructureChangedEvent,UiaRaiseNotificationEvent,UiaGetReservedNotSupportedValue,UiaGetReservedMixedAttributeValue,UiaLookupId")
+
+# msi.dll + msiexec.exe (Windows Installer subset). Both link against import
+# libraries this build leaves behind, so they depend on those DLL headers.
+duetos_embed_blob(generated_msi_dll.h
+    SCRIPT  "${CMAKE_SOURCE_DIR}/tools/build/build-msi-dll.sh"
+    SRC     "${CMAKE_SOURCE_DIR}/userland/libs/msi/msi.c"
+    EXTRA_DEPS
+        "${CMAKE_SOURCE_DIR}/userland/libs/msi/msi_util.h"
+        "${CMAKE_SOURCE_DIR}/userland/libs/msi/msi_cfb.h"
+        "${CMAKE_SOURCE_DIR}/userland/libs/msi/msi_db.h"
+        "${CMAKE_SOURCE_DIR}/userland/libs/msi/msi_cab.h"
+        "${CMAKE_SOURCE_DIR}/userland/libs/msi/msi_plan.h"
+        "${CMAKE_SOURCE_DIR}/userland/libs/msi/msi_install.h"
+        "${CMAKE_CURRENT_BINARY_DIR}/generated_kernel32_dll.h"
+        "${CMAKE_CURRENT_BINARY_DIR}/generated_advapi32_dll.h"
+        "${CMAKE_CURRENT_BINARY_DIR}/generated_shell32_dll.h"
+        "${CMAKE_CURRENT_BINARY_DIR}/generated_ntdll_dll.h"
+    COMMENT "Compiling + embedding msi.dll (per-user Windows Installer subset)")
+duetos_embed_blob(generated_msiexec_pe.h
+    SCRIPT  "${CMAKE_SOURCE_DIR}/tools/build/build-msiexec.sh"
+    SRC     "${CMAKE_SOURCE_DIR}/userland/apps/msiexec/msiexec.c"
+    EXTRA_DEPS "${CMAKE_CURRENT_BINARY_DIR}/generated_msi_dll.h"
+    COMMENT "Compiling + embedding msiexec.exe")
 
 # DirectX peripheral DLLs v0 — input/audio/2D-blit/Direct2D/DirectWrite.
 # Each is a real COM-vtable implementation that satisfies game/runtime
@@ -2875,6 +2950,9 @@ if(GRUB_MKRESCUE AND XORRISO)
         # and — when GRUB's EFI modules are present on the host — UEFI.
         COMMAND ${GRUB_MKRESCUE} --compress=xz -o "${DUETOS_ISO_OUTPUT}"
                                  "${DUETOS_ISO_STAGE}"
+                                 # How `install` recognises its own media
+                                 # (kInstallMediaVolumeId, fs/installer_plan.h).
+                                 -- -volid DUETOS_INSTALL
 
         DEPENDS duetos-kernel "${DUETOS_GRUB_CFG}"
         COMMENT "Building bootable duetos.iso"

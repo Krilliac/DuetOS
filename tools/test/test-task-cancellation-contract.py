@@ -204,6 +204,16 @@ class TaskCancellationContractTests(unittest.TestCase):
         self.assertLess(native_guard.start(), native.index("SyscallTrailGuard trail_guard"))
         self.assertLess(linux_guard.start(), linux.index("const u64 nr"))
 
+    def test_mutexes_are_abandoned_before_the_thread_is_signaled(self) -> None:
+        # Who joins a thread and then wants its mutex must get WAIT_ABANDONED at
+        # once, not a timeout until the reaper has run.
+        terminal = function_body(self.sched_cpp, r"void\s+SchedExitTerminal")
+        abandon = re.search(r"\bSchedAbandonOwnedByTask\s*\(", terminal)
+        self.assertIsNotNone(abandon, "an exiting thread does not give up its mutexes")
+        # The callbacks wake tasks and free memory: before interrupts go off.
+        self.assertLess(abandon.start(), terminal.index("arch::Cli()"))
+        self.assertLess(abandon.start(), terminal.index("ProcessPublishWin32ThreadExit("))
+
     def test_terminal_exit_routes_are_explicit_and_runtime_paths_cooperate(self) -> None:
         reject_pattern(
             self.sched_h,

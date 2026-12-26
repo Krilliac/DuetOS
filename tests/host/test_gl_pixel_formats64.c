@@ -2,6 +2,8 @@
  * on rows padded to the pixel store alignment. Same checks as the 32-bit test. */
 #include "w2a_c_check.h"
 
+#include "gl_host_threads.h"
+
 #include <stdlib.h>
 
 static void* gl_valloc(unsigned long long bytes)

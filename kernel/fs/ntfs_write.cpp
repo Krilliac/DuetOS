@@ -142,6 +142,40 @@ u32 AlignedFirstAttrOffset(u32 rec_size, u32 bps)
     return (min_off < 0x38u) ? 0x38u : min_off;
 }
 
+// The sequence number a record gets when it is freed or taken again: never 0,
+// which means "not set", and never the one before.
+u16 NextSequence(u16 sequence)
+{
+    return (sequence == 0 || sequence == 0xFFFFu) ? u16(1) : u16(sequence + 1u);
+}
+
+// The 64-bit file reference as it is stored in directory entry `e`.
+u64 EntryReference(const DirEntry& e)
+{
+    return e.mft_reference | (u64(e.sequence) << 48);
+}
+
+// Before a change made through directory entry `e`: `rec`, the record it names,
+// must be in use and be the same file. An entry left over from an earlier use
+// of the record would make the change hit another file.
+Result<void> RequireEntryTarget(const Volume& v, const DirEntry& e, const u8* rec)
+{
+    const u16 flags = LoadLe16(rec + 0x16);
+    if ((flags & 0x0001u) == 0)
+        return Err{ErrorCode::NotFound};
+    if (!RecordIsLive(v, rec, e.mft_reference, e.sequence) || ((flags & 0x0002u) != 0) != e.is_directory)
+        return Err{ErrorCode::Corrupt};
+    return {};
+}
+
+// Names are not counted, so a file with several must keep all of them.
+Result<void> RequireSingleName(const u8* rec)
+{
+    if (LoadLe16(rec + 0x12) > 1u)
+        return Err{ErrorCode::Unsupported};
+    return {};
+}
+
 Result<void> RequireWritableVolume(const Volume& v)
 {
     if (!NtfsVolumeIsWritable(&v))
@@ -346,6 +380,23 @@ bool AttrNameMatches(const u8* attr, u32 attr_len, const char* ascii_name)
     return true;
 }
 
+// Offset (from `rec`) and length of the value of the resident attribute at
+// `attr`. The value lies behind the attribute's header and inside the attribute.
+Result<void> ResidentValue(const u8* rec, u32 rec_size, u32 attr, u32* out_off, u32* out_len)
+{
+    if (attr == 0 || u64(attr) + kMinAttributeBytes > rec_size || rec[attr + 8] != 0)
+        return Err{ErrorCode::Corrupt};
+    const u32 attr_len = LoadLe32(rec + attr + 4);
+    const u32 val_len = LoadLe32(rec + attr + 0x10);
+    const u16 val_off = LoadLe16(rec + attr + 0x14);
+    if (attr_len < kMinAttributeBytes || u64(attr) + attr_len > rec_size || val_off < kMinAttributeBytes ||
+        u64(val_off) + val_len > attr_len)
+        return Err{ErrorCode::Corrupt};
+    *out_off = attr + val_off;
+    *out_len = val_len;
+    return {};
+}
+
 bool LocateAttributes(const u8* rec, u32 rec_size, u32 want_type, const char* ascii_name, bool* out_found, u32* out_off,
                       u32* out_len, u32* out_insert_off, u32* out_end_off)
 {
@@ -375,7 +426,7 @@ bool LocateAttributes(const u8* rec, u32 rec_size, u32 want_type, const char* as
         if (off + 8 > rec_size)
             return false;
         const u32 len = LoadLe32(rec + off + 4);
-        if (len < 0x10 || u64(off) + len > rec_size)
+        if (len < kMinAttributeBytes || u64(off) + len > rec_size)
             return false;
         if (!*out_found && ty == want_type && AttrNameMatches(rec + off, len, ascii_name))
         {
@@ -627,6 +678,22 @@ Result<void> FlipBitmapRange(const Volume& v, const DataLocation& bm_loc, u64 st
     return {};
 }
 
+// Add the clusters of `runs` to `*io_total`; Corrupt once they are more than the
+// volume has. Such runs overlap, and freeing them would clear the bits of other
+// files and walk the bitmap once per run.
+Result<void> CountRunClusters(const DataRun* runs, u32 run_count, u64 total_clusters, u64* io_total)
+{
+    for (u32 i = 0; i < run_count; ++i)
+    {
+        if (runs[i].lcn == kSparseLcn)
+            continue;
+        if (runs[i].clusters > total_clusters - *io_total)
+            return Err{ErrorCode::Corrupt};
+        *io_total += runs[i].clusters;
+    }
+    return {};
+}
+
 Result<void> FreeClusterRuns(const Volume& v, const DataRun* runs, u32 run_count)
 {
     if (run_count == 0)
@@ -799,22 +866,10 @@ Result<u64> GrowMftTable(Volume& v)
     const u64 new_total_bytes = mft_loc.size_bytes + actual_new_bytes;
     const u64 new_total_records = new_total_bytes / rec_size;
 
-    const u32 bm_off = FindAttribute(g_w_sys_rec, rec_size, kAttrTypeBitmap);
-    if (bm_off == 0 || bm_off + 0x18u > rec_size || g_w_sys_rec[bm_off + 8] != 0)
-    {
-        (void)FreeClusterRuns(v, new_runs, new_run_count);
-        return Err{ErrorCode::Corrupt};
-    }
-    const u32 old_bm_attr_len = LoadLe32(g_w_sys_rec + bm_off + 4);
-    if (old_bm_attr_len < 0x18u || u64(bm_off) + old_bm_attr_len > rec_size)
-    {
-        (void)FreeClusterRuns(v, new_runs, new_run_count);
-        return Err{ErrorCode::Corrupt};
-    }
-    const u32 old_bm_len = LoadLe32(g_w_sys_rec + bm_off + 0x10);
-    const u16 old_bm_val = LoadLe16(g_w_sys_rec + bm_off + 0x14);
-    if (old_bm_val < 0x18u || u64(old_bm_val) + old_bm_len > old_bm_attr_len ||
-        u64(bm_off) + old_bm_val + old_bm_len > rec_size)
+    u32 old_bm_val = 0;
+    u32 old_bm_len = 0;
+    if (!ResidentValue(g_w_sys_rec, rec_size, FindAttribute(g_w_sys_rec, rec_size, kAttrTypeBitmap), &old_bm_val,
+                       &old_bm_len))
     {
         (void)FreeClusterRuns(v, new_runs, new_run_count);
         return Err{ErrorCode::Corrupt};
@@ -829,7 +884,7 @@ Result<u64> GrowMftTable(Volume& v)
     u8 bm_copy[256];
     ByteZero(bm_copy, sizeof(bm_copy));
     const u32 copy_len = (old_bm_len < sizeof(bm_copy)) ? old_bm_len : u32(sizeof(bm_copy));
-    ByteCopy(bm_copy, g_w_sys_rec + bm_off + old_bm_val, copy_len);
+    ByteCopy(bm_copy, g_w_sys_rec + old_bm_val, copy_len);
 
     u8 attr_tmp[512];
     auto data_attr = BuildNonResidentAttr(attr_tmp, sizeof(attr_tmp), kAttrTypeData, nullptr, combined, comb_count,
@@ -888,20 +943,15 @@ Result<void> AllocMftRecord(Volume& v, u64* out_record_num)
     const u32 bm_off = FindAttribute(g_w_sys_rec, rec_size, kAttrTypeBitmap);
     if (bm_off == 0)
         return Err{ErrorCode::Corrupt};
-    const u32 bm_attr_len = LoadLe32(g_w_sys_rec + bm_off + 4);
     if (g_w_sys_rec[bm_off + 8] == 0)
     {
-        if (bm_attr_len < 0x18)
-            return Err{ErrorCode::Corrupt};
-        const u32 val_len = LoadLe32(g_w_sys_rec + bm_off + 0x10);
-        const u16 val_off = LoadLe16(g_w_sys_rec + bm_off + 0x14);
-        if (val_off < 0x18 || u64(val_off) + val_len > bm_attr_len || u64(bm_off) + val_off + val_len > rec_size)
-            return Err{ErrorCode::Corrupt};
+        u32 val = 0;
+        u32 val_len = 0;
+        RESULT_TRY(ResidentValue(g_w_sys_rec, rec_size, bm_off, &val, &val_len));
         u64 free_bit = 0;
-        if (duetos_ntfs_bitmap_find_free(g_w_sys_rec + bm_off + val_off, val_len, max_records, kFirstUserMftRecord,
-                                         &free_bit))
+        if (duetos_ntfs_bitmap_find_free(g_w_sys_rec + val, val_len, max_records, kFirstUserMftRecord, &free_bit))
         {
-            if (!duetos_ntfs_bitmap_set(g_w_sys_rec + bm_off + val_off, val_len, free_bit))
+            if (!duetos_ntfs_bitmap_set(g_w_sys_rec + val, val_len, free_bit))
                 return Err{ErrorCode::Corrupt};
             RESULT_TRY(WriteMftRecordInternal(v, kMftRecordMft, g_w_sys_rec));
             *out_record_num = free_bit;
@@ -948,7 +998,9 @@ Result<void> AllocMftRecord(Volume& v, u64* out_record_num)
     return Err{ErrorCode::OutOfMemory};
 }
 
-Result<void> FreeMftRecordSlot(Volume& v, u64 record_num)
+// Clear the `$MFT` `$BITMAP` bit of `record_num`. With `check_only` nothing is
+// written: the result says whether the bitmap is sound enough to do it later.
+Result<void> FreeMftRecordSlot(Volume& v, u64 record_num, bool check_only = false)
 {
     if (record_num < kFirstUserMftRecord)
         return Err{ErrorCode::PermissionDenied};
@@ -960,12 +1012,13 @@ Result<void> FreeMftRecordSlot(Volume& v, u64 record_num)
 
     if (g_w_sys_rec[bm_off + 8] == 0)
     {
-        const u32 val_len = LoadLe32(g_w_sys_rec + bm_off + 0x10);
-        const u16 val_off = LoadLe16(g_w_sys_rec + bm_off + 0x14);
-        if (u64(bm_off) + val_off + val_len > rec_size)
+        u32 val = 0;
+        u32 val_len = 0;
+        RESULT_TRY(ResidentValue(g_w_sys_rec, rec_size, bm_off, &val, &val_len));
+        if (!duetos_ntfs_bitmap_clear(g_w_sys_rec + val, val_len, record_num))
             return Err{ErrorCode::Corrupt};
-        if (!duetos_ntfs_bitmap_clear(g_w_sys_rec + bm_off + val_off, val_len, record_num))
-            return Err{ErrorCode::Corrupt};
+        if (check_only)
+            return {};
         return WriteMftRecordInternal(v, kMftRecordMft, g_w_sys_rec);
     }
 
@@ -976,6 +1029,10 @@ Result<void> FreeMftRecordSlot(Volume& v, u64 record_num)
     const u64 data_sz = LoadLe64(g_w_sys_rec + bm_off + 0x30);
     if (data_sz != 0 && data_sz < bm_loc.size_bytes)
         bm_loc.size_bytes = data_sz;
+    if (record_num / 8ull >= bm_loc.size_bytes)
+        return Err{ErrorCode::Corrupt};
+    if (check_only)
+        return {};
     return FlipBitmapRange(v, bm_loc, record_num, 1, false);
 }
 
@@ -983,9 +1040,13 @@ Result<void> FreeMftRecordSlot(Volume& v, u64 record_num)
 // Path parsing & cycle checks.
 // ---------------------------------------------------------------------------
 
-Result<void> SplitParentPath(const Volume& v, const char* path, u64* out_parent_mft, char* out_leaf, u32 leaf_cap)
+// `*out_parent_sequence` is the sequence the parent's own directory entry holds
+// (kAnySequence for the root); the caller passes it on to the parent's readers.
+Result<void> SplitParentPath(const Volume& v, const char* path, u64* out_parent_mft, u32* out_parent_sequence,
+                             char* out_leaf, u32 leaf_cap)
 {
-    if (path == nullptr || out_parent_mft == nullptr || out_leaf == nullptr || leaf_cap < 2)
+    if (path == nullptr || out_parent_mft == nullptr || out_parent_sequence == nullptr || out_leaf == nullptr ||
+        leaf_cap < 2)
         return Err{ErrorCode::InvalidArgument};
     const char* p = path;
     while (*p == '/')
@@ -994,6 +1055,7 @@ Result<void> SplitParentPath(const Volume& v, const char* path, u64* out_parent_
         return Err{ErrorCode::PermissionDenied}; // bare "/" cannot be created/deleted/renamed
 
     u64 cur_dir = kMftRecordRoot;
+    u32 cur_sequence = kAnySequence;
     while (*p != '\0')
     {
         char comp[128];
@@ -1016,16 +1078,24 @@ Result<void> SplitParentPath(const Volume& v, const char* path, u64* out_parent_
                 return Err{ErrorCode::InvalidArgument};
             ByteCopy(out_leaf, comp, ci + 1);
             *out_parent_mft = cur_dir;
+            *out_parent_sequence = cur_sequence;
             return {};
         }
 
         DirEntry sub{};
-        RESULT_TRY(NtfsFindInDir(v, cur_dir, comp, &sub));
+        RESULT_TRY(NtfsFindInDir(v, cur_dir, comp, &sub, cur_sequence));
         if (!sub.is_directory)
             return Err{ErrorCode::NotFound};
         cur_dir = sub.mft_reference;
+        cur_sequence = sub.sequence;
     }
     return Err{ErrorCode::InvalidArgument};
+}
+
+// `rec` holds the directory that `sequence` names.
+bool IsLiveDirectory(const Volume& v, const u8* rec, u64 record_num, u32 sequence)
+{
+    return RecordIsLive(v, rec, record_num, sequence) && (LoadLe16(rec + 0x16) & 0x0002u) != 0;
 }
 
 Result<bool> IsDescendantOrSelfDir(const Volume& v, u64 candidate_dir, u64 ancestor_dir)
@@ -1038,14 +1108,13 @@ Result<bool> IsDescendantOrSelfDir(const Volume& v, u64 candidate_dir, u64 ances
         if (cur == kMftRecordRoot)
             return false;
         RESULT_TRY(NtfsReadMftRecord(v, cur, g_w_aux_rec));
-        const u32 fn_off = FindAttribute(g_w_aux_rec, v.mft_record_size, kAttrTypeFileName);
-        if (fn_off == 0 || g_w_aux_rec[fn_off + 8] != 0)
+        u32 val = 0;
+        u32 val_len = 0;
+        RESULT_TRY(ResidentValue(g_w_aux_rec, v.mft_record_size,
+                                 FindAttribute(g_w_aux_rec, v.mft_record_size, kAttrTypeFileName), &val, &val_len));
+        if (val_len < 0x42)
             return Err{ErrorCode::Corrupt};
-        const u16 val_off = LoadLe16(g_w_aux_rec + fn_off + 0x14);
-        const u32 val_len = LoadLe32(g_w_aux_rec + fn_off + 0x10);
-        if (val_len < 0x42 || u64(fn_off) + val_off + 8 > v.mft_record_size)
-            return Err{ErrorCode::Corrupt};
-        const u64 parent = LoadLe64(g_w_aux_rec + fn_off + val_off) & 0x0000FFFFFFFFFFFFull;
+        const u64 parent = LoadLe64(g_w_aux_rec + val) & 0x0000FFFFFFFFFFFFull;
         if (parent == cur)
             break;
         cur = parent;
@@ -1095,10 +1164,14 @@ u64 SelfVcnForIndxBlock(u64 block_idx, u32 block_size, u32 bytes_per_cluster)
 
 // Splice or remove one entry inside a contiguous `[entry_start .. list_end)`
 // index-node buffer (either a resident `$INDEX_ROOT` slice or an INDX block).
-// If `insert_entry != nullptr`, locates sorted position (replacing in-place
-// if an equal name exists and `*out_replaced_ref` is non-null; otherwise
-// returning AlreadyExists). If `remove_name != nullptr`, deletes the
-// matching entry.
+// Names are compared without case for the sort order, and a volume written
+// elsewhere can hold names that differ only in case, so `entry_ref`, the full
+// reference in the entry the caller looked up, says which entry is meant:
+//   do_remove = true:  delete the entry with exactly this name and reference.
+//   do_remove = false: insert `new_entry` in order. `entry_ref` 0: any equal
+//     name is AlreadyExists. Otherwise the entry with an equal name and that
+//     reference is replaced (`*out_replaced`), and an equal name of another
+//     file is AlreadyExists.
 enum class NodeSpliceStatus
 {
     Ok,
@@ -1152,9 +1225,11 @@ bool ValidateResidentIndexRoot(const u8* rec, u32 rec_size, u32 ir_off, Resident
 }
 
 NodeSpliceStatus SpliceEntryInNodeBuf(u8* buf, u32 entry_start, u32* io_list_end, u32 max_list_end, const char* name,
-                                      const u8* new_entry, u32 new_len, bool allow_replace, u64* out_replaced_ref,
+                                      const u8* new_entry, u32 new_len, u64 entry_ref, bool* out_replaced,
                                       bool do_remove)
 {
+    if (out_replaced != nullptr)
+        *out_replaced = false;
     const u32 name_len = StrLenU32(name);
     u32 list_end = *io_list_end;
     if (list_end > max_list_end || entry_start > list_end)
@@ -1190,18 +1265,39 @@ NodeSpliceStatus SpliceEntryInNodeBuf(u8* buf, u32 entry_start, u32* io_list_end
         for (u32 i = 0; i < cmp_units; ++i)
             aligned_units[i] = LoadLe16(buf + key + 0x42 + i * 2);
 
-        const i32 cmp =
+        const u64 cur_ref = LoadLe64(buf + cur);
+        if (do_remove)
+        {
+            bool same_name = nunits == name_len;
+            for (u32 i = 0; same_name && i < cmp_units; ++i)
+                same_name = aligned_units[i] == u16(u8(name[i]));
+            if (same_name && cur_ref == entry_ref)
+            {
+                found_match = true;
+                target_off = cur;
+                match_len = elen;
+                break;
+            }
+            cur += elen;
+            continue;
+        }
+
+        i32 cmp =
             duetos_ntfs_compare_names_ascii_ci(aligned_units, cmp_units, reinterpret_cast<const u8*>(name), name_len);
+        if (cmp == 0 && nunits > cmp_units)
+            cmp = 1; // equal only in the part that was compared: the longer name sorts after
         if (cmp == 0)
         {
+            if (entry_ref == 0 || cur_ref != entry_ref || found_match)
+                return NodeSpliceStatus::AlreadyExists;
             found_match = true;
             target_off = cur;
             match_len = elen;
-            break;
         }
-        if (!do_remove && cmp > 0 && target_off == list_end)
+        else if (cmp > 0)
         {
-            target_off = cur;
+            if (!found_match)
+                target_off = cur;
             break;
         }
         cur += elen;
@@ -1226,10 +1322,6 @@ NodeSpliceStatus SpliceEntryInNodeBuf(u8* buf, u32 entry_start, u32* io_list_end
 
     if (found_match)
     {
-        if (!allow_replace)
-            return NodeSpliceStatus::AlreadyExists;
-        if (out_replaced_ref != nullptr)
-            *out_replaced_ref = LoadLe64(buf + target_off) & 0x0000FFFFFFFFFFFFull;
         const u32 old_len = match_len;
         if (u64(list_end - old_len) + new_len > max_list_end)
             return NodeSpliceStatus::NoRoom;
@@ -1251,6 +1343,8 @@ NodeSpliceStatus SpliceEntryInNodeBuf(u8* buf, u32 entry_start, u32* io_list_end
         if (new_end < max_list_end)
             ByteZero(buf + new_end, max_list_end - new_end);
         *io_list_end = new_end;
+        if (out_replaced != nullptr)
+            *out_replaced = true;
         return NodeSpliceStatus::Ok;
     }
 
@@ -1335,14 +1429,14 @@ Result<void> ReadDirBitmapBuf(const Volume& v, const u8* dir_rec, u8* out_bm, u3
     const u32 bm_off = FindIndexAttribute(dir_rec, rec_size, kAttrTypeBitmap);
     if (bm_off == 0)
         return Err{ErrorCode::Corrupt};
-    const u32 attr_len = LoadLe32(dir_rec + bm_off + 4);
     if (dir_rec[bm_off + 8] == 0)
     {
-        const u32 val_len = LoadLe32(dir_rec + bm_off + 0x10);
-        const u16 val_off = LoadLe16(dir_rec + bm_off + 0x14);
-        if (val_off < 0x18 || u64(val_off) + val_len > attr_len || val_len > max_bm)
+        u32 val = 0;
+        u32 val_len = 0;
+        RESULT_TRY(ResidentValue(dir_rec, rec_size, bm_off, &val, &val_len));
+        if (val_len > max_bm)
             return Err{ErrorCode::Corrupt};
-        ByteCopy(out_bm, dir_rec + bm_off + val_off, val_len);
+        ByteCopy(out_bm, dir_rec + val, val_len);
         *out_len = val_len;
         return {};
     }
@@ -1395,9 +1489,8 @@ Result<void> SpillIndexRootToAlloc(Volume& v, u64 dir_mft, u8* dir_rec, const ch
     {
         ByteCopy(g_w_indx_buf + blk0_entry, dir_rec + old_start, old_span);
         blk0_end = blk0_entry + old_span;
-        u64 unused_ref = 0;
-        if (SpliceEntryInNodeBuf(g_w_indx_buf, blk0_entry, &blk0_end, blk_size, name, new_entry, new_len, false,
-                                 &unused_ref, false) != NodeSpliceStatus::Ok)
+        if (SpliceEntryInNodeBuf(g_w_indx_buf, blk0_entry, &blk0_end, blk_size, name, new_entry, new_len, 0, nullptr,
+                                 false) != NodeSpliceStatus::Ok)
         {
             (void)FreeClusterRuns(v, ia_runs, ia_count);
             return Err{ErrorCode::Corrupt};
@@ -1443,9 +1536,8 @@ Result<void> SpillIndexRootToAlloc(Volume& v, u64 dir_mft, u8* dir_rec, const ch
         u32 blk1_end = 0;
         InitEmptyIndxBlock(g_w_indx_buf, blk_size, bps, SelfVcnForIndxBlock(1, blk_size, bpc), v.journal_lsn,
                            &blk1_entry, &blk1_end);
-        u64 unused_ref = 0;
-        if (SpliceEntryInNodeBuf(g_w_indx_buf, blk1_entry, &blk1_end, blk_size, name, new_entry, new_len, false,
-                                 &unused_ref, false) != NodeSpliceStatus::Ok)
+        if (SpliceEntryInNodeBuf(g_w_indx_buf, blk1_entry, &blk1_end, blk_size, name, new_entry, new_len, 0, nullptr,
+                                 false) != NodeSpliceStatus::Ok)
         {
             (void)FreeClusterRuns(v, ia_runs, ia_count);
             return Err{ErrorCode::Corrupt};
@@ -1511,12 +1603,13 @@ Result<void> SpillIndexRootToAlloc(Volume& v, u64 dir_mft, u8* dir_rec, const ch
     return {};
 }
 
-// Insert (or replace if `allow_replace`) one entry into `dir_mft` directory.
+// Insert one entry into `dir_mft` directory. `replace_ref` != 0: replace the
+// entry that has an equal name and this full reference (see SpliceEntryInNodeBuf).
 Result<void> IndexInsertEntry(Volume& v, u64 dir_mft, u64 child_ref_with_seq, bool is_dir, const char* name,
-                              bool allow_replace, u64* out_replaced_mft)
+                              u64 replace_ref, bool* out_replaced)
 {
-    if (out_replaced_mft != nullptr)
-        *out_replaced_mft = 0;
+    if (out_replaced != nullptr)
+        *out_replaced = false;
 
     RESULT_TRY(NtfsReadMftRecord(v, dir_mft, g_w_parent_rec));
     const u32 rec_size = v.mft_record_size;
@@ -1560,9 +1653,9 @@ Result<void> IndexInsertEntry(Volume& v, u64 dir_mft, u64 child_ref_with_seq, bo
         const u32 max_ir_val =
             (max_ir_val64 < sizeof(ir_buf)) ? static_cast<u32>(max_ir_val64) : static_cast<u32>(sizeof(ir_buf));
 
-        u64 replaced_ref = 0;
+        bool replaced = false;
         const NodeSpliceStatus st = SpliceEntryInNodeBuf(ir_buf, entry_start, &list_end, max_ir_val, name, new_entry,
-                                                         new_len, allow_replace, &replaced_ref, false);
+                                                         new_len, replace_ref, &replaced, false);
         if (st == NodeSpliceStatus::AlreadyExists)
             return Err{ErrorCode::AlreadyExists};
         if (st == NodeSpliceStatus::Corrupt)
@@ -1578,8 +1671,8 @@ Result<void> IndexInsertEntry(Volume& v, u64 dir_mft, u64 child_ref_with_seq, bo
                 UpsertAttribute(g_w_parent_rec, rec_size, kAttrTypeIndexRoot, "$I30", attr_tmp, attr_len))
             {
                 RESULT_TRY(WriteMftRecordInternal(v, dir_mft, g_w_parent_rec));
-                if (out_replaced_mft != nullptr)
-                    *out_replaced_mft = replaced_ref;
+                if (out_replaced != nullptr)
+                    *out_replaced = replaced;
                 return {};
             }
             // Fall through to INDX spill if UpsertAttribute hit alignment edge.
@@ -1624,18 +1717,18 @@ Result<void> IndexInsertEntry(Volume& v, u64 dir_mft, u64 child_ref_with_seq, bo
         if (first_room_blk == kMaxIndexBlocks && b_end + new_len <= blk_size)
             first_room_blk = b;
 
-        u64 replaced_ref = 0;
+        bool replaced = false;
         const NodeSpliceStatus st = SpliceEntryInNodeBuf(g_w_indx_buf, b_entry, &b_end, blk_size, name, new_entry,
-                                                         new_len, allow_replace, &replaced_ref, false);
+                                                         new_len, replace_ref, &replaced, false);
         if (st == NodeSpliceStatus::AlreadyExists)
             return Err{ErrorCode::AlreadyExists};
         if (st == NodeSpliceStatus::Corrupt)
             return Err{ErrorCode::Corrupt};
-        if (st == NodeSpliceStatus::Ok && replaced_ref != 0)
+        if (st == NodeSpliceStatus::Ok && replaced)
         {
             RESULT_TRY(StampAndWriteIndxBlock(v, ia_runs, ia_count, b, blk_size, b_end));
-            if (out_replaced_mft != nullptr)
-                *out_replaced_mft = replaced_ref;
+            if (out_replaced != nullptr)
+                *out_replaced = true;
             return {};
         }
     }
@@ -1649,8 +1742,7 @@ Result<void> IndexInsertEntry(Volume& v, u64 dir_mft, u64 child_ref_with_seq, bo
         u32 b_end = 0;
         if (!ValidateAndFixupIndxInBuf(g_w_indx_buf, blk_size, bps, &b_entry, &b_end))
             return Err{ErrorCode::Corrupt};
-        u64 unused_ref = 0;
-        if (SpliceEntryInNodeBuf(g_w_indx_buf, b_entry, &b_end, blk_size, name, new_entry, new_len, false, &unused_ref,
+        if (SpliceEntryInNodeBuf(g_w_indx_buf, b_entry, &b_end, blk_size, name, new_entry, new_len, 0, nullptr,
                                  false) != NodeSpliceStatus::Ok)
             return Err{ErrorCode::Corrupt};
         return StampAndWriteIndxBlock(v, ia_runs, ia_count, first_room_blk, blk_size, b_end);
@@ -1699,9 +1791,8 @@ Result<void> IndexInsertEntry(Volume& v, u64 dir_mft, u64 child_ref_with_seq, bo
     u32 b_end = 0;
     InitEmptyIndxBlock(g_w_indx_buf, blk_size, bps, SelfVcnForIndxBlock(target_blk, blk_size, bpc), v.journal_lsn,
                        &b_entry, &b_end);
-    u64 unused_ref = 0;
-    if (SpliceEntryInNodeBuf(g_w_indx_buf, b_entry, &b_end, blk_size, name, new_entry, new_len, false, &unused_ref,
-                             false) != NodeSpliceStatus::Ok)
+    if (SpliceEntryInNodeBuf(g_w_indx_buf, b_entry, &b_end, blk_size, name, new_entry, new_len, 0, nullptr, false) !=
+        NodeSpliceStatus::Ok)
     {
         (void)FreeClusterRuns(v, alloc_extra, alloc_extra_cnt);
         return Err{ErrorCode::Corrupt};
@@ -1773,7 +1864,8 @@ Result<void> IndexInsertEntry(Volume& v, u64 dir_mft, u64 child_ref_with_seq, bo
     return {};
 }
 
-Result<void> IndexRemoveEntry(Volume& v, u64 dir_mft, const char* name)
+// Remove the entry of `dir_mft` that has exactly this name and full reference.
+Result<void> IndexRemoveEntry(Volume& v, u64 dir_mft, const char* name, u64 entry_ref)
 {
     RESULT_TRY(NtfsReadMftRecord(v, dir_mft, g_w_parent_rec));
     const u32 rec_size = v.mft_record_size;
@@ -1791,7 +1883,7 @@ Result<void> IndexRemoveEntry(Volume& v, u64 dir_mft, const char* name)
     const u32 entry_start = ir.entry_start;
     u32 list_end = ir.list_end;
     const NodeSpliceStatus ir_st =
-        SpliceEntryInNodeBuf(ir_buf, entry_start, &list_end, ir.val_len, name, nullptr, 0, false, nullptr, true);
+        SpliceEntryInNodeBuf(ir_buf, entry_start, &list_end, ir.val_len, name, nullptr, 0, entry_ref, nullptr, true);
     if (ir_st == NodeSpliceStatus::Corrupt)
         return Err{ErrorCode::Corrupt};
     if (ir_st == NodeSpliceStatus::Ok)
@@ -1838,7 +1930,7 @@ Result<void> IndexRemoveEntry(Volume& v, u64 dir_mft, const char* name)
         if (!ValidateAndFixupIndxInBuf(g_w_indx_buf, blk_size, bps, &b_entry, &b_end))
             return Err{ErrorCode::Corrupt};
         const NodeSpliceStatus st =
-            SpliceEntryInNodeBuf(g_w_indx_buf, b_entry, &b_end, blk_size, name, nullptr, 0, false, nullptr, true);
+            SpliceEntryInNodeBuf(g_w_indx_buf, b_entry, &b_end, blk_size, name, nullptr, 0, entry_ref, nullptr, true);
         if (st == NodeSpliceStatus::NotFound)
             continue;
         if (st != NodeSpliceStatus::Ok)
@@ -1912,38 +2004,58 @@ u64 MaxResidentDataCapacity(const u8* rec, u32 rec_size)
     return avail_aligned;
 }
 
-Result<void> FreeRecordResources(Volume& v, u64 mft_ref, u8* rec)
+// Call `fn(runs, count)` for every runlist that record `rec` owns clusters
+// through: file data, directory blocks and the bitmap of directory blocks. A
+// runlist that does not decode is skipped; its clusters stay allocated.
+template <typename Fn> Result<void> ForEachOwnedRunlist(const Volume& v, const u8* rec, Fn fn)
 {
     const u32 rec_size = v.mft_record_size;
     const u32 bpc = u32(v.bytes_per_sector) * u32(v.sectors_per_cluster);
 
     DataLocation data{};
     if (NtfsResolveData(v, rec, &data) && data.valid && !data.resident && data.run_count > 0)
-        RESULT_TRY(FreeClusterRuns(v, data.runs, data.run_count));
+        RESULT_TRY(fn(data.runs, data.run_count));
 
-    const u32 ia_off = FindIndexAttribute(rec, rec_size, kAttrTypeIndexAlloc);
-    if (ia_off != 0)
+    constexpr u32 kDirectoryTypes[] = {kAttrTypeIndexAlloc, kAttrTypeBitmap};
+    for (const u32 type : kDirectoryTypes)
     {
-        DataRun ia_runs[kMaxIndexRuns];
-        u32 ia_count = 0;
-        u64 ia_total = 0;
-        if (DecodeRunlist(rec, rec_size, ia_off, bpc, ia_runs, kMaxIndexRuns, &ia_count, &ia_total))
-            RESULT_TRY(FreeClusterRuns(v, ia_runs, ia_count));
+        const u32 off = FindIndexAttribute(rec, rec_size, type);
+        if (off == 0 || rec[off + 8] != 1)
+            continue;
+        DataRun runs[kMaxIndexRuns];
+        u32 count = 0;
+        u64 total_bytes = 0;
+        if (DecodeRunlist(rec, rec_size, off, bpc, runs, kMaxIndexRuns, &count, &total_bytes))
+            RESULT_TRY(fn(runs, count));
     }
+    return {};
+}
 
-    const u32 bm_off = FindIndexAttribute(rec, rec_size, kAttrTypeBitmap);
-    if (bm_off != 0 && rec[bm_off + 8] == 1)
-    {
-        DataRun bm_runs[kMaxDataRuns];
-        u32 bm_count = 0;
-        u64 bm_total = 0;
-        if (DecodeRunlist(rec, rec_size, bm_off, bpc, bm_runs, kMaxDataRuns, &bm_count, &bm_total))
-            RESULT_TRY(FreeClusterRuns(v, bm_runs, bm_count));
-    }
+// Whether FreeRecordResources can do its work on `rec`: asked before the
+// directory entry goes, so that a damaged volume is refused unchanged.
+Result<void> RequireFreeable(Volume& v, u64 mft_ref, const u8* rec)
+{
+    RESULT_TRY(RequireSingleName(rec));
+    RESULT_TRY(FreeMftRecordSlot(v, mft_ref, /*check_only=*/true));
+    DataLocation bm_loc{};
+    u64 total_clusters = 0;
+    RESULT_TRY(LoadClusterBitmapData(v, &bm_loc, &total_clusters));
+    u64 clusters = 0;
+    return ForEachOwnedRunlist(v, rec, [&](const DataRun* runs, u32 count)
+                               { return CountRunClusters(runs, count, total_clusters, &clusters); });
+}
 
-    const u16 old_flags = LoadLe16(rec + 0x16);
-    StoreLe16(rec + 0x16, u16(old_flags & ~1u));
-    (void)WriteMftRecordInternal(v, mft_ref, rec);
+// Free the record and its clusters. The record is written first, not in use and
+// with a new sequence number: from then on no handle or stale directory entry
+// reaches the clusters, whatever happens to them. If that write fails the
+// clusters stay allocated.
+Result<void> FreeRecordResources(Volume& v, u64 mft_ref, u8* rec)
+{
+    StoreLe16(rec + 0x16, u16(LoadLe16(rec + 0x16) & ~1u));
+    StoreLe16(rec + 0x10, NextSequence(LoadLe16(rec + 0x10)));
+    RESULT_TRY(WriteMftRecordInternal(v, mft_ref, rec));
+    RESULT_TRY(
+        ForEachOwnedRunlist(v, rec, [&](const DataRun* runs, u32 count) { return FreeClusterRuns(v, runs, count); }));
     return FreeMftRecordSlot(v, mft_ref);
 }
 
@@ -2126,26 +2238,29 @@ Result<void> NtfsWriteMftRecord(Volume& v, u64 record_num, const u8* rec)
     return WriteMftRecordInternal(v, record_num, rec);
 }
 
-Result<void> NtfsCreateFile(Volume& v, const char* path, bool is_dir, u64* out_mft_ref)
+Result<void> NtfsCreateFile(Volume& v, const char* path, bool is_dir, u64* out_mft_ref, u16* out_sequence)
 {
     NtfsGuard guard;
     RESULT_TRY(RequireWritableVolume(v));
     if (out_mft_ref != nullptr)
         *out_mft_ref = 0;
+    if (out_sequence != nullptr)
+        *out_sequence = 0;
 
     u64 parent_mft = 0;
+    u32 parent_sequence = kAnySequence;
     char leaf_name[128];
-    RESULT_TRY(SplitParentPath(v, path, &parent_mft, leaf_name, sizeof(leaf_name)));
+    RESULT_TRY(SplitParentPath(v, path, &parent_mft, &parent_sequence, leaf_name, sizeof(leaf_name)));
 
     DirEntry existing{};
-    auto find_res = NtfsFindInDir(v, parent_mft, leaf_name, &existing);
+    auto find_res = NtfsFindInDir(v, parent_mft, leaf_name, &existing, parent_sequence);
     if (find_res)
         return Err{ErrorCode::AlreadyExists};
     if (find_res.error() != ErrorCode::NotFound)
         return find_res;
 
     RESULT_TRY(NtfsReadMftRecord(v, parent_mft, g_w_parent_rec));
-    if ((LoadLe16(g_w_parent_rec + 0x16) & 0x0003u) != 0x0003u)
+    if (!IsLiveDirectory(v, g_w_parent_rec, parent_mft, parent_sequence))
         return Err{ErrorCode::NotFound};
     const u16 parent_seq = LoadLe16(g_w_parent_rec + 0x10);
     const u64 parent_ref_seq = parent_mft | (u64(parent_seq ? parent_seq : 1u) << 48);
@@ -2156,10 +2271,7 @@ Result<void> NtfsCreateFile(Volume& v, const char* path, bool is_dir, u64* out_m
     // Read prior slot header (if any) to bump sequence number cleanly.
     u16 child_seq = 1;
     if (NtfsReadMftRecord(v, child_mft, g_w_child_rec))
-    {
-        const u16 old_seq = LoadLe16(g_w_child_rec + 0x10);
-        child_seq = (old_seq == 0 || old_seq == 0xFFFFu) ? 1u : u16(old_seq + 1u);
-    }
+        child_seq = NextSequence(LoadLe16(g_w_child_rec + 0x10));
 
     const u32 rec_size = v.mft_record_size;
     const u16 bps = v.bytes_per_sector;
@@ -2214,7 +2326,7 @@ Result<void> NtfsCreateFile(Volume& v, const char* path, bool is_dir, u64* out_m
     }
 
     const u64 child_ref_seq = child_mft | (u64(child_seq) << 48);
-    auto ins = IndexInsertEntry(v, parent_mft, child_ref_seq, is_dir, leaf_name, false, nullptr);
+    auto ins = IndexInsertEntry(v, parent_mft, child_ref_seq, is_dir, leaf_name, 0, nullptr);
     if (!ins)
     {
         StoreLe16(g_w_child_rec + 0x16, 0x0000);
@@ -2225,6 +2337,8 @@ Result<void> NtfsCreateFile(Volume& v, const char* path, bool is_dir, u64* out_m
 
     if (out_mft_ref != nullptr)
         *out_mft_ref = child_mft;
+    if (out_sequence != nullptr)
+        *out_sequence = child_seq;
     return {};
 }
 
@@ -2232,7 +2346,7 @@ namespace
 {
 
 Result<void> NtfsWriteFileImpl(Volume& v, u64 mft_ref, u64 offset, const void* buf, u64 len, u64* out_written,
-                               bool allow_hole, u64* out_size_before)
+                               bool allow_hole, u64* out_size_before, u32 expected_sequence)
 {
     NtfsGuard guard;
     RESULT_TRY(RequireWritableVolume(v));
@@ -2248,7 +2362,7 @@ Result<void> NtfsWriteFileImpl(Volume& v, u64 mft_ref, u64 offset, const void* b
 
     RESULT_TRY(NtfsReadMftRecord(v, mft_ref, g_w_child_rec));
     const u16 rec_flags = LoadLe16(g_w_child_rec + 0x16);
-    if ((rec_flags & 0x0001u) == 0)
+    if (!RecordIsLive(v, g_w_child_rec, mft_ref, expected_sequence))
         return Err{ErrorCode::NotFound};
     if ((rec_flags & 0x0002u) != 0)
         return Err{ErrorCode::InvalidArgument}; // cannot write data stream to a directory
@@ -2341,17 +2455,18 @@ Result<void> NtfsWriteFileImpl(Volume& v, u64 mft_ref, u64 offset, const void* b
 } // namespace
 
 Result<void> NtfsWriteFile(Volume& v, u64 mft_ref, u64 offset, const void* buf, u64 len, u64* out_written,
-                           u64* out_size_before)
+                           u64* out_size_before, u32 expected_sequence)
 {
-    return NtfsWriteFileImpl(v, mft_ref, offset, buf, len, out_written, true, out_size_before);
+    return NtfsWriteFileImpl(v, mft_ref, offset, buf, len, out_written, true, out_size_before, expected_sequence);
 }
 
-Result<void> NtfsWriteFileNoHole(Volume& v, u64 mft_ref, u64 offset, const void* buf, u64 len, u64* out_written)
+Result<void> NtfsWriteFileNoHole(Volume& v, u64 mft_ref, u64 offset, const void* buf, u64 len, u64* out_written,
+                                 u32 expected_sequence)
 {
-    return NtfsWriteFileImpl(v, mft_ref, offset, buf, len, out_written, false, nullptr);
+    return NtfsWriteFileImpl(v, mft_ref, offset, buf, len, out_written, false, nullptr, expected_sequence);
 }
 
-Result<void> NtfsTruncateFile(Volume& v, u64 mft_ref, u64 new_size)
+Result<void> NtfsTruncateFile(Volume& v, u64 mft_ref, u64 new_size, u32 expected_sequence)
 {
     NtfsGuard guard;
     RESULT_TRY(RequireWritableVolume(v));
@@ -2360,7 +2475,7 @@ Result<void> NtfsTruncateFile(Volume& v, u64 mft_ref, u64 new_size)
 
     RESULT_TRY(NtfsReadMftRecord(v, mft_ref, g_w_child_rec));
     const u16 rec_flags = LoadLe16(g_w_child_rec + 0x16);
-    if ((rec_flags & 0x0001u) == 0)
+    if (!RecordIsLive(v, g_w_child_rec, mft_ref, expected_sequence))
         return Err{ErrorCode::NotFound};
     if ((rec_flags & 0x0002u) != 0)
         return Err{ErrorCode::InvalidArgument};
@@ -2375,6 +2490,14 @@ Result<void> NtfsTruncateFile(Volume& v, u64 mft_ref, u64 new_size)
     RESULT_TRY(NtfsResolveData(v, g_w_child_rec, &old_data));
     if (new_size == old_data.size_bytes)
         return {};
+    if (!old_data.resident)
+    {
+        DataLocation bm_loc{};
+        u64 total_clusters = 0;
+        u64 clusters = 0;
+        RESULT_TRY(LoadClusterBitmapData(v, &bm_loc, &total_clusters));
+        RESULT_TRY(CountRunClusters(old_data.runs, old_data.run_count, total_clusters, &clusters));
+    }
 
     const u32 bpc = u32(v.bytes_per_sector) * u32(v.sectors_per_cluster);
     const u64 max_res = MaxResidentDataCapacity(g_w_child_rec, v.mft_record_size);
@@ -2513,35 +2636,37 @@ Result<void> NtfsTruncateFile(Volume& v, u64 mft_ref, u64 new_size)
     return FreeClusterRuns(v, freed, freed_count);
 }
 
-Result<void> NtfsDeleteFile(Volume& v, const char* path)
+Result<void> NtfsDeleteFile(Volume& v, const char* path, u64 only_record, u16 only_sequence)
 {
     NtfsGuard guard;
     RESULT_TRY(RequireWritableVolume(v));
 
     u64 parent_mft = 0;
+    u32 parent_sequence = kAnySequence;
     char leaf_name[128];
-    RESULT_TRY(SplitParentPath(v, path, &parent_mft, leaf_name, sizeof(leaf_name)));
+    RESULT_TRY(SplitParentPath(v, path, &parent_mft, &parent_sequence, leaf_name, sizeof(leaf_name)));
 
     DirEntry target{};
-    RESULT_TRY(NtfsFindInDir(v, parent_mft, leaf_name, &target));
+    RESULT_TRY(NtfsFindInDir(v, parent_mft, leaf_name, &target, parent_sequence));
     if (target.mft_reference < kFirstUserMftRecord)
         return Err{ErrorCode::PermissionDenied};
+    if (only_record != 0 && (target.mft_reference != only_record || target.sequence != only_sequence))
+        return Err{ErrorCode::NotFound};
 
     RESULT_TRY(NtfsReadMftRecord(v, target.mft_reference, g_w_child_rec));
-    const u16 rec_flags = LoadLe16(g_w_child_rec + 0x16);
-    if ((rec_flags & 0x0001u) == 0)
-        return Err{ErrorCode::NotFound};
-    if (target.is_directory || (rec_flags & 0x0002u) != 0)
+    RESULT_TRY(RequireEntryTarget(v, target, g_w_child_rec));
+    if (target.is_directory)
     {
         DirEntry probe_ent{};
         u32 ent_count = 0;
-        RESULT_TRY(NtfsEnumerateDir(v, target.mft_reference, &probe_ent, 1, &ent_count));
+        RESULT_TRY(NtfsEnumerateDir(v, target.mft_reference, &probe_ent, 1, &ent_count, target.sequence));
         if (ent_count > 0)
             return Err{ErrorCode::BadState};
     }
+    RESULT_TRY(RequireFreeable(v, target.mft_reference, g_w_child_rec));
 
     CommitJournalEntry(v, kJournalOpDelete, target.mft_reference, parent_mft);
-    RESULT_TRY(IndexRemoveEntry(v, parent_mft, leaf_name));
+    RESULT_TRY(IndexRemoveEntry(v, parent_mft, leaf_name, EntryReference(target)));
     return FreeRecordResources(v, target.mft_reference, g_w_child_rec);
 }
 
@@ -2551,17 +2676,21 @@ Result<void> NtfsRename(Volume& v, const char* old_path, const char* new_path)
     RESULT_TRY(RequireWritableVolume(v));
 
     u64 src_parent = 0;
+    u32 src_parent_sequence = kAnySequence;
     char src_leaf[128];
-    RESULT_TRY(SplitParentPath(v, old_path, &src_parent, src_leaf, sizeof(src_leaf)));
+    RESULT_TRY(SplitParentPath(v, old_path, &src_parent, &src_parent_sequence, src_leaf, sizeof(src_leaf)));
 
     u64 dst_parent = 0;
+    u32 dst_parent_sequence = kAnySequence;
     char dst_leaf[128];
-    RESULT_TRY(SplitParentPath(v, new_path, &dst_parent, dst_leaf, sizeof(dst_leaf)));
+    RESULT_TRY(SplitParentPath(v, new_path, &dst_parent, &dst_parent_sequence, dst_leaf, sizeof(dst_leaf)));
 
     DirEntry src_entry{};
-    RESULT_TRY(NtfsFindInDir(v, src_parent, src_leaf, &src_entry));
+    RESULT_TRY(NtfsFindInDir(v, src_parent, src_leaf, &src_entry, src_parent_sequence));
     if (src_entry.mft_reference < kFirstUserMftRecord)
         return Err{ErrorCode::PermissionDenied};
+    RESULT_TRY(NtfsReadMftRecord(v, src_entry.mft_reference, g_w_child_rec));
+    RESULT_TRY(RequireEntryTarget(v, src_entry, g_w_child_rec));
 
     if (src_entry.is_directory)
     {
@@ -2589,9 +2718,14 @@ Result<void> NtfsRename(Volume& v, const char* old_path, const char* new_path)
     bool dst_exists = false;
     if (!ci_equal_in_same_dir)
     {
-        auto dfind = NtfsFindInDir(v, dst_parent, dst_leaf, &dst_existing);
+        auto dfind = NtfsFindInDir(v, dst_parent, dst_leaf, &dst_existing, dst_parent_sequence);
         if (dfind)
         {
+            // Two names of one file: replacing it by itself would free it. A
+            // stale entry can have the same record number; it is no such name
+            // and goes on to the check that refuses it.
+            if (EntryReference(dst_existing) == EntryReference(src_entry))
+                return {};
             dst_exists = true;
             if (src_entry.is_directory || dst_existing.is_directory || dst_existing.mft_reference < kFirstUserMftRecord)
                 return Err{ErrorCode::AlreadyExists};
@@ -2602,14 +2736,16 @@ Result<void> NtfsRename(Volume& v, const char* old_path, const char* new_path)
         }
     }
 
-    // Prepare updated child `$FILE_NAME` first so a tiny-record failure fails
-    // before mutating either directory index.
-    RESULT_TRY(NtfsReadMftRecord(v, src_entry.mft_reference, g_w_child_rec));
+    // Everything that can refuse comes before the first directory change: the
+    // state of all records involved, then the updated child `$FILE_NAME` (which
+    // may not fit into a tiny record).
+    RESULT_TRY(RequireSingleName(g_w_child_rec));
     RESULT_TRY(NtfsReadMftRecord(v, dst_parent, g_w_aux_rec));
+    if (!IsLiveDirectory(v, g_w_aux_rec, dst_parent, dst_parent_sequence))
+        return Err{ErrorCode::NotFound};
     const u16 dst_parent_seq = LoadLe16(g_w_aux_rec + 0x10);
     const u64 dst_parent_ref_seq = dst_parent | (u64(dst_parent_seq ? dst_parent_seq : 1u) << 48);
-    const u16 child_seq = LoadLe16(g_w_child_rec + 0x10);
-    const u64 child_ref_seq = src_entry.mft_reference | (u64(child_seq ? child_seq : 1u) << 48);
+    const u64 child_ref_seq = EntryReference(src_entry);
 
     const u8 dst_units = u8(StrLenU32(dst_leaf));
     const u32 fn_val_len = 0x42u + u32(dst_units) * 2u;
@@ -2623,35 +2759,42 @@ Result<void> NtfsRename(Volume& v, const char* old_path, const char* new_path)
         return Err{ErrorCode::InvalidArgument};
     RESULT_TRY(UpsertAttribute(g_w_child_rec, v.mft_record_size, kAttrTypeFileName, nullptr, attr_tmp, fn_attr_len));
 
-    // Read overwritten target record (if any) before replacing `$I30` link.
-    u64 dst_old_ref_seq = 0;
+    // The overwritten target, if any, stays in g_w_aux_rec until it is freed.
     if (dst_exists)
     {
         RESULT_TRY(NtfsReadMftRecord(v, dst_existing.mft_reference, g_w_aux_rec));
-        const u16 dst_seq = LoadLe16(g_w_aux_rec + 0x10);
-        dst_old_ref_seq = dst_existing.mft_reference | (u64(dst_seq ? dst_seq : 1u) << 48);
+        RESULT_TRY(RequireEntryTarget(v, dst_existing, g_w_aux_rec));
+        RESULT_TRY(RequireFreeable(v, dst_existing.mft_reference, g_w_aux_rec));
     }
 
-    u64 replaced_ref = 0;
-    RESULT_TRY(IndexInsertEntry(v, dst_parent, child_ref_seq, src_entry.is_directory, dst_leaf,
-                                dst_exists || ci_equal_in_same_dir, &replaced_ref));
+    const u64 replace_ref = dst_exists ? EntryReference(dst_existing) : (ci_equal_in_same_dir ? child_ref_seq : 0);
+    bool replaced = false;
+    RESULT_TRY(
+        IndexInsertEntry(v, dst_parent, child_ref_seq, src_entry.is_directory, dst_leaf, replace_ref, &replaced));
 
+    if (ci_equal_in_same_dir && !replaced)
+    {
+        // The entry that was looked up is not the one the new name sorts to
+        // (a name outside ASCII): take the second name back.
+        (void)IndexRemoveEntry(v, dst_parent, dst_leaf, child_ref_seq);
+        return Err{ErrorCode::Corrupt};
+    }
     if (!ci_equal_in_same_dir)
     {
-        auto rem = IndexRemoveEntry(v, src_parent, src_leaf);
+        auto rem = IndexRemoveEntry(v, src_parent, src_leaf, child_ref_seq);
         if (!rem)
         {
             // Rollback dst_parent mutation: remove the new entry if dst did not
             // exist, or restore the overwritten destination entry if it did (db:s24:01).
-            if (!dst_exists)
+            if (!replaced)
             {
-                (void)IndexRemoveEntry(v, dst_parent, dst_leaf);
+                (void)IndexRemoveEntry(v, dst_parent, dst_leaf, child_ref_seq);
             }
             else
             {
                 const char* restore_name = (dst_existing.name[0] != '\0') ? dst_existing.name : dst_leaf;
-                (void)IndexInsertEntry(v, dst_parent, dst_old_ref_seq, dst_existing.is_directory, restore_name,
-                                       /*allow_replace=*/true, nullptr);
+                (void)IndexInsertEntry(v, dst_parent, EntryReference(dst_existing), dst_existing.is_directory,
+                                       restore_name, child_ref_seq, nullptr);
             }
             return rem;
         }
@@ -2660,8 +2803,8 @@ Result<void> NtfsRename(Volume& v, const char* old_path, const char* new_path)
     CommitJournalEntry(v, kJournalOpRename, src_entry.mft_reference, dst_parent);
     RESULT_TRY(WriteMftRecordInternal(v, src_entry.mft_reference, g_w_child_rec));
 
-    if (dst_exists && replaced_ref == dst_existing.mft_reference && replaced_ref >= kFirstUserMftRecord)
-        RESULT_TRY(FreeRecordResources(v, replaced_ref, g_w_aux_rec));
+    if (dst_exists && replaced)
+        RESULT_TRY(FreeRecordResources(v, dst_existing.mft_reference, g_w_aux_rec));
     return {};
 }
 

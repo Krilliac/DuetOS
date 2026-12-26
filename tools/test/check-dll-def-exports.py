@@ -6,8 +6,9 @@ userland DLL's .def export list and the definitions in its sources.
 WHAT
     For every `userland/libs/<lib>/*.def`, cross-check the names in the
     EXPORTS section against the definitions sitting next to it:
-    `__declspec(dllexport)` functions and data in the `.c` files, plus
-    `.globl` symbols in any `.S` files.
+    `__declspec(dllexport)` functions and data in the `.c` files and in the
+    headers of userland/libs/common they include, plus `.globl` symbols in any
+    `.S` files.
 
     ERROR   name in EXPORTS with no definition in the directory.
             lld-link fails the DLL build on this ("unresolved external
@@ -79,6 +80,8 @@ _TRAILING_IDENT = re.compile(r"([A-Za-z_][A-Za-z0-9_]*)\s*$")
 # parameter list. One nested level covers aligned(16) and section("x").
 _ATTRIBUTE = re.compile(r"__attribute__\s*\(\((?:[^()]|\([^()]*\))*\)\)")
 
+_INCLUDE = re.compile(r'^\s*#\s*include\s+"([^"]+)"', re.MULTILINE)
+
 # Assembly globals — `.globl name` / `.global name`.
 _ASM_GLOBL = re.compile(r"^\s*\.glob(?:a)?l\s+([A-Za-z_@?][A-Za-z0-9_@?$]*)", re.MULTILINE)
 
@@ -130,12 +133,30 @@ def parse_def(path):
     return exports, forwarded
 
 
+def shared_headers(directory):
+    """The headers of userland/libs/common that the directory's sources include,
+    directly or through another: a DLL pair keeps exports that are the same code
+    there."""
+    found = []
+    todo = [os.path.join(directory, e) for e in sorted(os.listdir(directory)) if e.endswith((".c", ".h"))]
+    while todo:
+        path = todo.pop()
+        with open(path, "r", encoding="utf-8", errors="replace") as fh:
+            names = _INCLUDE.findall(fh.read())
+        for name in names:
+            header = os.path.normpath(os.path.join(os.path.dirname(path), name))
+            if os.path.basename(os.path.dirname(header)) == "common" and header not in found and os.path.isfile(header):
+                found.append(header)
+                todo.append(header)
+    return sorted(found)
+
+
 def parse_definitions(directory):
     """Return (defined_names, uses_export_macro) for one library dir."""
     defined = set()
     uses_macro = False
-    for entry in sorted(os.listdir(directory)):
-        path = os.path.join(directory, entry)
+    for path in [os.path.join(directory, e) for e in sorted(os.listdir(directory))] + shared_headers(directory):
+        entry = os.path.basename(path)
         if entry.endswith(".c") or entry.endswith(".h"):
             with open(path, "r", encoding="utf-8", errors="replace") as fh:
                 text = fh.read()

@@ -82,6 +82,10 @@ core::Result<PhysAddr> AllocateFrame()
     g_frames.sharers[pa] = 0;
     return pa;
 }
+core::Result<PhysAddr> AllocateUserFrame()
+{
+    return AllocateFrame();
+}
 void FreeFrame(PhysAddr frame)
 {
     g_frames.frames.erase(frame);
@@ -168,7 +172,7 @@ template <typename... Extra> i64 FakeWrite(void* ctx, u64 off, const void* src, 
     return static_cast<i64>(len);
 }
 
-u32 g_destroy_calls = 0;          // destroys of g_destroy_watch only
+u32 g_destroy_calls = 0; // destroys of g_destroy_watch only
 const void* g_destroy_watch = nullptr;
 void FakeDestroy(void* ctx)
 {
@@ -399,7 +403,7 @@ void TestWritebackBetweenBackendWriteAndNote()
     page[0] = 0x41; // dirty with X
     PageCacheNoteFrameDirty(fr);
     const u8 y = 0x77;
-    b.bytes[10] = y;                    // write(2): backend first...
+    b.bytes[10] = y;                     // write(2): backend first...
     EXPECT_EQ(PageCacheWriteback(f), 0); // ...msync writes X (byte 10 = 0) back
     EXPECT_EQ(b.bytes[10], 0x00u);
     PageCacheNoteFileWrite(id, 10, &y, 1); // ...then the cache note

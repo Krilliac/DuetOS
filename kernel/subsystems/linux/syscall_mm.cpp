@@ -279,7 +279,7 @@ i64 TryMmapMemfd(core::Process* p, u32 fd, u64 base, u64 aligned, u64 pte_flags,
     for (u64 page_idx = 0; page_idx * mm::kPageSize < aligned; ++page_idx)
     {
         const u64 va = base + page_idx * mm::kPageSize;
-        const mm::PhysAddr frame = mm::AllocateFrame().value_or(mm::kNullFrame);
+        const mm::PhysAddr frame = mm::AllocateUserFrame().value_or(mm::kNullFrame);
         if (frame == mm::kNullFrame)
             return kENOMEM;
         const u64 page_off = off + page_idx * mm::kPageSize;
@@ -756,7 +756,7 @@ i64 DoBrk(u64 new_brk)
                            LinuxCgroupReconcilePidMemory(cg_pid, precharge, 0ULL, mapped_pages, mm::kPageSize));
         for (u64 va = cur_aligned; va < new_aligned; va += mm::kPageSize)
         {
-            const mm::PhysAddr frame = mm::AllocateFrame().value_or(mm::kNullFrame);
+            const mm::PhysAddr frame = mm::AllocateUserFrame().value_or(mm::kNullFrame);
             if (frame == mm::kNullFrame)
             {
                 // Partial-brk contract: report the page-aligned
@@ -942,11 +942,14 @@ i64 DoMmap(u64 addr, u64 len, u64 prot, u64 flags, u64 fd, u64 off)
         // Obtain cgroup memory.max net admission BEFORE destructive MAP_FIXED
         // target clear so a cgroup refusal leaves the existing mapping intact.
         const bool fixed_replace = is_fixed && !is_fixed_noreplace;
-        const u64 dest_owned_pages =
-            fixed_replace ? mm::AddressSpaceCountOwnedNonFilePages(p->as, base, base + aligned) : 0u;
+        const mm::OwnedPageCounts dest =
+            fixed_replace ? mm::AddressSpaceCountOwnedPages(p->as, base, base + aligned) : mm::OwnedPageCounts{};
+        const u64 dest_owned_pages = dest.non_file; // what the cgroup was charged for
         // Anonymous memory is committed at once: a mapping that cannot fit
         // fails here, before anything is charged, unmapped or allocated.
-        if (aligned / mm::kPageSize > mm::AddressSpaceFrameBudgetFree(p->as) + dest_owned_pages)
+        // Clearing the target gives back its share of the budget, resident
+        // pages of file mappings included (a loader maps .bss over one).
+        if (aligned / mm::kPageSize > mm::AddressSpaceFrameBudgetFree(p->as) + dest.non_file + dest.file)
         {
             KLOG_WARN_AV(::duetos::core::LogArea::Linux, "linux/mm", "mmap anon: over the frame budget -> ENOMEM",
                          aligned);
@@ -975,7 +978,7 @@ i64 DoMmap(u64 addr, u64 len, u64 prot, u64 flags, u64 fd, u64 off)
                                                           p->as, anonymous_reservation, base, anonymous_end));
         for (u64 va = base; va < base + aligned; va += mm::kPageSize)
         {
-            const mm::PhysAddr frame = mm::AllocateFrame().value_or(mm::kNullFrame);
+            const mm::PhysAddr frame = mm::AllocateUserFrame().value_or(mm::kNullFrame);
             if (frame == mm::kNullFrame)
             {
                 KLOG_ERROR_AV(::duetos::core::LogArea::Linux, "linux/mm", "mmap anon: AllocateFrame OOM at va", va);
@@ -1130,7 +1133,7 @@ i64 DoMmap(u64 addr, u64 len, u64 prot, u64 flags, u64 fd, u64 off)
     for (u64 page_idx = 0; page_idx * mm::kPageSize < aligned; ++page_idx)
     {
         const u64 va = base + page_idx * mm::kPageSize;
-        const mm::PhysAddr frame = mm::AllocateFrame().value_or(mm::kNullFrame);
+        const mm::PhysAddr frame = mm::AllocateUserFrame().value_or(mm::kNullFrame);
         if (frame == mm::kNullFrame)
         {
             // The reservation cleanup retires every page already tagged by
@@ -1434,7 +1437,7 @@ i64 DoMremap(u64 old_addr, u64 old_len, u64 new_len, u64 flags, u64 new_addr)
     // Allocate new frames for the entire new range.
     for (u64 i = 0; i < new_pages; ++i)
     {
-        const mm::PhysAddr fr = mm::AllocateFrame().value_or(mm::kNullFrame);
+        const mm::PhysAddr fr = mm::AllocateUserFrame().value_or(mm::kNullFrame);
         if (fr == mm::kNullFrame)
         {
             // The reservation cleanup retires only pages tagged with this
@@ -1464,15 +1467,7 @@ i64 DoMremap(u64 old_addr, u64 old_len, u64 new_len, u64 flags, u64 new_addr)
 
     if (!fixed)
         p->linux_mmap_cursor += new_aligned;
-    arch::SerialWrite(fixed ? "[linux] mremap FIXED old=" : "[linux] mremap MAYMOVE old=");
-    arch::SerialWriteHex(old_addr);
-    arch::SerialWrite(" old_pages=");
-    arch::SerialWriteHex(old_pages);
-    arch::SerialWrite(" -> new=");
-    arch::SerialWriteHex(base);
-    arch::SerialWrite(" new_pages=");
-    arch::SerialWriteHex(new_pages);
-    arch::SerialWrite("\n");
+    KLOG_DEBUG_V("linux", "mremap moved a mapping to", base);
     return static_cast<i64>(base);
 }
 

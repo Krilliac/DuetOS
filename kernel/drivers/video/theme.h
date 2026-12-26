@@ -554,6 +554,12 @@ struct Theme
     // tactility gate. The design's `--glass-2` rgba(11,16,22,.58) is
     // 148.
     u8 glass_alpha;
+
+    // The accent where it is text, an icon or a focus ring. 0 means
+    // "taskbar_accent is strong enough on this theme's surfaces"; a theme
+    // whose accent is below 4.5:1 there names a stronger one. Read it
+    // through UiAccentText (ui_metrics.h), never directly.
+    u32 accent_text = 0;
 };
 
 /// Read-only snapshot of the active theme. Valid for as long as

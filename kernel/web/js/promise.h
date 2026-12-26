@@ -16,7 +16,8 @@
  * Bounds: <= kMaxPendingMicrotasks queued jobs (OutOfMemory past it); each
  * drained job costs one Interp::stepBudget step plus its callback's steps,
  * so a self-requeueing chain dies with Timeout. Drained nodes go to a free
- * list. DP-13: Enqueue retains JsValues in Interp state -> Arena::Poison();
+ * list. DP-13: Enqueue retains JsValues in Interp state -> Arena::RetainForTurn()
+ * (an embedder whose turn ends with jobs still queued calls Arena::Poison());
  * reaction-list / value writes -> Arena::NoteMutation(data).
  *
  * Context: kernel, single-threaded per Interp.

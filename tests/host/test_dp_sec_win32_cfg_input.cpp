@@ -17,6 +17,7 @@
 #include "drivers/video/theme.h"
 #include "drivers/video/widget.h"
 #include "drivers/video/window_held_keys.h"
+#include "subsystems/win32/foreground_policy.h"
 #include "log/klog.h"
 #include "mm/kheap.h"
 #include "mm/paging.h"
@@ -198,13 +199,37 @@ void WindowClientBitBlt(u32, i32, i32, const u32*, u32, u32)
 {
     ++g_bitblt_calls;
 }
-bool WindowKeyIsDown(u16)
+OverlaySurface g_keyboard_owner = OverlaySurface::Desktop; // Desktop: a focused ring-3 PE window
+OverlaySurface OverlayKeyboardOwner()
 {
-    return g_key_down;
+    return g_keyboard_owner;
 }
-void WindowInputTrackKey(u16, bool)
+// The shipping key bitmap, behind the call counter.
+namespace real
+{
+u8 g_vk_state[kWindowVkStateSize / 8] = {};
+u8 g_vk_overlay[kWindowVkStateSize / 8] = {};
+#include "dp_sec_track_key.inc"
+#include "dp_sec_release_all_keys.inc"
+#include "dp_sec_key_is_down.inc"
+#include "dp_sec_key_is_overlays.inc"
+} // namespace real
+bool WindowKeyIsDown(u16 code)
+{
+    return g_key_down || real::WindowKeyIsDown(code);
+}
+bool WindowKeyIsOverlays(u16 code)
+{
+    return real::WindowKeyIsOverlays(code);
+}
+void WindowInputTrackKey(u16 code, bool down)
 {
     ++g_track_key_calls;
+    real::WindowInputTrackKey(code, down);
+}
+void WindowInputReleaseAllKeys()
+{
+    real::WindowInputReleaseAllKeys();
 }
 void WindowSetModifierState(u8)
 {
@@ -220,9 +245,13 @@ u32 AltTabHudCommitSelection()
 }
 void CursorHide() {}
 void CursorShow() {}
-OverlaySurface OverlayKeyboardOwner()
+WindowHandle WindowActive()
 {
-    return OverlaySurface::Desktop; // a focused ring-3 PE window
+    return 1u;
+}
+bool WindowOwnedByProcess(WindowHandle, u64)
+{
+    return true;
 }
 WindowHandle WindowResolvePublicHandle(u64 hwnd)
 {
@@ -419,6 +448,10 @@ u32 HwndToCompositorHandleForCaller(u64, u64)
 
 // Verbatim DoGdiBitBlt & DoWinGetKeyState from kernel/subsystems/win32/window_syscall.cpp.
 #include "dp_sec_win_bitblt.inc"
+namespace
+{
+#include "dp_sec_win_caller_may.inc"
+}
 #include "dp_sec_win_get_keystate.inc"
 } // namespace duetos::subsystems::win32
 
@@ -460,6 +493,7 @@ u32 desktop_bg()
 drivers::video::WindowHeldKeys window_keys{};
 #include "dp_sec_boot_key_up.inc"
 #include "dp_sec_boot_keys_let_go.inc"
+#include "dp_sec_boot_keys_let_go_all.inc"
 
 void RunBootTasksKbdReleasePath(KeyEvent ev)
 {
@@ -474,6 +508,132 @@ void RunBootTasksKbdReleasePath(KeyEvent ev)
     }
     (void)last_release_code;
     (void)last_release_ns;
+}
+
+// Verbatim boot_tasks.cpp Ctrl+Alt+Del branch. The secure screen reads the
+// keyboard itself, so key releases in there never get to the loop.
+constexpr u16 kKeySecureAttention = 0x1F0;
+void LockScreenFromKeyboard() {}
+} // namespace
+
+namespace duetos::security
+{
+SakResult SecureAttentionRun()
+{
+    return SakResult::Returned;
+}
+} // namespace duetos::security
+
+namespace
+{
+bool SecureAttentionTook(KeyEvent ev)
+{
+    for (int iter = 0; iter < 1; ++iter)
+    {
+#include "dp_sec_boot_secure_attention.inc"
+        return false;
+    }
+    return true;
+}
+
+// A key whose release somebody else read must not read as held afterwards.
+// (The elevation prompt is in test_lg_broker_sak_prompt.)
+void TestKeysDoNotStayDownAcrossAGate()
+{
+    using duetos::drivers::video::real::WindowKeyIsDown;
+    const auto key = [](u16 code, u8 mods, bool release)
+    {
+        KeyEvent ev{};
+        ev.code = code;
+        ev.modifiers = mods;
+        ev.is_release = release;
+        return ev;
+    };
+    constexpr u8 kCtrlAlt = kKeyModCtrl | kKeyModAlt;
+
+    // Ctrl+Alt+K locks the screen; K, Ctrl and Alt are released on the gate.
+    ResetAll();
+    RunBootTasksKbdReleasePath(key('K', kCtrlAlt, false));
+    EXPECT_TRUE(WindowKeyIsDown('K'));
+    EXPECT_TRUE(WindowKeyIsDown(0x11));
+    g_login_active = true;
+    RunBootTasksKbdReleasePath(key('K', kCtrlAlt, true));
+    RunBootTasksKbdReleasePath(key(kKeyNone, 0, false));
+    // What is typed on the gate is not recorded.
+    RunBootTasksKbdReleasePath(key('P', kKeyModShift, false));
+    EXPECT_FALSE(WindowKeyIsDown('P'));
+    EXPECT_FALSE(WindowKeyIsDown(0x10));
+    g_login_active = false;
+    EXPECT_FALSE(WindowKeyIsDown('K'));
+    EXPECT_FALSE(WindowKeyIsDown(0x11));
+    EXPECT_FALSE(WindowKeyIsDown(0x12));
+
+    // A key held when Ctrl+Alt+Del opens the secure screen.
+    RunBootTasksKbdReleasePath(key('W', 0, false));
+    EXPECT_TRUE(WindowKeyIsDown('W'));
+    EXPECT_TRUE(SecureAttentionTook(key(kKeySecureAttention, kCtrlAlt, false)));
+    EXPECT_FALSE(WindowKeyIsDown('W'));
+
+    // Control: an ordinary event leaves held keys alone.
+    RunBootTasksKbdReleasePath(key('W', 0, false));
+    EXPECT_FALSE(SecureAttentionTook(key('A', 0, false)));
+    EXPECT_TRUE(WindowKeyIsDown('W'));
+    RunBootTasksKbdReleasePath(key('W', 0, true));
+    EXPECT_FALSE(WindowKeyIsDown('W'));
+}
+
+// A key pressed into an overlay (the quake shell, the launcher) is not for the
+// program in front when the overlay closes over the held key. It is again from
+// the next press on.
+void TestKeysTypedIntoAnOverlayStayThere()
+{
+    using duetos::drivers::video::g_keyboard_owner;
+    using duetos::drivers::video::OverlaySurface;
+    ResetAll();
+    g_key_down = false; // only the shipping bitmap answers
+    duetos::drivers::video::WindowInputReleaseAllKeys();
+    const auto reads = [](u16 vk)
+    {
+        arch::TrapFrame tf{};
+        tf.rdi = vk;
+        subsystems::win32::DoWinGetKeyState(&tf);
+        return tf.rax;
+    };
+    const auto edge = [](u16 vk, bool down) { duetos::drivers::video::WindowInputTrackKey(vk, down); };
+
+    g_keyboard_owner = OverlaySurface::QuakeShell;
+    edge('Q', true);
+    EXPECT_EQ(reads('Q'), 0x8000ULL); // kCapInput: a screen reader, a hotkey tool
+    constexpr u64 kInput = 1ULL << static_cast<u32>(core::kCapInput);
+    g_caller_caps &= ~kInput;
+    EXPECT_EQ(reads('Q'), 0ULL); // the overlay has the keyboard
+    g_keyboard_owner = OverlaySurface::Desktop;
+    EXPECT_EQ(reads('Q'), 0ULL);
+    g_caller_caps |= kInput;
+    EXPECT_EQ(reads('Q'), 0x8000ULL);
+    g_caller_caps &= ~kInput;
+    edge('Q', true); // the held key repeats
+    EXPECT_EQ(reads('Q'), 0ULL);
+    edge('W', true); // others are not affected
+    EXPECT_EQ(reads('W'), 0x8000ULL);
+    edge('Q', false);
+    EXPECT_EQ(reads('Q'), 0ULL);
+    edge('Q', true);
+    EXPECT_EQ(reads('Q'), 0x8000ULL);
+
+    // The other way round: held since before the overlay opened, still held after.
+    g_keyboard_owner = OverlaySurface::QuakeShell;
+    edge('W', true);
+    g_keyboard_owner = OverlaySurface::Desktop;
+    EXPECT_EQ(reads('W'), 0x8000ULL);
+    // Forgetting every key forgets whose it was.
+    g_keyboard_owner = OverlaySurface::QuakeShell;
+    edge('E', true);
+    duetos::drivers::video::WindowInputReleaseAllKeys();
+    g_keyboard_owner = OverlaySurface::Desktop;
+    edge('E', true);
+    EXPECT_EQ(reads('E'), 0x8000ULL);
+    duetos::drivers::video::WindowInputReleaseAllKeys();
 }
 
 // FL-dp-gpu-vid-followups -- DoGdiBitBlt overflow-safe pixel byte calculation.
@@ -646,6 +806,8 @@ int main()
 {
     TestFlGdiBitBltOverflow();
     TestGmS0700And01AuthScreenKeyIsolation();
+    TestKeysDoNotStayDownAcrossAGate();
+    TestKeysTypedIntoAnOverlayStayThere();
     TestGmS4401SetThreadContextTargetCfg();
     TestGmS4402QueueUserApcTargetCfg();
     return duetos_host_test::finish_main("dp_sec_win32_cfg_input");

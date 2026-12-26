@@ -11,6 +11,7 @@
 #include "drivers/video/app_widgets/widget_group.h"
 #include "drivers/video/blend_math.h"
 #include "drivers/video/chrome_text.h"
+#include "drivers/video/contrast.h"
 #include "drivers/video/framebuffer.h"
 #include "drivers/video/dialog.h"
 #include "drivers/video/notify.h"
@@ -18,6 +19,7 @@
 #include "drivers/video/theme.h"
 #include "fs/fat32.h"
 #include "mm/kheap.h"
+#include "security/auth.h"
 
 namespace duetos::apps::hexview
 {
@@ -126,14 +128,24 @@ char PrintableByte(u8 b)
     return '.';
 }
 
-// Free the loaded bytes, if any. Idempotent.
+// Hand `len` bytes of file content back to the heap with nothing in them.
+// Volatile stores: a plain clear before a free is dead to the compiler.
+void WipeAndFree(void* block, u64 len)
+{
+    if (block == nullptr)
+        return;
+    volatile u8* p = static_cast<volatile u8*>(block);
+    for (u64 i = 0; i < len; ++i)
+        p[i] = 0;
+    mm::KFree(block);
+}
+
+// Free the loaded bytes, if any. Idempotent. Caller holds CompositorLock:
+// the painter reads them under it.
 void FreeBytes()
 {
-    if (g_state.bytes != nullptr)
-    {
-        mm::KFree(g_state.bytes);
-        g_state.bytes = nullptr;
-    }
+    WipeAndFree(g_state.bytes, g_state.bytes_len);
+    g_state.bytes = nullptr;
     g_state.bytes_len = 0;
     g_state.file_size = 0;
     g_state.row_offset = 0;
@@ -206,6 +218,8 @@ bool LoadCurrent()
     FreeBytes();
     StatusSet("");
     if (g_state.count == 0)
+        RescanRoot(); // the scrub at a user switch emptied the list
+    if (g_state.count == 0)
     {
         StatusSet("(no files in /)");
         return false;
@@ -243,7 +257,7 @@ bool LoadCurrent()
     const i64 got = fat::Fat32ReadFile(v, &e, alloc, want);
     if (got <= 0)
     {
-        mm::KFree(alloc);
+        WipeAndFree(alloc, want); // may hold part of the file
         StatusSet("read FAILED: ");
         StatusAppendStr(name);
         return false;
@@ -331,6 +345,10 @@ void OnOpenDialogResult(duetos::drivers::video::DialogResult r, const char* text
     if (text == nullptr || text[0] == '\0')
         return;
 
+    // The read below runs unlocked: a user switch during it scrubs this app,
+    // and the file must not be committed on top of that.
+    const u64 session = duetos::core::AuthCurrentSession().generation;
+
     namespace fat = fs::fat32;
     enum class StageOutcome : u8
     {
@@ -387,7 +405,7 @@ void OnOpenDialogResult(duetos::drivers::video::DialogResult r, const char* text
                     const i64 got = fat::Fat32ReadFile(v, &e, alloc, want);
                     if (got <= 0)
                     {
-                        mm::KFree(alloc);
+                        WipeAndFree(alloc, want); // may hold part of the file
                         outcome = StageOutcome::ReadFailed;
                     }
                     else
@@ -406,7 +424,14 @@ void OnOpenDialogResult(duetos::drivers::video::DialogResult r, const char* text
     }
 
     duetos::drivers::video::CompositorLock();
+    if (duetos::core::AuthCurrentSession().generation != session)
+    {
+        duetos::drivers::video::CompositorUnlock();
+        WipeAndFree(new_bytes, new_bytes_len);
+        return;
+    }
     u8* old_bytes = g_state.bytes;
+    const u32 old_len = g_state.bytes_len;
     g_state.bytes = nullptr;
     FreeBytes();
     StatusSet("");
@@ -452,8 +477,7 @@ void OnOpenDialogResult(duetos::drivers::video::DialogResult r, const char* text
         duetos::drivers::video::WindowInvalidate(g_state.handle);
     duetos::drivers::video::CompositorUnlock();
 
-    if (old_bytes != nullptr)
-        mm::KFree(old_bytes);
+    WipeAndFree(old_bytes, old_len);
 }
 
 void OnGotoDialogResult(duetos::drivers::video::DialogResult r, const char* text, void* /*user*/)
@@ -601,7 +625,7 @@ void ApplyHexviewPalette()
     const u32 bg = p.aurora ? p.body : 0x00101828U;
     const u32 fg = p.aurora ? p.ink : th.console_fg;
     const u32 dim = p.aurora ? p.ink_3 : th.banner_fg;
-    const u32 ink_addr = p.aurora ? p.accent : 0x00808FA0U;
+    const u32 ink_addr = p.aurora ? duetos::drivers::video::ReadableTint(p.accent, bg) : 0x00808FA0U;
 
     auto& toolbar = g_hexview.chain.head;
     toolbar.bg_rgb = p.aurora ? p.wash : 0U;
@@ -828,15 +852,9 @@ void PaintByteGrid(u32 cx, u32 cy, u32 cw, u32 ch)
     const u32 bg = p.aurora ? p.body : 0x00101828U;
     const u32 fg = p.aurora ? p.ink : th.console_fg;
     const u32 dim = p.aurora ? p.ink_3 : th.banner_fg;
-    const u32 ink_addr = p.aurora ? p.accent : 0x00808FA0U;
+    const u32 ink_addr = p.aurora ? duetos::drivers::video::ReadableTint(p.accent, bg) : 0x00808FA0U;
     const u32 ink_hex = fg;
     const u32 ink_ascii = p.aurora ? p.ink_2 : 0x00B0B8C8U;
-
-    if (g_state.needs_load)
-    {
-        LoadCurrent();
-        g_state.needs_load = false;
-    }
 
     if (g_state.bytes == nullptr || g_state.bytes_len == 0)
     {
@@ -882,7 +900,7 @@ void PaintByteGrid(u32 cx, u32 cy, u32 cw, u32 ch)
             row_bg = duetos::drivers::video::BlendOver(bg, ink_addr, 24U);
             FramebufferFillRect(cx, row_y, row_w, kRowH, row_bg);
         }
-        FramebufferDrawString(cx + kPad, row_y, addr8, ink_addr, row_bg);
+        FramebufferDrawString(cx + kPad, row_y, addr8, duetos::drivers::video::ReadableTint(ink_addr, row_bg), row_bg);
 
         // 16 hex bytes split 8 / 8.
         u32 col_x = cx + kPad + 8 * 8 + 8; // after offset + 1 space
@@ -947,6 +965,13 @@ void DrawFn(u32 cx, u32 cy, u32 cw, u32 ch, void* /*cookie*/)
     const u32 bg = p.aurora ? p.body : 0x00101828U;
     FramebufferFillRect(cx, cy, cw, ch, bg);
 
+    // Before the labels: they name the file and count this load finds.
+    if (g_state.needs_load)
+    {
+        LoadCurrent();
+        g_state.needs_load = false;
+    }
+
     // Pass D chrome: refresh the [i/N] header + footer text from
     // live state, re-anchor the toolbar / labels to the current
     // client rect, and paint the WidgetGroup. The raw byte grid
@@ -992,6 +1017,22 @@ void HexViewInit(WindowHandle handle)
     WindowSetContentDraw(handle, DrawFn, nullptr);
     duetos::drivers::video::WindowSetWheelHandler(handle, HexViewOnWheel);
     duetos::drivers::video::WindowSetScrollHandler(handle, [](u32 first) { g_state.row_offset = first; });
+}
+
+void HexViewResetForLogout()
+{
+    FreeBytes();
+    volatile char* names = &g_state.names[0][0];
+    for (u32 i = 0; i < sizeof(g_state.names); ++i)
+        names[i] = '\0';
+    volatile char* status = g_state.status;
+    for (u32 i = 0; i < sizeof(g_state.status); ++i)
+        status[i] = '\0';
+    g_state.count = 0;
+    g_state.index = 0;
+    g_state.needs_load = true; // the next user opens it on a fresh list, as after boot
+    if (g_state.handle != kWindowInvalid)
+        duetos::drivers::video::WindowSetVisible(g_state.handle, false);
 }
 
 WindowHandle HexViewWindow()

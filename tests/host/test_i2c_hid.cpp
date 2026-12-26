@@ -176,6 +176,20 @@ void TestTransferErrors()
         EXPECT_TRUE(FailedWith(rig->master.Transfer(0x2C, b, 2, b, 4), ErrorCode::Timeout));
         EXPECT_TRUE(rig->ctl.spin_us <= 11'000u);
     }
+    { // the same with a transfer longer than the controller's FIFO: not everything is queued when the clock stops
+        auto rig = std::make_unique<Rig>(2);
+        rig->ctl.clock_stretched_forever = true;
+        rig->ctl.in_use = true;
+        const u64 t0 = rig->ctl.clock_us;
+        EXPECT_TRUE(FailedWith(rig->master.Transfer(0x2C, b, 2, b, 4), ErrorCode::Timeout));
+        EXPECT_TRUE(rig->ctl.clock_us - t0 < 250'000u);
+        EXPECT_TRUE(rig->ctl.spin_us <= 11'000u);
+        // An idle pad gives the CPU up sooner still.
+        rig->ctl.in_use = false;
+        rig->ctl.spin_us = 0;
+        EXPECT_TRUE(FailedWith(rig->master.Transfer(0x2C, b, 2, b, 4), ErrorCode::Timeout));
+        EXPECT_TRUE(rig->ctl.spin_us <= 1'000u);
+    }
     { // another master never lets go: nothing is reprogrammed under it
         auto rig = std::make_unique<Rig>();
         rig->ctl.bus_held_by_other = true;

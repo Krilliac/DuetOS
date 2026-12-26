@@ -48,7 +48,8 @@ What PE programs need beyond today:
 | Need | Gap | Roadmap item |
 |------|-----|--------------|
 | C++ programs using exceptions, locale, iostreams | `msvcp140` is now real for throw helpers, C threads, `exception_ptr` and narrow iostreams; locale facets are still stubs (see [Win32 Surface Status](../reference/Win32-Surface-Status.md)) | Real `msvcp140` |
-| Installers (`.msi`), registry-heavy apps | registry limited to 512 values (128 per process tree, 256 bytes each) and 64 created keys (16 per owner), no `msi.dll` ([Win32 Registry](../subsystems/Win32-Registry.md)) | Registry growth + `msi.dll` |
+| Installers (`.msi`) | `msi.dll` / `msiexec` install simple per-user packages only ([Windows Installer](../subsystems/Windows-Installer.md)); a `peexec` / Files launch holds no file-write capability, so it cannot install | Installer launch rights |
+| Registry-heavy apps | registry limited to 512 values (128 per process tree, 256 bytes each) and 64 created keys (16 per owner) ([Win32 Registry](../subsystems/Win32-Registry.md)) | Registry growth |
 | .NET / managed executables | Needs a hosted CLR; deferred | .NET through the Win32 path |
 | D3D / GPU apps | Rendering is CPU-side | GPU compute (Roadmap) |
 

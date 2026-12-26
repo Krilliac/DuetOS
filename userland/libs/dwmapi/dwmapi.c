@@ -1,4 +1,8 @@
-/* dwmapi.dll — Desktop Window Manager. No compositor; all stubs. */
+/* dwmapi.dll — Desktop Window Manager facade. The DuetOS compositor draws
+ * its own chrome and offers programs no DWM effects, so composition reads
+ * as disabled and the setters accept and ignore their input.
+ * DwmGetWindowAttribute answers the attributes that have a true answer and
+ * refuses the others. */
 typedef int BOOL;
 typedef unsigned long DWORD;
 typedef void* HANDLE;
@@ -6,6 +10,29 @@ typedef unsigned long HRESULT;
 
 #define S_OK 0UL
 #define DWM_EC_DISABLECOMPOSITION 0UL
+#define E_HANDLE 0x80070006UL
+#define E_INVALIDARG 0x80070057UL
+
+#define DWMWA_NCRENDERING_ENABLED 1
+#define DWMWA_EXTENDED_FRAME_BOUNDS 9
+#define DWMWA_CLOAKED 14
+
+/* Outer bounds {left, top, right, bottom} of one of the caller's windows,
+ * in screen pixels; 0 when the kernel does not know the handle. Host tests
+ * (tests/host/test_gwd_theme_dwm.c) supply their own. */
+#ifndef DUETOS_DWMAPI_HOST_TEST
+#define SYS_WIN_GET_RECT 70
+static int dwm_window_rect(HANDLE wnd, int rect[4])
+{
+    long long rv;
+    __asm__ volatile("int $0x80"
+                     : "=a"(rv)
+                     : "a"((long long)SYS_WIN_GET_RECT), "D"((long long)(unsigned long long)wnd), "S"(0LL),
+                       "d"((long long)(unsigned long long)rect)
+                     : "memory");
+    return rv != 0;
+}
+#endif
 
 __declspec(dllexport) HRESULT DwmIsCompositionEnabled(BOOL* enabled)
 {
@@ -24,13 +51,37 @@ __declspec(dllexport) HRESULT DwmExtendFrameIntoClientArea(HANDLE wnd, const voi
     (void)margins;
     return S_OK;
 }
+/* Writes the output whenever it answers S_OK, and only then. */
 __declspec(dllexport) HRESULT DwmGetWindowAttribute(HANDLE wnd, DWORD attr, void* attr_data, DWORD attr_size)
 {
-    (void)wnd;
-    (void)attr;
-    (void)attr_data;
-    (void)attr_size;
-    return S_OK;
+    if (!attr_data)
+        return E_INVALIDARG;
+    if (!wnd)
+        return E_HANDLE;
+    switch (attr)
+    {
+    case DWMWA_NCRENDERING_ENABLED: /* BOOL: DWM does not draw the frame */
+    case DWMWA_CLOAKED:             /* DWORD: no window is ever cloaked */
+        if (attr_size < sizeof(unsigned int))
+            return E_INVALIDARG;
+        *(unsigned int*)attr_data = 0;
+        return S_OK;
+    case DWMWA_EXTENDED_FRAME_BOUNDS:
+    {
+        /* Frames have no invisible resize border here, so the visible bounds are the window rectangle. */
+        int rect[4];
+        if (attr_size < sizeof(rect))
+            return E_INVALIDARG;
+        if (!dwm_window_rect(wnd, rect))
+            return E_HANDLE;
+        for (int i = 0; i < 4; ++i)
+            ((int*)attr_data)[i] = rect[i];
+        return S_OK;
+    }
+    default:
+        // GAP: the other readable attributes (caption button bounds, colours, corners) — revisit when a program asks.
+        return E_INVALIDARG;
+    }
 }
 __declspec(dllexport) HRESULT DwmSetWindowAttribute(HANDLE wnd, DWORD attr, const void* attr_data, DWORD attr_size)
 {

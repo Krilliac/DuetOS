@@ -226,6 +226,11 @@ u64 RamfsCopyFileBytes(const RamfsNode* n, u64 offset, void* dst, u64 len)
     std::memcpy(dst, n->file_bytes + offset, c);
     return c;
 }
+bool TmpFsRead(const char*, const char**, u32* len_out)
+{
+    *len_out = 0; // no file here is longer than the caller's scratch
+    return true;
+}
 bool TmpFsReadCopy(const char* name, char* out, u32 out_cap, u32* len_out)
 {
     if (!g_tmp_planted || std::strcmp(name, "app") != 0)
@@ -294,18 +299,33 @@ struct SpawnRecord
 std::vector<SpawnRecord> g_spawns;
 u64 g_next_pid = 7;
 
+struct Process;
+using SpawnPrepareCallback = bool (*)(Process*, void*);
+bool DesktopTurnPrepareChild(Process*, void*)
+{
+    return true;
+}
+// The new program belongs to the turn at the desktop of the line that asked.
+void ExpectTurn(SpawnPrepareCallback prepare, void* context)
+{
+    EXPECT_TRUE(prepare == &DesktopTurnPrepareChild);
+    EXPECT_TRUE(context != nullptr && *static_cast<u64*>(context) == 77);
+}
 // Every spawned process gets one task whose TID is the pid + 100, so a
 // pid never equals its own task's tid. Unrelated tasks are seeded by
 // the test with tid == a live process's pid.
-u64 SpawnElfFile(const char*, const u8* bytes, u64 len, CapSet caps, const duetos::fs::RamfsNode* root, u64 frames, u64)
+u64 SpawnElfFile(const char*, const u8* bytes, u64 len, CapSet caps, const duetos::fs::RamfsNode* root, u64 frames, u64,
+                 CapSet, SpawnPrepareCallback prepare, void* context)
 {
+    ExpectTurn(prepare, context);
     EXPECT_TRUE(len >= 6);
     g_spawns.push_back(SpawnRecord{bytes[5], caps.bits, root, frames, bytes == duetos::fs::kProcImage});
     const u64 pid = g_next_pid++;
     duetos::sched::g_tasks.push_back(duetos::sched::ModelTask{pid + 100, pid, false});
     return pid;
 }
-u64 SpawnPeFile(const char*, const u8*, u64, CapSet, const duetos::fs::RamfsNode*, u64, u64)
+u64 SpawnPeFile(const char*, const u8*, u64, CapSet, const duetos::fs::RamfsNode*, u64, u64, CapSet, u32, const char*,
+                u64, SpawnPrepareCallback, void*, const char* = nullptr, u64* = nullptr)
 {
     EXPECT_TRUE(false);
     return 0;
@@ -317,6 +337,10 @@ namespace duetos::core::shell::internal
 using duetos::drivers::video::ConsoleWrite;
 using duetos::drivers::video::ConsoleWriteChar;
 using duetos::drivers::video::ConsoleWriteln;
+u64 ShellDesktopTurn()
+{
+    return 77;
+}
 
 const char* TmpLeaf(const char* path)
 {

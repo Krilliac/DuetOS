@@ -229,7 +229,7 @@ void TestPowerAcpiPeriodicReprobe()
         g_mock_acpi.monotonic_ns = 1000000000ULL;
 
         power::PowerInit();
-        const power::PowerSnapshot init_snap = power::PowerSnapshotRead();
+        const power::PowerSnapshot init_snap = power::PowerSnapshotRefresh();
         EXPECT_TRUE(init_snap.backend_is_stub);
         EXPECT_EQ(init_snap.battery.state, power::kBatUnknown);
 
@@ -237,7 +237,7 @@ void TestPowerAcpiPeriodicReprobe()
         // must not hammer ACPI AML.
         const u32 calls_before = g_mock_acpi.battery_read_calls;
         g_mock_acpi.monotonic_ns += 100ULL * 1000000ULL;
-        const power::PowerSnapshot throttled = power::PowerSnapshotRead();
+        const power::PowerSnapshot throttled = power::PowerSnapshotRefresh();
         EXPECT_TRUE(throttled.backend_is_stub);
         EXPECT_EQ(g_mock_acpi.battery_read_calls, calls_before);
 
@@ -250,7 +250,7 @@ void TestPowerAcpiPeriodicReprobe()
         g_mock_acpi.lid_open = true;
         g_mock_acpi.monotonic_ns += 6ULL * 1000000000ULL;
 
-        const power::PowerSnapshot live = power::PowerSnapshotRead();
+        const power::PowerSnapshot live = power::PowerSnapshotRefresh();
         EXPECT_FALSE(live.backend_is_stub);
         EXPECT_TRUE(g_mock_acpi.ec_present);
         EXPECT_EQ(live.ac, power::kAcOnline);
@@ -264,7 +264,7 @@ void TestPowerAcpiPeriodicReprobe()
         g_mock_acpi.bat_percent = 65u;
         g_mock_acpi.ac_online = false;
         g_mock_acpi.monotonic_ns += 50ULL * 1000000ULL;
-        const power::PowerSnapshot updated = power::PowerSnapshotRead();
+        const power::PowerSnapshot updated = power::PowerSnapshotRefresh();
         EXPECT_FALSE(updated.backend_is_stub);
         EXPECT_EQ(updated.ac, power::kAcOffline);
         EXPECT_EQ(updated.battery.state, power::kBatDischarging);
@@ -286,7 +286,7 @@ void TestPowerAcpiPeriodicReprobe()
         bool recovered = false;
         for (u32 i = 0u; i < 32u; ++i)
         {
-            const power::PowerSnapshot s = power::PowerSnapshotRead();
+            const power::PowerSnapshot s = power::PowerSnapshotRefresh();
             if (!s.backend_is_stub && s.battery.percent == 88u)
             {
                 recovered = true;

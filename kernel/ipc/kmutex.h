@@ -172,7 +172,7 @@ u32 KMutexAbandonOwnedByTask(sched::Task* task);
 /// Boot-time self-test. Allocates a KMutex on the heap, inserts
 /// it into a synthetic `HandleTable`, looks it up by handle (with
 /// type check), drives recursion/timed acquire, proves public cancellation
-/// rejects a live process-null owner, then verifies the reaper's one-shot
+/// rejects a live process-null owner, then verifies the exit path's one-shot
 /// abandoned hand-off before removing it from the table, draining the lookup
 /// and table references, and proving the stale slot no longer resolves.
 /// Demonstrates the full HandleTable round-trip on a concrete subclass without

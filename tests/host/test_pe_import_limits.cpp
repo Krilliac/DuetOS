@@ -19,6 +19,7 @@
 // write and the guard's judgement are doubles.
 #include "host_test_helper.h"
 
+#include "loader/loader_trace.h"
 #include "loader/pe_delay_import.h"
 #if __has_include("loader/pe_import_limits.h")
 #include "loader/pe_import_limits.h"

@@ -31,15 +31,7 @@ jobs:
       - uses: actions/checkout@v4
       - name: Install python3-yaml
         run: |
-          for attempt in 1 2 3 4; do
-            if sudo apt-get update; then break; fi
-            sleep $((attempt * 5))
-          done
-          for attempt in 1 2 3 4; do
-            if sudo timeout 600 apt-get install -y python3 python3-yaml; then break; fi
-            if [ "$attempt" = 4 ]; then echo 'apt-get install failed after 4 attempts' >&2; exit 1; fi
-            sleep $((attempt * 5))
-          done
+          tools/build/ci-apt-install.sh python3 python3-yaml
       - name: Workflow job-level contexts
         run: |
           python3 tools/test/check-workflow-contexts.py --self-test

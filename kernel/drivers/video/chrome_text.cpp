@@ -7,9 +7,9 @@
  * deterministic + monotone in role.
  *
  * Measurement notes:
- *   - TTF measure routes through `TtfMeasureString` (real per-glyph
- *     `hmtx` advance sum at the requested pixel height). Pen advance
- *     matches `TtfDrawString` exactly. Defensive fallback to the
+ *   - TTF measure routes through `TtfMeasureString` (per-glyph
+ *     `hmtx` advances plus `kern` pairs, in 1/64 px, rounded once).
+ *     Pen advance matches `TtfDrawString` exactly. Defensive fallback to the
  *     historical `chars * px * 0.55` Liberation-Sans estimate only
  *     when no chrome font is registered (in which case Draw wouldn't
  *     take the TTF path either, so measure stays in lock-step with
@@ -46,6 +46,7 @@
 #include "drivers/video/theme.h"
 #include "drivers/video/ttf.h"
 #include "drivers/video/ttf_raster.h"
+#include "drivers/video/ui_metrics.h"
 
 namespace duetos::drivers::video
 {
@@ -53,33 +54,43 @@ namespace duetos::drivers::video
 namespace
 {
 
-// Per-role size table. Index by static_cast<u32>(ChromeTextRole).
-// Keep in lock-step with the ChromeTextRole enum in chrome_text.h
-// AND with the Pass C design spec (§3 Role Table).
+// Per-role sizes. The TrueType pixel height comes from the UI metrics
+// table (the row `UiTextMetrics()` picks), the bitmap scale is fixed. Index by
+// static_cast<u32>(ChromeTextRole); keep in lock-step with that enum.
 struct RoleSpec
 {
     u32 ttf_px;       // TTF pixel height (em-square scale target)
     u32 bitmap_scale; // 8x8 bitmap font integer scale factor
 };
 
-constexpr RoleSpec kRoles[] = {
-    {72, 8}, // Display — hero numerals (clock, hero metrics)
-    // Title is the design's 13 px window-title size (README
-    // "Typography"). It was 16, which on a 30-px title bar made the
-    // title the loudest object on the desktop; the reference's chrome
-    // type is deliberately small and quiet. bitmap_scale stays 2 so
-    // the non-TTF palettes are unaffected.
-    {13, 2}, // Title   — window titlebars, modal titles, card names
-    {13, 1}, // Body    — menu rows, button labels, dialog text
-    {11, 1}, // Caption — hints, status, tooltips, timestamps
-};
+// Display, Title, Body, Caption, Heading. Title stays at scale 2 and
+// Heading joins it there, so the non-TTF palettes are unaffected.
+constexpr u32 kBitmapScale[kChromeTextRoleCount] = {8, 2, 1, 1, 2};
 
-constexpr u32 kRoleCount = sizeof(kRoles) / sizeof(kRoles[0]);
+constexpr u32 kRoleCount = kChromeTextRoleCount;
 
-inline const RoleSpec& Spec(ChromeTextRole role)
+constexpr u32 RoleTtfPx(const UiMetricsRow& row, u32 role_index)
 {
-    const u32 idx = static_cast<u32>(role);
-    return kRoles[idx < kRoleCount ? idx : 0];
+    switch (role_index)
+    {
+    case 1:
+        return row.text_title;
+    case 2:
+        return row.text_body;
+    case 3:
+        return row.text_caption;
+    case 4:
+        return row.text_heading;
+    default:
+        return row.text_display;
+    }
+}
+
+inline RoleSpec Spec(ChromeTextRole role)
+{
+    const u32 raw = static_cast<u32>(role);
+    const u32 idx = raw < kRoleCount ? raw : 0;
+    return RoleSpec{RoleTtfPx(UiTextMetrics(), idx), kBitmapScale[idx]};
 }
 
 // Does the active theme + registered fonts support TTF for this call?
@@ -111,14 +122,49 @@ constinit bool s_passed = false;
 
 } // namespace
 
-void ChromeTextDraw(ChromeTextRole role, u32 x, u32 y, const char* text, u32 fg, u32 bg, ChromeTextWeight weight)
+namespace
+{
+
+constexpr u32 kBitmapCutBytes = 256;
+
+// `text` itself when it has at most `cells` cells, else its first `cells` ones
+// copied into `buf`. Text that is cut and does not fit `buf` ends there.
+const char* BitmapTextThatFits(const char* text, u32 cells, char (&buf)[kBitmapCutBytes])
+{
+    if (Font8x8CellCount(text) <= cells)
+    {
+        return text;
+    }
+    const char* end = text;
+    for (u32 i = 0; i < cells; ++i)
+    {
+        const char* next = end;
+        (void)Font8x8NextCell(next);
+        if (static_cast<u64>(next - text) >= kBitmapCutBytes)
+        {
+            break;
+        }
+        end = next;
+    }
+    u32 n = 0;
+    for (const char* p = text; p != end; ++p)
+    {
+        buf[n++] = *p;
+    }
+    buf[n] = '\0';
+    return buf;
+}
+
+// The one draw. `clip` is null for an unclipped draw.
+void DrawImpl(ChromeTextRole role, u32 x, u32 y, const char* text, u32 fg, u32 bg, ChromeTextWeight weight,
+              const ChromeTextClip* clip)
 {
     if (text == nullptr || text[0] == '\0')
     {
         return;
     }
 
-    const RoleSpec& spec = Spec(role);
+    const RoleSpec spec = Spec(role);
 
     if (UseTtf(weight))
     {
@@ -139,12 +185,27 @@ void ChromeTextDraw(ChromeTextRole role, u32 x, u32 y, const char* text, u32 fg,
         }
         if (face != nullptr)
         {
-            TtfDrawStringFont(*face, x, y, text, fg, spec.ttf_px);
+            if (clip != nullptr)
+            {
+                const TtfClipRect rect{static_cast<i32>(clip->x), static_cast<i32>(clip->y),
+                                       static_cast<i32>(clip->x + clip->w), static_cast<i32>(clip->y + clip->h)};
+                TtfDrawStringFontClipped(*face, x, y, text, fg, spec.ttf_px, rect);
+            }
+            else
+            {
+                TtfDrawStringFont(*face, x, y, text, fg, spec.ttf_px);
+            }
         }
         (void)bg; // TTF blends src-over; no opaque background fill.
         return;
     }
 
+    char cut[kBitmapCutBytes];
+    if (clip != nullptr)
+    {
+        const u32 right = clip->x + clip->w;
+        text = BitmapTextThatFits(text, (right > x) ? (right - x) / (8U * spec.bitmap_scale) : 0U, cut);
+    }
     FramebufferDrawStringScaled(x, y, text, fg, bg, spec.bitmap_scale);
     if (weight == ChromeTextWeight::Bold)
     {
@@ -156,6 +217,23 @@ void ChromeTextDraw(ChromeTextRole role, u32 x, u32 y, const char* text, u32 fg,
     }
 }
 
+} // namespace
+
+void ChromeTextDraw(ChromeTextRole role, u32 x, u32 y, const char* text, u32 fg, u32 bg, ChromeTextWeight weight)
+{
+    DrawImpl(role, x, y, text, fg, bg, weight, nullptr);
+}
+
+void ChromeTextDrawClippedTo(ChromeTextRole role, u32 x, u32 y, const char* text, u32 fg, u32 bg,
+                             ChromeTextWeight weight, const ChromeTextClip& clip)
+{
+    if (clip.w == 0 || clip.h == 0)
+    {
+        return;
+    }
+    DrawImpl(role, x, y, text, fg, bg, weight, &clip);
+}
+
 u32 ChromeTextMeasure(ChromeTextRole role, const char* text, ChromeTextWeight weight)
 {
     if (text == nullptr || text[0] == '\0')
@@ -163,7 +241,7 @@ u32 ChromeTextMeasure(ChromeTextRole role, const char* text, ChromeTextWeight we
         return 0;
     }
 
-    const RoleSpec& spec = Spec(role);
+    const RoleSpec spec = Spec(role);
 
     if (UseTtf(weight))
     {
@@ -201,7 +279,7 @@ u32 ChromeTextMeasure(ChromeTextRole role, const char* text, ChromeTextWeight we
 
 u32 ChromeTextRoleHeight(ChromeTextRole role)
 {
-    const RoleSpec& spec = Spec(role);
+    const RoleSpec spec = Spec(role);
     if (UseTtf(ChromeTextWeight::Regular))
     {
         return spec.ttf_px;
@@ -220,14 +298,14 @@ void ChromeTextSelfTest()
         KBP_PROBE_V(duetos::debug::ProbeId::kBootSelftestFail, code);
     };
 
-    // (1) Every role's ttf_px and bitmap_scale must be non-zero.
-    //     A zero entry would silently collapse Measure/RoleHeight
-    //     to 0 for that role, which would in turn break the
-    //     monotonicity check below and confuse the chrome paint
-    //     sites whose layout reads RoleHeight as a row stride.
+    // (1) Every role's ttf_px and bitmap_scale must be non-zero, in both
+    //     rows of the metrics table. A zero entry would silently collapse
+    //     Measure/RoleHeight to 0 for that role, which would in turn break
+    //     the monotonicity check below and confuse the chrome paint sites
+    //     whose layout reads RoleHeight as a row stride.
     for (u32 i = 0; i < kRoleCount; ++i)
     {
-        if (kRoles[i].ttf_px == 0 || kRoles[i].bitmap_scale == 0)
+        if (RoleTtfPx(kUiMetricsRows[0], i) == 0 || RoleTtfPx(kUiMetricsRows[1], i) == 0 || kBitmapScale[i] == 0)
         {
             mark_fail(0xC0, "[chrome-text-selftest] FAIL role-spec table has zero entry");
             return;

@@ -39,7 +39,9 @@ class NtfsGuard
     NtfsGuard()
     {
         sched::Task* me = sched::CurrentTask();
-        if (me == nullptr || g_ntfs_mutex.owner == me)
+        // Read without the lock: another task may be storing its own owner
+        // word, but only this task can store or clear `me`.
+        if (me == nullptr || __atomic_load_n(&g_ntfs_mutex.owner, __ATOMIC_RELAXED) == me)
         {
             owns_ = false;
             return;
@@ -136,5 +138,21 @@ u32 FindIndexAttribute(const u8* rec, u32 rec_size, u32 want_type);
 ::duetos::core::Result<void> ReadRunStreamBytes(const Volume& v, const DataRun* runs, u32 run_count, u64 stream_off,
                                                 u64 len, u8* dst, bool allow_sparse);
 void WalkSystemRecords(Volume& v);
+
+// Whether fixed-up record `rec` (number `record_num`) is in use and holds the
+// file that a reference with `sequence` names. The root directory is never
+// freed, and lookups synthesize its entry without a sequence.
+inline bool RecordIsLive(const Volume& v, const u8* rec, u64 record_num, u32 sequence)
+{
+    if ((LoadLe16(rec + 0x16) & 0x0001u) == 0)
+        return false;
+    if (sequence == kAnySequence || record_num == kMftRecordRoot || LoadLe16(rec + 0x10) == sequence)
+        return true;
+    return sequence == 0 && !NtfsVolumeIsWritable(&v);
+}
+
+// Smallest attribute header: the resident one, 0x18 bytes. A shorter attribute
+// has no room for the fields that every reader of an attribute loads.
+inline constexpr u32 kMinAttributeBytes = 0x18;
 
 } // namespace duetos::fs::ntfs::internal

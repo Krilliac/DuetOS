@@ -159,7 +159,7 @@ class Win32ThreadTlsVmSafetyContractTests(unittest.TestCase):
         ordered(
             self,
             self.frame_init,
-            "mm::AllocateFrame()",
+            "mm::AllocateUserFrame()",
             "mm::PhysToVirt(frame)",
             "return frame",
         )

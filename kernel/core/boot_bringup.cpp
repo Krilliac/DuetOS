@@ -7,6 +7,7 @@
 #include "util/crc32.h"
 #include "util/bmp.h"
 #include "util/saturating.h"
+#include "util/soft_double.h"
 #include "util/soft_float.h"
 #include "util/datetime.h"
 #include "util/deflate.h"
@@ -292,6 +293,7 @@
 #include "drivers/tty/pty.h"
 #include "drivers/tty/devpts.h"
 #include "drivers/video/console.h"
+#include "drivers/video/contrast.h"
 #include "drivers/video/cursor.h"
 #include "drivers/video/framebuffer.h"
 #include "drivers/video/osk.h"
@@ -425,6 +427,7 @@
 #include "syscall/cap_gate.h"
 #include "proc/cgroup.h"
 #include "proc/cgroup_fs.h"
+#include "proc/desktop_turn.h"
 #include "proc/process.h"
 #include "util/random.h"
 #include "security/domain_dump.h"
@@ -437,6 +440,7 @@
 #include "util/result_check.h"
 #include "util/string.h"
 #include "proc/ring3_smoke.h"
+#include "proc/lat_bench.h"
 #include "proc/spawn.h"
 #include "diag/runtime_checker.h"
 #include "diag/ubsan.h"
@@ -966,6 +970,7 @@ __attribute__((no_stack_protector, noinline)) void BootBringupEarly(duetos::u32 
     DUETOS_BOOT_SELFTEST(duetos::util::SaturatingSelfTest());
     DUETOS_BOOT_SELFTEST(duetos::util::vt::VtParserSelfTest());
     DUETOS_BOOT_SELFTEST(duetos::core::Sf32SelfTest());
+    DUETOS_BOOT_SELFTEST(duetos::core::Sf64SelfTest());
     DUETOS_BOOT_SELFTEST(duetos::arch::RaplSelfTest());
     // CpuFreqSelfTest deliberately runs later, with the sensor probes,
     // because it now asserts an invariant on a LIVE reading and the
@@ -1337,11 +1342,9 @@ __attribute__((no_stack_protector, noinline)) void BootBringupEarly(duetos::u32 
     SerialWrite("\n");
     if (InstalledFrames() > TotalFrames())
     {
-        // GAP: RAM above the 1 GiB direct map is not used; revisit with the
-        // full physical map (MEM-02).
         SerialWrite("  installed    : ");
         SerialWriteHex(InstalledFrames());
-        SerialWrite(" (only the total above is usable)\n");
+        SerialWrite(" (RAM above 1 GiB joins once paging is up)\n");
     }
     SerialWrite("  free frames  : ");
     SerialWriteHex(FreeFramesCount());
@@ -1466,6 +1469,10 @@ void BootBringupMemPaging()
 
     SerialWrite("[boot] Bringing up paging.\n");
     PagingInit();
+    PagingMapHighMemory();
+    SerialWrite("  total frames : ");
+    SerialWriteHex(TotalFrames());
+    SerialWrite(" with high memory\n");
     if constexpr (duetos::core::kBootSelfTests)
     {
         duetos::core::InitcallRegisterOrPanic(duetos::core::Phase::Paging, "paging-selftest",
@@ -4186,10 +4193,11 @@ void BootBringupDesktop(duetos::uptr multiboot_info)
     // firmware-level shutdown, so any on-screen state matches the
     // power request.
     duetos::drivers::gpu::DpmsInit();
-    // Pass B — splash ticker. SplashInit paints the wallpaper backdrop
-    // + opens the bottom-left phase ticker. Every milestone below fires
-    // SplashAdvancePhase to keep the user's boot visible. SplashDismiss
-    // clears the ticker before the login gate paints its own surface.
+    // Pass B — boot splash. SplashInit paints the wallpaper backdrop with
+    // the centred Duet mark and an empty progress bar. Every milestone
+    // below fires SplashAdvancePhase, which moves the bar one step and
+    // names the phase in a caption under it. SplashDismiss repaints the
+    // bare wallpaper before the login gate paints its own surface.
     duetos::drivers::video::SplashInit();
     duetos::drivers::video::SplashAdvancePhase("framebuffer up");
     if constexpr (duetos::core::kBootSelfTests)
@@ -4645,8 +4653,8 @@ void BootBringupDesktop(duetos::uptr multiboot_info)
             }
             else
             {
-                r.info = pal.aurora ? pal.accent : kFgInfoFlat;
-                r.warn = pal.aurora ? pal.accent_peer : kFgWarnFlat;
+                r.info = pal.aurora ? duetos::drivers::video::ReadableTint(pal.accent, bg_rgb) : kFgInfoFlat;
+                r.warn = pal.aurora ? duetos::drivers::video::ReadableTint(pal.accent_peer, bg_rgb) : kFgWarnFlat;
                 r.error = pal.aurora ? pal.danger : kFgErrorFlat;
                 r.debug = pal.aurora ? pal.ink_3 : kFgDebugFlat;
                 r.body_fg = pal.aurora ? pal.ink_2 : kFgInfoFlat;
@@ -5415,6 +5423,7 @@ void BootBringupDesktop(duetos::uptr multiboot_info)
     // SpawnPeFile preloads the built-in shim ahead of SxS.
     g_steam_shim_enabled = CmdlineMatches(cmdline, "steam_shim", "1");
     duetos::core::SetSteamShimPreferred(g_steam_shim_enabled);
+    duetos::core::ConfigureLaunchFromCmdline(cmdline);
     if (g_steam_shim_enabled)
     {
         SerialWrite("[boot] steam_shim=1 enabled (built-in steam_api64/steam_api preferred over SxS)\n");
@@ -5564,6 +5573,8 @@ void BootBringupDesktop(duetos::uptr multiboot_info)
             .profile_none = duetos::test::SmokeProfileGet() == duetos::test::SmokeProfile::None,
         };
         const bool boot_exec_allowed = duetos::core::BootExecRunnerEnabled(boot_exec_ctx);
+        if (boot_exec_allowed)
+            duetos::core::LatBenchStartIfRequested(cmdline);
         const char* hit = find_param("peexec=");
         if (hit != nullptr && !boot_exec_allowed)
         {
@@ -5754,6 +5765,8 @@ void BootBringupDesktop(duetos::uptr multiboot_info)
     // the gate up: picking an "(autologin)" GRUB entry or editing the boot
     // line must never yield an unauthenticated desktop.
     duetos::diag::BootStepMark("login-gate");
+    // Programs started before this line are the system's: no user switch ends them.
+    duetos::core::DesktopTurnOpen();
     const bool autologin_requested = CmdlineMatches(cmdline, "autologin", "1");
     const bool autologin = autologin_requested && ::duetos::core::kLabBuild;
     if (autologin_requested && !autologin)
@@ -5767,8 +5780,9 @@ void BootBringupDesktop(duetos::uptr multiboot_info)
         const auto mode = want_tty ? duetos::core::LoginMode::Tty : duetos::core::LoginMode::Gui;
         if (mode == duetos::core::LoginMode::Gui)
         {
-            // Splash ticker has done its job; clear it before the login
-            // gate paints its own surface. TTY path skips this — splash
+            // The splash has done its job; put the bare wallpaper back
+            // (mark, bar and caption go) before the login gate paints its
+            // own surface. TTY path skips this — splash
             // never started in TTY mode (SplashInit no-ops when FB is
             // unavailable) so Dismiss is a no-op there too, but we
             // avoid the call for clarity.

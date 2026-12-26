@@ -52,6 +52,10 @@ JsValue MakeResult(Interp& I, bool ok, const char* err)
     return JsValue::Obj(o);
 }
 
+// The methods and property hooks below copy what they need out of their
+// arguments and hold no JsValue afterwards, so the memory of a page's event or
+// timer turn can be given back (HostKindNotes in js/object.h). One that keeps a
+// value must tell the arena.
 JsValue MakeMethod(Interp& I, JsNativeCall cb, const char* name, void* nctx)
 {
     JsFunction* fn = I.arena.New<JsFunction>();
@@ -61,6 +65,7 @@ JsValue MakeMethod(Interp& I, JsNativeCall cb, const char* name, void* nctx)
     fn->name = name;
     fn->nativeCall = cb;
     fn->nativeCtx = nctx;
+    fn->hostNotes = true;
     return JsValue::Fn(fn);
 }
 

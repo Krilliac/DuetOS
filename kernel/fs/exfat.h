@@ -573,17 +573,23 @@ bool ExfatVolumeIsReadOnly(const Volume* v);
 ///   - Loads and checksum-verifies the on-disk Up-case Table (type 0x82).
 ///   - NEVER calls `BlockOwnedRegionAdd`, keeping the block-layer
 ///     owned-write chokepoint closed on the foreign partition.
-/// Returns true and writes `*out_index` (>= 1) on success.
-bool ExfatMountForeignReadOnly(u32 block_handle, u32* out_index = nullptr);
+/// A volume that is already mounted read-only is adopted, not mounted twice.
+/// Returns true and writes `*out_index` (>= 1) and, if given, the volume's
+/// `ExfatVolumeEpoch` to `*out_epoch` on success. Every success is one claim
+/// on the volume: undo it with `ExfatReleaseForeignVolume`.
+bool ExfatMountForeignReadOnly(u32 block_handle, u32* out_index = nullptr, u64* out_epoch = nullptr);
 
 /// Drop a single volume whose `block_handle` matches from the in-memory
 /// registry (and release its up-case table slot). On-disk content is
 /// untouched. Returns true if a matching volume was found and removed.
 bool ExfatForgetVolume(u32 block_handle);
 
-/// Drop the foreign read-only volume at registry slot `index`. Refuses slot 0
-/// and any slot that is not `read_only` (see `fat32::Fat32ForgetVolumeAt`).
-bool ExfatForgetVolumeAt(u32 index);
+/// Give back one claim that `ExfatMountForeignReadOnly` took on the volume at
+/// registry slot `index`; the last one forgets the volume. `epoch` is the one
+/// the mount reported. Returns false, changing nothing, for slot 0, a slot that
+/// is not `read_only` or holds another volume by now, and when there is no
+/// claim (see `fat32::Fat32ReleaseForeignVolume`).
+bool ExfatReleaseForeignVolume(u32 index, u64 epoch);
 u32 ExfatVolumeCount();
 const Volume* ExfatVolumeByIndex(u32 index);
 

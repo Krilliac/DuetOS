@@ -478,6 +478,11 @@ tasks. It passes when:
 - wakes by store ended the wait under test at least once in ten rounds;
 - with MWAIT, at most `2 + 4 * late_polls` wakes were `late`.
 
+A guest without MWAIT polls the line and cannot miss a store, so when a busy
+host lets it finish only part of the rounds in 20 s, the test judges the rounds
+that ran (300 at least) and its line ends with `out-of-time`. With MWAIT every
+round is still asked for, because there a missed store costs a tick.
+
 A wake is late when the wait ended more than 0.5 ms after the store: the MWAIT
 missed it and the next interrupt ended the wait. The waker leaves the time of
 its store in the wake line for this, and each side holds the ball for 20 us so
@@ -556,9 +561,17 @@ invariants:
   `TryPushToLane` / `TryPopFromLane` hold `lane.lock -> inner`
   (lockdep classes `workpool-lane -> workpool-inner`) across
   `count_total` updates (PR #503 fix), dead per-lane `not_full`
-  was removed, and `WorkPool` is currently retained as a documented
-  kernel library backing the `percpu-counter` SMP self-test (no
-  production consumer yet). Boot self-test (`workpool-selftest`,
+  was removed. `SystemWorkPool()` is the shared instance, started by
+  `SystemWorkPoolInit()` once every CPU is up, with one worker per CPU
+  beyond the first (at most 8). `ParallelRows` splits a row range over it
+  and the calling task, and returns when every row is done; without a
+  pool or a free lane slot the caller does all rows itself. The Aurora
+  wallpaper builder is its first consumer. A `RowsFn` must not take a
+  lock its caller holds. Worker i is pinned to CPU i, so at least one CPU has no
+  worker; a task that hands out much `ParallelRows` work calls
+  `SystemWorkPoolLeaveWorkerCpus()` once and then runs there instead of
+  sharing a core with a worker. Idle workers are exempt from the hung-task
+  detector. Boot self-test (`workpool-selftest`,
   Phase::Sched) emits `[workpool-selftest] PASS` and verifies the
   `workpool-lane -> workpool-inner` lockdep edge; host coverage runs
   in `tests/host/test_workpool_ubsan.cpp`.

@@ -3,7 +3,7 @@
 # fuzz_smb2.cpp). Modes 1-8 take one SMB2 response PDU, a directory
 # listing or an NTLMSSP CHALLENGE. Mode 9 is a transport drive: byte 1
 # flags (bit0 signing, bits1-2 request: 0 negotiate, 1 session setup,
-# 2 query directory, 3 read; bits4-5 dialect), byte 2 signing alg, bytes
+# 2 query directory, 3 read; bit3 the harness signs the stream; bits4-5 dialect), byte 2 signing alg, bytes
 # 3-6 slice schedule, then the NetBIOS-framed server byte stream.
 # USAGE  python3 gen_smb2_seeds.py <out_dir>
 
@@ -143,6 +143,13 @@ def main():
     seeds["m9_querydir_signed_cmac"] = stream(0x35, 2, netbios(qd))
     seeds["m9_read"] = stream(6, 0, netbios(rd))
     seeds["m9_read_signed_hmac"] = stream(0x07, 1, netbios(rd))
+    # Rightly signed: the client accepts them and parses what is behind the gate.
+    qd4 = hdr(QUERY_DIR, 4, session=0x1122334455667788, ident=1 << 32) + qd[64:]
+    rd4 = hdr(READ, 4, session=0x1122334455667788, ident=1 << 32) + rd[64:]
+    end = hdr(QUERY_DIR, 5, 0x80000006, session=0x1122334455667788, ident=1 << 32) + struct.pack("<HBBI", 9, 0, 0, 0) + b"\x00"
+    for tag, alg in (("hmac", 1), ("cmac", 2)):
+        seeds["m9_querydir_accepted_" + tag] = stream(0x3D, alg, netbios(qd4) + netbios(end))
+        seeds["m9_read_accepted_" + tag] = stream(0x0F, alg, netbios(rd4))
     for name, blob in seeds.items():
         S.write(d, name, blob)
         # truncated variant of each framed seed: length gates

@@ -344,6 +344,9 @@ i64 SysDirNotify(u64 handle, u64 filter, u64 watch_subtree, u64 user_buf, u64 bu
                 s.path[j] = 0;
             for (u32 j = 0; j < sizeof(s.last_name); ++j)
                 s.last_name[j] = 0;
+            // GAP: a folder that the caller reaches through a path grant is kept as the caller spelled it
+            // ("/disk/0/..."), while events name volume-relative paths, so a watch on it never fires - revisit
+            // when the directory handle carries its resolved volume and path.
             for (u32 j = 0; j < sizeof(dh.path) && j < sizeof(s.path) - 1 && dh.path[j] != '\0'; ++j)
                 s.path[j] = dh.path[j];
             break;

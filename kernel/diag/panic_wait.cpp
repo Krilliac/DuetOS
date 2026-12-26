@@ -34,7 +34,7 @@ bool PanicWaitArmed()
     return g_panic_wait_armed;
 }
 
-[[noreturn]] void PanicWaitForDebugger()
+void PanicWaitForDebugger()
 {
     // Already in panic-mode serial by the time we get here, but
     // ensure it — if a caller routed straight to us bypassing
@@ -45,20 +45,14 @@ bool PanicWaitArmed()
     ::duetos::arch::SerialWrite("[panic-wait] armed; halted for GDB stub attach (default :1234)\n");
     ::duetos::arch::SerialWrite("[panic-wait] connect: gdb -ex 'target remote :1234' build/.../duetos-kernel.elf\n");
 
-    // INT3 once so an attached GDB sees a clean break. If no
-    // debugger is attached, the kernel's own #BP handler
-    // re-enters the panic path, which short-circuits via
-    // PanicInProgress and lands in arch::Halt() — same outcome
-    // as a default boot, just with an extra "[recursive-panic]
-    // bp/int3" line in the log to advertise the failed wait.
+    // INT3 once so an attached GDB sees a clean break. The
+    // kernel's own stub (DUETOS_GDB_SERVER) waits in there for a
+    // debugger. Without a stub the kernel's #BP handler logs
+    // one "[trap] ... (recoverable)" line and returns. Either way
+    // the caller ends the panic: it waits for the key that the
+    // panic screen asks for, with interrupts off, and a debugger
+    // can still attach there.
     asm volatile("int3");
-
-    // After GDB releases (or if no GDB ever attached), spin
-    // forever with interrupts off. Equivalent to arch::Halt().
-    for (;;)
-    {
-        asm volatile("cli; hlt");
-    }
 }
 
 } // namespace duetos::diag

@@ -4,10 +4,11 @@
 >
 > **Execution context:** Userland — DLLs run in the target process's user-mode context
 >
-> **Maturity:** the preload set is `kPreloadTable` (32-bit:
+> **Maturity:** the built-in set is `kPreloadTable` (32-bit:
 > `kPreloadTablePe32`) in `kernel/proc/spawn.cpp`; counts are in Project
-> Statistics in [Home](../Home.md). Under emulation a non-essential entry
-> loads only if the exe or a DLL beside it imports it
+> Statistics in [Home](../Home.md). A launch maps the essential ones plus
+> whatever the program needs, on every machine; the rest load on demand
+> through `LoadLibrary`
 
 ## Overview
 
@@ -47,20 +48,43 @@ preloads them from `kPreloadTablePe32`.
 
 ## Load Time
 
-Every Win32-imports PE process preloads the curated set at spawn on
-real hardware. The PE loader maps each DLL into the new process's
-`AddressSpace`, applies relocations, and registers the DLL with the
-per-process DLL table.
+A launch of a PE with imports maps two groups of built-in DLLs into the
+new process, on real hardware and in a VM alike:
 
-Under `arch::IsEmulator()` an entry marked `essential=false` loads
-only when the .exe imports it (`ShouldPreloadCuratedEntryBeforeSxs`,
-`kernel/proc/spawn.h`). Each skipped entry saves a page alloc, PE
-parse and export walk. On real hardware everything preloads.
+- the rows marked `essential=true` in `kPreloadTable`
+  (`kernel/proc/spawn.cpp`);
+- every other row that something needs: named in an import table (delay-load
+  included) of the EXE, of a DLL shipped beside it, or of a DLL already
+  mapped, or named by an export forwarder. Aliases (`xinput9_1_0`) and
+  API-set names (`api-ms-win-shcore-scaling-*`) count as their host DLL.
 
-This is a deliberate v0 simplification. Lazy
-(`LoadLibrary`-on-demand) loading would save frames for small PEs
-but complicates the spawn path; the emulator skip-list is the only
-trim today.
+Each DLL is mapped, relocated and registered in the per-process DLL table,
+and all imports are bound once the set is complete.
+
+A built-in DLL wins over a file of the same name in the program's folder, for
+every importer and for `LoadLibrary`; the few exceptions are listed in
+[PE Loader](PE-Loader.md#where-a-dll-can-come-from).
+
+The rest stays out until the program asks. `LoadLibrary`
+(`SYS_DLL_LOAD_FROM_PATH`) finds a built-in DLL by name, alias or API-set
+name, whatever the process's namespace root is, and a DLL beside the program
+otherwise. It follows imports and forwarders in the same way
+(`MapNeededBuiltinDlls` in `kernel/proc/dll_preload_policy.h`), so a plugin
+that imports `oleaut32` works in a program that does not. When a built-in DLL
+it needs cannot be mapped, the call fails instead of leaving silent no-ops.
+`GetModuleHandle` of a DLL that was left out returns NULL until it is loaded,
+as on Windows. A DLL mapped at run time stays until its last user is freed; an
+import by API-set name counts as a use of the host DLL. While a DLL is being
+unloaded it counts as absent: a load that starts then (`LoadLibrary` in a
+`DLL_PROCESS_DETACH` handler) maps a fresh copy of it, whether it was asked for
+by name or is needed by an import, built-in or side by side.
+
+32-bit programs always get their whole set, except the opt-in
+`steam_api.dll`: `kernel32_32!LoadLibrary` can only find mapped DLLs.
+
+`dll-preload=full` on the kernel command line maps the full table into every
+PE with imports. See
+[What One Launch Costs](../kernel/Loader.md#what-one-launch-costs).
 
 ## Real Implementations Behind the Surface
 
@@ -145,8 +169,14 @@ GAP / STUB / MISSING breakdown is in
 [`Win32-Surface-Status`](../reference/Win32-Surface-Status.md); consult
 it before assuming a named export is real. Page-level limits:
 
-- The curated set preloads at spawn; the emulator trim is the only
-  skip.
+- 32-bit `LoadLibrary` finds only DLLs the launch mapped; it cannot load
+  one from disk.
+- An export forwarder does not count as a use. If a program loads a DLL, loads
+  a second one that forwards to it, and frees the first, the forwarded calls
+  dangle.
+- A process counts 128 uses of one run-time DLL by another (uses of DLLs that
+  never unload are not counted). A DLL whose use no longer fits stays mapped
+  until the process ends.
 - No full writable TEB yet; `GetLastError` uses a scheduler slot.
 - Win32 privilege APIs are facades (see above); they do not gate.
 - Wave 22 wired ring-3 syscalls across `user32`/`comctl32`
@@ -173,13 +203,14 @@ it before assuming a named export is real. Page-level limits:
 1. Create `userland/libs/<name>/<name>.c`.
 2. Add `tools/build/build-<name>-dll.sh` or a `duetos_stub_dll` entry,
    and embed the DLL in `kernel/CMakeLists.txt`.
-3. Add a row to `kPreloadTable` (and `kPreloadTablePe32` for 32-bit) in
-   `kernel/proc/spawn.cpp`.
+3. Add a row to `kPreloadTable` in `kernel/proc/spawn.cpp`, and to
+   `kPreloadTablePe32` for a 32-bit build. Leave `essential` false unless
+   every program needs the DLL; in the 32-bit table it has to be true.
 4. Add to the DLL inventory in [Win32 PE Subsystem](Win32-PE-Subsystem.md)
    and refresh `docs/sync-wiki.sh` output.
 
 <!-- AUTO:dll_list -->
-*94 DLLs preloaded into every Win32 PE process.*
+*96 built-in DLLs.*
 
 | DLL | Exports (approx) | Path |
 |-----|------------------|------|
@@ -227,6 +258,7 @@ it before assuming a named export is real. Page-level limits:
 | `mmdevapi` | 3 | `userland/libs/mmdevapi/` |
 | `mpr` | 17 | `userland/libs/mpr/` |
 | `msimg32` | 5 | `userland/libs/msimg32/` |
+| `msi` | 1 | `userland/libs/msi/` |
 | `msvcp140` | 203 | `userland/libs/msvcp140/` |
 | `msvcrt_32` | 152 | `userland/libs/msvcrt_32/` |
 | `msvcrt` | 213 | `userland/libs/msvcrt/` |
@@ -235,8 +267,8 @@ it before assuming a named export is real. Page-level limits:
 | `ole32_32` | 28 | `userland/libs/ole32_32/` |
 | `ole32` | 53 | `userland/libs/ole32/` |
 | `oleaut32` | 14 | `userland/libs/oleaut32/` |
-| `opengl32_32` | 88 | `userland/libs/opengl32_32/` |
-| `opengl32` | 111 | `userland/libs/opengl32/` |
+| `opengl32_32` | 349 | `userland/libs/opengl32_32/` |
+| `opengl32` | 354 | `userland/libs/opengl32/` |
 | `powrprof` | 13 | `userland/libs/powrprof/` |
 | `psapi` | 45 | `userland/libs/psapi/` |
 | `riched32` | 2 | `userland/libs/riched32/` |
@@ -251,12 +283,13 @@ it before assuming a named export is real. Page-level limits:
 | `shlwapi` | 48 | `userland/libs/shlwapi/` |
 | `steam_api_32` | 135 | `userland/libs/steam_api_32/` |
 | `steam_api` | 135 | `userland/libs/steam_api/` |
-| `sxslib` | 2 | `userland/libs/sxslib/` |
+| `sxslib` | 3 | `userland/libs/sxslib/` |
+| `sxsplug` | 5 | `userland/libs/sxsplug/` |
 | `ucrtbase_32` | 240 | `userland/libs/ucrtbase_32/` |
 | `ucrtbase` | 390 | `userland/libs/ucrtbase/` |
 | `uiautomationcore` | 12 | `userland/libs/uiautomationcore/` |
-| `user32_32` | 179 | `userland/libs/user32_32/` |
-| `user32` | 385 | `userland/libs/user32/` |
+| `user32_32` | 180 | `userland/libs/user32_32/` |
+| `user32` | 389 | `userland/libs/user32/` |
 | `userenv` | 27 | `userland/libs/userenv/` |
 | `uxtheme` | 41 | `userland/libs/uxtheme/` |
 | `vcruntime140_1` | 0 | `userland/libs/vcruntime140_1/` |

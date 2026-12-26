@@ -271,7 +271,9 @@ def main() -> int:
     need("UiNarratorOutputEnabled()" in settings, "settings_display.cpp: the toggle does not drive narrator output")
     need("UiNarratorOutputEnabled()" in session, "session_restore.cpp: narrator output is not persisted")
     need(
-        boot.count("UiClearNarrationCaption()") >= 2 and "UiClearNarrationCaption()" in dispatch,
+        boot.count("UiClearNarrationCaption()") >= 2
+        and "DesktopLogoutRequest()" in dispatch
+        and "UiClearNarrationCaption()" in code("kernel/core/desktop_logout.cpp"),
         "the narrator caption is not cleared on lock / logout",
     )
 
@@ -360,10 +362,24 @@ def main() -> int:
         "boot_bringup.cpp: the fallback fonts are not registered at boot",
     )
     raster = code("kernel/drivers/video/ttf_raster.cpp")
-    for fn in ("u32 TtfMeasureString(", "bool TtfDrawStringFont("):
-        body = raster[raster.find(fn) :]
-        body = body[: body.find("\n}\n")]
-        need("TtfResolveFace(font, cp)" in body, f"ttf_raster.cpp: {fn[:-1].split()[-1]} does not use the fallback chain")
+    def raster_body(fn: str) -> str:
+        at = raster.find(fn)
+        if at < 0:
+            return ""
+        body = raster[at:]
+        return body[: body.find("\n}\n")]
+
+    # The string loop lives in DrawStringImpl; both public draws forward to it.
+    for fn in ("u32 TtfMeasureString(", "bool DrawStringImpl("):
+        need(
+            "TtfResolveFace(font, cp)" in raster_body(fn),
+            f"ttf_raster.cpp: {fn[:-1].split()[-1]} does not use the fallback chain",
+        )
+    for fn in ("bool TtfDrawStringFont(", "bool TtfDrawStringFontClipped("):
+        need(
+            "return DrawStringImpl(font, x, y, text, fg, pixel_height," in raster_body(fn),
+            f"ttf_raster.cpp: {fn[:-1].split()[-1]} does not draw through DrawStringImpl (the fallback chain)",
+        )
     fb = code("kernel/drivers/video/framebuffer.cpp")
     need(
         fb.count("DrawFallbackCell(cx, y, cp, fg,") == 3 and "TtfDrawGlyphInCell(" in fb,

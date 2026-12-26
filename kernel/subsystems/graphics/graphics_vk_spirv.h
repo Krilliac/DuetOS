@@ -51,6 +51,11 @@
  * Opcode + decoration numbering: SPIRV-Headers (KhronosGroup).
  */
 
+namespace duetos::subsystems::graphics::internal
+{
+struct DrawLookups; // graphics_vk_internal.h
+}
+
 namespace duetos::subsystems::graphics::spirv
 {
 
@@ -307,7 +312,25 @@ struct Program
     // clearing of its arena. The replay charges it to the submit's budget.
     // Written under the shader's execution lock, like the storage above.
     u32 last_run_work;
+
+    // The executor's scratch memory, kept from one run to the next between
+    // BeginRuns and EndRuns; null outside. Guarded like the storage above.
+    bool keep_run_arena;
+    void* run_arena;
+    u32 run_arena_lanes;
+
+    // What the draw in progress has looked up already (images, samplers), or
+    // null. Set and cleared by the rasterizer that owns the draw.
+    internal::DrawLookups* draw_lookups;
 };
+
+// A draw runs one shader thousands of times. Between BeginRuns and EndRuns the
+// executor keeps its scratch memory and clears only what a run used, instead of
+// taking, clearing and returning the whole block for every vertex and pixel.
+// The caller holds the shader's execution lock from before BeginRuns until
+// after EndRuns; EndRuns frees the block.
+void BeginRuns(Program* prog);
+void EndRuns(Program* prog);
 
 // Parse a SPIR-V module into Program form. Returns true if the
 // module conformed to the v1 subset; false on any structural

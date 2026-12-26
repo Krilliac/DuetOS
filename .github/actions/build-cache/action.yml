@@ -6,7 +6,7 @@ description: >-
   CMakePresets.json and local builds are untouched), and caches the pinned Rust
   toolchain and cargo registry. A scheduled run sets CCACHE_DISABLE=1 and skips
   both caches, so a weekly fully cold build catches stale-object bugs.
-  Needs ccache on PATH (apt-get install ccache in the calling job); pass
+  Needs ccache on PATH (the calling job installs it); pass
   `enabled: 'false'` for a matrix leg that compiles nothing, so it neither
   restores nor saves caches nor exports the compiler launchers; pass
   `ccache: 'false'` for a job that never runs CMake (cargo-only, fuzz), so it

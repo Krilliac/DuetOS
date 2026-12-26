@@ -59,6 +59,7 @@ EXPORTS
     GetClipboardData
     SetClipboardData
     EmptyClipboard
+    IsClipboardFormatAvailable
     SetCursorPos
     SetCursor
     GetFocus

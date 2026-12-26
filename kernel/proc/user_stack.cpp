@@ -41,7 +41,7 @@ u64 AlignUpPage(u64 v)
 /// may ever occupy the Task's stack window.
 bool CommitOnePage(mm::AddressSpace* as, const mm::AddressSpaceReservationToken& token, u64 page_va)
 {
-    auto frame_r = mm::AllocateFrame();
+    auto frame_r = mm::AllocateUserFrame();
     if (!frame_r)
     {
         KLOG_WARN_V("mm/ustack", "stack grow: frame alloc failed at va", page_va);

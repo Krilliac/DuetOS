@@ -29,8 +29,10 @@
 #include "subsystems/translation/translate.h"
 #include "loader/elf_loader.h"
 #include "loader/pe_loader.h"
+#include "proc/desktop_turn.h"
 #include "proc/process.h"
 #include "proc/spawn.h"
+#include "proc/user_launch.h"
 #include "util/zip.h"
 
 namespace duetos::core::shell::internal
@@ -145,7 +147,27 @@ struct ShellPipePrepareContext
 {
     const duetos::core::SpawnStdioPipeConfig* stdio = nullptr;
     duetos::core::ScopedProcessRef retained_proc;
+    // PEEXEC of a FAT32 program: what it may reach on disk. No grants otherwise.
+    duetos::core::UserLaunchContext launch{};
 };
+
+// The launch grants of a PE this line starts. The data folder is the line's
+// own account's: a serial or remote line gets none from the user signed in at
+// the screen.
+void ShellUserLaunchInit(duetos::core::UserLaunchContext* launch, const char* fat_path, u64 mount_incarnation)
+{
+    char user[duetos::core::kAuthNameMax] = {};
+    // Read before the name: this line does not hold the desktop still, and a
+    // grant for an account that left in between must not count as current.
+    const u64 turn = ShellDesktopTurn();
+    const u64 epoch = duetos::core::PathGrantEpochNow();
+    const duetos::core::AuthSessionSnapshot session = duetos::core::AuthCurrentSessionUser(user, sizeof(user));
+    const bool own = duetos::core::AuthSnapshotOwnedByLine(session, ShellLineChannel());
+    duetos::core::UserLaunchContextInit(launch, duetos::core::UserLaunchImage::Pe, own ? user : nullptr, 0, fat_path,
+                                        mount_incarnation);
+    launch->grants.epoch = epoch;
+    launch->desktop_turn = turn;
+}
 
 bool ShellPreparePipeChild(duetos::core::Process* child, void* raw_context)
 {
@@ -153,6 +175,8 @@ bool ShellPreparePipeChild(duetos::core::Process* child, void* raw_context)
     if (child == nullptr || ctx == nullptr || ctx->stdio == nullptr)
         return false;
     if (!duetos::core::SpawnAttachPipeStdio(child, *ctx->stdio))
+        return false;
+    if (!duetos::core::UserLaunchPrepareChild(child, &ctx->launch))
         return false;
     duetos::core::ProcessRetain(child);
     ctx->retained_proc.Reset(child);
@@ -307,6 +331,7 @@ bool ShellSpawnExternalStage(ShellExternalKind kind, u32 argc, char** argv,
         (kind == ShellExternalKind::PeExec) ? duetos::core::CapSetUserLaunch() : ShellPeerLaunchCaps();
     ShellPipePrepareContext prep_ctx;
     prep_ctx.stdio = &stdio;
+    prep_ctx.launch.desktop_turn = ShellDesktopTurn();
 
     if (kind == ShellExternalKind::LinuxExec)
     {
@@ -393,6 +418,7 @@ bool ShellSpawnExternalStage(ShellExternalKind kind, u32 argc, char** argv,
                 ConsoleWriteln(duetos::core::PeStatusName(st));
                 return false;
             }
+            ShellUserLaunchInit(&prep_ctx.launch, fat_path, entry.mount_incarnation);
             const u64 pid = duetos::core::SpawnPeFromFat32(
                 fat_path, /*origin_volume=*/0, fat_path, entry.mount_incarnation, caps, duetos::fs::RamfsSandboxRoot(),
                 duetos::mm::kFrameBudgetTrusted, duetos::core::kTickBudgetSandbox, caps, &ShellPreparePipeChild,
@@ -475,6 +501,7 @@ void CmdLinuxexec(u32 argc, char** argv)
         return;
     }
     const char* raw_path = argv[1];
+    u64 turn = ShellDesktopTurn();
     u8* elf_buf = nullptr;
     u64 elf_len = 0;
     if (!LoadShellElfBytes(raw_path, &elf_buf, &elf_len))
@@ -498,9 +525,12 @@ void CmdLinuxexec(u32 argc, char** argv)
     for (u32 i = 2; i < argc && child_argc < 32; ++i)
         child_argv[child_argc++] = argv[i];
 
-    const u64 pid = duetos::core::SpawnElfLinux(exec_path, elf_buf, elf_len, caps, duetos::fs::RamfsSandboxRoot(),
-                                                duetos::mm::kFrameBudgetTrusted, duetos::core::kTickBudgetSandbox, caps,
-                                                exec_path, child_argv, child_argc, nullptr, 0);
+    // GAP: no path grants, because `caps` holds kCapFsWrite, so the program reads none of the files beside it -
+    // revisit when grants can stand beside that cap (ProcessSetPathGrantsBeforePublish).
+    const u64 pid =
+        duetos::core::SpawnElfLinux(exec_path, elf_buf, elf_len, caps, duetos::fs::RamfsSandboxRoot(),
+                                    duetos::mm::kFrameBudgetTrusted, duetos::core::kTickBudgetSandbox, caps, exec_path,
+                                    child_argv, child_argc, nullptr, 0, &duetos::core::DesktopTurnPrepareChild, &turn);
     duetos::mm::KFree(elf_buf);
     if (pid == 0)
     {
@@ -567,10 +597,11 @@ void CmdPeexec(u32 argc, char** argv)
             const duetos::core::CapSet caps = duetos::core::CapSetUserLaunch();
             char ram_cmdline[384] = {0};
             FormatShellPeCmdline(argc, argv, raw_path, ram_cmdline);
-            const u64 pid = duetos::core::SpawnPeFile(raw_path, pe_buf, copied, caps, duetos::fs::RamfsSandboxRoot(),
-                                                      duetos::mm::kFrameBudgetTrusted, duetos::core::kTickBudgetSandbox,
-                                                      caps, /*origin_volume=*/0, /*origin_path=*/nullptr,
-                                                      /*origin_incarnation=*/0, nullptr, nullptr, ram_cmdline, nullptr);
+            u64 turn = ShellDesktopTurn();
+            const u64 pid = duetos::core::SpawnPeFile(
+                raw_path, pe_buf, copied, caps, duetos::fs::RamfsSandboxRoot(), duetos::mm::kFrameBudgetTrusted,
+                duetos::core::kTickBudgetSandbox, caps, /*origin_volume=*/0, /*origin_path=*/nullptr,
+                /*origin_incarnation=*/0, &duetos::core::DesktopTurnPrepareChild, &turn, ram_cmdline, nullptr);
             duetos::mm::KFree(pe_buf);
             if (pid == 0)
             {
@@ -664,9 +695,12 @@ void CmdPeexec(u32 argc, char** argv)
     }
     cmdline_buf[cn] = '\0';
 
-    const u64 pid = duetos::core::SpawnPeFromFat32(
-        path, /*origin_volume=*/0, path, entry.mount_incarnation, caps, duetos::fs::RamfsSandboxRoot(),
-        duetos::mm::kFrameBudgetTrusted, duetos::core::kTickBudgetSandbox, caps, nullptr, nullptr, cmdline_buf);
+    duetos::core::UserLaunchContext launch;
+    ShellUserLaunchInit(&launch, path, entry.mount_incarnation);
+    const u64 pid = duetos::core::SpawnPeFromFat32(path, /*origin_volume=*/0, path, entry.mount_incarnation, caps,
+                                                   duetos::fs::RamfsSandboxRoot(), duetos::mm::kFrameBudgetTrusted,
+                                                   duetos::core::kTickBudgetSandbox, caps,
+                                                   &duetos::core::UserLaunchPrepareChild, &launch, cmdline_buf);
     if (pid == 0)
     {
         ConsoleWriteln("PEEXEC: SPAWNPEFROMFAT32 FAILED (load/import-resolution error — see serial log)");
@@ -786,15 +820,13 @@ void CmdExec(u32 argc, char** argv)
         ConsoleWriteln("EXEC: USAGE: EXEC PATH   (dry-run ELF loader)");
         return;
     }
-    char scratch[duetos::fs::kTmpFsContentMax];
-    const u32 n = ReadFileToBuf(argv[1], scratch, sizeof(scratch));
-    if (n == static_cast<u32>(-1))
+    ShellFileBody body;
+    if (!body.Load("EXEC", argv[1], kShellFileMax, ShellLookup::MountTable))
     {
-        ConsoleWrite("EXEC: NO SUCH FILE: ");
-        ConsoleWriteln(argv[1]);
         return;
     }
-    const u8* file = reinterpret_cast<const u8*>(scratch);
+    const u32 n = body.Size();
+    const u8* file = body.Data();
     const duetos::core::ElfStatus st = duetos::core::ElfValidate(file, n);
     if (st != duetos::core::ElfStatus::Ok)
     {
@@ -849,8 +881,10 @@ void CmdExec(u32 argc, char** argv)
     duetos::core::CapSetAdd(caps, duetos::core::kCapSerialConsole);
     duetos::core::CapSetAdd(caps, duetos::core::kCapFsRead);
     duetos::core::CapSetAdd(caps, duetos::core::kCapSpawnThread);
+    u64 turn = ShellDesktopTurn();
     const u64 new_pid = duetos::core::SpawnElfFile(argv[1], file, n, caps, duetos::fs::RamfsSandboxRoot(),
-                                                   /*frame_budget=*/512, duetos::core::kTickBudgetSandbox);
+                                                   /*frame_budget=*/512, duetos::core::kTickBudgetSandbox, caps,
+                                                   &duetos::core::DesktopTurnPrepareChild, &turn);
     if (new_pid == 0)
     {
         ConsoleWriteln("EXEC: SPAWN FAILED (OOM or bad ELF layout).");
@@ -869,7 +903,7 @@ void CmdExec(u32 argc, char** argv)
 // extracts each one to the calling process's CWD-relative
 // /unzip/<entry-path> via Fat32CreateAtPath + Fat32MkdirAtPath.
 // Mirrors `unzip -l` and `unzip -d` from POSIX. v0 limits:
-//   - Archive must fit in kTmpFsContentMax (the shared scratch).
+//   - Archive must fit in kShellFileMax (256 KiB).
 //   - Extracted entries must fit in a 1 MiB per-entry decompress
 //     buffer.
 //   - Extract destination is a FAT32 volume (first mounted) —
@@ -885,14 +919,12 @@ void CmdUnzip(u32 argc, char** argv)
     }
     const bool list_only = (argc >= 3 && argv[2][0] == '-' && argv[2][1] == 'l' && argv[2][2] == '\0');
 
-    char scratch[duetos::fs::kTmpFsContentMax];
-    const u32 n = ReadFileToBuf(argv[1], scratch, sizeof(scratch));
-    if (n == static_cast<u32>(-1))
+    ShellFileBody body;
+    if (!body.Load("UNZIP", argv[1], kShellFileMax, ShellLookup::MountTable))
     {
-        ConsoleWrite("UNZIP: NO SUCH FILE: ");
-        ConsoleWriteln(argv[1]);
         return;
     }
+    const u32 n = body.Size();
     if (n == 0)
     {
         ConsoleWriteln("UNZIP: ARCHIVE IS EMPTY");
@@ -900,7 +932,7 @@ void CmdUnzip(u32 argc, char** argv)
     }
 
     duetos::util::ZipReader r{};
-    duetos::util::ZipStatus rc = duetos::util::ZipOpen(reinterpret_cast<const u8*>(scratch), n, &r);
+    duetos::util::ZipStatus rc = duetos::util::ZipOpen(body.Data(), n, &r);
     if (rc != duetos::util::ZipStatus::Ok)
     {
         ConsoleWrite("UNZIP: NOT A ZIP / OPEN FAILED: ");
@@ -939,6 +971,10 @@ void CmdUnzip(u32 argc, char** argv)
     u32 failed = 0;
     for (u32 i = 0; i < r.entry_count; ++i)
     {
+        if (ShellStopRequested())
+        {
+            return;
+        }
         duetos::util::ZipEntryInfo info{};
         rc = duetos::util::ZipReadEntry(r, i, &info);
         if (rc != duetos::util::ZipStatus::Ok)
@@ -1047,20 +1083,18 @@ void CmdReadelf(u32 argc, char** argv)
         ConsoleWriteln("READELF: USAGE: READELF PATH");
         return;
     }
-    char scratch[duetos::fs::kTmpFsContentMax];
-    const u32 n = ReadFileToBuf(argv[1], scratch, sizeof(scratch));
-    if (n == static_cast<u32>(-1))
+    ShellFileBody body;
+    if (!body.Load("READELF", argv[1], kShellFileMax, ShellLookup::MountTable))
     {
-        ConsoleWrite("READELF: NO SUCH FILE: ");
-        ConsoleWriteln(argv[1]);
         return;
     }
+    const u32 n = body.Size();
     if (n < 64)
     {
         ConsoleWriteln("READELF: FILE TOO SMALL FOR AN ELF HEADER");
         return;
     }
-    const u8* b = reinterpret_cast<const u8*>(scratch);
+    const u8* b = body.Data();
     if (!(b[0] == 0x7F && b[1] == 'E' && b[2] == 'L' && b[3] == 'F'))
     {
         ConsoleWriteln("READELF: NOT AN ELF FILE (BAD MAGIC)");
@@ -1136,6 +1170,10 @@ void CmdReadelf(u32 argc, char** argv)
     const u64 n64 = static_cast<u64>(n);
     for (u16 i = 0; i < e_phnum; ++i)
     {
+        if (ShellStopRequested())
+        {
+            return;
+        }
         const u64 step = static_cast<u64>(i) * static_cast<u64>(e_phentsize);
         if (e_phoff > n64 || step > n64 - e_phoff)
         {

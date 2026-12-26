@@ -7,41 +7,43 @@
 #
 # What it does:
 #   1. Builds a one-entry install ISO (grub-mkrescue) that boots the kernel
-#      with `boot=tty autologin=1`, and a blank sparse 20 GiB NVMe disk. The
+#      with `boot=tty autologin=1 install-media=1`, and a blank sparse 20 GiB NVMe disk. The
 #      size matters: above 8 GiB Fat32Format picks clusters over 4 KiB, which
 #      the driver once refused to mount after the disk was already formatted.
 #   2. Boot 1 (OVMF, ISO + blank disk): waits for the shell, logs in as
 #      admin with the first-boot one-time password the kernel prints on
-#      serial (`login admin <one-time> <new>`; install is admin-gated; the
+#      serial (`login admin <one-time> <new>`, or the TTY login gate when the
+#      kernel refuses autologin as every release does; install is admin-gated; the
 #      Production block write guard stays on: the installer's scoped install
 #      grant authorizes only its own PMBR / GPT writes), reads
 #      the blank disk's block handle from the boot log and types
 #      `install <handle> INSTALL` on COM1 (the serial input pump drives the
-#      shell). Waits for the installer's `fs/installer : Install: complete`
-#      log line with the install record (/SYSVOL.DAT) on the new ESP, then
-#      stops QEMU.
+#      shell). Waits for the shell's `[install] complete, disk starts alone`
+#      line with the install record (/SYSVOL.DAT) on the new ESP, then
+#      stops QEMU. A soft-lockup or runaway-cpu report on the way fails it.
 #   3. Checks the disk from the host: GPT ESP present; /EFI/BOOT/BOOTX64.EFI
 #      is a GRUB image; grub.cfg and the 1024-byte grubenv exist.
 #   4. Boot 2 (OVMF, disk only, fresh NVRAM): firmware loads BOOTX64.EFI
 #      from the disk, GRUB boots an entry of the generated grub.cfg, and the
-#      kernel must come up ("[boot] cmdline:" + a boot-slot line or the
-#      bring-up tail).
+#      kernel must come up to its login gate ("[boot] login gate up").
 #
-# Failure detection: the install is complete only on the installer's own
-# `fs/installer : Install: complete` log line; a fatal `fs/installer : Install:
-# ... failed` Error line (or the shell's `install: failed`) fails the run at once.
+# Failure detection: the install is complete only on the shell's own
+# `[install] complete, disk starts alone` line (a release kernel prints no INFO
+# log lines); `[install] failed: <status>` or a fatal `fs/installer : Install:
+# ... failed` Error line fails the run at once.
 # A stage's own Error line (e.g. `fs/installer : StageBootArtifacts: ESP
 # boot-skeleton write failed`) does not match by itself; Install() follows it
 # with its own `Install: ESP boot-artifact staging failed`, which does.
-# The non-fatal Warn lines ending `(continuing)` (sentinel writes) do NOT fail
-# it: the installer carries on and still completes.
+# Any failed copy fails the install, so there is no "went on without it" line to skip.
 #
 # The kernel must embed its own image for the installer to stage
-# (DUETOS_INSTALLER_KERNEL_EMBED=ON); the script refuses another build.
+# (DUETOS_INSTALLER_KERNEL_EMBED=ON, the default of every x86_64-release*
+# preset); the script refuses another build.
 #
 # Usage:   tools/test/installer-uefi-boot-smoke.sh [BUILD_DIR]
-# Env:     DUETOS_BOOT_TIMEOUT  seconds per boot phase (default 420)
-#          DUETOS_INSTALL_TIMEOUT  seconds for the install itself (default 3600)
+# Env:     DUETOS_BOOT_TIMEOUT  seconds per boot phase (default 420, without KVM 1800)
+#          DUETOS_LOGIN_TIMEOUT  seconds per login prompt (default 120, without KVM 600)
+#          DUETOS_INSTALL_TIMEOUT  seconds for the install itself (default 3600, without KVM 7200)
 #          DUETOS_INSTALL_DISK_SIZE  size of the blank disk (default 20G, sparse)
 #          DUETOS_KEEP_WORK=1   keep the work dir (disk image, logs)
 # Needs:   qemu-system-x86_64, OVMF, grub-mkrescue + xorriso, sgdisk, mtools.
@@ -50,10 +52,21 @@
 set -u
 REPO="$(cd "$(dirname "$0")/../.." && pwd)"
 source "${REPO}/tools/test/guest-log.sh"
-BUILD_DIR="${1:-${DUETOS_BUILD_DIR:-${REPO}/build/x86_64-debug}}"
+BUILD_DIR="${1:-${DUETOS_BUILD_DIR:-${REPO}/build/x86_64-release}}"
 BUILD_DIR="$(cd "${BUILD_DIR}" && pwd)"
 KERNEL="${BUILD_DIR}/kernel/duetos-kernel.elf"
-TIMEOUT="${DUETOS_BOOT_TIMEOUT:-420}"
+# Without KVM a guest is many times slower.
+ACCEL="tcg"
+[[ -r /dev/kvm && -w /dev/kvm ]] && ACCEL="kvm:tcg"
+if [[ "${ACCEL}" == "tcg" ]]; then
+    TIMEOUT="${DUETOS_BOOT_TIMEOUT:-1800}"
+    LOGIN_TIMEOUT="${DUETOS_LOGIN_TIMEOUT:-600}"
+    INSTALL_TIMEOUT="${DUETOS_INSTALL_TIMEOUT:-7200}"
+else
+    TIMEOUT="${DUETOS_BOOT_TIMEOUT:-420}"
+    LOGIN_TIMEOUT="${DUETOS_LOGIN_TIMEOUT:-120}"
+    INSTALL_TIMEOUT="${DUETOS_INSTALL_TIMEOUT:-3600}"
+fi
 OVMF_CODE="${DUETOS_OVMF_CODE:-/usr/share/OVMF/OVMF_CODE_4M.fd}"
 OVMF_VARS="${DUETOS_OVMF_VARS:-/usr/share/OVMF/OVMF_VARS_4M.fd}"
 TAG="[installer-uefi]"
@@ -89,8 +102,6 @@ cleanup()
 }
 trap cleanup EXIT
 
-ACCEL="tcg"
-[[ -r /dev/kvm && -w /dev/kvm ]] && ACCEL="kvm:tcg"
 DISK="${WORK}/disk.img"
 truncate -s "${DUETOS_INSTALL_DISK_SIZE:-20G}" "${DISK}"
 
@@ -100,7 +111,7 @@ cp "${KERNEL}" "${WORK}/iso/boot/duetos-kernel.elf"
 cat > "${WORK}/iso/boot/grub/grub.cfg" <<'CFG'
 set timeout=0
 menuentry "DuetOS installer smoke" {
-    multiboot2 /boot/duetos-kernel.elf boot=tty autologin=1
+    multiboot2 /boot/duetos-kernel.elf boot=tty autologin=1 install-media=1
     # GRUB 2.12 EFI heap headroom before boot; see boot/grub/grub.cfg.
     set duetos_heap_pad="0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"; for duetos_heap_i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14; do set duetos_heap_pad="${duetos_heap_pad}${duetos_heap_pad}"; done; unset duetos_heap_pad; unset duetos_heap_i
     boot
@@ -152,15 +163,23 @@ if ! wait_for "${S1}" "All subsystems online" "${TIMEOUT}"; then
 fi
 OTP="$(finished_lines "${S1}" | tr -d '\r' | sed -n 's/^.*\[auth\] first-boot admin one-time password: \([a-z0-9][a-z0-9]*\).*$/\1/p' | tail -1)"
 [[ -n "${OTP}" ]] || { echo "${TAG} FAIL: no first-boot admin one-time password on serial"; DUETOS_KEEP_WORK=1; exit 1; }
-# The boot self-tests open and close sessions too: wait for a NEW one.
-sessions_before="$(tr -d '\r' < "${S1}" | grep -ac "auth : session begin")"
-printf 'login admin %s %s\r' "${OTP}" "smoke-$(date +%s)-admin" > "${WORK}/com1.in"
-left=120
-while (( left > 0 )) && (( $(tr -d '\r' < "${S1}" | grep -ac "auth : session begin") <= sessions_before )); do
-    sleep 2
-    left=$(( left - 2 ))
-done
-if (( left <= 0 )); then
+NEWPW="smoke-$(date +%s)-admin"
+if tr -d '\r' < "${S1}" | grep -qa "\[boot\] login gate up"; then
+    # Release kernel: autologin=1 is refused, the TTY gate asks field by field.
+    printf 'admin\r' > "${WORK}/com1.in"
+    wait_for "${S1}" "PASSWORD: " "${LOGIN_TIMEOUT}"
+    sleep 1
+    printf '%s\r' "${OTP}" > "${WORK}/com1.in"
+    if ! wait_for "${S1}" "NEW PASSWORD: " "${LOGIN_TIMEOUT}"; then
+        echo "${TAG} FAIL: the login gate did not take the one-time password"
+        DUETOS_KEEP_WORK=1
+        exit 1
+    fi
+    printf '%s\r' "${NEWPW}" > "${WORK}/com1.in"
+else
+    printf 'login admin %s %s\r' "${OTP}" "${NEWPW}" > "${WORK}/com1.in"
+fi
+if ! wait_for "${S1}" "WELCOME, admin" "${LOGIN_TIMEOUT}"; then
     echo "${TAG} FAIL: admin login did not open a session"
     DUETOS_KEEP_WORK=1
     exit 1
@@ -179,26 +198,29 @@ esp_offset()
     [[ -n "${first}" ]] && echo $(( first * 512 ))
 }
 installed=0
-left="${DUETOS_INSTALL_TIMEOUT:-3600}" # stages the ~84 MB debug kernel on /system and the ESP; slow under TCG
+lines_seen=0
+quiet=0
+quiet_max=0
+left="${INSTALL_TIMEOUT}" # stages the kernel on /system and twice on the ESP
 while (( left > 0 )); do
     off="$(esp_offset)"
+    # Longest stretch without a progress line, to the poll's 3 s resolution.
+    lines_now="$(tr -d '\r' < "${S1}" | grep -ac "\[install\] ")"
+    if (( lines_now > lines_seen )); then quiet=0; else quiet=$(( quiet + 3 )); fi
+    (( quiet > quiet_max )) && quiet_max=${quiet}
+    lines_seen=${lines_now}
     # SYSVOL.DAT alone is not the finish line: the sysvol legacy migration can
     # write it as soon as the new volumes register, long before the installer
-    # has staged the kernel and GRUB. The installer's own
-    # atomic kernel log line `fs/installer : Install: complete` is; the shell's
-    # `install: complete` can be split mid-word by interleaved COM1 log text.
-    if tr -d '\r' < "${S1}" | grep -qa "fs/installer : Install: complete" \
+    # has staged the kernel and GRUB.
+    if tr -d '\r' < "${S1}" | grep -qa "\[install\] complete, disk starts alone" \
         && [[ -n "${off}" ]] && mdir -i "${DISK}@@${off}" ::/SYSVOL.DAT >/dev/null 2>&1; then
         installed=1
         break
     fi
-    # A log line from another task can split the shell's text mid-word on COM1
-    # ("i[t=...]\nl: failed"), so also match the installer's own error line.
-    # "(continuing)" lines are non-fatal Warns (sentinel writes); the install
-    # still completes after them, so they must not count as a failure; an
-    # unfinished line may yet end in one.
-    if finished_lines "${S1}" | tr -d '\r' | grep -aE "(stall|nstall|install): failed|fs/installer : Install: .* failed" \
-        | grep -qav "(continuing)"; then
+    # A log line from another task can split the shell's text mid-word on COM1,
+    # so also match the installer's own error line.
+    if finished_lines "${S1}" | tr -d '\r' | grep -aE "\[install\] (failed|complete, layout only)|^Cannot install|fs/installer : Install: .* failed" \
+        | grep -qa .; then
         echo "${TAG} FAIL: the installer reported failure"
         break
     fi
@@ -208,7 +230,7 @@ while (( left > 0 )); do
         echo "${TAG} FAIL: the installed ESP's FAT is too small for its cluster count (mtools rejects it)"
         break
     fi
-    tr -d '\r' < "${S1}" | grep -qa "denied (non-admin): INSTALL" && break
+    tr -d '\r' < "${S1}" | grep -qaE "denied \(non-admin\): INSTALL|DENIED: INSTALL" && break
     sleep 3
     left=$(( left - 3 ))
 done
@@ -216,18 +238,26 @@ sleep 10 # let the final flush land before QEMU stops
 stop_qemu
 if (( ! installed )); then
     # Both halves of the finish line are checked above; name the one missing.
-    if tr -d '\r' < "${S1}" | grep -qa "fs/installer : Install: complete"; then
-        echo "${TAG} FAIL: the installer logged 'Install: complete' but /SYSVOL.DAT is not on the ESP (or no ESP partition was found)"
+    if tr -d '\r' < "${S1}" | grep -qa "\[install\] complete, disk starts alone"; then
+        echo "${TAG} FAIL: the installer reported completion but /SYSVOL.DAT is not on the ESP (or no ESP partition was found)"
     else
-        echo "${TAG} FAIL: install did not complete (no 'fs/installer : Install: complete' line on COM1)"
+        echo "${TAG} FAIL: install did not complete (no '[install] complete, disk starts alone' line on COM1)"
     fi
-    tr -d '\r' < "${S1}" | grep -aE "installer|denied" | tail -5
+    tr -d '\r' < "${S1}" | grep -aiE "install|denied" | tail -5
     DUETOS_KEEP_WORK=1
     exit 1
 fi
 
 # ---- 3. what the installer put on the ESP ----------------------------------------------
 fail=0
+stalls="$(tr -d '\r' < "${S1}" | grep -aiE "runaway-cpu|soft.?lockup" | grep -avE "register id=|FALLBACK|self-?test")"
+if [[ -n "${stalls}" ]]; then
+    echo "${TAG} FAIL: the install held a CPU:"
+    printf '%s\n' "${stalls}" | head -4
+    fail=1
+else
+    echo "${TAG} no soft-lockup / runaway-cpu report; ${lines_seen} [install] lines, longest quiet stretch ~${quiet_max} s"
+fi
 OFF="$(esp_offset)"
 ESP="${DISK}@@${OFF}"
 mtype -i "${ESP}" ::/EFI/BOOT/BOOTX64.EFI > "${WORK}/BOOTX64.EFI" 2>/dev/null
@@ -249,7 +279,7 @@ fi
 S2="${WORK}/disk.serial.log"
 start_qemu "${S2}"
 booted=0
-if wait_for "${S2}" "All subsystems online|boot-slot (attempt charged|healthy)" "${TIMEOUT}"; then
+if wait_for "${S2}" "\[boot\] login gate up" "${TIMEOUT}"; then
     booted=1
 fi
 sleep 2
@@ -258,9 +288,9 @@ S2TXT="$(tr -d '\r' < "${S2}")"
 cmdline="$(printf '%s\n' "${S2TXT}" | sed -n 's/^.*\[boot\] cmdline: "\(.*\)"$/\1/p' | head -1)"
 if (( booted )) && printf '%s\n' "${S2TXT}" | grep -qa "BdsDxe: starting Boot.*NVMe" \
     && printf '%s\n' "${S2TXT}" | grep -qa "\[boot\] "; then
-    echo "${TAG} disk boot: firmware -> ESP GRUB -> kernel up (cmdline='${cmdline}')"
+    echo "${TAG} disk boot: firmware -> ESP GRUB -> kernel -> login gate (cmdline='${cmdline}')"
 else
-    echo "${TAG} FAIL: the installed disk did not boot the kernel (cmdline='${cmdline}')"
+    echo "${TAG} FAIL: the installed disk did not reach the login gate (cmdline='${cmdline}')"
     printf '%s\n' "${S2TXT}" | grep -aE "BdsDxe|error:|PANIC|panic" | head -8
     fail=1
 fi

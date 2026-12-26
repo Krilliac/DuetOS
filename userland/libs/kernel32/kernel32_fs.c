@@ -1532,24 +1532,37 @@ static void k32_copy_kpath(char* dst, int dst_cap, const char* src, int len)
 /* Resolve `path` to the kernel path that exists and fill `info` from it.
  * `out_kpath` (optional, cap `out_cap`) receives the kernel path that the
  * successful SYS_FILE_QUERY_ATTRIBUTES used, so a mutating caller can target
- * the same object. */
+ * the same object. On failure the last error is set and 0 returned. */
 static int QueryNetworkOpenInfoResolvedA(const char* path, unsigned char info[56], char* out_kpath, int out_cap)
 {
+    /* What SYS_FILE_QUERY_ATTRIBUTES answers a caller without the right to read
+     * files. It says nothing about the file, so "not found" would be a lie. */
+    const long long kDenied = -13;
     if (path == (const char*)0)
+    {
+        SetLastError(2 /* ERROR_FILE_NOT_FOUND */);
         return 0;
+    }
     char kpath[256];
     for (unsigned long i = 0; i < sizeof(kpath); ++i)
         kpath[i] = 0;
     if (!NormalizePathA(path, kpath, sizeof(kpath), (char*)0, 0))
+    {
+        SetLastError(2 /* ERROR_FILE_NOT_FOUND */);
         return 0;
+    }
     int len = 0;
     while (kpath[len] != '\0' && len < 255)
         ++len;
     if (len == 0)
+    {
+        SetLastError(2 /* ERROR_FILE_NOT_FOUND */);
         return 0;
+    }
     for (unsigned long i = 0; i < 56; ++i)
         info[i] = 0;
-    if (QueryAttrsSyscall(kpath, len, info) == 0)
+    const long long st = QueryAttrsSyscall(kpath, len, info);
+    if (st == 0)
     {
         k32_copy_kpath(out_kpath, out_cap, kpath, len);
         return 1;
@@ -1600,6 +1613,7 @@ static int QueryNetworkOpenInfoResolvedA(const char* path, unsigned char info[56
         k32_copy_kpath(out_kpath, out_cap, disk_path, dlen);
         return 1;
     }
+    SetLastError(st == kDenied ? 5 /* ERROR_ACCESS_DENIED */ : 2 /* ERROR_FILE_NOT_FOUND */);
     return 0;
 }
 
@@ -1612,10 +1626,7 @@ __declspec(dllexport) DWORD GetFileAttributesA(const char* path)
 {
     unsigned char info[56];
     if (!QueryNetworkOpenInfoA(path, info))
-    {
-        SetLastError(2 /* ERROR_FILE_NOT_FOUND */);
-        return 0xFFFFFFFFu; /* not found / no read permission */
-    }
+        return 0xFFFFFFFFu; /* not found / no read permission: the last error says which */
     return *(unsigned*)(info + 48);
 }
 
@@ -1628,10 +1639,7 @@ __declspec(dllexport) BOOL GetFileAttributesExA(const char* lpFileName, int fInf
     }
     unsigned char info[56];
     if (!QueryNetworkOpenInfoA(lpFileName, info))
-    {
-        SetLastError(2 /* ERROR_FILE_NOT_FOUND */);
         return 0;
-    }
     struct Win32FileAttributeData_t* out = (struct Win32FileAttributeData_t*)lpFileInformation;
     out->dwFileAttributes = *(unsigned*)(info + 48);
     /* Ninja and similar build tools treat zero mtime as "missing"; synthesize
@@ -1728,11 +1736,8 @@ __declspec(dllexport) BOOL SetFileAttributesA(const char* path, DWORD attrs)
         info[i] = 0;
     for (unsigned long i = 0; i < sizeof(target); ++i)
         target[i] = '\0';
-    if (!QueryNetworkOpenInfoResolvedA(path, info, target, (int)sizeof(target)) || target[0] == '\0')
-    {
-        SetLastError(2 /* ERROR_FILE_NOT_FOUND */);
+    if (!QueryNetworkOpenInfoResolvedA(path, info, target, (int)sizeof(target)))
         return 0;
-    }
     unsigned clear_bits = 0u;
     unsigned set_bits = 0u;
     if (!k32_plan_attr_update(*(unsigned*)(info + 48), (unsigned)attrs, &clear_bits, &set_bits))
@@ -1880,15 +1885,18 @@ static int CreateDirectoryNormalized(const char* path)
         SetLastError(183 /* ERROR_ALREADY_EXISTS */);
         return 0;
     }
+    /* The syscall gate answers -EACCES to a caller without the right to write
+     * files; another spelling of the path would be refused as well. */
+    const long long kDenied = -13;
     long long st = k32_fs_sys_mkdir(kpath, len);
-    if (st != 0 && has_disk_fallback)
+    if (st != 0 && st != kDenied && has_disk_fallback)
         st = k32_fs_sys_mkdir(disk_kpath, disk_len);
     if (st == 0)
     {
         SetLastError(0);
         return 1;
     }
-    SetLastError(3 /* ERROR_PATH_NOT_FOUND */);
+    SetLastError(st == kDenied ? 5 /* ERROR_ACCESS_DENIED */ : 3 /* ERROR_PATH_NOT_FOUND */);
     return 0;
 }
 

@@ -42,11 +42,17 @@
 #include "subsystems/linux/syscall_internal.h"
 
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
+#include <atomic>
+#include <chrono>
+#include <functional>
 #include <map>
 #include <memory>
 #include <set>
 #include <string>
+#include <thread>
+#include <utility>
 
 namespace
 {
@@ -70,6 +76,15 @@ struct HostTestEnv
     duetos::core::Cap last_denied_cap = duetos::core::kCapNone;
     duetos::i64 process_ref_balance = 0;
     bool fail_fd_prepare = false;
+    bool fail_task_create = false;
+    duetos::u32 tasks_published = 0u;
+    // A pid whose process exits (reaper hook included) inside the next
+    // SchedFindProcessByPidRetained for it: the lookup still returns it.
+    duetos::u64 exits_during_lookup_pid = 0ULL;
+    duetos::core::ProcessLifecycleState exit_state_during_lookup = duetos::core::ProcessLifecycleState::Exiting;
+    // Runs once, inside the next retained lookup of any pid.
+    std::function<void()> during_lookup;
+    std::map<const duetos::core::Process*, duetos::core::ProcessLifecycleState> lifecycle;
     std::map<const duetos::core::Process*, duetos::core::CapSet> proc_caps;
     std::map<duetos::u64, duetos::core::Process*> pid_to_proc;
     std::map<duetos::u64, duetos::core::Process*> tid_to_proc;
@@ -83,6 +98,12 @@ struct HostTestEnv
         last_denied_cap = duetos::core::kCapNone;
         process_ref_balance = 0;
         fail_fd_prepare = false;
+        fail_task_create = false;
+        tasks_published = 0u;
+        exits_during_lookup_pid = 0ULL;
+        exit_state_during_lookup = duetos::core::ProcessLifecycleState::Exiting;
+        during_lookup = nullptr;
+        lifecycle.clear();
         proc_caps.clear();
         pid_to_proc.clear();
         tid_to_proc.clear();
@@ -216,6 +237,13 @@ void ProcessRelease(Process* p)
     }
 }
 
+// Every fixture process is Published until a test says otherwise.
+ProcessLifecycleState ProcessLifecycleLoad(const Process* process)
+{
+    const auto it = g_env.lifecycle.find(process);
+    return it == g_env.lifecycle.end() ? ProcessLifecycleState::Published : it->second;
+}
+
 u64 RecordSandboxDenial(Cap cap)
 {
     ++g_env.denied_count;
@@ -323,12 +351,25 @@ u64 CurrentTaskId()
 
 core::Process* SchedFindProcessByPidRetained(u64 target_pid)
 {
+    if (g_env.during_lookup)
+    {
+        const std::function<void()> step = std::exchange(g_env.during_lookup, nullptr);
+        step();
+    }
     const auto it = g_env.pid_to_proc.find(target_pid);
     if (it == g_env.pid_to_proc.end() || it->second == nullptr)
     {
         return nullptr;
     }
     ++g_env.process_ref_balance;
+    if (target_pid == g_env.exits_during_lookup_pid)
+    {
+        // Found alive and pinned; the other CPU now reaps its last task. The
+        // reaper marks the process before it runs the exit hooks, once.
+        g_env.exits_during_lookup_pid = 0ULL;
+        g_env.lifecycle[it->second] = g_env.exit_state_during_lookup;
+        subsystems::linux::LinuxCgroupOnProcessExit(static_cast<u32>(target_pid));
+    }
     return it->second;
 }
 
@@ -372,7 +413,51 @@ AffinityResult SchedGetAffinityMaskByTid(u64 target_tid, u32* mask_out)
     return AffinityResult::Success;
 }
 
+// Like the scheduler, a failed creation consumes the creator's reference.
+TaskCreateResult HostPublishTask(core::Process* process)
+{
+    if (g_env.fail_task_create)
+    {
+        core::ProcessRelease(process);
+        return TaskCreateResult{false, 0ULL};
+    }
+    ++g_env.tasks_published;
+    return TaskCreateResult{true, 7000ULL + process->pid};
+}
+
+TaskCreateResult SchedCreateUser(TaskEntry, void*, const char*, core::Process* process)
+{
+    return HostPublishTask(process);
+}
+
+TaskCreateResult SchedCreateUserPrepared(TaskEntry, void*, const char*, core::Process* process, TaskPrepareFn, void*)
+{
+    return HostPublishTask(process);
+}
+
 } // namespace duetos::sched
+
+// The shared steps of SpawnElfFile, SpawnElfLinux and SpawnPeCommon
+// (kernel/proc/spawn.cpp), lifted.
+namespace duetos::core
+{
+[[noreturn]] void Ring3UserEntry(void*)
+{
+    std::abort();
+}
+#include "lcr_spawn_allows.inc"
+#include "lcr_spawn_publish.inc"
+
+bool HostSpawnAdmitted()
+{
+    return SpawnCallerCgroupAllowsChild();
+}
+
+sched::TaskCreateResult HostSpawnTail(Process* child)
+{
+    return SpawnPublishPrimaryTask(child, nullptr, nullptr);
+}
+} // namespace duetos::core
 
 namespace
 {
@@ -1622,6 +1707,299 @@ void TestCgroupIoMaxWindowEnforcement()
 }
 
 // ===========================================================================
+// cgroup.procs: a process that exits while it is being attached leaves no row
+// ===========================================================================
+void TestCgroupProcsAttachRacesProcessExit()
+{
+    g_env.Reset();
+    CgroupInit();
+    CgroupFsResetMetadata(nullptr);
+    CgroupFsInit();
+    LinuxCgroupResetExtendedStateForTest();
+
+    auto admin = MakeHostProcess(20ULL, CapSetTrusted());
+    g_env.current_proc = admin.get();
+    EXPECT_EQ(LinuxCgroupMkdir(admin.get(), "/sys/fs/cgroup/race"), 0);
+    EXPECT_EQ(LinuxCgroupMkdir(admin.get(), "/sys/fs/cgroup/race2"), 0);
+    CgroupFsResolvedPath res{};
+    EXPECT_EQ(CgroupFsResolvePath(nullptr, "/race", &res), 0);
+    const u32 race = res.cgroup_id;
+    EXPECT_EQ(CgroupFsResolvePath(nullptr, "/race2", &res), 0);
+    const u32 race2 = res.cgroup_id;
+
+    // A live process is attached as before.
+    auto steady = MakeHostProcess(500ULL, CapSetEmpty());
+    EXPECT_EQ(WriteFile(admin.get(), "/sys/fs/cgroup/race/cgroup.procs", "500\n"), 4);
+    EXPECT_EQ(CgroupLookupPid(500u), race);
+
+    // More racing attaches than the table has pid slots, in both states the
+    // reaper leaves behind: none may keep a row.
+    for (u32 i = 0u; i < kCgroupMaxPids + 2u; ++i)
+    {
+        const u64 pid = 1000ULL + i;
+        auto doomed = MakeHostProcess(pid, CapSetEmpty());
+        g_env.exits_during_lookup_pid = pid;
+        g_env.exit_state_during_lookup =
+            (i & 1u) != 0u ? ProcessLifecycleState::Exited : ProcessLifecycleState::Exiting;
+        const std::string text = std::to_string(pid) + "\n";
+        EXPECT_EQ(WriteFile(admin.get(), "/sys/fs/cgroup/race/cgroup.procs", text.c_str()), kESRCH);
+        EXPECT_EQ(CgroupLookupPid(static_cast<u32>(pid)), kCgroupInvalidId);
+        // The fixture keys its maps by address, and the next process may get this one.
+        g_env.pid_to_proc.erase(pid);
+        g_env.lifecycle.erase(doomed.get());
+        g_env.proc_caps.erase(doomed.get());
+    }
+    EXPECT_EQ(PidsCurrentOf(race), 1u);
+    EXPECT_EQ(CgroupGetStats().active_pids, 1u);
+
+    // The same during a move between cgroups: the exit hook already removed
+    // the old row, and the move must not put a new one in.
+    auto mover = MakeHostProcess(600ULL, CapSetEmpty());
+    EXPECT_EQ(WriteFile(admin.get(), "/sys/fs/cgroup/race/cgroup.procs", "600\n"), 4);
+    EXPECT_EQ(CgroupLookupPid(600u), race);
+    g_env.exits_during_lookup_pid = 600ULL;
+    EXPECT_EQ(WriteFile(admin.get(), "/sys/fs/cgroup/race2/cgroup.procs", "600\n"), kESRCH);
+    EXPECT_EQ(CgroupLookupPid(600u), kCgroupInvalidId);
+    EXPECT_EQ(PidsCurrentOf(race2), 0u);
+    EXPECT_EQ(PidsCurrentOf(race), 1u);
+
+    // Nothing is stuck: the survivor leaves and both cgroups can be removed.
+    EXPECT_EQ(g_env.process_ref_balance, 0);
+    LinuxCgroupOnProcessExit(500u);
+    EXPECT_EQ(LinuxCgroupRmdir(admin.get(), "/sys/fs/cgroup/race2"), 0);
+    EXPECT_EQ(LinuxCgroupRmdir(admin.get(), "/sys/fs/cgroup/race"), 0);
+}
+
+// ===========================================================================
+// rmdir and its sidecar reset are one step for mkdir and io.max writers
+// ===========================================================================
+struct RmdirRaceState
+{
+    duetos::core::Process* other_cpu = nullptr;
+    std::atomic<bool> go{false};
+    std::atomic<bool> done{false};
+    duetos::i64 mkdir_rc = -1;
+    duetos::i64 write_rc = -1;
+    bool inherited_old_rule = false;
+};
+RmdirRaceState g_rmdir_race;
+
+// CPU 0 is between "directory removed" and "sidecar cleared". Let CPU 1 run
+// there for a while; with the two steps serialized it cannot finish before
+// this returns, and without them it finishes at once.
+void RmdirMidpointLetsOtherCpuRun()
+{
+    g_rmdir_race.go.store(true);
+    for (int i = 0; i < 300 && !g_rmdir_race.done.load(); ++i)
+    {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+}
+
+void TestCgroupRmdirDoesNotClearSuccessorIoLimits()
+{
+    g_env.Reset();
+    CgroupInit();
+    CgroupFsResetMetadata(nullptr);
+    CgroupFsInit();
+    LinuxCgroupResetExtendedStateForTest();
+
+    auto admin = MakeHostProcess(20ULL, CapSetTrusted());
+    auto admin2 = MakeHostProcess(21ULL, CapSetTrusted());
+    EXPECT_EQ(LinuxCgroupMkdir(admin.get(), "/sys/fs/cgroup/x"), 0);
+    CgroupFsResolvedPath res{};
+    EXPECT_EQ(CgroupFsResolvePath(nullptr, "/x", &res), 0);
+    const u32 x_id = res.cgroup_id;
+    EXPECT_EQ(WriteFile(admin.get(), "/sys/fs/cgroup/x/io.max", "0:1 rbps=5\n"), 11);
+    LinuxCgroupIoRule rule{};
+    EXPECT_TRUE(LinuxCgroupGetIoRule(x_id, 0u, 1u, &rule));
+
+    g_rmdir_race.other_cpu = admin2.get();
+    g_rmdir_race.go.store(false);
+    g_rmdir_race.done.store(false);
+    std::thread cpu1(
+        []
+        {
+            while (!g_rmdir_race.go.load())
+            {
+                std::this_thread::yield();
+            }
+            Process* p = g_rmdir_race.other_cpu;
+            g_rmdir_race.mkdir_rc = LinuxCgroupMkdir(p, "/sys/fs/cgroup/y");
+            CgroupFsResolvedPath y{};
+            LinuxCgroupIoRule seen{};
+            g_rmdir_race.inherited_old_rule =
+                CgroupFsResolvePath(nullptr, "/y", &y) == 0 && LinuxCgroupGetIoRule(y.cgroup_id, 0u, 1u, &seen);
+            g_rmdir_race.write_rc = WriteFile(p, "/sys/fs/cgroup/y/io.max", "0:1 rbps=1000\n");
+            g_rmdir_race.done.store(true);
+        });
+    LinuxCgroupSetRmdirMidpointHookForTest(&RmdirMidpointLetsOtherCpuRun);
+    EXPECT_EQ(LinuxCgroupRmdir(admin.get(), "/sys/fs/cgroup/x"), 0);
+    LinuxCgroupSetRmdirMidpointHookForTest(nullptr);
+    cpu1.join();
+
+    EXPECT_EQ(g_rmdir_race.mkdir_rc, 0);
+    EXPECT_EQ(g_rmdir_race.write_rc, 14);
+    EXPECT_FALSE(g_rmdir_race.inherited_old_rule);
+    EXPECT_EQ(CgroupFsResolvePath(nullptr, "/y", &res), 0);
+    EXPECT_EQ(res.cgroup_id, x_id); // the freed slot is reused at once: that is the hazard
+    rule = LinuxCgroupIoRule{};
+    EXPECT_TRUE(LinuxCgroupGetIoRule(res.cgroup_id, 0u, 1u, &rule));
+    EXPECT_EQ(rule.rbps, 1000ULL);
+
+    // A failed rmdir (a child exists) keeps the cgroup's own rules.
+    EXPECT_EQ(LinuxCgroupMkdir(admin.get(), "/sys/fs/cgroup/y/child"), 0);
+    EXPECT_NE(LinuxCgroupRmdir(admin.get(), "/sys/fs/cgroup/y"), 0);
+    EXPECT_TRUE(LinuxCgroupGetIoRule(res.cgroup_id, 0u, 1u, &rule));
+    EXPECT_EQ(rule.rbps, 1000ULL);
+
+    // And an ordinary rmdir still clears them for the next owner of the slot.
+    EXPECT_EQ(LinuxCgroupRmdir(admin.get(), "/sys/fs/cgroup/y/child"), 0);
+    EXPECT_EQ(LinuxCgroupRmdir(admin.get(), "/sys/fs/cgroup/y"), 0);
+    EXPECT_EQ(LinuxCgroupMkdir(admin.get(), "/sys/fs/cgroup/z"), 0);
+    EXPECT_EQ(CgroupFsResolvePath(nullptr, "/z", &res), 0);
+    EXPECT_EQ(res.cgroup_id, x_id);
+    EXPECT_FALSE(LinuxCgroupGetIoRule(res.cgroup_id, 0u, 1u, &rule));
+    EXPECT_EQ(LinuxCgroupRmdir(admin.get(), "/sys/fs/cgroup/z"), 0);
+}
+
+// An io.max write is allowed for the cgroup the caller was checked against.
+// While the check looks the members up (no lock is held then), that cgroup is
+// removed and another one takes its name and its table slot.
+void TestCgroupIoMaxNeverReachesASuccessor()
+{
+    g_env.Reset();
+    CgroupInit();
+    CgroupFsResetMetadata(nullptr);
+    CgroupFsInit();
+    LinuxCgroupResetExtendedStateForTest();
+
+    auto admin = MakeHostProcess(20ULL, CapSetTrusted());
+    auto dev = MakeHostProcess(30ULL, CapSet{1ULL << static_cast<u32>(kCapDebug)});
+    auto weak = MakeHostProcess(31ULL, CapSetEmpty());
+    auto service = MakeHostProcess(32ULL, CapSetTrusted());
+
+    EXPECT_EQ(LinuxCgroupMkdir(admin.get(), "/sys/fs/cgroup/job"), 0);
+    CgroupFsResolvedPath res{};
+    EXPECT_EQ(CgroupFsResolvePath(nullptr, "/job", &res), 0);
+    const u32 slot = res.cgroup_id;
+    EXPECT_EQ(CgroupAttachPid(slot, 31u), CgroupStatus::Ok);
+
+    // Nothing changes underneath: the rule lands.
+    LinuxCgroupIoRule rule{};
+    EXPECT_EQ(WriteFile(dev.get(), "/sys/fs/cgroup/job/io.max", "0:1 rbps=7\n"), 11);
+    EXPECT_TRUE(LinuxCgroupGetIoRule(slot, 0u, 1u, &rule));
+
+    bool swapped = false;
+    g_env.during_lookup = [&]
+    {
+        LinuxCgroupOnProcessExit(31u);
+        const bool removed = LinuxCgroupRmdir(admin.get(), "/sys/fs/cgroup/job") == 0;
+        const bool made = LinuxCgroupMkdir(admin.get(), "/sys/fs/cgroup/job") == 0;
+        CgroupFsResolvedPath again{};
+        swapped = removed && made && CgroupFsResolvePath(nullptr, "/job", &again) == 0 && again.cgroup_id == slot &&
+                  CgroupAttachPid(slot, 32u) == CgroupStatus::Ok;
+    };
+    EXPECT_EQ(WriteFile(dev.get(), "/sys/fs/cgroup/job/io.max", "0:1 rbps=5\n"), kENOENT);
+    EXPECT_TRUE(swapped); // same name, same slot, and a service in it
+    EXPECT_FALSE(LinuxCgroupGetIoRule(slot, 0u, 1u, &rule));
+
+    // Asked again, the caller is refused for the service's sake.
+    EXPECT_EQ(WriteFile(dev.get(), "/sys/fs/cgroup/job/io.max", "0:1 rbps=5\n"), kEACCES);
+    LinuxCgroupOnProcessExit(32u);
+    EXPECT_EQ(LinuxCgroupRmdir(admin.get(), "/sys/fs/cgroup/job"), 0);
+}
+
+// ===========================================================================
+// Native / Win32 spawn: the child stays in its creator's cgroup
+// ===========================================================================
+void TestNativeSpawnStaysInCreatorCgroup()
+{
+    g_env.Reset();
+    CgroupInit();
+    CgroupFsResetMetadata(nullptr);
+    CgroupFsInit();
+    LinuxCgroupResetExtendedStateForTest();
+
+    auto admin = MakeHostProcess(20ULL, CapSetTrusted());
+    EXPECT_EQ(LinuxCgroupMkdir(admin.get(), "/sys/fs/cgroup/box"), 0);
+    CgroupFsResolvedPath res{};
+    EXPECT_EQ(CgroupFsResolvePath(nullptr, "/box", &res), 0);
+    const u32 box = res.cgroup_id;
+
+    auto parent = MakeHostProcess(10ULL, CapSetEmpty());
+    EXPECT_EQ(CgroupAttachPid(box, 10u), CgroupStatus::Ok);
+    g_env.current_proc = parent.get();
+
+    // pids.max = 1 is full with the parent: refused before any image is
+    // loaded, and refused again at the publishing step.
+    EXPECT_EQ(CgroupSetPidsMax(box, 1u), CgroupStatus::Ok);
+    EXPECT_FALSE(HostSpawnAdmitted());
+    auto refused = MakeHostProcess(11ULL, CapSetEmpty());
+    const u64 rejects_before = CgroupGetStats().pids_limit_rejects;
+    EXPECT_FALSE(HostSpawnTail(refused.get()).created);
+    EXPECT_EQ(CgroupGetStats().pids_limit_rejects, rejects_before + 1ULL);
+    EXPECT_EQ(g_env.tasks_published, 0u);
+    EXPECT_EQ(g_env.process_ref_balance, -1); // the creator's reference is consumed, as on any failed spawn
+    EXPECT_EQ(PidsCurrentOf(box), 1u);
+    EXPECT_EQ(CgroupLookupPid(11u), kCgroupInvalidId);
+
+    // One past: pids.max = 2 takes exactly one child, not two.
+    g_env.process_ref_balance = 0;
+    EXPECT_EQ(CgroupSetPidsMax(box, 2u), CgroupStatus::Ok);
+    EXPECT_TRUE(HostSpawnAdmitted());
+    auto child = MakeHostProcess(12ULL, CapSetEmpty());
+    EXPECT_TRUE(HostSpawnTail(child.get()).created);
+    EXPECT_EQ(g_env.tasks_published, 1u);
+    EXPECT_EQ(g_env.process_ref_balance, 0);
+    EXPECT_EQ(CgroupLookupPid(12u), box);
+    EXPECT_EQ(PidsCurrentOf(box), 2u);
+    EXPECT_FALSE(HostSpawnAdmitted());
+    auto second = MakeHostProcess(13ULL, CapSetEmpty());
+    EXPECT_FALSE(HostSpawnTail(second.get()).created);
+    EXPECT_EQ(CgroupLookupPid(13u), kCgroupInvalidId);
+    EXPECT_EQ(PidsCurrentOf(box), 2u);
+
+    // The grandchild is inside too: the child is the creator now.
+    EXPECT_EQ(CgroupSetPidsMax(box, kCgroupUnlimitedPids), CgroupStatus::Ok);
+    g_env.current_proc = child.get();
+    auto grandchild = MakeHostProcess(14ULL, CapSetEmpty());
+    EXPECT_TRUE(HostSpawnTail(grandchild.get()).created);
+    EXPECT_EQ(CgroupLookupPid(14u), box);
+    EXPECT_EQ(PidsCurrentOf(box), 3u);
+
+    // A task that cannot be created leaves no row and no count behind.
+    g_env.fail_task_create = true;
+    auto unlucky = MakeHostProcess(15ULL, CapSetEmpty());
+    EXPECT_FALSE(HostSpawnTail(unlucky.get()).created);
+    EXPECT_EQ(CgroupLookupPid(15u), kCgroupInvalidId);
+    EXPECT_EQ(PidsCurrentOf(box), 3u);
+    g_env.fail_task_create = false;
+
+    // A creator outside every cgroup, and a kernel thread (no process), place
+    // nothing and are never refused.
+    auto loose = MakeHostProcess(30ULL, CapSetEmpty());
+    g_env.current_proc = loose.get();
+    EXPECT_TRUE(HostSpawnAdmitted());
+    auto loose_child = MakeHostProcess(31ULL, CapSetEmpty());
+    EXPECT_TRUE(HostSpawnTail(loose_child.get()).created);
+    EXPECT_EQ(CgroupLookupPid(31u), kCgroupInvalidId);
+    g_env.current_proc = nullptr;
+    EXPECT_TRUE(HostSpawnAdmitted());
+    auto boot_child = MakeHostProcess(32ULL, CapSetEmpty());
+    EXPECT_TRUE(HostSpawnTail(boot_child.get()).created);
+    EXPECT_EQ(CgroupLookupPid(32u), kCgroupInvalidId);
+    EXPECT_EQ(PidsCurrentOf(box), 3u);
+
+    // Exit of the spawned processes empties the cgroup again.
+    LinuxCgroupOnProcessExit(14u);
+    LinuxCgroupOnProcessExit(12u);
+    LinuxCgroupOnProcessExit(10u);
+    EXPECT_EQ(PidsCurrentOf(box), 0u);
+    EXPECT_EQ(LinuxCgroupRmdir(admin.get(), "/sys/fs/cgroup/box"), 0);
+}
+
+// ===========================================================================
 // 5. Boot & Host Self-Test Hook (`CgroupLinuxSelfTest`)
 // ===========================================================================
 void TestCgroupLinuxSelfTest()
@@ -1649,6 +2027,10 @@ int main()
     TestThreadChargeExitFastPath();
     TestCgroupMemoryMaxEnforcementAndReconcile();
     TestCgroupIoMaxWindowEnforcement();
+    TestCgroupProcsAttachRacesProcessExit();
+    TestCgroupRmdirDoesNotClearSuccessorIoLimits();
+    TestCgroupIoMaxNeverReachesASuccessor();
+    TestNativeSpawnStaysInCreatorCgroup();
     TestCgroupLinuxSelfTest();
     return duetos_host_test::finish_main("test_linux_cgroup_rt_wave22");
 }

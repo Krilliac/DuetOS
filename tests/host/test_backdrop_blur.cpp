@@ -14,6 +14,11 @@
 #include "drivers/video/blend_math.h"
 #include "host_test_helper.h"
 
+#include <algorithm>
+#include <chrono>
+#include <cstdio>
+#include <vector>
+
 namespace
 {
 
@@ -27,6 +32,7 @@ using duetos::drivers::video::BackdropBlurAndTintRect;
 using duetos::drivers::video::BackdropBlurClipRect;
 using duetos::drivers::video::BackdropBlurDivRound;
 using duetos::drivers::video::BackdropBlurRectResult;
+using duetos::drivers::video::BackdropBlurStripWidth;
 using duetos::drivers::video::BlendOver;
 using duetos::drivers::video::BlendOverArgb;
 using duetos::drivers::video::CaptureRoundedCornerUnderlay;
@@ -37,6 +43,8 @@ using duetos::drivers::video::ClipRectToBoundsU32;
 using duetos::drivers::video::ClipSegmentToRectI64;
 using duetos::drivers::video::ComputeAuroraTitlebarButtonVisual;
 using duetos::drivers::video::ComputeTimerIntervalTicks;
+using duetos::drivers::video::kBackdropBlurMaxLine;
+using duetos::drivers::video::kBackdropBlurMaxPasses;
 using duetos::drivers::video::kBackdropBlurMaxRadius;
 using duetos::drivers::video::kCornerUnderlayMaxPixels;
 using duetos::drivers::video::kCornerUnderlayMaxRadius;
@@ -604,6 +612,214 @@ void TestAudit2CompositorHardening()
     }
 }
 
+// One line of the box blur the way both passes worked before the vertical one
+// was turned into a row sweep: `step` is 1 for a row and the pitch for a
+// column. The oracle for the differential test and the bench's baseline.
+void OldBlurLine(u32* line, u64 step, u32 n, u32 r, u32 tint_argb, u32* scratch)
+{
+    const u32 d = 2u * r + 1u;
+    const u32 half = d / 2u;
+    const u64 recip = ((1ULL << 24) + d - 1ULL) / d;
+    const u8 tint_a = static_cast<u8>(tint_argb >> 24);
+    u32 sr = ((line[0] >> 16) & 0xFFu) * (r + 1u);
+    u32 sg = ((line[0] >> 8) & 0xFFu) * (r + 1u);
+    u32 sb = (line[0] & 0xFFu) * (r + 1u);
+    for (u32 k = 1u; k <= r; ++k)
+    {
+        const u32 pk = line[static_cast<u64>((k < n) ? k : (n - 1u)) * step];
+        sr += (pk >> 16) & 0xFFu;
+        sg += (pk >> 8) & 0xFFu;
+        sb += pk & 0xFFu;
+    }
+    for (u32 i = 0u; i < n; ++i)
+    {
+        const u32 out_r = static_cast<u32>((static_cast<u64>(sr + half) * recip) >> 24);
+        const u32 out_g = static_cast<u32>((static_cast<u64>(sg + half) * recip) >> 24);
+        const u32 out_b = static_cast<u32>((static_cast<u64>(sb + half) * recip) >> 24);
+        u32 px = (out_r << 16) | (out_g << 8) | out_b;
+        if (tint_a != 0u)
+        {
+            px = BlendOver(px, tint_argb & 0x00FFFFFFu, tint_a);
+        }
+        scratch[i] = px;
+        const u32 p_rem = line[static_cast<u64>((i >= r) ? (i - r) : 0u) * step];
+        const u32 p_add = line[static_cast<u64>((i + r + 1u < n) ? (i + r + 1u) : (n - 1u)) * step];
+        sr = sr + ((p_add >> 16) & 0xFFu) - ((p_rem >> 16) & 0xFFu);
+        sg = sg + ((p_add >> 8) & 0xFFu) - ((p_rem >> 8) & 0xFFu);
+        sb = sb + (p_add & 0xFFu) - (p_rem & 0xFFu);
+    }
+    for (u32 i = 0u; i < n; ++i)
+    {
+        line[static_cast<u64>(i) * step] = scratch[i];
+    }
+}
+
+void OldBlur(u32* roi, u64 pitch, u32 w, u32 h, u32 r, u32 passes, u32 tint_argb, u32* scratch)
+{
+    for (u32 pass = 0u; pass < passes; ++pass)
+    {
+        for (u32 y = 0u; y < h; ++y)
+        {
+            OldBlurLine(roi + static_cast<u64>(y) * pitch, 1u, w, r, 0u, scratch);
+        }
+        for (u32 x = 0u; x < w; ++x)
+        {
+            OldBlurLine(roi + x, pitch, h, r, (pass + 1u == passes) ? tint_argb : 0u, scratch);
+        }
+    }
+}
+
+std::vector<u32> NoiseSurface(u32 pitch, u32 h, u32 seed)
+{
+    std::vector<u32> px(static_cast<std::size_t>(pitch) * h);
+    u32 v = seed * 2654435761u + 1u;
+    for (u32& p : px)
+    {
+        v ^= v << 13;
+        v ^= v >> 17;
+        v ^= v << 5;
+        // Every fourth pixel at an extreme, so the sums reach their limits.
+        p = ((v & 3u) == 0u) ? ((v & 4u) ? 0x00FFFFFFu : 0u) : (v & 0x00FFFFFFu);
+    }
+    return px;
+}
+
+void TestRowSweepMatchesColumnWalk()
+{
+    struct Roi
+    {
+        u32 x, y, w, h;
+    };
+    constexpr u32 kW = 301u;
+    constexpr u32 kH = 67u;
+    constexpr u32 kPitch = 320u;
+    // Odd sizes, one-pixel edges, wider than one strip, and rects that reach
+    // past the right and the bottom edge.
+    const Roi rois[] = {
+        {0u, 0u, kW, kH},     {3u, 5u, 1u, 1u},
+        {7u, 2u, 1u, 40u},    {11u, 9u, 33u, 1u},
+        {5u, 4u, 2u, 17u},    {13u, 1u, 17u, 18u},
+        {1u, 3u, 257u, 9u},   {270u, 50u, 100u, 100u},
+        {299u, 0u, 9u, 500u}, {0u, 66u, 0xFFFFFFFFu, 0xFFFFFFFFu},
+    };
+    // 19 pixels is the least a radius of 16 can work with (one column).
+    const std::size_t scratch_sizes[] = {kBackdropBlurMaxLine, 301u, kBackdropBlurMaxRadius + 3u};
+    const u32 tints[] = {0u, 0xA80E141Du};
+    std::vector<u32> ref_scratch(kBackdropBlurMaxLine);
+    u32 compared = 0u;
+    u32 refused = 0u;
+    u32 seed = 1u;
+    for (u32 r = 0u; r <= kBackdropBlurMaxRadius; ++r)
+    {
+        for (u32 passes = 1u; passes <= kBackdropBlurMaxPasses; ++passes)
+        {
+            for (const Roi& roi : rois)
+            {
+                const u32 cw = std::min(roi.w, kW - roi.x);
+                const u32 ch = std::min(roi.h, kH - roi.y);
+                for (const std::size_t scratch_len : scratch_sizes)
+                {
+                    if (cw > scratch_len)
+                    {
+                        continue;
+                    }
+                    const u32 tint = tints[seed & 1u];
+                    const std::vector<u32> src = NoiseSurface(kPitch, kH, seed++);
+                    std::vector<u32> want = src;
+                    std::vector<u32> got = src;
+                    std::vector<u32> scratch(scratch_len); // exact size, ASan guards the ends
+                    // The engines may blur a whole column at once, so the
+                    // scratch must hold the longer side: a taller rect is
+                    // refused and left as it was.
+                    const bool fits = (r == 0u) || (ch <= scratch_len);
+                    if (fits && r != 0u)
+                    {
+                        OldBlur(want.data() + static_cast<u64>(roi.y) * kPitch + roi.x, kPitch, cw, ch, r, passes, tint,
+                                ref_scratch.data());
+                    }
+                    else if (fits && tint != 0u)
+                    {
+                        for (u32 y = 0u; y < ch; ++y)
+                        {
+                            for (u32 x = 0u; x < cw; ++x)
+                            {
+                                u32& p = want[static_cast<u64>(roi.y + y) * kPitch + roi.x + x];
+                                p = BlendOver(p, tint & 0x00FFFFFFu, static_cast<u8>(tint >> 24));
+                            }
+                        }
+                    }
+                    const BackdropBlurRectResult res =
+                        BackdropBlurAndTintRect(got.data(), kW, kH, kPitch, roi.x, roi.y, roi.w, roi.h, r, passes, tint,
+                                                scratch.data(), scratch.size());
+                    EXPECT_EQ(res.applied, fits && (r != 0u || tint != 0u));
+                    EXPECT_TRUE(got == want);
+                    refused += fits ? 0u : 1u;
+                    ++compared;
+                }
+            }
+        }
+    }
+    EXPECT_TRUE(compared > 1000u);
+    EXPECT_EQ(refused, 96u); // the two tall rects with the 19 pixel scratch, 16 radii, 3 pass counts
+
+    // Too little scratch for a single column: refused, nothing written.
+    std::vector<u32> px = NoiseSurface(kPitch, kH, 77u);
+    const std::vector<u32> before = px;
+    std::vector<u32> tiny(kBackdropBlurMaxRadius + 2u);
+    EXPECT_FALSE(
+        BackdropBlurAndTintRect(px.data(), kW, kH, kPitch, 0u, 0u, 1u, 40u, 16u, 1u, 0u, tiny.data(), tiny.size())
+            .applied);
+    EXPECT_TRUE(px == before);
+    EXPECT_EQ(BackdropBlurStripWidth(kBackdropBlurMaxLine, 16u), 208u);
+    EXPECT_EQ(BackdropBlurStripWidth(kBackdropBlurMaxLine, 5u), 256u);
+}
+
+// Prints ns per pixel for one vertical pass, old walk against row sweep.
+// Reported, not asserted: a loaded build machine must not fail the test.
+void BenchVerticalPass()
+{
+    struct Size
+    {
+        u32 w, h;
+    };
+    const Size sizes[] = {{1280u, 48u}, {900u, 600u}, {1280u, 800u}};
+    constexpr u32 kPitch = 1280u;
+    constexpr u32 kRadius = 5u;
+    std::vector<u32> scratch(kBackdropBlurMaxLine);
+    for (const Size& size : sizes)
+    {
+        std::vector<u32> px = NoiseSurface(kPitch, size.h, 5u);
+        const u32 strip = BackdropBlurStripWidth(scratch.size(), kRadius);
+        double best[2] = {1e18, 1e18};
+        for (u32 round = 0u; round < 7u; ++round)
+        {
+            for (u32 which = 0u; which < 2u; ++which)
+            {
+                const auto t0 = std::chrono::steady_clock::now();
+                if (which == 0u)
+                {
+                    for (u32 x = 0u; x < size.w; ++x)
+                    {
+                        OldBlurLine(px.data() + x, kPitch, size.h, kRadius, 0u, scratch.data());
+                    }
+                }
+                else
+                {
+                    for (u32 x = 0u; x < size.w; x += strip)
+                    {
+                        duetos::drivers::video::BackdropBlurColumns(px.data() + x, kPitch, std::min(strip, size.w - x),
+                                                                    size.h, kRadius, 0u, u8{0}, scratch.data());
+                    }
+                }
+                const std::chrono::duration<double, std::nano> dt = std::chrono::steady_clock::now() - t0;
+                best[which] = std::min(best[which], dt.count() / (static_cast<double>(size.w) * size.h));
+            }
+        }
+        std::printf("[blur-bench] vertical pass %ux%u r=%u: column walk %.2f ns/px, row sweep %.2f ns/px, %.1fx\n",
+                    size.w, size.h, kRadius, best[0], best[1], best[0] / best[1]);
+    }
+}
+
 } // namespace
 
 int main()
@@ -617,6 +833,8 @@ int main()
     TestRoundedCornerUnderlayPreservation();
     TestAuroraTitlebarButtonHoverStates();
     TestAudit2CompositorHardening();
+    TestRowSweepMatchesColumnWalk();
+    BenchVerticalPass();
 
     return ::duetos_host_test::finish_main(__FILE__);
 }

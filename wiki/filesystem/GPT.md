@@ -91,8 +91,8 @@ them. Host test: `tests/host/test_mbr_partition_views_rofs.cpp`.
   `tests/host/test_gpt_reattach_reprobe_w3u_c1.cpp`.
 - **Installer orchestration shipped** (see
   `kernel/fs/installer.{h,cpp}` +
-  `kernel/shell/shell_storage.cpp::CmdInstall`). The
-  `install <handle> INSTALL` shell command lays down a 3-partition
+  `kernel/shell/shell_install.cpp::CmdInstall`). The
+  `install` shell command lays down a 3-partition
   layout (ESP, system, crash-dump) backed by `GptInitDiskForGeneration`,
   formats ESP + system with `Fat32Format`, and mounts the result.
   Crash-dump partition uses `kDuetCrashDumpTypeGuid` so the

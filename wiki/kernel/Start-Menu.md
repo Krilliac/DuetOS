@@ -269,6 +269,8 @@ power section here. The dispatch handler is `DispatchMenuAction` in
 In the Duet Aero and Duet Aero Light themes START opens
 [`aero_start_menu.cpp`](../../kernel/drivers/video/aero_start_menu.cpp).
 Its `Lock` button does not lock: it calls `LoginDesktopLogout`, so the
-session **ends** and unsaved desktop state is lost. A session that was
+session **ends** and unsaved desktop state is lost. Programs keep running
+for the same account ([Programs at a user
+switch](../security/Auth-and-Login.md#programs-at-a-user-switch)). A session that was
 not opened at the local console (COM1, drsh) is not ended: the call is
 refused and the screen stays unlocked.

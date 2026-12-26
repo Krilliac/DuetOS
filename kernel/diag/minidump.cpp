@@ -107,6 +107,7 @@ constinit u8 g_rip_scratch[4096] = {};
 // panic-safe try-lock snapshot so the module stream never reads
 // dll_images[] while a sibling thread's LoadLibrary is rewriting it.
 constinit ::duetos::core::DllImage g_module_snapshot[kMaxModulesEmitted] = {};
+constinit ::duetos::core::DllImageName g_module_names[kMaxModulesEmitted] = {};
 
 // Serialises dump bytes into g_buf. The write position is private to each
 // Cursor (not a shared global), and every store is bounds-checked against
@@ -676,7 +677,8 @@ u64 BuildMinidumpInto(const ContextRegs& regs, u32 exception_code)
     if (auto* proc = duetos::core::CurrentProcess(); proc != nullptr)
     {
         u64 limit = 0;
-        if (!::duetos::core::ProcessTrySnapshotDllImagesForPanic(proc, g_module_snapshot, kMaxModulesEmitted, &limit))
+        if (!::duetos::core::ProcessTrySnapshotDllImagesForPanic(proc, g_module_snapshot, g_module_names,
+                                                                 kMaxModulesEmitted, &limit))
         {
             arch::SerialWrite("[minidump] module list omitted: DLL ledger busy\n");
             limit = 0;
@@ -684,10 +686,10 @@ u64 BuildMinidumpInto(const ContextRegs& regs, u32 exception_code)
         for (u64 i = 0; i < limit; ++i)
         {
             const auto& dll = g_module_snapshot[i];
-            const char* name = dll.has_exports ? duetos::core::PeExportsDllName(dll.exports) : nullptr;
+            const char* name = g_module_names[i].text;
             mods[mod_count].base = dll.base_va;
             mods[mod_count].size = static_cast<u32>(dll.size);
-            mods[mod_count].name_rva = WriteString(c, name != nullptr ? name : "<unnamed>");
+            mods[mod_count].name_rva = WriteString(c, name[0] != '\0' ? name : "<unnamed>");
             ++mod_count;
         }
     }
@@ -810,9 +812,9 @@ bool MinidumpReadClaim()
 } // namespace
 
 // Persist the freshly-built minidump bytes to the reserved
-// crash-dump LBA region. NVMe is the preferred backend; AHCI is
-// the fallback when no NVMe namespace is online (real-hardware
-// SATA-only boxes, QEMU configs without -device nvme). Best-
+// crash-dump LBA region, on the disk that has one: NVMe first,
+// else AHCI. A disk without the partition belongs to somebody
+// else (or is a scratch image) and is never written. Best-
 // effort — failure is logged on serial but doesn't block the
 // panic flow. Called inline after the debugcon emit so an
 // operator who only has access to the disk image still recovers
@@ -820,9 +822,15 @@ bool MinidumpReadClaim()
 void PersistToDisk(u64 bytes)
 {
     namespace stor = duetos::drivers::storage;
-    if (stor::NvmeAvailable())
+    const bool have_nvme = stor::NvmeAvailable();
+    const bool have_ahci = stor::AhciAvailable();
+    if (!have_nvme && !have_ahci)
     {
-        const u64 lba = stor::NvmeDumpReservedLba();
+        arch::SerialWrite("[minidump] no NVMe / AHCI backend; disk persist skipped\n");
+        return;
+    }
+    if (const u64 lba = have_nvme ? stor::NvmeDumpReservedLba() : 0; lba != 0)
+    {
         arch::SerialWrite("[minidump] persisting to NVMe reserved LBA=");
         arch::SerialWriteHex(lba);
         arch::SerialWrite(" sectors=");
@@ -857,9 +865,8 @@ void PersistToDisk(u64 bytes)
         ::duetos::diag::FixJournalPanicWriteToNvme();
         return;
     }
-    if (stor::AhciAvailable())
+    if (const u64 lba = have_ahci ? stor::AhciDumpReservedLba() : 0; lba != 0)
     {
-        const u64 lba = stor::AhciDumpReservedLba();
         arch::SerialWrite("[minidump] persisting to AHCI reserved LBA=");
         arch::SerialWriteHex(lba);
         arch::SerialWrite(" sectors=");
@@ -884,7 +891,7 @@ void PersistToDisk(u64 bytes)
         }
         return;
     }
-    arch::SerialWrite("[minidump] no NVMe / AHCI backend; disk persist skipped\n");
+    arch::SerialWrite("[minidump] disk persist SKIPPED (no DuetOS crash-dump partition)\n");
 }
 
 void EmitMinidump(u64 rip, u64 rsp, u64 rbp, u32 exception_code)
