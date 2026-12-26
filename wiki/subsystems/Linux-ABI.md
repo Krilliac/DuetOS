@@ -111,16 +111,24 @@ the `/dev/tty` path with and without it.
 - Sending a socket with more than 4 levels of sockets queued below it fails with `-ETOOMANYREFS`, as in Linux. The payload is not sent.
 Host test: `test_linux_scm_rights_lifetime`.
 
+**Waits that a signal ends** (`LinuxWaitOnObject`, `signal_deliver.cpp`). `wait4`, `waitid`, a futex wait, `semop`, `semtimedop`, `msgsnd`, `msgrcv` and the mq calls sleep on the queue of their object. A caught signal, a due alarm or a kill ends the sleep with `-EINTR`.
+- Before it sleeps, the thread registers the queue and its event sequence with its process (`ProcessLinuxSignalWaitRegister`) and then looks for a pending signal. Every published signal moves the registered sequences and wakes those queues. A signal is therefore seen by that look, by the sequence check under the scheduler lock, or by the wake; none falls between the check and the sleep.
+- The object comes first: a child that exited before its `SIGCHLD` is returned, not `-EINTR`.
+- `pipe`, `eventfd`, `timerfd` and `inotify` reads still end only by a kill.
+
+Host test: `test_linux_wait_signals`. Boot test: `synproc` `wait-signal`.
+
 **Receive flags** (`RecvToUser`, `syscall_socket.cpp`; the same for `recvfrom`, `recvmsg` and `recvmmsg`).
 - `MSG_PEEK` copies and leaves the data queued. On a stream it shows everything queued, up to the length asked for.
 - `MSG_WAITALL` on a stream returns early only at end of stream, on an error, a receive timeout or a caught signal, and then with the bytes so far. A caught signal ends a sleeping receive (also `read` on a socket) at once: with the bytes so far, or `-EINTR` when there are none.
-- `SA_RESTART`: the dispatcher runs `read`, `readv`, `recvfrom` and `recvmsg` again after the handler, unless the socket has `SO_RCVTIMEO` (`LinuxPendingSignalRestarts`).
+- `accept` and `accept4` sleep the same way: a caught signal or a kill ends the wait with `-EINTR`, `SO_RCVTIMEO` with `-EAGAIN`.
+- Restart after a signal (`SyscallRestartRule`, `LinuxRestart`): a signal for the process ends the sleep of every thread that does not block it, and one thread runs the handler. The delivery decides, with the signal the thread really claimed. No handler here: `read`, `readv`, `recvfrom`, `recvmsg`, `accept`, `accept4`, `wait4`, `waitid`, a futex wait without a timeout, `mq_timedsend`, `mq_timedreceive`, `semop`, `msgsnd` and `msgrcv` run again. A handler with `SA_RESTART`: the same calls without the last three. A socket with `SO_RCVTIMEO`, a timed futex wait and `semtimedop` are never restarted, because their relative time would start again; there a sibling's signal still gives `-EINTR`.
 - `SO_RCVTIMEO` ends a wait with `-EAGAIN`.
 - `MSG_TRUNC` returns the real datagram length. On TCP it discards the bytes instead of storing them, as in `tcp(7)`.
 - `recvmsg` always writes `msg_controllen` and `msg_flags`: `MSG_TRUNC` for a cut datagram, `MSG_CTRUNC` when the control buffer or the fd table had no room for every descriptor. Those that fit are delivered; the rest are closed.
 - `MSG_OOB` gives `-EOPNOTSUPP`. `MSG_ERRQUEUE` gives `-EAGAIN`, because nothing is ever queued there. Other flags are ignored.
 
-Known gaps (`GAP:` markers): `MSG_PEEK | MSG_WAITALL` does not wait for more than what is queued, `SO_RCVTIMEO` bounds each wait of a `MSG_WAITALL` call and not the whole call, a peek does not show queued `SCM_RIGHTS` descriptors (they arrive with the consuming receive), and `SA_RESTART` restarts no other call. Host tests: `test_linux_recv_flags`, `test_linux_signal_frame_from_rsp` (restart decision). Boot tests: `synproc` `recv-flags` and `recv-signal`.
+Known gaps (`GAP:` markers): `MSG_PEEK | MSG_WAITALL` does not wait for more than what is queued, `SO_RCVTIMEO` bounds each wait of a `MSG_WAITALL` call and not the whole call, a peek does not show queued `SCM_RIGHTS` descriptors (they arrive with the consuming receive), and no other call is restarted. Host tests: `test_linux_recv_flags`, `test_linux_signal_frame_from_rsp` (restart decision). Boot tests: `synproc` `recv-flags` and `recv-signal`.
 
 **Path policy.** `readlink` / `readlinkat` narrow `bufsiz` to 32-bit signed `int` (matching Linux `do_readlinkat`), reject `<= 0` with `-EINVAL` before copying the path or resolving `dirfd`, and bound the copy by the narrowed count; reading a real filesystem symlink needs `kCapFsRead` (non-symlinks return `-EINVAL` regardless of caps so glibc `realpath` works capless; a capless caller also gets `-EINVAL` for missing paths without probing the backing store); the process's own virtual links (`/proc/self`, `/proc/self/exe`, `/proc/self/fd/N`, `/dev/std*`) do not need `kCapFsRead`. `chdir` resolves its argument the way `open` does, stats it through the same `kCapFsRead` gate (`-ENOENT` / `-ENOTDIR` / `-EACCES`; `chdir("/")` is ungated), and stores the canonical absolute path. `openat2` checks every field of `struct open_how`:
 - `size < 24` gives `-EINVAL`; `size > 4096`, or any nonzero byte past byte 24, gives `-E2BIG`.

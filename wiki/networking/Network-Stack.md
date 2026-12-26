@@ -630,11 +630,12 @@ throughput display.
   report ENETDOWN / ECONNREFUSED instead of EISCONN (GAP). `SocketConnectV6` runs
   `tcp::ConnectV6` for non-loopback peers (GAP: the bound IPv6 address does
   not pin the source; IPv6 uses the first bound NIC because there is no IPv6
-  route table). Blocking `accept()` on a dual-stack listener with both
-  halves live parks on `SocketPollWaitQueue()` with a `SocketPollSequence()`
-  check, woken after `g_tcb_lock` release by `tcp::SetAcceptWakeCallback`
-  (`SocketNotifyActivity`) whenever either an IPv4 or IPv6 child hits
-  `ESTABLISHED`. DRSH writes are non-blocking, so a zero-window peer is
+  route table). A blocking `accept()` parks on `SocketPollWaitQueue()` with a
+  `SocketPollSequence()` check: a loopback client, a listener that closes, and
+  (after `g_tcb_lock` release, through `tcp::SetAcceptWakeCallback`) an IPv4 or
+  IPv6 child that hits `ESTABLISHED` all move the sequence before they wake. A
+  blocking datagram receive parks on its socket's `read_wq` with `read_seq`
+  the same way. A kill ends both with -4 (`tests/host/test_tcp_stream_wait.cpp`). DRSH writes are non-blocking, so a zero-window peer is
   cut off after `kWriteStallMaxTicks`. Tests:
   `tests/host/test_net_socket_w3u_d2.cpp`,
   `tests/host/test_security_pentest_hardening.cpp`.

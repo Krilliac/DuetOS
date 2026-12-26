@@ -1819,6 +1819,18 @@ struct Process
     // every reader after pushing a pending bit so a blocked
     // signalfd read (post-engine) immediately returns.
     sched::WaitQueue linux_signal_wq;
+    // Threads asleep on another object's queue (a child event, a futex, an IPC
+    // queue) in a wait that a caught signal ends. Publishing a signal moves the
+    // sequence of each such wait and wakes its queue; see
+    // ProcessLinuxSignalWaitRegister. The nodes live on the sleepers' stacks.
+    struct LinuxSignalWait
+    {
+        sched::WaitQueue* wq;
+        u64* sequence;
+        LinuxSignalWait* next;
+    };
+    sync::SpinLock linux_signal_waits_lock;
+    LinuxSignalWait* linux_signal_waits;
 
     // ITIMER_REAL state — backs alarm(2), setitimer(2),
     // getitimer(2). `linux_alarm_deadline_ns` is the absolute
@@ -2570,15 +2582,6 @@ bool ProcessCommitLinuxChildClaim(Process* parent, u64 claim_token);
 /// Release a claimed Reaping child row back to Exited (for EFAULT recovery or
 /// WNOWAIT non-consuming peek) and wake blocked waiters.
 bool ProcessAbortLinuxChildClaim(Process* parent, u64 claim_token);
-
-/// Block only if the parent's atomic child-event sequence still equals the
-/// value returned with `Pending`. The result distinguishes cancellation from
-/// an ordinary wake/sequence race so Linux wait4/waitid can unwind with
-/// -EINTR. At the saturating terminal sequence value this degrades to a
-/// one-tick cancellable wait, guaranteeing a rescan without wrapping or an
-/// indefinite lost wake.
-sched::WaitQueueBlockResult ProcessWaitForLinuxChildEvent(Process* parent, u64 observed_sequence);
-
 // Pointer-sized Win32 ingress/egress word. PE32 callers own four-byte cells;
 // native/PE32+ callers own eight-byte cells. Keeping this decision at the
 // Process boundary prevents individual syscall handlers from accidentally
@@ -2871,6 +2874,15 @@ u64 ProcessLinuxSignalEventSequenceSnapshot(const Process* process);
 /// Publish a non-bitmap signalfd predicate change (for example a mask update)
 /// and wake readers. The sequence saturates instead of wrapping.
 void ProcessLinuxSignalNotifyWaiters(Process* process);
+
+/// Announce that the calling thread is about to sleep on `wait->wq`, checked
+/// against `*wait->sequence`, and that a signal to `process` must end the sleep.
+/// Order for the caller: register, look for a pending signal, sleep, unregister.
+/// A signal published before the registration is seen by that look; one published
+/// after it finds the node, moves the sequence and wakes the queue. `*wait` and
+/// the queue stay valid until the unregister, which must follow on every path.
+void ProcessLinuxSignalWaitRegister(Process* process, Process::LinuxSignalWait* wait);
+void ProcessLinuxSignalWaitUnregister(Process* process, Process::LinuxSignalWait* wait);
 
 /// Block only while the stable signal publication sequence is unchanged.
 /// Cancellation remains distinguishable so signalfd read can return -EINTR.

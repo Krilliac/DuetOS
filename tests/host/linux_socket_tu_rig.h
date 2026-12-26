@@ -65,6 +65,7 @@ inline u32 OfdsInUse()
 
 inline u32 g_ofd_status[65];
 inline std::atomic<bool> g_signal_pending; // a caught signal waits for the calling thread
+inline std::atomic<bool> g_killed;         // the calling thread is being killed: its waits are cancelled
 inline std::atomic<bool> g_wake_only;      // a timed wait ends only by its event; one that never comes fails after 2 s
 inline std::atomic<u32> g_parked;          // timed waits running now
 inline std::atomic<u64> g_refcount_reads;  // KObjectRefcount calls: the search for unreachable queues makes them
@@ -317,6 +318,8 @@ u64 SchedNowTicks()
 WaitQueueBlockResult WaitQueueBlockIfSequenceUnchangedTimeoutCancellable(WaitQueue*, const u64* sequence, u64 observed,
                                                                          u64 ticks)
 {
+    if (linux_socket_rig::g_killed)
+        return WaitQueueBlockResult::Cancelled;
     const bool wake_only = linux_socket_rig::g_wake_only;
     const u64 end = SchedNowTicks() + (wake_only ? 2000 : ticks);
     auto result = WaitQueueBlockResult::TimedOut;

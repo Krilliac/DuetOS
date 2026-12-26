@@ -26,10 +26,14 @@ enum
     kSysNanosleep = 35,
     kSysSetitimer = 38,
     kSysGetpid = 39,
+    kSysSocket = 41,
+    kSysAccept = 43,
     kSysSendto = 44,
     kSysRecvfrom = 45,
     kSysSendmsg = 46,
     kSysRecvmsg = 47,
+    kSysBind = 49,
+    kSysListen = 50,
     kSysSocketpair = 53,
     kSysFork = 57,
     kSysExit = 60,
@@ -454,6 +458,59 @@ static int recv_signal_probe(void)
     return join_child(pid) == 0 ? 0 : 9;
 }
 
+// The same for wait4, a futex and accept(). A signal without a handler ends the
+// process in the middle of its accept().
+static int wait_signal_probe(void)
+{
+    enum
+    {
+        kSigAlrm = 14,
+        kSaRestart = 0x10000000,
+        kFutexWaitPrivate = 0x80,
+    };
+    struct
+    {
+        unsigned short family, port_be;
+        unsigned char addr[4];
+        u64 zero;
+    } local = {2 /*AF_INET*/, 0x611e /*7777*/, {127, 0, 0, 1}, 0};
+    u32 word = 0;
+    int status = 0;
+    const i64 listener = sc4(kSysSocket, 2, 1 /*SOCK_STREAM*/, 0, 0);
+    if (listener < 0 || sc4(kSysBind, (u64)listener, (u64)&local, 16, 0) != 0 ||
+        sc4(kSysListen, (u64)listener, 1, 0, 0) != 0)
+        return 1;
+    i64 pid = sc1(kSysFork, 0);
+    if (pid == 0)
+    {
+        alarm_in_50_ms();
+        (void)sc4(kSysAccept, (u64)listener, 0, 0, 0);
+        die(1);
+    }
+    if (pid < 0 || sc4(kSysWait4, (u64)pid, (u64)&status, 0, 0) != pid || status != kSigAlrm)
+        return 2;
+
+    pid = sc1(kSysFork, 0);
+    if (pid == 0)
+    {
+        sleep_ms(600);
+        die(0);
+    }
+    if (pid < 0 || set_handler(kSigAlrm, count_hit, 0) != 0)
+        return 3;
+    if (alarm_in_50_ms() != 0 || sc4(kSysWait4, (u64)pid, 0, 0, 0) != -4 /*EINTR*/ || g_hits != 1)
+        return 4;
+    if (alarm_in_50_ms() != 0 || sc4(kSysFutex, (u64)&word, kFutexWaitPrivate, 0, 0) != -4 || g_hits != 2)
+        return 5;
+    if (alarm_in_50_ms() != 0 || sc4(kSysAccept, (u64)listener, 0, 0, 0) != -4 || g_hits != 3)
+        return 6;
+    if (set_handler(kSigAlrm, count_hit, kSaRestart) != 0 || alarm_in_50_ms() != 0)
+        return 7;
+    if (sc4(kSysWait4, (u64)pid, (u64)&status, 0, 0) != pid || status != 0 || g_hits != 4)
+        return 8;
+    return 0;
+}
+
 // ---- threads --------------------------------------------------------------
 
 // A thread whose tid word the kernel sets and, at its end, zeroes. `spin`: it
@@ -530,6 +587,65 @@ static int clear_tid_probe(void)
     return *word == 0 ? 0 : 3;
 }
 
+// A thread that runs `body` and ends.
+static i64 start_thread_at(void* stack_top, void (*body)(void))
+{
+    // CLONE_VM | FS | FILES | SIGHAND | THREAD
+    const u64 flags = 0x100 | 0x200 | 0x400 | 0x800 | 0x10000;
+    i64 r;
+    register u64 r10 __asm__("r10") = 0;
+    register u64 r8 __asm__("r8") = 0;
+    __asm__ volatile("syscall\n\t"
+                     "test %%rax, %%rax\n\t"
+                     "jnz 2f\n\t"
+                     "call *%%rbx\n\t"
+                     "mov $60, %%eax\n\t"
+                     "xor %%edi, %%edi\n\t"
+                     "syscall\n\t"
+                     "ud2\n\t"
+                     "2:\n\t"
+                     : "=a"(r)
+                     : "a"(56L /*clone*/), "D"(flags), "S"(stack_top), "d"(0L), "r"(r10), "r"(r8), "b"(body)
+                     : "rcx", "r11", "memory");
+    return r;
+}
+
+static volatile u32 g_never_posted;
+static volatile i64 g_sibling_result;
+
+static void sibling_waits(void)
+{
+    g_sibling_result = sc4(kSysFutex, (u64)&g_never_posted, 0x80 /*FUTEX_WAIT_PRIVATE*/, 0, 0);
+}
+
+// One signal for a process with two sleeping threads: the thread that runs the
+// handler gets -EINTR, the other one sleeps on.
+static int sibling_signal_probe(void)
+{
+    static unsigned char stack[32768] __attribute__((aligned(16)));
+    g_sibling_result = 99;
+    const i64 pid = sc1(kSysFork, 0);
+    if (pid == 0)
+    {
+        sleep_ms(500);
+        die(0);
+    }
+    if (pid < 0 || set_handler(14 /*SIGALRM*/, count_hit, 0) != 0)
+        return 1;
+    if (start_thread_at(stack + sizeof(stack), sibling_waits) <= 0)
+        return 2;
+    sleep_ms(50);
+    if (alarm_in_50_ms() != 0)
+        return 3;
+    const i64 waited = sc4(kSysWait4, (u64)pid, 0, 0, 0);
+    sleep_ms(50);
+    if (g_hits != 1)
+        return 4;
+    if (waited == -4)
+        return g_sibling_result == 99 ? 0 : 5;
+    return waited == pid && g_sibling_result == -4 ? 0 : 6;
+}
+
 // ---- runner ---------------------------------------------------------------
 
 static void say(const char* name, const char* verdict, int step)
@@ -573,6 +689,8 @@ __attribute__((used)) static void synproc_main(void)
     run("sigchld-ignore", sigchld_ignore_probe);
     run("recv-flags", recv_flags_probe);
     run("recv-signal", recv_signal_probe);
+    run("wait-signal", wait_signal_probe);
+    run("sibling-signal", sibling_signal_probe);
     run("scm-rights-cycle", scm_rights_probe);
     run("clear-tid", clear_tid_probe);
     die(0);

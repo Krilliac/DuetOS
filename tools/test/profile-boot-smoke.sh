@@ -709,6 +709,8 @@ case "${PROFILE}" in
             "[synproc] sigchld-ignore PASS"
             "[synproc] recv-flags PASS"
             "[synproc] recv-signal PASS"
+            "[synproc] wait-signal PASS"
+            "[synproc] sibling-signal PASS"
             "[synproc] scm-rights-cycle PASS"
             "[synproc] clear-tid PASS"
             # Tier 7 differentiator: bidirectional Linux ELF64 <-> Windows PE64

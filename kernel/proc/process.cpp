@@ -946,6 +946,8 @@ Process* ProcessCreate(const char* name, mm::AddressSpace* as, CapSet caps, cons
     __atomic_store_n(&p->linux_signal_event_sequence, 0, __ATOMIC_RELAXED);
     p->linux_signal_wq.head = nullptr;
     p->linux_signal_wq.tail = nullptr;
+    p->linux_signal_waits_lock = sync::SpinLock{};
+    p->linux_signal_waits = nullptr;
     // Siginfo queue + per-thread pending sets start empty (memset above);
     // the leaf lock gets the same explicit unlocked state as the CWD lock.
     p->linux_sigqueue_lock.next_ticket = 0;
@@ -3348,15 +3350,6 @@ bool ProcessAbortLinuxChildClaim(Process* parent, u64 claim_token)
     return aborted;
 }
 
-sched::WaitQueueBlockResult ProcessWaitForLinuxChildEvent(Process* parent, u64 observed_sequence)
-{
-    KASSERT(parent != nullptr, "core/process", "ProcessWaitForLinuxChildEvent null parent");
-    if (observed_sequence == ~u64{0})
-        return sched::WaitQueueBlockTimeoutCancellable(&parent->linux_wait_wq, 1);
-    return sched::WaitQueueBlockIfSequenceUnchangedCancellable(&parent->linux_wait_wq,
-                                                               &parent->linux_child_event_sequence, observed_sequence);
-}
-
 void ProcessCompleteExitFromReaper(Process* process)
 {
     KASSERT(process != nullptr, "core/process", "null Process exit completion");
@@ -3544,8 +3537,22 @@ u64 ProcessLinuxSignalPendingSnapshot(const Process* process)
 namespace
 {
 
+void WakeLinuxSignalWaits(Process* process)
+{
+    // The sequence of a wait belongs to a queue that others share. Moving it is
+    // a wake without an event: they look again and go back to sleep.
+    const sync::IrqFlags flags = sync::SpinLockAcquire(process->linux_signal_waits_lock);
+    for (Process::LinuxSignalWait* wait = process->linux_signal_waits; wait != nullptr; wait = wait->next)
+    {
+        AdvanceStableEventSequenceAtomic(wait->sequence);
+        sched::WaitQueueWakeAll(wait->wq);
+    }
+    sync::SpinLockRelease(process->linux_signal_waits_lock, flags);
+}
+
 void WakeLinuxSignalReaders(Process* process)
 {
+    WakeLinuxSignalWaits(process);
     // WaitQueueWakeAll requires interrupts disabled, but callers include both
     // ordinary syscall context and trap-return paths. Preserve the incoming
     // IF state instead of unconditionally enabling interrupts on return.
@@ -3600,6 +3607,25 @@ void ProcessLinuxSignalRestorePending(Process* process, u64 signal_mask)
     __atomic_fetch_or(&process->linux_pending_signals, signal_mask, __ATOMIC_RELEASE);
     AdvanceStableEventSequenceAtomic(&process->linux_signal_event_sequence);
     WakeLinuxSignalReaders(process);
+}
+
+void ProcessLinuxSignalWaitRegister(Process* process, Process::LinuxSignalWait* wait)
+{
+    const sync::IrqFlags flags = sync::SpinLockAcquire(process->linux_signal_waits_lock);
+    wait->next = process->linux_signal_waits;
+    process->linux_signal_waits = wait;
+    sync::SpinLockRelease(process->linux_signal_waits_lock, flags);
+}
+
+void ProcessLinuxSignalWaitUnregister(Process* process, Process::LinuxSignalWait* wait)
+{
+    const sync::IrqFlags flags = sync::SpinLockAcquire(process->linux_signal_waits_lock);
+    Process::LinuxSignalWait** link = &process->linux_signal_waits;
+    while (*link != nullptr && *link != wait)
+        link = &(*link)->next;
+    if (*link == wait)
+        *link = wait->next;
+    sync::SpinLockRelease(process->linux_signal_waits_lock, flags);
 }
 
 u64 ProcessLinuxSignalEventSequenceSnapshot(const Process* process)

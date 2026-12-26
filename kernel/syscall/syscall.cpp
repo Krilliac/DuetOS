@@ -3475,7 +3475,7 @@ void SyscallDispatch(arch::TrapFrame* frame)
                                        : ::duetos::net::SocketAccept(listen_idx, &peer.ip4, &peer.port);
             if (accepted < 0)
             {
-                rv = -22;
+                rv = (accepted == -4) ? -4 : -22; // -4: the caller is being killed
                 break;
             }
             // The accepted child's creation reference becomes the accepting
@@ -3512,7 +3512,7 @@ void SyscallDispatch(arch::TrapFrame* frame)
                                      : ::duetos::net::SocketAccept(listen_idx, &peer.ip4, &peer.port));
             if (accepted < 0)
             {
-                rv = (nonblocking && accepted == -11) ? -11 : -22;
+                rv = (accepted == -4 || (nonblocking && accepted == -11)) ? accepted : -22;
                 break;
             }
             ::duetos::net::SocketSetOwner(static_cast<u32>(accepted), caller_pid);

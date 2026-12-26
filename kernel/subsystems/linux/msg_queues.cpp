@@ -21,6 +21,7 @@
 
 #include "subsystems/linux/linux_ipc_scope.h"
 #include "subsystems/linux/signal_deliver.h"
+#include "subsystems/linux/linux_exit_work.h"
 #include "subsystems/linux/syscall_internal.h"
 
 #include "arch/x86_64/cpu.h"
@@ -197,13 +198,11 @@ u64 WaitSequenceSnapshotLocked(const u64* sequence)
     return __atomic_load_n(sequence, __ATOMIC_ACQUIRE);
 }
 
-bool WaitForSequenceChangeCancellable(sched::WaitQueue* wq, const u64* sequence, u64 observed_sequence)
+// False: a caught signal or a kill ends the call.
+bool WaitForSequenceChangeCancellable(sched::WaitQueue* wq, u64* sequence, u64 observed_sequence)
 {
-    const sched::WaitQueueBlockResult result =
-        observed_sequence == ~u64{0}
-            ? sched::WaitQueueBlockIfSequenceUnchangedTimeoutCancellable(wq, sequence, observed_sequence, 1)
-            : sched::WaitQueueBlockIfSequenceUnchangedCancellable(wq, sequence, observed_sequence);
-    return result != sched::WaitQueueBlockResult::Cancelled;
+    return LinuxWaitOnObject(core::CurrentProcess(), wq, sequence, observed_sequence, ~u64{0}) ==
+           LinuxWaitResult::Ready;
 }
 
 struct LinuxFdAcquiredGuard
@@ -898,32 +897,22 @@ bool LoadDeadline(u64 user_timeout, u64& out_deadline_ticks, bool& out_no_deadli
     return true;
 }
 
-// Sequence-linearized block honoring an absolute deadline. The scheduler APIs
-// own interrupt save/restore. Returns 0 to re-check, -EINTR only for explicit
-// cancellation, or -ETIMEDOUT once the caller's deadline is actually reached.
-// Saturation uses a one-tick retry without exposing that internal poll as a
-// user-visible timeout.
-i64 WaitWithDeadline(::duetos::sched::WaitQueue* wq, const u64* sequence, u64 observed_sequence, u64 deadline_ticks,
+// Sequence-linearized block honoring an absolute deadline. Returns 0 to
+// re-check, -EINTR for a caught signal or a kill, or -ETIMEDOUT once the
+// caller's deadline is actually reached.
+i64 WaitWithDeadline(::duetos::sched::WaitQueue* wq, u64* sequence, u64 observed_sequence, u64 deadline_ticks,
                      bool no_deadline)
 {
-    if (no_deadline)
-        return WaitForSequenceChangeCancellable(wq, sequence, observed_sequence) ? 0 : kEINTR;
-
-    const u64 now = ::duetos::sched::SchedNowTicks();
-    // Even an already-expired deadline goes through the scheduler bridge with
-    // zero ticks so cancellation and a concurrent sequence publication retain
-    // their documented precedence over TimedOut.
-    u64 wait_ticks = now >= deadline_ticks ? 0 : deadline_ticks - now;
-    if (observed_sequence == ~u64{0} && wait_ticks > 1)
-        wait_ticks = 1;
-    const sched::WaitQueueBlockResult result =
-        sched::WaitQueueBlockIfSequenceUnchangedTimeoutCancellable(wq, sequence, observed_sequence, wait_ticks);
-    if (result == sched::WaitQueueBlockResult::Cancelled)
-        return kEINTR;
-    if (result == sched::WaitQueueBlockResult::TimedOut &&
-        !(observed_sequence == ~u64{0} && ::duetos::sched::SchedNowTicks() < deadline_ticks))
+    switch (LinuxWaitOnObject(core::CurrentProcess(), wq, sequence, observed_sequence,
+                              no_deadline ? ~u64{0} : deadline_ticks))
+    {
+    case LinuxWaitResult::Ready:
+        return 0;
+    case LinuxWaitResult::Deadline:
         return kETimedOut;
-    return 0;
+    default:
+        return kEINTR;
+    }
 }
 
 } // namespace

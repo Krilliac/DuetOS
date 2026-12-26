@@ -12,6 +12,7 @@
 #include "debug/probes.h"
 #include "fs/vfs.h"
 #include "subsystems/linux/fanotify.h"
+#include "subsystems/linux/linux_exit_work.h"
 #include "subsystems/linux/linux_ipc_scope.h"
 
 // What the two queue files need besides the rig.
@@ -32,6 +33,14 @@ bool SchedProcessAlive(u64)
 }
 void SchedYield() {}
 } // namespace duetos::sched
+namespace duetos::subsystems::linux::internal
+{
+// Every queue call here is non-blocking.
+LinuxWaitResult LinuxWaitOnObject(core::Process*, sched::WaitQueue*, u64*, u64, u64, u64)
+{
+    std::abort();
+}
+} // namespace duetos::subsystems::linux::internal
 namespace duetos::mm
 {
 UserStringCopyResult CopyUserCString(char* dst, u64 cap, const void* src)

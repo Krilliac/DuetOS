@@ -22069,3 +22069,17 @@ Ruled out:
   the object: it could take the next signal of an auto-reset event.
 - A real `SuspendThread` in kernel32 now: other locks of the DLL, the table
   lock of the thread-pool timers for one, would hang the whole process.
+
+### A signal wakes the queue its thread sleeps on (2026-12-25, w-linux-wait)
+
+- **The sleeper names its queue** (`ProcessLinuxSignalWaitRegister`), and publishing a
+  signal moves that queue's event sequence and wakes it. The scheduler keeps one queue
+  and one sequence per sleep. Others on a shared queue look again and sleep on.
+- **`accept()` sleeps on the socket poll queue**, because a listener has up to three
+  sources of connections. The accept queues of the socket and the TCB are gone.
+
+Ruled out:
+
+- Short sleeps that look for a signal each time: a shell waits for minutes, and the
+  handler would still run late.
+- A sleep on two queues at once: a change to the core of the scheduler for one ABI.

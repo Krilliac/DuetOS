@@ -11,6 +11,7 @@
 
 #include "arch/x86_64/traps.h"
 #include "subsystems/linux/signal_deliver.cpp"
+#include "subsystems/linux/syscall_internal.h"
 
 #include <array>
 #include <cstring>
@@ -33,7 +34,9 @@ core::Process* g_proc = nullptr;
 u64 g_tid = 500;
 u64 g_blocked = 0;
 u64 g_pending = 0;
-u32 g_forced = 0; // signals the kernel raised by itself
+bool g_sibling_first = false;   // another thread takes the signal just before the next claim
+bool g_receive_timeout = false; // the socket of the call has SO_RCVTIMEO
+u32 g_forced = 0;               // signals the kernel raised by itself
 
 // The wait and timer half of the file is linked but not under test.
 [[noreturn]] void NotModelled(const char* name)
@@ -163,6 +166,11 @@ u64 ProcessLinuxSignalPendingSnapshot(const Process*)
 bool ProcessLinuxSignalClaimPending(Process*, u32 sig)
 {
     const u64 bit = ProcessLinuxSignalBit(sig);
+    if (g_sibling_first)
+    {
+        g_sibling_first = false;
+        g_pending &= ~bit;
+    }
     const bool had = (g_pending & bit) != 0;
     g_pending &= ~bit;
     return had;
@@ -181,6 +189,14 @@ void ProcessLinuxSignalUnclaim(Process*, u64, u32 sig, const LinuxSigInfo*)
 }
 void ProcessLinuxSignalRestorePending(Process*, u64) {}
 void ProcessLinuxSignalNotifyWaiters(Process*) {}
+void ProcessLinuxSignalWaitRegister(Process*, Process::LinuxSignalWait*)
+{
+    NotModelled(__func__);
+}
+void ProcessLinuxSignalWaitUnregister(Process*, Process::LinuxSignalWait*)
+{
+    NotModelled(__func__);
+}
 u64 ProcessLinuxSignalEventSequenceSnapshot(const Process*)
 {
     NotModelled(__func__);
@@ -220,6 +236,43 @@ u32 LinuxTimerSignalDequeued(core::Process*, i32)
 {
     NotModelled(__func__);
 }
+} // namespace duetos::subsystems::linux::internal
+
+namespace duetos::subsystems::linux::internal
+{
+namespace
+{
+enum : u64
+{
+    kSysRead = 0,
+    kSysReadv = 19,
+    kSysAccept = 43,
+    kSysRecvfrom = 45,
+    kSysRecvmsg = 47,
+    kSysWait4 = 61,
+    kSysSemop = 65,
+    kSysMsgsnd = 69,
+    kSysMsgrcv = 70,
+    kSysFutex = 202,
+    kSysSemtimedop = 220,
+    kSysMqTimedsend = 242,
+    kSysMqTimedreceive = 243,
+    kSysWaitid = 247,
+    kSysAccept4 = 288,
+};
+bool SocketFdHasReceiveTimeout(core::Process*, u64)
+{
+    return g_receive_timeout;
+}
+#include "lsf_restart_rule.inc"
+// The end of LinuxSyscallDispatch, from the result to the signal delivery.
+void FinishSyscall(arch::TrapFrame* frame, u64 nr, i64 rv)
+{
+    const core::Process* proc = g_proc;
+    frame->rax = static_cast<u64>(rv);
+#include "lsf_finish_syscall.inc"
+}
+} // namespace
 } // namespace duetos::subsystems::linux::internal
 
 namespace
@@ -329,35 +382,105 @@ void NestedHandlersReturnInOrder()
     EXPECT_EQ(f.rip, u64{0x400700});
 }
 
-// Whether an interrupted receive runs again is up to the handler that is due.
-void RestartFollowsTheHandler()
+enum class After
 {
-    constexpr u64 kSaRestartFlag = 0x10000000;
-    auto p = NewProcess(6);
-    p->linux_sigactions[12] = p->linux_sigactions[kUsr1];
-    p->linux_sigactions[12].flags |= kSaRestartFlag;
-    p->linux_sigactions[1].handler_va = 1; // SIG_IGN
-    p->linux_sigactions[1].flags = kSaRestartFlag;
-    g_proc = p.get();
+    Failed,         // -EINTR, no handler
+    Restarts,       // the call runs again, no handler
+    HandlerFails,   // the handler runs, then the call returns -EINTR
+    HandlerRestarts // the handler runs, then the call runs again
+};
+
+// What the program sees when call `nr` was ended by a signal.
+After EndOfCall(u64 nr, u64 r10 = 0, u64 rsi = 0)
+{
+    constexpr u64 kAfterCall = 0x400A02;
+    arch::TrapFrame f = Interrupted(kStackBase + 65536, kAfterCall);
+    f.r10 = r10;
+    f.rsi = rsi;
     g_blocked = 0;
-    const auto with = [&](u64 pending, u64 blocked)
+    li::FinishSyscall(&f, nr, -4);
+    const bool handler = f.rip == kHandler;
+    if (handler)
+        EXPECT_TRUE(Return(f));
+    const bool again = f.rip == kAfterCall - 2 && f.rax == nr;
+    if (!again)
     {
-        g_pending = pending;
-        g_blocked = blocked;
-        return li::LinuxPendingSignalRestarts(p.get());
-    };
-    const u64 usr1 = core::ProcessLinuxSignalBit(kUsr1);
-    const u64 usr2 = core::ProcessLinuxSignalBit(12);
-    EXPECT_FALSE(with(0, 0));
-    EXPECT_FALSE(with(usr1, 0));
-    EXPECT_TRUE(with(usr2, 0));
-    EXPECT_FALSE(with(usr1 | usr2, 0)); // SIGUSR1 is delivered first
-    EXPECT_TRUE(with(usr1 | usr2, usr1));
-    EXPECT_FALSE(with(usr2, usr2));
-    EXPECT_FALSE(with(core::ProcessLinuxSignalBit(1), 0));
-    EXPECT_FALSE(with(core::ProcessLinuxSignalBit(15), 0)); // SIGTERM, default action
+        EXPECT_EQ(f.rip, kAfterCall);
+        EXPECT_EQ(f.rax, static_cast<u64>(-4));
+    }
+    return handler ? (again ? After::HandlerRestarts : After::HandlerFails) : (again ? After::Restarts : After::Failed);
+}
+
+// A signal for the process ends the waits of two threads; one runs the handler.
+// The other call goes on, whatever the handler's flags.
+void OneSignalForTwoWaiters()
+{
+    auto p = NewProcess(7);
+    g_proc = p.get();
+    const u64 pending = core::ProcessLinuxSignalBit(kUsr1);
+    const u64 restartable[] = {li::kSysRead,   li::kSysReadv,       li::kSysRecvfrom,       li::kSysRecvmsg,
+                               li::kSysAccept, li::kSysAccept4,     li::kSysWait4,          li::kSysWaitid,
+                               li::kSysFutex,  li::kSysMqTimedsend, li::kSysMqTimedreceive, li::kSysSemop,
+                               li::kSysMsgsnd, li::kSysMsgrcv};
+    for (const bool sa_restart : {false, true})
+    {
+        if (sa_restart)
+            p->linux_sigactions[kUsr1].flags |= 0x10000000;
+        for (const u64 nr : restartable)
+        {
+            const bool after_handler =
+                sa_restart && nr != li::kSysSemop && nr != li::kSysMsgsnd && nr != li::kSysMsgrcv;
+            const u64 other = nr == li::kSysWait4 ? li::kSysFutex : li::kSysWait4;
+            g_pending = pending;
+            EXPECT_TRUE(EndOfCall(nr) == (after_handler ? After::HandlerRestarts : After::HandlerFails));
+            EXPECT_TRUE(EndOfCall(other) == After::Restarts); // the signal is gone
+            EXPECT_EQ(g_pending, u64{0});
+
+            g_pending = pending;
+            EXPECT_TRUE(EndOfCall(other) == (sa_restart ? After::HandlerRestarts : After::HandlerFails));
+            EXPECT_TRUE(EndOfCall(nr) == After::Restarts);
+
+            // The other thread claims it when this one has already seen it.
+            g_pending = pending;
+            g_sibling_first = true;
+            EXPECT_TRUE(EndOfCall(nr) == After::Restarts);
+            EXPECT_FALSE(g_sibling_first);
+        }
+        // poll, pause, semtimedop, and a futex wait or receive with a relative timeout.
+        for (const u64 nr : {u64{7}, u64{34}, u64{li::kSysSemtimedop}})
+        {
+            EXPECT_TRUE(EndOfCall(nr) == After::Failed);
+            g_pending = pending;
+            EXPECT_TRUE(EndOfCall(nr) == After::HandlerFails);
+        }
+        EXPECT_TRUE(EndOfCall(li::kSysFutex, 0x1000) == After::Failed);
+        // FUTEX_WAIT_BITSET, plain and private: its timeout is a point in time.
+        for (const u64 op : {u64{9}, u64{9 | 128 | 256}})
+        {
+            EXPECT_TRUE(EndOfCall(li::kSysFutex, 0x1000, op) == After::Restarts);
+            g_pending = pending;
+            EXPECT_TRUE(EndOfCall(li::kSysFutex, 0x1000, op) == After::HandlerFails);
+        }
+        g_receive_timeout = true;
+        EXPECT_TRUE(EndOfCall(li::kSysRecvfrom) == After::Failed);
+        EXPECT_TRUE(EndOfCall(li::kSysAccept) == After::Failed);
+        EXPECT_TRUE(EndOfCall(li::kSysWait4) == After::Restarts); // its first argument is no socket
+        g_receive_timeout = false;
+    }
+    // A frame that cannot be written: the signal stays due and the call fails,
+    // instead of running into the same signal for ever.
+    g_pending = pending;
+    arch::TrapFrame f = Interrupted(0x1000, 0x400A02);
+    li::FinishSyscall(&f, li::kSysWait4, -4);
+    EXPECT_EQ(f.rip, u64{0x400A02});
+    EXPECT_EQ(f.rax, static_cast<u64>(-4));
+    EXPECT_EQ(g_pending, pending);
+    // Any other result is never restarted.
     g_pending = 0;
-    g_blocked = 0;
+    f = Interrupted(kStackBase + 65536, 0x400A02);
+    li::FinishSyscall(&f, li::kSysWait4, 42);
+    EXPECT_EQ(f.rip, u64{0x400A02});
+    EXPECT_EQ(f.rax, u64{42});
 }
 
 // rt_sigreturn without a frame under rsp restores nothing.
@@ -408,7 +531,7 @@ int main()
     HandlersLeftByLongjmp();
     ForkInsideAHandler();
     NestedHandlersReturnInOrder();
-    RestartFollowsTheHandler();
+    OneSignalForTwoWaiters();
     ForgedReturns();
     return ::duetos_host_test::finish_main("linux_signal_frame_from_rsp");
 }
