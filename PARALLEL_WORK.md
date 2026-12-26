@@ -906,3 +906,11 @@ Auto-managed by tools/parallel/claim.sh and release.sh — do not edit by hand.
 - **Description**: Make line delivery and FAT32 persistence SMP-safe with a bounded MPMC handoff
 - **Claimed**: 2026-09-21T00:02:44Z
 - **Status**: COMPLETED @ 2026-09-22T02:28:06Z
+
+### [ACTIVE] desktop-1226-dialog
+- **Session**: `codex-duetos-desktop-1226`
+- **Branch**: `codex/desktop-1226-dialog`
+- **Files**: `kernel/drivers/video/dialog.cpp,kernel/drivers/video/field_frame.cpp,kernel/drivers/video/field_frame.h,tests/host/test_field_frame_corners.cpp,wiki/subsystems/Compositor.md`
+- **Description**: DuetOS desktop follow-up dialog
+- **Claimed**: 2026-12-26T07:39:26Z
+- **Status**: IN PROGRESS
