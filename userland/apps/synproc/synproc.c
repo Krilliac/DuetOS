@@ -467,13 +467,15 @@ static int wait_signal_probe(void)
         kSigAlrm = 14,
         kSaRestart = 0x10000000,
         kFutexWaitPrivate = 0x80,
+        // Use a probe-only port so the accept test can run alongside netd.
+        kAcceptProbePortBe = 0x7145, // 17777
     };
     struct
     {
         unsigned short family, port_be;
         unsigned char addr[4];
         u64 zero;
-    } local = {2 /*AF_INET*/, 0x611e /*7777*/, {127, 0, 0, 1}, 0};
+    } local = {2 /*AF_INET*/, kAcceptProbePortBe, {127, 0, 0, 1}, 0};
     u32 word = 0;
     int status = 0;
     const i64 listener = sc4(kSysSocket, 2, 1 /*SOCK_STREAM*/, 0, 0);
@@ -504,6 +506,8 @@ static int wait_signal_probe(void)
         return 5;
     if (alarm_in_50_ms() != 0 || sc4(kSysAccept, (u64)listener, 0, 0, 0) != -4 || g_hits != 3)
         return 6;
+    if (sc1(kSysClose, (u64)listener) != 0)
+        return 9;
     if (set_handler(kSigAlrm, count_hit, kSaRestart) != 0 || alarm_in_50_ms() != 0)
         return 7;
     if (sc4(kSysWait4, (u64)pid, (u64)&status, 0, 0) != pid || status != 0 || g_hits != 4)
