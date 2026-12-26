@@ -10,13 +10,26 @@ on [Compositor and Window Manager](Compositor.md) (accessibility output).
 | `kernel/accessibility/speech_synth.{h,cpp}` | Phonemes to 16 kHz mono PCM: an integer formant synthesiser |
 | `kernel/accessibility/speech_output.{h,cpp}` | Which line is spoken, and the worker task that plays it |
 | `kernel/i18n/live_ui_hooks.cpp` | Hands each drained utterance to `SpeechSay` |
+| `kernel/apps/settings_display.cpp` | Shows the current rate and volume and handles pointer and keyboard adjustments |
 
 The rules, the word list and the engine are our own code; nothing comes from
 another speech engine.
 
 ## Using it
 
-Turn the screen reader on in Settings > Display (R), or in the shell:
+In **Settings > Display**, press **R** to toggle the screen reader. Scroll to
+Language & Accessibility below Aero Studio to see the current percentages.
+Click the minus and plus buttons or use these keys anywhere on the Display panel.
+
+| Setting | Decrease | Increase | Range |
+|---|---|---|---|
+| Narrator rate | D | F | 50–300% of normal speed |
+| Narrator volume | C | V | 0–100% |
+
+Each step changes the setting by 10 percentage points for the next line of
+speech. At zero volume, captions remain available. The system volume is unchanged.
+
+The shell can also set exact percentages.
 
 ```
 narrator on
@@ -83,10 +96,12 @@ the line is dropped and the captions go on.
 - Not tried on an HDMI output, nor on real USB or HD Audio hardware.
 - Silent at the login screen, which is not in the accessibility tree.
 - No braille and no serial output.
-- Rate and volume have no control in Settings yet.
 
 ## Tests
 
+- `tests/host/test_lg_apps_settings_keys.cpp` covers shortcut routing and the
+  rate and volume limits. The Display boot self-test clicks all four buttons
+  at maximum scroll and checks that a second release has no effect.
 - `tests/host/test_speech_synth.cpp`: pronunciation, length, no clipping, the
   spectrum of each class of sound, cut-offs, which line is spoken, and the
   connection to the live hooks.

@@ -101,20 +101,29 @@ constinit u32 g_pressed_aero_toggle = kAeroToggleCount;
 // Toggles sit two per row: 0 locale, 1 screen reader, 2 on-screen keyboard.
 // The OSK toggle is a button (not only the O key) because the users who need
 // the OSK cannot press a key to get it.
-constexpr u32 kLangA11yToggleCount = 3U;
+constexpr u32 kFirstNarratorButton = 3U;
+constexpr u32 kNarratorButtonCount = 4U;
+constexpr char kNarratorKeys[kNarratorButtonCount] = {'d', 'f', 'c', 'v'};
+constexpr u32 kLangA11yToggleCount = kFirstNarratorButton + kNarratorButtonCount;
 constexpr u32 kLangA11yToggleCols = 2U;
-constexpr u32 kLangA11yToggleRows = (kLangA11yToggleCount + kLangA11yToggleCols - 1U) / kLangA11yToggleCols;
+constexpr u32 kLangA11yToggleRows = (kFirstNarratorButton + kLangA11yToggleCols - 1U) / kLangA11yToggleCols;
 constexpr u32 kLangA11yToggleLocale = 0U;
 constexpr u32 kLangA11yToggleReader = 1U;
 constexpr u32 kLangA11yToggleOsk = 2U;
 constexpr u32 kLangA11yToggleH = 20U;
 constexpr u32 kLangA11yToggleGap = 6U;
-// Section title (16) + toggle rows + hint line (4 + 12).
-constexpr u32 kLangA11ySectionH =
-    16U + kLangA11yToggleRows * kLangA11yToggleH + (kLangA11yToggleRows - 1U) * kLangA11yToggleGap + 4U + 12U + 4U;
+// Preserve the existing toggle and hint positions. Each narrator value
+// heads a pair of buttons on its own row, sharing the same scroll offset.
+constexpr u32 kLangA11yHintY =
+    16U + kLangA11yToggleRows * kLangA11yToggleH + (kLangA11yToggleRows - 1U) * kLangA11yToggleGap + 4U;
+constexpr u32 kNarratorY = kLangA11yHintY + 16U;
+constexpr u32 kNarratorRowH = 16U + kLangA11yToggleH + kLangA11yToggleGap;
+constexpr u32 kLangA11ySectionH = kNarratorY + 2U * kNarratorRowH;
 constexpr u32 kSettingsA11yFallbackWindowId = 0x5E77U;
 constexpr u32 kSettingsScreenReaderWidgetId = 0x2090U;
 constexpr u32 kSettingsOskWidgetId = 0x2091U;
+constexpr u32 kSettingsRateWidgetId = 0x2092U;
+constexpr u32 kSettingsVolumeWidgetId = 0x2093U;
 
 constexpr const char* kSettingsLocaleTags[duetos::i18n::kLocaleCount] = {
     "en-US", "es-ES", "fr-FR", "de-DE", "ja-JP",
@@ -253,12 +262,13 @@ SwatchCardPlacement ComputeLangA11yToggleRect(u32 x, u32 body_y0, u32 w, u32 idx
     const u32 btn_w = (usable_w - kLangA11yToggleGap) / kLangA11yToggleCols;
     if (btn_w < 16U)
         return SwatchCardPlacement{0, 0, 0U, 0U, false};
-    const u32 col = idx % kLangA11yToggleCols;
-    const u32 row = idx / kLangA11yToggleCols;
+    const bool narrator = idx >= kFirstNarratorButton;
+    const u32 cell = narrator ? idx - kFirstNarratorButton : idx;
+    const u32 col = cell % kLangA11yToggleCols;
+    const u32 row = cell / kLangA11yToggleCols;
+    const u32 top = narrator ? kNarratorY + row * kNarratorRowH : row * (kLangA11yToggleH + kLangA11yToggleGap);
     const i64 sx = static_cast<i64>(x) + static_cast<i64>(col * (btn_w + kLangA11yToggleGap));
-    const i64 sy = static_cast<i64>(body_y0) +
-                   static_cast<i64>(LangA11yVirtualY() + 16U + row * (kLangA11yToggleH + kLangA11yToggleGap)) -
-                   static_cast<i64>(scroll_y);
+    const i64 sy = static_cast<i64>(body_y0) + LangA11yVirtualY() + 16U + top - scroll_y;
     return SwatchCardPlacement{static_cast<i32>(sx), static_cast<i32>(sy), btn_w, kLangA11yToggleH, true};
 }
 
@@ -779,6 +789,36 @@ void AppendStr(char* out, u32 cap, u32* o, const char* s)
     // Cut by the cap: do not leave half a UTF-8 sequence in the label.
     const u32 copied = static_cast<u32>(s - src);
     *o -= copied - duetos::util::Utf8BackOffToBoundary(src, copied);
+}
+
+// Read through to the engine on every paint, including after a shell change.
+// Return the numeric part for the accessibility tree's value field.
+const char* NarratorLabel(NarratorSetting setting, char* line, u32 cap)
+{
+    using namespace duetos::accessibility::speech;
+    const bool rate = setting == NarratorSetting::Rate;
+    u32 pos = 0U;
+    AppendStr(line, cap, &pos, rate ? "Narrator rate " : "Narrator volume ");
+    const char* value = line + pos;
+    AppendDec(line, cap, &pos, rate ? SpeechRate() : SpeechVolume());
+    AppendStr(line, cap, &pos, "%");
+    line[pos] = '\0';
+    return value;
+}
+
+bool AdjustNarrator(char key)
+{
+    const NarratorSetting setting = StepNarrator(key);
+    if (setting == NarratorSetting::None)
+        return false;
+    char line[32];
+    const char* value = NarratorLabel(setting, line, sizeof(line));
+    duetos::drivers::video::NotifyShow(line);
+    const bool rate = setting == NarratorSetting::Rate;
+    (void)duetos::i18n::UiNotifyWidgetValueChanged(
+        ResolveSettingsA11yWindowId(), rate ? kSettingsRateWidgetId : kSettingsVolumeWidgetId,
+        duetos::accessibility::A11yRole::Label, rate ? "Narrator rate" : "Narrator volume", value);
+    return true;
 }
 
 void DrawSwatchCard(const ThemeSwatchCard& card, const SwatchCardPlacement& r, const AppThemeSurface& surf, u32 clip_y0,
@@ -1517,6 +1557,10 @@ void Draw(u32 x, u32 y, u32 w, u32 h)
             loc_btn_lbl,
             sr_on ? "Reader: On" : "Reader: Off",
             osk_lbl_fits ? osk_btn_lbl : (osk_on ? "OSK: On" : "OSK: Off"),
+            "Rate - (D)",
+            "Rate + (F)",
+            "Vol - (C)",
+            "Vol + (V)",
         };
         const bool lang_on[kLangA11yToggleCount] = {
             loc != duetos::i18n::LocaleId::EnUs,
@@ -1573,9 +1617,11 @@ void Draw(u32 x, u32 y, u32 w, u32 h)
         AppendStr(line, static_cast<u32>(sizeof(line)), &o, mode_name);
         AppendStr(line, static_cast<u32>(sizeof(line)), &o, "  L: locale  R: reader  O: keyboard");
         line[o] = '\0';
-        draw_scrolled_line(lang_vy + 16U + kLangA11yToggleRows * kLangA11yToggleH +
-                               (kLangA11yToggleRows - 1U) * kLangA11yToggleGap + 4U,
-                           ChromeTextRole::Caption, x, line, dim);
+        draw_scrolled_line(lang_vy + kLangA11yHintY, ChromeTextRole::Caption, x, line, dim);
+        NarratorLabel(NarratorSetting::Rate, line, sizeof(line));
+        draw_scrolled_line(lang_vy + kNarratorY, ChromeTextRole::Caption, x, line, fg);
+        NarratorLabel(NarratorSetting::Volume, line, sizeof(line));
+        draw_scrolled_line(lang_vy + kNarratorY + kNarratorRowH, ChromeTextRole::Caption, x, line, fg);
     }
 
     // Vertical scroll indicator when Display content overflows the viewport.
@@ -1878,6 +1924,10 @@ bool Mouse(u32 x, u32 y, u32 w, u32 h, u32 cx, u32 cy, bool press_edge, bool rel
             for (u32 i = 0U; i < kLangA11yToggleCount; ++i)
             {
                 const SwatchCardPlacement r = ComputeLangA11yToggleRect(x, body_y0, w, i, scroll_y);
+                // The painter omits the label on a partially clipped button.
+                if (i >= kFirstNarratorButton &&
+                    (r.y < static_cast<i32>(body_y0) || static_cast<i64>(r.y) + r.h > body_y1))
+                    continue;
                 if (r.valid && cxi >= r.x && cxi < static_cast<i64>(r.x) + static_cast<i64>(r.w) && cyi >= r.y &&
                     cyi < static_cast<i64>(r.y) + static_cast<i64>(r.h))
                 {
@@ -1977,6 +2027,10 @@ bool Mouse(u32 x, u32 y, u32 w, u32 h, u32 cx, u32 cy, bool press_edge, bool rel
             else if (hit_lang_a11y_toggle == kLangA11yToggleOsk)
             {
                 ToggleSettingsDisplayOsk(true);
+            }
+            else
+            {
+                AdjustNarrator(kNarratorKeys[hit_lang_a11y_toggle - kFirstNarratorButton]);
             }
             changed = true;
         }
@@ -2088,7 +2142,7 @@ bool Key(char c)
         ToggleSettingsDisplayOsk(true);
         return true;
     }
-    return false;
+    return AdjustNarrator(c);
 }
 
 } // namespace
@@ -2153,6 +2207,41 @@ void SettingsDisplaySelfTest()
         const SwatchCardPlacement sr_btn = ComputeLangA11yToggleRect(0U, body_y0, 264U, kLangA11yToggleReader, 0U);
         if (!loc_btn.valid || !sr_btn.valid || loc_btn.x + static_cast<i32>(loc_btn.w) >= sr_btn.x)
             ok = false;
+
+        // At maximum scroll all four step buttons must respond to a click,
+        // but not to a bare release. Restore the user's exact percentages.
+        {
+            using namespace duetos::accessibility::speech;
+            const u32 saved_rate = SpeechRate();
+            const u32 saved_volume = SpeechVolume();
+            const u32 total_h = DisplayTotalContentHeight();
+            const u32 scroll = total_h > view_h ? total_h - view_h : 0U;
+            SettingsSetPanelScrollY(Panel::Display, scroll);
+            SpeechSetRate(100U);
+            SpeechSetVolume(50U);
+            constexpr u32 rates[kNarratorButtonCount] = {90U, 100U, 100U, 100U};
+            constexpr u32 volumes[kNarratorButtonCount] = {50U, 50U, 40U, 50U};
+            for (u32 i = 0U; i < kNarratorButtonCount; ++i)
+            {
+                const auto r = ComputeLangA11yToggleRect(0U, body_y0, 264U, kFirstNarratorButton + i, scroll);
+                if (!r.valid || r.y < static_cast<i32>(body_y0) || static_cast<i64>(r.y) + r.h > body_y1)
+                {
+                    ok = false;
+                    break;
+                }
+                const u32 cx = static_cast<u32>(r.x) + r.w / 2U;
+                const u32 cy = static_cast<u32>(r.y) + r.h / 2U;
+                Mouse(0U, 0U, 264U, 270U, cx, cy, true, false, true);
+                Mouse(0U, 0U, 264U, 270U, cx, cy, false, true, false);
+                Mouse(0U, 0U, 264U, 270U, cx, cy, false, true, false);
+                if (SpeechRate() != rates[i] || SpeechVolume() != volumes[i])
+                    ok = false;
+            }
+            SpeechSetRate(saved_rate);
+            SpeechSetVolume(saved_volume);
+            SettingsSetPanelScrollY(Panel::Display, 0U);
+            duetos::drivers::video::NotifyShow(nullptr);
+        }
 
         // On-screen keyboard reachability. Every entry point a user has
         // besides Ctrl+Alt+O must flip the OSK: the clickable Settings
