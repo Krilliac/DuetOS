@@ -55,6 +55,7 @@ struct File
     u64 fail_at = ~u64{0}; // reads at or past this offset fail
     u64 claim = 0;         // size the metadata claims (0: the body's)
     fs::RamfsNode ramfs{};
+    bool is_directory = false;
 };
 
 std::vector<File*> g_files;
@@ -69,6 +70,9 @@ bool g_capture_full = false;
 int g_alloc_fail_after = -1; // KMalloc calls that still succeed (-1: all)
 bool g_no_fat = false;
 bool g_create_fails = false;
+bool g_append_fails = false;
+bool g_append_short = false;
+u32 g_replace_calls = 0;
 std::string g_created; // what the last Fat32CreateAtPath wrote
 fs::ext4::Volume g_ext4{};
 fs::fat32::Volume g_fat{};
@@ -89,6 +93,9 @@ void Reset()
     g_alloc_fail_after = -1;
     g_no_fat = false;
     g_create_fails = false;
+    g_append_fails = false;
+    g_append_short = false;
+    g_replace_calls = 0;
     g_created.clear();
 }
 
@@ -304,12 +311,42 @@ const Volume* Fat32Volume(u32 index)
 {
     return index == 0u && !g_no_fat ? &g_fat : nullptr;
 }
-i64 Fat32CreateAtPath(const Volume*, const char*, const void* buf, u64 len)
+i64 Fat32CreateAtPath(const Volume*, const char* path, const void* buf, u64 len)
 {
+    ++g_replace_calls;
     if (g_create_fails)
         return -1;
     g_created.assign(static_cast<const char*>(buf), static_cast<size_t>(len));
+    File* target = Find(path);
+    if (target != nullptr)
+        target->body = g_created;
+    else
+        Add(path, g_created, Where::Bare);
     return static_cast<i64>(len);
+}
+Fat32CreateStatus Fat32CreateEmptyAtPath(const Volume*, const char* path, DirEntry* out)
+{
+    if (out == nullptr || g_create_fails)
+        return Fat32CreateStatus::Io;
+    *out = DirEntry{};
+    const File* existing = Find(path);
+    if (existing != nullptr)
+    {
+        out->attributes = existing->is_directory ? 0x10 : 0x20;
+        return Fat32CreateStatus::Exists;
+    }
+    Add(path, "", Where::Bare);
+    out->attributes = 0x20;
+    return Fat32CreateStatus::Created;
+}
+i64 Fat32AppendAtPath(const Volume*, const char* path, const void* buf, u64 len)
+{
+    File* target = Find(path);
+    if (target == nullptr || g_append_fails || (target->is_directory && len != 0))
+        return -1;
+    const u64 wrote = g_append_short && len != 0 ? len - 1 : len;
+    target->body.append(static_cast<const char*>(buf), static_cast<size_t>(wrote));
+    return static_cast<i64>(wrote);
 }
 bool Fat32LookupPath(const Volume*, const char* path, DirEntry* out)
 {
@@ -814,6 +851,72 @@ void CheckEveryReaderPast512()
     EXPECT_TRUE(g_console.rfind("100000010: ", 0) == 0);
 }
 
+void CheckTeeAppend()
+{
+    std::printf("  tee append: existing, absent, empty, replacement, write failures\n");
+    Reset();
+    Add("/etc/suffix", "suffix\n", Where::Ramfs);
+    File& target = Add("nested/out.txt", "prefix\n", Where::Bare);
+    Run(sh::CmdTee, {"tee", "-a", "/etc/suffix", "nested/out.txt"});
+    EXPECT_TRUE(target.body == "prefix\nsuffix\n");
+    EXPECT_EQ(g_exit, 0);
+    EXPECT_TRUE(g_console == "suffix\nTEE: wrote 7 bytes to nested/out.txt\n");
+    Run(sh::CmdTee, {"tee", "-a", "/etc/suffix", "nested/out.txt"});
+    EXPECT_TRUE(target.body == "prefix\nsuffix\nsuffix\n");
+    EXPECT_EQ(g_replace_calls, 0u);
+
+    Run(sh::CmdTee, {"tee", "-a", "/etc/suffix", "nested/new.txt"});
+    EXPECT_TRUE(Find("nested/new.txt") != nullptr);
+    EXPECT_TRUE(Find("nested/new.txt")->body == "suffix\n");
+    EXPECT_EQ(g_exit, 0);
+    EXPECT_EQ(g_replace_calls, 0u);
+
+    Add("/etc/empty", "", Where::Ramfs);
+    Run(sh::CmdTee, {"tee", "-a", "/etc/empty", "nested/out.txt"});
+    EXPECT_TRUE(target.body == "prefix\nsuffix\nsuffix\n");
+    EXPECT_EQ(g_exit, 0);
+    Run(sh::CmdTee, {"tee", "-a", "/etc/empty", "nested/empty.txt"});
+    EXPECT_TRUE(Find("nested/empty.txt") != nullptr);
+    EXPECT_TRUE(Find("nested/empty.txt")->body.empty());
+    EXPECT_EQ(g_exit, 0);
+
+    File& directory = Add("nested/directory", "", Where::Bare);
+    directory.is_directory = true;
+    for (const char* input : {"/etc/empty", "/etc/suffix"})
+    {
+        Run(sh::CmdTee, {"tee", "-a", input, "nested/directory"});
+        EXPECT_TRUE(Has("APPEND FAIL nested/directory"));
+        EXPECT_EQ(g_exit, 1);
+        EXPECT_TRUE(directory.body.empty());
+    }
+
+    Run(sh::CmdTee, {"tee", "/etc/suffix", "nested/out.txt"});
+    EXPECT_TRUE(target.body == "suffix\n");
+    EXPECT_EQ(g_exit, 0);
+    EXPECT_EQ(g_replace_calls, 1u);
+
+    g_append_fails = true;
+    Run(sh::CmdTee, {"tee", "-a", "/etc/suffix", "nested/out.txt"});
+    EXPECT_TRUE(target.body == "suffix\n");
+    EXPECT_TRUE(Has("APPEND FAIL nested/out.txt"));
+    EXPECT_EQ(g_exit, 1);
+    EXPECT_EQ(g_replace_calls, 1u);
+    g_append_fails = false;
+    g_append_short = true;
+    Run(sh::CmdTee, {"tee", "-a", "/etc/suffix", "nested/out.txt"});
+    EXPECT_TRUE(target.body == "suffix\nsuffix");
+    EXPECT_TRUE(Has("APPEND FAIL nested/out.txt"));
+    EXPECT_EQ(g_exit, 1);
+    EXPECT_EQ(g_replace_calls, 1u);
+    g_append_short = false;
+    g_create_fails = true;
+    Run(sh::CmdTee, {"tee", "-a", "/etc/suffix", "nested/refused.txt"});
+    EXPECT_TRUE(Find("nested/refused.txt") == nullptr);
+    EXPECT_TRUE(Has("APPEND FAIL nested/refused.txt"));
+    EXPECT_EQ(g_exit, 1);
+    EXPECT_EQ(g_replace_calls, 1u);
+}
+
 void CheckWriteErrors()
 {
     std::printf("  base64 / dd / tee errors set the status\n");
@@ -944,6 +1047,7 @@ int main()
     CheckLineLimit();
     CheckPipeFilePieces();
     CheckEveryReaderPast512();
+    CheckTeeAppend();
     CheckWriteErrors();
     CheckAllocFailures();
     CheckShortChain();

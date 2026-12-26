@@ -640,7 +640,7 @@ existing kernel API.
 | `tr <set1> <set2> <path>` | Translate characters in a file | `shell_wget.cpp` |
 | `dd if=<src> [of=<dst>] [bs=N] [skip=N] [count=N]` | Bounded block copy between paths (admin) | `shell_wget.cpp` |
 | `cmp [-s] <path1> <path2>` | Byte-by-byte file comparison | `shell_wget.cpp` |
-| `tee [-a] <src> <dst>` | Print `<src>` and write it to `<dst>` on FAT32 volume 0 (admin). Not usable at the end of a pipe; `-a` currently replaces the file | `shell_wget.cpp` |
+| `tee [-a] <src> <dst>` | Print `<src>` and write it to `<dst>` on FAT32 volume 0 (admin). Not usable at the end of a pipe; `-a` appends and creates a missing destination without replacing existing contents | `shell_wget.cpp` |
 | `unzip <archive> [-l]` | List (`-l`) or, by default, extract an uncompressed/deflate ZIP archive to `/unzip/` on FAT32 volume 0 (admin) | `shell_exec.cpp` |
 | `dfix [args...]`, `dintro [args...]` | Self-healing fix journal and diagnostic introspection | `shell_diag.cpp` |
 | `fault-inject [args...]`, `panic-test` | Kernel fault-injection and panic self-test triggers (admin) | `shell_logging.cpp`, `shell_core.cpp` |
