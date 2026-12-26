@@ -934,7 +934,8 @@ void _start(void)
     //   * SetFilePointerEx(0, FILE_BEGIN) returns 0 (new pos).
     //   * Second ReadFile returns the same first 8 bytes.
     //   * CloseHandle returns TRUE.
-    static const WCHAR kEtcVersion[14] = {'/', 'e', 't', 'c', '/', 'v', 'e', 'r', 's', 'i', 'o', 'n', 0, 0};
+    /* The kernel's own tree; "/etc/version" would be a file on the current drive. */
+    static const WCHAR kEtcVersion[] = L"\\\\?\\GLOBALROOT\\etc\\version";
     char file_buf[64];
     for (int i = 0; i < 64; ++i)
         file_buf[i] = 0;
@@ -988,7 +989,7 @@ void _start(void)
     //   * GetProcAddress(NULL, "X") returns NULL.
     //   * FreeLibrary(NULL) fails (FALSE): NULL is not a loaded module,
     //     as on Windows (kernel32 reports ERROR_INVALID_PARAMETER).
-    static const WCHAR kEtcVersion2[14] = {'/', 'e', 't', 'c', '/', 'v', 'e', 'r', 's', 'i', 'o', 'n', 0, 0};
+    static const WCHAR kEtcVersion2[] = L"\\\\?\\GLOBALROOT\\etc\\version";
     HANDLE stat_h =
         CreateFileW(kEtcVersion2, GENERIC_READ, FILE_SHARE_READ, 0, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, 0);
     LARGE_INTEGER stat_size;
@@ -1598,7 +1599,7 @@ void _start(void)
     BOOL reg_set = SetFileAttributesW(kSomeFile, 0);
     DWORD reg_set_err = GetLastError();
 
-    static const WCHAR kAttrFile[14] = {'/', 'e', 't', 'c', '/', 'v', 'e', 'r', 's', 'i', 'o', 'n', 0, 0};
+    static const WCHAR kAttrFile[] = L"\\\\?\\GLOBALROOT\\etc\\version";
     DWORD fa_before = GetFileAttributesW(kAttrFile);
     BOOL fa_normal = SetFileAttributesW(kAttrFile, 0x80 /* FILE_ATTRIBUTE_NORMAL */);
     BOOL fa_ro_set = SetFileAttributesW(kAttrFile, 0x01 /* FILE_ATTRIBUTE_READONLY */);
@@ -1624,8 +1625,7 @@ void _start(void)
     // FALSE return, a missing readback or a failed clear is a failure. The
     // stage digit names the first step that broke.
     {
-        static const WCHAR kDuetAttrFile[] = {'/', 'd', 'u', 'e', 't', 'f', 's', '/', 'e', 't',
-                                              'c', '/', 'v', 'e', 'r', 's', 'i', 'o', 'n', 0};
+        static const WCHAR kDuetAttrFile[] = L"\\\\?\\GLOBALROOT\\duetfs\\etc\\version";
         static char dfa_bad[] = "[fattr-duetfs] FAIL stage 0\n";
         const char dfa_ok[] = "[fattr-duetfs] READONLY set + readback + clear OK\n";
         int dfa_stage = 0;
@@ -1664,8 +1664,7 @@ void _start(void)
     {
         static const char kModeFile[] = "/duetfs/etc/version";
         static const char kModeMissing[] = "/duetfs/etc/no-such-file";
-        static const WCHAR kModeFileW[] = {'/', 'd', 'u', 'e', 't', 'f', 's', '/', 'e', 't',
-                                           'c', '/', 'v', 'e', 'r', 's', 'i', 'o', 'n', 0};
+        static const WCHAR kModeFileW[] = L"\\\\?\\GLOBALROOT\\duetfs\\etc\\version";
         static char sma_bad[] = "[setmode-args] FAIL stage 0\n";
         const char sma_ok[] = "[setmode-args] SYS_FILE_SET_MODE argument checks OK\n";
         const long long sma_len = (long long)sizeof(kModeFile) - 1;

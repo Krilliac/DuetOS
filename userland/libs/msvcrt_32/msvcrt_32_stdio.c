@@ -62,8 +62,8 @@ __declspec(dllexport) void* fopen(const char* path, const char* mode)
     if (mode_kind == MSVCRT32_MODE_INVALID)
         return (void*)0;
 
-    char norm[256];
-    const int len = msvcrt32_normalize_path(path, norm, (int)sizeof(norm));
+    char norm[DUET_KERNEL_PATH_CAP];
+    const int len = msvcrt32_kernel_path(path, norm, (int*)0);
     if (len == 0)
         return (void*)0;
 

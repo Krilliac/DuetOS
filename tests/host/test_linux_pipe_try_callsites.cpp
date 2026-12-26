@@ -273,9 +273,9 @@ namespace duetos::subsystems::linux::internal
 {
 // The other DoRead arms are not under test; they answer a fixed value.
 void LinuxPollEventWake() {}
-i64 EventfdRead(u32, u64, u64)
+i64 EventfdRead(u32, u64, u64, bool nonblocking)
 {
-    return kEINVAL;
+    return nonblocking ? kEAGAIN : 8;
 }
 i64 SocketFdRead(u32, u64, u64 len, bool)
 {
@@ -325,17 +325,21 @@ bool SnapshotAcquiredNonblocking(const core::LinuxFdAcquired&, bool* nonblocking
     *nonblocking_out = g_read_nonblock;
     return true;
 }
-i64 ReadMemfdAcquired(core::LinuxFdAcquired* acquired, u64, u64, bool, u64)
+i64 ReadMemfdAcquired(core::LinuxFdAcquired* acquired, u64, u64 len, bool, u64 position, void* kernel_dst = nullptr)
 {
     core::LinuxFdAcquiredRelease(acquired);
-    return kEINVAL;
+    if (kernel_dst == nullptr)
+        return kEINVAL;
+    std::memset(kernel_dst, static_cast<int>(position), static_cast<std::size_t>(len));
+    return static_cast<i64>(len);
 }
-i64 ReadRegularAcquired(core::Process*, u32, core::LinuxFdAcquired* acquired, u64, u64, bool, u64)
+i64 ReadRegularAcquired(core::Process*, u32, core::LinuxFdAcquired* acquired, u64, u64, bool, u64, void* = nullptr)
 {
     core::LinuxFdAcquiredRelease(acquired);
     return kEINVAL;
 }
 #include "lptc_socket_fd_gate.inc"
+#include "lptc_sendfile_read.inc"
 } // namespace
 
 #include "lptc_do_read.inc"
@@ -543,6 +547,27 @@ void TestDoVmspliceArms()
     EXPECT_EQ(g_try_calls, 0u);
 }
 
+// sendfile takes a memfd as its input, like any file with a position.
+void TestSendfileReadsMemfd()
+{
+    u8 out[4] = {};
+    Reset();
+    g_fd_state[7] = 14;
+    EXPECT_EQ(SendfileReadRegular(core::CurrentProcess(), 7, out, sizeof(out), true, 9), 4);
+    EXPECT_EQ(out[3], 9);
+}
+
+// An eventfd read gets O_NONBLOCK from the description, however it was set.
+void TestDoReadEventfdArm()
+{
+    char buf[8] = {};
+    Reset();
+    g_fd_state[7] = 5;
+    EXPECT_EQ(DoRead(7, Addr(buf), sizeof(buf)), 8);
+    g_read_nonblock = true;
+    EXPECT_EQ(DoRead(7, Addr(buf), sizeof(buf)), kEAGAIN);
+}
+
 // B-S8: read() (and readv / io_uring READ, which funnel through DoRead) on a
 // socket fd needs kCapNet, like every native SYS_SOCKET_OP.
 void TestDoReadSocketArmNeedsNetCap()
@@ -567,6 +592,8 @@ void TestDoReadSocketArmNeedsNetCap()
 int main()
 {
     TestDoReadPipeArm();
+    TestSendfileReadsMemfd();
+    TestDoReadEventfdArm();
     TestDoReadSocketArmNeedsNetCap();
     TestDoSpliceArm();
     TestDoTeeArm();

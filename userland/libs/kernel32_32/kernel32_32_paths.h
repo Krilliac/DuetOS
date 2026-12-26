@@ -2,7 +2,7 @@
  * userland/libs/kernel32_32/kernel32_32_paths.h
  *
  * Freestanding pure-logic core for the i386 kernel32 companion's file
- * surface: Win32 path narrowing and the SetFilePointer move-resolution
+ * surface: wide names as bytes and the SetFilePointer move-resolution
  * arithmetic. No syscalls, no globals, no allocation — so the hosted
  * unit test (tests/host/test_kernel32_32_paths.cpp) can include this
  * header directly and pin the behaviour without a kernel or a PE32
@@ -15,89 +15,13 @@
 #ifndef DUETOS_KERNEL32_32_PATHS_H
 #define DUETOS_KERNEL32_32_PATHS_H
 
+/* Names become kernel paths in duet_resolve_process_path, as in the PE32+ DLL. */
+#include "../common/duet_win32_path.h"
+
 /* Win32 dwMoveMethod. */
 #define DUET32_FILE_BEGIN 0u
 #define DUET32_FILE_CURRENT 1u
 #define DUET32_FILE_END 2u
-
-/*
- * Narrow a Win32 path to the kernel's ASCII form.
- *
- * Maps Windows drive letters onto DuetOS volume mounts matching the
- * 64-bit kernel32 (Win32PathPrefixA):
- *   A:, B:, C:, X: -> /disk/0
- *   D:..Z:         -> /disk/<letter - 'C'>  (D: -> /disk/1, E: -> /disk/2, ...)
- * Drive-less paths (e.g. "/etc/version" or "\Foo\bar") keep their leading
- * structure with '\' normalized to '/'.
- *
- * Returns the length written (excluding the NUL), or 0 for a null / empty
- * source or when the normalized path does not fit in dst_cap (fails closed
- * with dst[0] = '\0' rather than silently truncating).
- */
-static inline int Duet32NormalizePathA(const char* src, char* dst, int dst_cap)
-{
-    int i = 0;
-    int j = 0;
-    if (src == 0 || dst == 0 || dst_cap < 1)
-        return 0;
-    if (src[0] != '\0' && src[1] == ':' && ((src[0] >= 'A' && src[0] <= 'Z') || (src[0] >= 'a' && src[0] <= 'z')))
-    {
-        const char up = (src[0] >= 'a' && src[0] <= 'z') ? (char)(src[0] - 32) : src[0];
-        const int vol = (up == 'A' || up == 'B' || up == 'C' || up == 'X') ? 0 : (int)(up - 'C');
-        static const char kDisk[] = "/disk/";
-        for (int k = 0; kDisk[k] != '\0'; ++k)
-        {
-            if (j >= dst_cap - 1)
-            {
-                dst[0] = '\0';
-                return 0;
-            }
-            dst[j++] = kDisk[k];
-        }
-        if (vol >= 10)
-        {
-            if (j + 2 > dst_cap - 1)
-            {
-                dst[0] = '\0';
-                return 0;
-            }
-            dst[j++] = (char)('0' + (vol / 10));
-            dst[j++] = (char)('0' + (vol % 10));
-        }
-        else
-        {
-            if (j >= dst_cap - 1)
-            {
-                dst[0] = '\0';
-                return 0;
-            }
-            dst[j++] = (char)('0' + vol);
-        }
-        if (src[2] != '\0' && src[2] != '/' && src[2] != '\\')
-        {
-            if (j >= dst_cap - 1)
-            {
-                dst[0] = '\0';
-                return 0;
-            }
-            dst[j++] = '/';
-        }
-        i = 2;
-    }
-    while (src[i] != '\0')
-    {
-        if (j >= dst_cap - 1)
-        {
-            dst[0] = '\0';
-            return 0;
-        }
-        const char c = src[i];
-        dst[j++] = (c == '\\') ? '/' : c;
-        ++i;
-    }
-    dst[j] = '\0';
-    return j;
-}
 
 /*
  * UTF-16 -> ASCII narrowing (Latin-1 low byte).

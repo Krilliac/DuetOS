@@ -78,8 +78,6 @@ typedef struct MsiPlan
     u32 nfiles;
     MsiRegItem* reg_items;
     u32 nregs;
-    char (*made_dirs)[MSI_PATH]; /* directories named by the package */
-    u32 ndirs;
     char product[39];
 } MsiPlan;
 
@@ -210,16 +208,6 @@ static inline int MsiIsMachineFolder(const char* key)
     return 0;
 }
 
-/* Remember a directory the package names, so uninstall can remove it. */
-static inline void MsiNoteDir(MsiPlan* p, const char* path)
-{
-    for (u32 i = 0; i < p->ndirs; ++i)
-        if (MsiEqNoCase(p->made_dirs[i], path))
-            return;
-    if (p->ndirs < 128)
-        MsiCopy(p->made_dirs[p->ndirs++], path, MsiLen(path) + 1);
-}
-
 static inline int MsiResolveDir(MsiPlan* p, const char* key, char out[MSI_PATH], u32 depth)
 {
     out[0] = 0;
@@ -252,10 +240,7 @@ static inline int MsiResolveDir(MsiPlan* p, const char* key, char out[MSI_PATH],
         return 1;
     if (!MsiSafeName(name))
         return MsiFail(p, MSI_ERR_PACKAGE_REJECTED, "the package has an unsafe directory name");
-    if (!MsiJoin(p, out, name))
-        return 0;
-    MsiNoteDir(p, out);
-    return 1;
+    return MsiJoin(p, out, name);
 }
 
 static inline int MsiComponentDir(MsiPlan* p, const char* component, char out[MSI_PATH])
@@ -799,7 +784,6 @@ static inline void MsiPlanClose(MsiPlan* p)
         MSI_FREE(p->reg_items[i].data);
     MSI_FREE(p->file_items);
     MSI_FREE(p->reg_items);
-    MSI_FREE(p->made_dirs);
     MsiTableClose(&p->props);
     MsiTableClose(&p->dirs);
     MsiTableClose(&p->comps);
@@ -838,8 +822,7 @@ static inline int MsiPlanBuild(MsiPlan* p, const u8* pkg, u32 len, const char* p
     const size_t reg_bytes = (size_t)(p->regs.rows + 1) * sizeof(MsiRegItem);
     p->file_items = (MsiFileItem*)MSI_ALLOC(file_bytes);
     p->reg_items = (MsiRegItem*)MSI_ALLOC(reg_bytes);
-    p->made_dirs = (char(*)[MSI_PATH])MSI_ALLOC(128 * MSI_PATH);
-    if (!p->file_items || !p->reg_items || !p->made_dirs)
+    if (!p->file_items || !p->reg_items)
         return MsiFail(p, MSI_ERR_OUTOFMEMORY, "out of memory");
     MsiZero(p->file_items, file_bytes);
     MsiZero(p->reg_items, reg_bytes);

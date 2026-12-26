@@ -53,6 +53,7 @@ namespace
 #include "apg_unlink.inc"
 #include "apg_rename.inc"
 #include "apg_mkdir.inc"
+#include "apg_rmdir.inc"
 #include "apg_stat.inc"
 } // namespace duetos::fs::routing
 
@@ -88,6 +89,7 @@ struct Disk
         model::g_incarnation = 7;
         model::g_caps = core::CapSetUserLaunch();
         model::g_tmp_graft = false;
+        model::g_denials = 0;
         model::g_disk_graft = false;
         model::g_unpinned_mkdirs = 0;
         model::g_current = nullptr;
@@ -196,6 +198,11 @@ struct App
         subsystems::win32::DoFileUnlink(&frame);
         model::g_current = nullptr;
         return frame.rax;
+    }
+    // SYS_WIN32_EXT_OP op 19: 0 = removed, NTSTATUS access denied, or -1.
+    u64 RemoveDirectory(const std::string& p)
+    {
+        return subsystems::win32::OpRemoveDirectory(&proc, reinterpret_cast<u64>(p.c_str()), p.size());
     }
 };
 

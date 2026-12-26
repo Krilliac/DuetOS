@@ -42,6 +42,9 @@ void SignalfdRelease(u32 idx);
 // epoll_wait are the only entry points. Close is reachable through
 // the shared DoClose state arm.
 void EpollRelease(u32 idx);
+// Drop every watch on an open file description whose last descriptor is closed.
+// Called by the release funnel of proc/process.cpp with no lock held.
+void EpollForgetDescription(u64 description);
 
 // Helper for DoEpollWait / DoPoll: probe whether a retained Linux fd is readable
 // right now. Implemented over the existing pool surfaces:

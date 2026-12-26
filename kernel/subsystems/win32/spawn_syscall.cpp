@@ -619,6 +619,8 @@ struct SpawnStdioPrepareContext
     // reserved before publication and a full table aborts the spawn.
     bool want_thread_row = false;
     const char* cwd = nullptr;
+    // "X:\DIR\APP.EXE", empty = the page keeps the leaf name.
+    char module_path[::duetos::win32::kProcEnvStringBudget] = {};
     // Handle installed in `parent` for the new child; 0 until prepare ran.
     u64 process_handle = 0;
     u64 thread_row = ::duetos::core::Process::kWin32ForeignThreadCap;
@@ -708,6 +710,18 @@ bool PrepareChildStdio(::duetos::core::Process* child, void* raw_context)
         // or ELFs without a proc-env page simply ignore it.
         (void)::duetos::mm::AddressSpaceWriteUserMemory(
             child->as, ::duetos::win32::kProcEnvVa + ::duetos::win32::kProcEnvCwdAOff, context->cwd, cwd_len + 1);
+    }
+
+    // Best effort as well: GetModuleFileName and the DLL search take the
+    // program's directory from here.
+    if (context->module_path[0] != '\0' && child->as != nullptr && child->abi_flavor != ::duetos::core::kAbiLinux)
+    {
+        u64 path_len = 0;
+        while (path_len + 1 < sizeof(context->module_path) && context->module_path[path_len] != '\0')
+            ++path_len;
+        (void)::duetos::mm::AddressSpaceWriteUserMemory(
+            child->as, ::duetos::win32::kProcEnvVa + ::duetos::win32::kProcEnvStringOff, context->module_path,
+            path_len + 1);
     }
 
     // The caller releases the row if the spawn fails after this point.
@@ -816,7 +830,6 @@ i64 SysProcessSpawnEx(u64 user_path, u64 flags, u64 user_stdio_bundle, u64 user_
 
     char namebuf[32];
     const char* name = LeafName(path, namebuf);
-    const bool need_prepare = have_bundle || start_suspended || cwd[0] != '\0' || want_process_out;
     SpawnStdioPrepareContext prepare_context;
     prepare_context.parent = caller;
     prepare_context.stdio = have_bundle ? &borrowed_stdio : nullptr;
@@ -825,6 +838,11 @@ i64 SysProcessSpawnEx(u64 user_path, u64 flags, u64 user_stdio_bundle, u64 user_
     prepare_context.want_process_handle = want_process_out;
     prepare_context.want_thread_row = start_suspended && want_thread_out && user_out_thread != 0;
     prepare_context.cwd = cwd[0] != '\0' ? cwd : nullptr;
+    // A program of the kernel's own tree has no name with a drive.
+    const bool has_drive = origin_rest != nullptr &&
+                           ::duetos::win32::ProcEnvWin32Path(origin_vol, origin_rest, prepare_context.module_path,
+                                                             sizeof(prepare_context.module_path));
+    const bool need_prepare = have_bundle || start_suspended || cwd[0] != '\0' || want_process_out || has_drive;
     const ::duetos::core::SpawnPrepareCallback prepare = need_prepare ? &PrepareChildStdio : nullptr;
     void* const prepare_arg = need_prepare ? static_cast<void*>(&prepare_context) : nullptr;
 
@@ -855,6 +873,8 @@ i64 SysProcessSpawnEx(u64 user_path, u64 flags, u64 user_stdio_bundle, u64 user_
             ::duetos::mm::KFree(bytes);
             return -1;
         }
+        if (fmt != 1)
+            prepare_context.module_path[0] = '\0'; // only a PE has the page
         pid = SpawnDetectedExecutable(name, path, bytes, file_len, fmt, flags, child_caps, child_ceiling, child_root,
                                       child_frame_budget, child_tick_budget, origin_vol, origin_rest,
                                       origin_incarnation, prepare, prepare_arg, opt_cmdline, &primary_tid);

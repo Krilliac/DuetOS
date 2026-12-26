@@ -3192,8 +3192,14 @@ bool RmdirForProcess(::duetos::core::Process* proc, const char* path)
             return false;
         const auto dev = DuetFsDeviceFor(duet_handle, duet_expected_gen);
         const u64 sub_len = PathLen(duet_sub);
-        if (dev.read == nullptr || DuetFsUnlinkPathTracked(&dev, duet_handle, reinterpret_cast<const u8*>(duet_sub),
-                                                           sub_len + 1) != duetos::fs::duetfs::kStatusOk)
+        // DuetFS unlink takes files too: rmdir must refuse everything but a directory.
+        duetos::fs::duetfs::LookupResult node{};
+        if (dev.read == nullptr ||
+            duetfs_lookup(&dev, reinterpret_cast<const u8*>(duet_sub), sub_len + 1, &node) !=
+                duetos::fs::duetfs::kStatusOk ||
+            node.kind != duetos::fs::duetfs::kKindDir ||
+            DuetFsUnlinkPathTracked(&dev, duet_handle, reinterpret_cast<const u8*>(duet_sub), sub_len + 1) !=
+                duetos::fs::duetfs::kStatusOk)
         {
             return false;
         }

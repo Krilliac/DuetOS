@@ -21,6 +21,14 @@ static void winmm_sleep_ms(unsigned ms)
 {
     fad_sleep(ms);
 }
+static void winmm_wait(unsigned* addr, unsigned expected, unsigned ms)
+{
+    fad_park(ms, addr, expected);
+}
+static void winmm_wake(unsigned* addr)
+{
+    duet_ae_sys_wake(addr);
+}
 static void winmm_event_set(void* h)
 {
     fad_event((size_t)h);

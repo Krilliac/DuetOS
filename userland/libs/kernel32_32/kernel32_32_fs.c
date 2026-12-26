@@ -32,6 +32,7 @@
 #include "kernel32_32_internal.h"
 #include "kernel32_32_fileio.h"
 #include "kernel32_32_paths.h"
+#include "kernel32_32_xfer.h"
 
 /* Win32 constants used below. Declared locally — the DLL is
  * freestanding and does not include windows.h. */
@@ -82,7 +83,7 @@ void __stdcall SetLastError(DWORD err);
 static HANDLE Duet32FileOpen(const char* path, int len, DWORD access, DWORD share_mode)
 {
     return (HANDLE)(unsigned long)(unsigned)duet_syscall4(
-        20 /* SYS_FILE_OPEN */, (unsigned)(unsigned long)path,
+        20 /* SYS_FILE_OPEN */, DUET32_XFER_ARG(path),
         (unsigned)len | DUET32_FILE_OPEN_ACCESS_PRESENT | DUET32_FILE_OPEN_SHARE_MODE_PRESENT, access, share_mode);
 }
 
@@ -91,7 +92,7 @@ static HANDLE Duet32FileOpen(const char* path, int len, DWORD access, DWORD shar
  * i.e. the same strlen the open path passes. */
 static HANDLE Duet32FileCreate(const char* path, int len)
 {
-    return (HANDLE)(unsigned long)(unsigned)duet_syscall4(44 /* SYS_FILE_CREATE */, (unsigned)(unsigned long)path,
+    return (HANDLE)(unsigned long)(unsigned)duet_syscall4(44 /* SYS_FILE_CREATE */, DUET32_XFER_ARG(path),
                                                           (unsigned)len, 0u /* no initial bytes */, 0u);
 }
 
@@ -149,13 +150,16 @@ __declspec(dllexport) HANDLE __stdcall CreateFileA(const char* lpFileName, DWORD
     (void)dwFlagsAndAttributes;
     (void)hTemplateFile;
 
-    char path[256];
-    const int len = Duet32NormalizePathA(lpFileName, path, (int)sizeof(path));
-    if (len == 0)
+    char path[DUET_KERNEL_PATH_CAP];
+    const DWORD name_error = duet_resolve_process_path(lpFileName, path, (int*)0);
+    if (name_error != 0u)
     {
-        SetLastError(DUET32_ERROR_INVALID_PARAMETER);
+        SetLastError(name_error);
         return DUET32_INVALID_HANDLE_VALUE;
     }
+    int len = 0;
+    while (path[len] != '\0')
+        ++len;
 
     HANDLE h;
     switch (dwCreationDisposition)
@@ -428,18 +432,18 @@ __declspec(dllexport) BOOL __stdcall ReadFile(HANDLE hFile, void* lpBuffer, DWOR
         unsigned off_hi = 0u;
         (void)Duet32OverlappedBegin(lpOverlapped, &off_lo, &off_hi);
         if (!stream)
-            rv = duet_syscall5(242 /* SYS_FILE_READ_AT */, h, (unsigned)(unsigned long)lpBuffer, nNumberOfBytesToRead,
-                               off_lo, off_hi);
+            rv = (int)Duet32FileTransfer(0, h, lpBuffer, nNumberOfBytesToRead, 1,
+                                         ((unsigned long long)off_hi << 32) | off_lo);
     }
     else if (!stream)
     {
         Duet32FileIoLock(h);
-        rv = duet_syscall3(21 /* SYS_FILE_READ */, h, (unsigned)(unsigned long)lpBuffer, nNumberOfBytesToRead);
+        rv = (int)Duet32FileTransfer(0, h, lpBuffer, nNumberOfBytesToRead, 0, 0ULL);
         Duet32FileIoUnlock(h);
     }
     if (stream)
     {
-        rv = duet_syscall3(21 /* SYS_FILE_READ */, h, (unsigned)(unsigned long)lpBuffer, nNumberOfBytesToRead);
+        rv = duet_syscall3(21 /* SYS_FILE_READ */, h, DUET32_XFER_ARG(lpBuffer), nNumberOfBytesToRead);
         unsigned state[4];
         if (rv <= 0 && nNumberOfBytesToRead != 0 && Duet32PipeState(h, (void*)0, 0u, state) == 0 && state[0] == 3u)
         {
@@ -455,6 +459,8 @@ __declspec(dllexport) BOOL __stdcall ReadFile(HANDLE hFile, void* lpBuffer, DWOR
     }
     if (rv < 0)
     {
+        /* The kernel reports no reason; access is what it refuses. */
+        SetLastError(5 /* ERROR_ACCESS_DENIED */);
         if (lpOverlapped != (void*)0)
             Duet32OverlappedComplete(lpOverlapped, 0xC0000001u /* STATUS_UNSUCCESSFUL */, 0u);
         return 0;
@@ -680,18 +686,28 @@ __declspec(dllexport) BOOL __stdcall GetFileSizeEx(HANDLE hFile, long long* lpFi
  */
 __declspec(dllexport) DWORD __stdcall GetFileAttributesA(const char* lpFileName)
 {
-    char path[256];
-    const int len = Duet32NormalizePathA(lpFileName, path, (int)sizeof(path));
-    if (len == 0)
+    char path[DUET_KERNEL_PATH_CAP];
+    int ends_in_sep = 0;
+    int len = 0;
+    const DWORD name_error = duet_resolve_process_path(lpFileName, path, &ends_in_sep);
+    if (name_error != 0u)
+    {
+        SetLastError(name_error);
         return DUET32_INVALID_FILE_ATTRIBUTES;
+    }
+    while (path[len] != '\0')
+        ++len;
 
     unsigned char info[56];
     for (unsigned i = 0; i < sizeof(info); ++i)
         info[i] = 0;
-    const int status = duet_syscall4(151 /* SYS_FILE_QUERY_ATTRIBUTES */, (unsigned)(unsigned long)path, (unsigned)len,
-                                     (unsigned)(unsigned long)info, (unsigned)sizeof(info));
-    if (status != 0)
+    const int status = duet_syscall4(151 /* SYS_FILE_QUERY_ATTRIBUTES */, DUET32_XFER_ARG(path), (unsigned)len,
+                                     DUET32_XFER_ARG(info), (unsigned)sizeof(info));
+    if (status != 0 || (ends_in_sep && (info[48] & 0x10u) == 0u)) /* "file.txt\\" */
+    {
+        SetLastError(status != 0 ? 2u /* ERROR_FILE_NOT_FOUND */ : DUET_PATH_BAD_NAME);
         return DUET32_INVALID_FILE_ATTRIBUTES;
+    }
     return (DWORD)info[48] | ((DWORD)info[49] << 8) | ((DWORD)info[50] << 16) | ((DWORD)info[51] << 24);
 }
 

@@ -23,3 +23,23 @@ EXPORTS
     WaitForMultipleObjects@16
     WaitForSingleObject@8
     WriteConsoleA@20
+    DecodePointer@4
+    EncodePointer@4
+    FlsAlloc@4
+    FlsFree@4
+    FlsGetValue@4
+    FlsSetValue@8
+    GetTickCount64@0
+    InitializeSListHead@4
+    InterlockedPopEntrySList@4
+    InterlockedPushEntrySList@8
+    QueryDepthSList@4
+    lstrlenA@4
+    CreatePipe@16
+    GetFileType@4
+    ReadFile@20
+    WriteFile@20
+    GetCurrentThread@0
+    GetCurrentThreadId@0
+    GetThreadId@4
+    ResumeThread@4

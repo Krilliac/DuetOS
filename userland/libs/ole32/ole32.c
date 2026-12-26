@@ -12,6 +12,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "../common/duet_win32_path.h"
 #include "../kernel32/kernel32_wpath.h"
 
 #if defined(__clang__)
@@ -37,6 +38,7 @@ typedef unsigned short wchar_t16;
 #define REGDB_E_CLASSNOTREG 0x80040154u
 #define RPC_E_CHANGED_MODE 0x80010106u
 #define STG_E_FILENOTFOUND 0x80030002u
+#define STG_E_PATHNOTFOUND 0x80030003u
 #define STG_E_ACCESSDENIED 0x80030005u
 #define STG_E_INSUFFICIENTMEMORY 0x80030008u
 #define STG_E_INVALIDPOINTER 0x80030009u
@@ -3906,6 +3908,36 @@ __declspec(dllexport) HRESULT StgOpenStorageOnILockBytes(void* plkbyt, void* pst
     return hr;
 }
 
+/* The kernel path of the file CreateFile would take for `name`. A commit renames
+ * a new file over it, so a masked or cut name would replace another file. */
+static HRESULT ole_storage_path(const wchar_t16* name, char path[DUET_KERNEL_PATH_CAP])
+{
+    char narrow[DUET_LONG_DIRECTORY_CAP];
+    int ends_in_sep = 0;
+    if (Win32WidePathToNarrow(name, narrow, (int)sizeof(narrow)) < 0)
+        return STG_E_INVALIDNAME;
+    switch (duet_resolve_process_path(narrow, path, &ends_in_sep))
+    {
+    case 0u:
+        return ends_in_sep ? STG_E_INVALIDNAME : S_OK;
+    case DUET_PATH_NOT_THERE:
+        return STG_E_FILENOTFOUND;
+    case DUET_PATH_NO_DRIVE:
+    case DUET_PATH_NO_NETWORK:
+        return STG_E_PATHNOTFOUND;
+    default:
+        return STG_E_INVALIDNAME;
+    }
+}
+
+static void ole_doc_set_path(CfbDoc* doc, const char* path)
+{
+    size_t n = 0;
+    while (path[n] != '\0')
+        ++n;
+    ole_copy(doc->file_path, path, n + 1u);
+}
+
 /* STGM_FAILIFTHERE (the default mode): claim the name with a create-new. */
 static HRESULT ole_reserve_new_file(const char* path, DWORD grfMode)
 {
@@ -3932,18 +3964,12 @@ __declspec(dllexport) HRESULT StgCreateDocfile(const wchar_t16* pwcsName, DWORD 
     *ppstg = (void*)0;
     if ((grfMode & STGM_CREATE) && (grfMode & STGM_CONVERT))
         return STG_E_INVALIDFLAG;
-    char path[256];
+    char path[DUET_KERNEL_PATH_CAP];
     path[0] = 0; /* no "= {0}": that calls memset, which this DLL lacks */
     const int has_path = pwcsName && pwcsName[0] != 0;
-    /* A commit renames a new file over this name, so a masked or cut name
-     * would replace another file. */
-    int path_len = 0;
-    if (has_path)
-    {
-        path_len = Win32WidePathToNarrow(pwcsName, path, (int)sizeof(path));
-        if (path_len < 0)
-            return STG_E_INVALIDNAME;
-    }
+    const HRESULT named = has_path ? ole_storage_path(pwcsName, path) : S_OK;
+    if (named != S_OK)
+        return named;
     /* A transacted overwrite takes place at root Commit, so learn whether there is a file
      * to overwrite. One that does not exist yet is created at once, in either mode. */
     int created = 0;   /* this call created the file */
@@ -3970,7 +3996,7 @@ __declspec(dllexport) HRESULT StgCreateDocfile(const wchar_t16* pwcsName, DWORD 
     if (hr == S_OK)
     {
         if (has_path)
-            ole_copy(doc->file_path, path, (size_t)path_len + 1u);
+            ole_doc_set_path(doc, path);
         cfb_doc_set_mode(doc, grfMode);
         doc->dirty = 1;
         /* With keep_file the empty image goes to the private lock bytes only, for Revert. */
@@ -3997,10 +4023,10 @@ __declspec(dllexport) HRESULT StgOpenStorage(const wchar_t16* pwcsName, void* ps
     if (!pwcsName || !ppstg)
         return STG_E_INVALIDPOINTER;
     *ppstg = (void*)0;
-    char path[256];
-    const int path_len = Win32WidePathToNarrow(pwcsName, path, (int)sizeof(path));
-    if (path_len < 0)
-        return STG_E_INVALIDNAME;
+    char path[DUET_KERNEL_PATH_CAP];
+    const HRESULT named = ole_storage_path(pwcsName, path);
+    if (named != S_OK)
+        return named;
     long long fd = ole_sys_file_open(path);
     if (fd < 0)
         return STG_E_FILENOTFOUND;
@@ -4031,7 +4057,7 @@ __declspec(dllexport) HRESULT StgOpenStorage(const wchar_t16* pwcsName, void* ps
     if (hr == S_OK && *ppstg)
     {
         OleStorageObj* stg = (OleStorageObj*)(*ppstg);
-        ole_copy(stg->doc->file_path, path, (size_t)path_len + 1u);
+        ole_doc_set_path(stg->doc, path);
         stg->doc->has_file_path = 1;
     }
     return hr;

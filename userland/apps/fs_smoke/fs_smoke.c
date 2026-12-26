@@ -94,7 +94,7 @@ static int CheckMapping(HANDLE f, const char* bytes, DWORD count)
 static int CheckMappingSave(int past_kernel32)
 {
     typedef LONG(NTAPI * NtCloseFn)(HANDLE);
-    static const WCHAR path[] = L"/tmp/fs_smoke_map.tmp";
+    static const WCHAR path[] = L"\\\\?\\GLOBALROOT\\tmp\\fs_smoke_map.tmp";
     const char* why = NULL;
     HANDLE f = CreateFileW(path, GENERIC_READ | GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
     DWORD n = 0;
@@ -151,14 +151,45 @@ static int CheckMappingSave(int past_kernel32)
     return why == NULL;
 }
 
+/* CopyFile, then a read/write view of the copy. A byte written with WriteFile
+ * after the view was made survives the unmap; the byte changed through the
+ * view reaches the file. */
+static int CheckCopyAndWriteBack(void)
+{
+    static const char kPath[] = "\\\\?\\GLOBALROOT\\tmp\\fs_smoke_copy";
+    char first[2] = {0};
+    char now[2] = {0};
+    DWORD n = 0;
+    int ok = CopyFileA("\\\\?\\GLOBALROOT\\etc\\version", kPath, FALSE);
+    SmokeExpect(ok, "[fs_smoke] CopyFileA = PASS\r\n", "[fs_smoke] CopyFileA = FAIL\r\n");
+
+    HANDLE f =
+        ok ? CreateFileA(kPath, GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL) : INVALID_HANDLE_VALUE;
+    ok = f != INVALID_HANDLE_VALUE && ReadFile(f, first, 2, &n, NULL) && n == 2;
+    HANDLE mapping = ok ? CreateFileMappingW(f, NULL, PAGE_READWRITE, 0, 0, NULL) : NULL;
+    char* view = mapping ? MapViewOfFile(mapping, FILE_MAP_WRITE, 0, 0, 0) : NULL;
+    ok = view != NULL && SetFilePointer(f, 0, NULL, FILE_BEGIN) == 0 && WriteFile(f, "w", 1, &n, NULL) && n == 1;
+    if (ok)
+        view[1] = 'v';
+    ok = ok && UnmapViewOfFile(view) && SetFilePointer(f, 0, NULL, FILE_BEGIN) == 0 && ReadFile(f, now, 2, &n, NULL) &&
+         n == 2 && now[0] == 'w' && now[1] == 'v';
+    if (mapping)
+        CloseHandle(mapping);
+    if (f != INVALID_HANDLE_VALUE)
+        CloseHandle(f);
+    DeleteFileA(kPath);
+    SmokeExpect(ok, "[fs_smoke] mapped write-back = PASS\r\n", "[fs_smoke] mapped write-back = FAIL\r\n");
+    return ok;
+}
+
 void __cdecl mainCRTStartup(void)
 {
     int all_ok = 1;
     SmokeOut("[fs_smoke] starting\r\n");
 
     /* CreateFileW + GetFileSizeEx + ReadFile. */
-    HANDLE f =
-        CreateFileW(L"/etc/version", GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    HANDLE f = CreateFileW(L"\\\\?\\GLOBALROOT\\etc\\version", GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING,
+                           FILE_ATTRIBUTE_NORMAL, NULL);
     SmokeOut("[fs_smoke] CreateFileW(/etc/version)  = ");
     if (f == INVALID_HANDLE_VALUE)
     {
@@ -241,7 +272,7 @@ void __cdecl mainCRTStartup(void)
     }
 
     /* GetFileAttributesW. */
-    DWORD attr = GetFileAttributesW(L"/etc/version");
+    DWORD attr = GetFileAttributesW(L"\\\\?\\GLOBALROOT\\etc\\version");
     SmokeOut("[fs_smoke] GetFileAttributesW         = ");
     if (attr == INVALID_FILE_ATTRIBUTES)
     {
@@ -262,19 +293,36 @@ void __cdecl mainCRTStartup(void)
     }
 
     WIN32_FILE_ATTRIBUTE_DATA data = {0};
-    if (!GetFileAttributesExA("/etc/version", GetFileExInfoStandard, &data) || data.nFileSizeLow != sz.LowPart ||
-        GetFileAttributesExA("/does/not/exist", GetFileExInfoStandard, &data))
+    if (!GetFileAttributesExA("\\\\?\\GLOBALROOT\\etc\\version", GetFileExInfoStandard, &data) ||
+        data.nFileSizeLow != sz.LowPart ||
+        GetFileAttributesExA("\\\\?\\GLOBALROOT\\does\\not\\exist", GetFileExInfoStandard, &data))
     {
         SmokeFail("[fs_smoke] FAIL GetFileAttributesExA\r\n");
         all_ok = 0;
     }
     data.nFileSizeLow = ~sz.LowPart;
-    if (!GetFileAttributesExW(L"/etc/version", GetFileExInfoStandard, &data) || data.nFileSizeLow != sz.LowPart ||
-        GetFileAttributesExW(L"/does/not/exist", GetFileExInfoStandard, &data))
+    if (!GetFileAttributesExW(L"\\\\?\\GLOBALROOT\\etc\\version", GetFileExInfoStandard, &data) ||
+        data.nFileSizeLow != sz.LowPart ||
+        GetFileAttributesExW(L"\\\\?\\GLOBALROOT\\does\\not\\exist", GetFileExInfoStandard, &data))
     {
         SmokeFail("[fs_smoke] FAIL GetFileAttributesExW\r\n");
         all_ok = 0;
     }
+
+    /* CreateDirectoryA / RemoveDirectoryA round trips: an absolute name, and
+     * a name rooted on the current drive. */
+    {
+        int ok = CreateDirectoryA("\\\\?\\GLOBALROOT\\tmp\\fs_smoke_rmdir", NULL) &&
+                 RemoveDirectoryA("\\\\?\\GLOBALROOT\\tmp\\fs_smoke_rmdir") &&
+                 GetFileAttributesA("\\\\?\\GLOBALROOT\\tmp\\fs_smoke_rmdir") == INVALID_FILE_ATTRIBUTES;
+        SmokeExpect(ok, "[fs_smoke] RemoveDirectoryA = PASS\r\n", "[fs_smoke] RemoveDirectoryA = FAIL\r\n");
+        all_ok &= ok;
+        ok = CreateDirectoryA("\\fs_smoke_rooted", NULL) && RemoveDirectoryA("\\fs_smoke_rooted");
+        SmokeExpect(ok, "[fs_smoke] RemoveDirectoryA(rooted) = PASS\r\n",
+                    "[fs_smoke] RemoveDirectoryA(rooted) = FAIL\r\n");
+        all_ok &= ok;
+    }
+    all_ok &= CheckCopyAndWriteBack();
 
     /* GetCurrentDirectoryW. */
     {
@@ -313,7 +361,7 @@ void __cdecl mainCRTStartup(void)
     /* FindFirstFileW / FindNextFileW / FindClose. */
     {
         WIN32_FIND_DATAW fd = {0};
-        HANDLE h = FindFirstFileW(L"/etc/*", &fd);
+        HANDLE h = FindFirstFileW(L"\\\\?\\GLOBALROOT\\etc\\*", &fd);
         SmokeOut("[fs_smoke] FindFirstFileW(/etc/*)   = ");
         if (h == INVALID_HANDLE_VALUE)
         {

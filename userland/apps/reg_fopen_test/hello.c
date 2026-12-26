@@ -194,7 +194,7 @@ void _start(void)
     NtClose(nt_hk);
 
     /* --- fopen + fread test --- */
-    FILE* f = fopen("/bin/hello.exe", "rb");
+    FILE* f = fopen("\\\\?\\GLOBALROOT\\bin\\hello.exe", "rb");
     if (!f)
     {
         printf("[reg-fopen-test] fopen(/bin/hello.exe) returned NULL\n");

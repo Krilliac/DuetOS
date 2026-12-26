@@ -26,9 +26,9 @@
 #define TEST_STATUS_UNSUCCESSFUL ((ULONG_PTR)0xC0000001UL)
 
 #define TEST_KEY 0xCAFEBABEULL
-#define TEST_PATH "/disk/0/IOCPOVL.BIN"
+#define TEST_PATH "X:\\IOCPOVL.BIN"
 #define TEST_BYTES 32
-#define LG_PATH "/disk/0/LGAPPEND.BIN"
+#define LG_PATH "X:\\LGAPPEND.BIN"
 
 /* One overlapped read that signals `event`, with bit 0 of hEvent set when
  * `tagged`. Win32: the event is signaled either way, and the completion

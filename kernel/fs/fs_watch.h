@@ -54,6 +54,8 @@ constexpr u32 kMovedFrom = 1u << 3;
 constexpr u32 kMovedTo = 1u << 4;
 constexpr u32 kAttrib = 1u << 5;
 constexpr u32 kIsDir = 1u << 6;
+// The last descriptor of a file opened for writing is closed.
+constexpr u32 kCloseWrite = 1u << 7;
 } // namespace FsWatchMask
 
 // Volume an event happened on. `backend` is the numeric value of the

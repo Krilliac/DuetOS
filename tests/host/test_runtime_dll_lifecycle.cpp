@@ -14,6 +14,7 @@
 #include "core/panic.h"
 #include "loader/apiset_static.h"
 #include "fs/fat32.h"
+#include "loader/builtin_image.h"
 #include "loader/dll_loader.h"
 #include "loader/pe_loader.h"
 #include "loader/sxs_dll.h"
@@ -791,8 +792,14 @@ void PatchModuleTlsIndex(duetos::mm::AddressSpace*, u64, u64, u64, u32) {}
 
 #include "dlc_pe_rollback_runtime_dll_tls.inc"
 #include "dlc_pe_setup_runtime_dll_tls.inc"
+const u8* g_builtin_file = nullptr; // the image that is linked into the kernel
+bool IsBuiltinImage(const u8* bytes, u64)
+{
+    return bytes != nullptr && bytes == g_builtin_file;
+}
 #include "dlc_find_by_name_tid.inc"
 #include "dlc_find_by_name.inc"
+#include "dlc_find_builtin_by_name.inc"
 #include "dlc_find_by_va.inc"
 #include "dlc_register.inc"
 #include "dlc_resolve_export.inc"
@@ -1037,6 +1044,15 @@ void TestLongNamesAreCompared()
     EXPECT_EQ(ProcessFindDllBaseByName(proc.get(), stem.c_str()), 0ULL);
     EXPECT_EQ(ProcessFindDllBaseByName(proc.get(), first_name.c_str()), first.base_va);
     EXPECT_EQ(ProcessFindDllBaseByName(proc.get(), (stem + "2").c_str()), second.base_va);
+
+    // Only `second` is linked into the kernel: the other name finds no built-in DLL.
+    g_builtin_file = second_pe.data();
+    EXPECT_EQ(ProcessFindBuiltinDllBaseByName(proc.get(), first_name.c_str()), 0ULL);
+    EXPECT_EQ(ProcessFindBuiltinDllBaseByName(proc.get(), second_name.c_str()), second.base_va);
+    EXPECT_EQ(ProcessFindBuiltinDllBaseByName(proc.get(), "missing.dll"), 0ULL);
+    EXPECT_EQ(ProcessFindBuiltinDllBaseByName(proc.get(), ""), 0ULL);
+    EXPECT_EQ(ProcessFindBuiltinDllBaseByName(nullptr, second_name.c_str()), 0ULL);
+    g_builtin_file = nullptr;
 
     // The import keeps the DLL it names loaded, not the other one.
     EXPECT_TRUE(ProcessRecordDllDependencies(proc.get(), user.base_va));

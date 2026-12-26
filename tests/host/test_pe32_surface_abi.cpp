@@ -144,15 +144,14 @@ void test_msvcrt32_stdio_helpers()
     EXPECT_EQ(msvcrt32_is_file_handle(0x00001110u), 0); /* outside file band */
     EXPECT_EQ(msvcrt32_is_file_handle(0x80001100u), 0); /* bit 31 set */
 
-    /* Path normalization (unified with kernel32_32: C:/X: -> /disk/0, D: -> /disk/1). */
-    char path[64] = {};
-    EXPECT_EQ(msvcrt32_normalize_path("C:\\dir\\file.txt", path, sizeof(path)), 20);
-    EXPECT_STREQ(path, "/disk/0/dir/file.txt");
-    EXPECT_EQ(msvcrt32_normalize_path("D:\\dir\\file.txt", path, sizeof(path)), 20);
+    /* Names (the rules of duet_win32_path.h; every form: dp_win32_msvcrt_32). */
+    char path[DUET_KERNEL_PATH_CAP] = {};
+    EXPECT_EQ(msvcrt32_kernel_path("D:\\dir\\file.txt", path, nullptr), 20);
     EXPECT_STREQ(path, "/disk/1/dir/file.txt");
-    EXPECT_EQ(msvcrt32_normalize_path("relative\\path.bin", path, sizeof(path)), 17);
-    EXPECT_STREQ(path, "relative/path.bin");
-    EXPECT_EQ(msvcrt32_normalize_path("toolong", path, 4), 0);
+    EXPECT_EQ(msvcrt32_kernel_path("dir\\", path, nullptr), 0);
+    int ends_in_sep = 0;
+    EXPECT_EQ(msvcrt32_kernel_path("dir\\", path, &ends_in_sep), 11);
+    EXPECT_EQ(ends_in_sep, 1);
 
     /* Mode parsing. */
     EXPECT_EQ(msvcrt32_parse_mode("r"), MSVCRT32_MODE_READ);

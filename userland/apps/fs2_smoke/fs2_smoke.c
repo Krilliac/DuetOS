@@ -15,8 +15,8 @@ void __cdecl mainCRTStartup(void)
 {
     SmokeOut("[fs2_smoke] starting\r\n");
 
-    HANDLE f =
-        CreateFileW(L"/etc/version", GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    HANDLE f = CreateFileW(L"\\\\?\\GLOBALROOT\\etc\\version", GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING,
+                           FILE_ATTRIBUTE_NORMAL, NULL);
     SmokeOut("[fs2_smoke] CreateFileW         = ");
     if (f == INVALID_HANDLE_VALUE)
     {

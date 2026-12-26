@@ -1,4 +1,6 @@
 #include "kernel32_internal.h"
+#include "../common/duet_win32_path.h"
+#include "../common/pe_module_name.h"
 
 /* ------------------------------------------------------------------
  * Environment variables — per-process userland table.
@@ -313,10 +315,10 @@ __declspec(dllexport) DWORD ExpandEnvironmentStringsW(const wchar_t16* src, wcha
 
                 wchar_t16 val_buf[DUETOS_ENV_VAL];
                 DWORD got = GetEnvironmentVariableW(name_buf, val_buf, (DWORD)DUETOS_ENV_VAL);
-                if (got > 0 && got <= (DWORD)DUETOS_ENV_VAL)
+                if (got > 0 && got < (DWORD)DUETOS_ENV_VAL)
                 {
-                    /* `got` includes the NUL — value length is got-1. */
-                    DWORD vlen = got - 1;
+                    /* The value fit, so `got` is its length without the NUL. */
+                    const DWORD vlen = got;
                     for (DWORD m = 0; m < vlen; ++m)
                     {
                         if (dst != (wchar_t16*)0 && out + 1 < size)
@@ -455,7 +457,8 @@ __declspec(dllexport) BOOL FreeEnvironmentStringsA(char* block)
  * GetModuleFileNameW / GetModuleFileNameA
  *
  * Win32: DWORD GetModuleFileNameW(HMODULE hModule, LPWSTR buf,
- * DWORD nSize). hModule==NULL means "the running executable".
+ * DWORD nSize). hModule==NULL means "the running executable"; any
+ * other value must be the base of a loaded module.
  * Writes the module's full path into the caller's (writable)
  * buffer and returns the length in characters (excluding NUL), or
  * nSize (with truncation + ERROR_INSUFFICIENT_BUFFER) if too
@@ -500,37 +503,178 @@ static int modpath_build_a(char* out, int cap)
     return n;
 }
 
+/* Load paths of the DLLs a program loaded from a subdirectory: neither the
+ * module nor the kernel's image table keeps the directory. Written under the
+ * loader lock (kernel32_interlocked.c); a reader checks `base` before and
+ * after its copy, so an entry that changes meanwhile counts as absent. */
+#define DUETOS_MODPATH_SLOTS 16
+typedef struct
+{
+    unsigned long long base; /* 0 = free */
+    char subpath[128];       /* relative to the directory of the EXE */
+} DuetosModPath;
+static DuetosModPath g_modpath[DUETOS_MODPATH_SLOTS];
+
+void kernel32_note_module_path(unsigned long long base, const char* subpath)
+{
+    int slot = -1;
+    int in_subdir = 0;
+    for (int i = 0; i < DUETOS_MODPATH_SLOTS; ++i)
+    {
+        if (g_modpath[i].base == base)
+            __atomic_store_n(&g_modpath[i].base, 0ULL, __ATOMIC_SEQ_CST);
+        if (slot < 0 && g_modpath[i].base == 0ULL)
+            slot = i;
+    }
+    for (int i = 0; subpath != (const char*)0 && subpath[i] != 0; ++i)
+        in_subdir |= subpath[i] == '/' || subpath[i] == '\\';
+    if (!in_subdir || slot < 0 || base == 0ULL)
+        return;
+    int n = 0;
+    for (; subpath[n] != 0 && n < (int)sizeof(g_modpath[0].subpath) - 1; ++n)
+        g_modpath[slot].subpath[n] = subpath[n] == '/' ? '\\' : subpath[n];
+    g_modpath[slot].subpath[n] = 0;
+    __atomic_store_n(&g_modpath[slot].base, base, __ATOMIC_SEQ_CST);
+}
+
+int kernel32_module_came_from(unsigned long long base, const char* subpath)
+{
+    const char* known = "";
+    for (int i = 0; i < DUETOS_MODPATH_SLOTS; ++i)
+        if (__atomic_load_n(&g_modpath[i].base, __ATOMIC_SEQ_CST) == base)
+            known = g_modpath[i].subpath;
+    int in_subdir = 0;
+    for (int i = 0; subpath[i] != 0; ++i)
+        in_subdir |= subpath[i] == '/';
+    if (!in_subdir)
+        return known[0] == 0;
+    int i = 0;
+    for (; subpath[i] != 0 && known[i] != 0; ++i)
+    {
+        const char a = subpath[i] == '/' ? '\\' : subpath[i];
+        if (duet_name_upper(a) != duet_name_upper(known[i]))
+            return 0;
+    }
+    return subpath[i] == known[i];
+}
+
+#ifndef DUETOS_K32_ENV_HOST_TEST
+static unsigned long long k32_env_module_base_by_va(unsigned long long va)
+{
+    long long rv;
+    __asm__ volatile("int $0x80"
+                     : "=a"(rv)
+                     : "a"((long long)207) /* SYS_MODULE_BASE_BY_VA */, "D"((long long)va)
+                     : "memory");
+    return (unsigned long long)rv;
+}
+#endif
+
+__declspec(dllexport) DWORD GetFileAttributesA(const char* path);
+__declspec(dllexport) DWORD GetLastError(void);
+
+/* Full path of a loaded module (NULL = the EXE) into out[cap]. Returns the
+ * length, or 0 when `module` is not the base of a loaded module or the module
+ * has no name. */
+static int modpath_of(HANDLE module, char* out, int cap)
+{
+    const unsigned long long base = (unsigned long long)(UINT_PTR)module;
+    int n = modpath_build_a(out, cap);
+    if (base == 0ULL || base == (unsigned long long)(UINT_PTR)GetModuleHandleW((const wchar_t16*)0))
+        return n;
+    if (k32_env_module_base_by_va(base) != base)
+        return 0;
+
+    char leaf[128];
+    leaf[0] = 0;
+    for (int i = 0; i < DUETOS_MODPATH_SLOTS; ++i)
+    {
+        if (__atomic_load_n(&g_modpath[i].base, __ATOMIC_SEQ_CST) != base)
+            continue;
+        for (int k = 0; k < (int)sizeof(leaf); ++k)
+            leaf[k] = g_modpath[i].subpath[k];
+        leaf[sizeof(leaf) - 1] = 0;
+        if (__atomic_load_n(&g_modpath[i].base, __ATOMIC_SEQ_CST) != base)
+            leaf[0] = 0;
+        break;
+    }
+    const int in_subdir = leaf[0] != 0;
+    if (!in_subdir && duet_pe_module_name((const void*)(UINT_PTR)base, leaf, sizeof(leaf)) == 0u)
+        return 0;
+
+    /* The loader looks beside the EXE, and our own DLLs live in the system
+     * directory, X:\.
+     * GAP: a DLL from a subdirectory that found no free g_modpath slot is named
+     * X:\ too, where it is not - revisit when the kernel's image table keeps the
+     * load path. */
+    const DWORD error = GetLastError();
+    while (n > 0 && out[n - 1] != '\\' && out[n - 1] != '/')
+        --n;
+    for (int pass = 0; pass < 2; ++pass)
+    {
+        int o = pass == 0 ? n : 3;
+        if (pass == 1)
+        {
+            out[0] = 'X';
+            out[1] = ':';
+            out[2] = '\\';
+        }
+        for (int i = 0; leaf[i] != 0; ++i)
+        {
+            if (o >= cap - 1)
+                return 0;
+            out[o++] = leaf[i];
+        }
+        out[o] = 0;
+        if (pass == 1 || in_subdir || GetFileAttributesA(out) != 0xFFFFFFFFu)
+            return o;
+        SetLastError(error); /* the probe's, not the caller's */
+    }
+    return 0;
+}
+
+/* Shared tail of the A and W forms: `path` / `len` of the module, or 0 with
+ * the last error set. */
+static int modpath_query(HANDLE module, const void* buf, DWORD size, char* path, int cap)
+{
+    if (buf == (const void*)0 || size == 0)
+    {
+        SetLastError(87u /* ERROR_INVALID_PARAMETER */);
+        return 0;
+    }
+    const int len = modpath_of(module, path, cap);
+    if (len == 0)
+        SetLastError(126u /* ERROR_MOD_NOT_FOUND */);
+    else if ((DWORD)len >= size)
+        SetLastError(122u /* ERROR_INSUFFICIENT_BUFFER */);
+    return len;
+}
+
 __declspec(dllexport) DWORD GetModuleFileNameW(HANDLE hModule, wchar_t16* buf, DWORD nSize)
 {
-    (void)hModule; /* only the running EXE is modelled in v0 */
-    if (buf == (wchar_t16*)0 || nSize == 0)
-        return 0;
     char path[260];
-    int len = modpath_build_a(path, (int)(sizeof(path)));
+    const int len = modpath_query(hModule, buf, nSize, path, (int)(sizeof(path)));
+    if (len == 0)
+        return 0;
     DWORD i = 0;
     for (; i < nSize - 1 && i < (DWORD)len; ++i)
         buf[i] = (wchar_t16)(unsigned char)path[i];
     buf[i] = 0;
     /* On truncation Win32 returns nSize; otherwise the length. */
-    if ((DWORD)len >= nSize)
-        return nSize;
-    return i;
+    return (DWORD)len >= nSize ? nSize : i;
 }
 
 __declspec(dllexport) DWORD GetModuleFileNameA(HANDLE hModule, char* buf, DWORD nSize)
 {
-    (void)hModule;
-    if (buf == (char*)0 || nSize == 0)
-        return 0;
     char path[260];
-    int len = modpath_build_a(path, (int)(sizeof(path)));
+    const int len = modpath_query(hModule, buf, nSize, path, (int)(sizeof(path)));
+    if (len == 0)
+        return 0;
     DWORD i = 0;
     for (; i < nSize - 1 && i < (DWORD)len; ++i)
         buf[i] = path[i];
     buf[i] = 0;
-    if ((DWORD)len >= nSize)
-        return nSize;
-    return i;
+    return (DWORD)len >= nSize ? nSize : i;
 }
 
 __declspec(dllexport) DWORD GetLogicalDriveStringsW(DWORD nBufferLength, wchar_t16* lpBuffer)
