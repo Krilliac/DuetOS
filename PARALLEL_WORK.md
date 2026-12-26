@@ -906,3 +906,11 @@ Auto-managed by tools/parallel/claim.sh and release.sh — do not edit by hand.
 - **Description**: Make line delivery and FAT32 persistence SMP-safe with a bounded MPMC handoff
 - **Claimed**: 2026-09-21T00:02:44Z
 - **Status**: COMPLETED @ 2026-09-22T02:28:06Z
+
+### [ACTIVE] ci-apt-deadline-20261225
+- **Session**: `codex-duetos-persistent-1225`
+- **Branch**: `codex/ci-apt-deadline-20261225`
+- **Files**: `tools/build/ci-apt-install.sh,tools/test/test-ci-apt-install-contract.py`
+- **Description**: Bound CI package installation time while preserving cached package lists
+- **Claimed**: 2026-12-26T05:55:16Z
+- **Status**: IN PROGRESS
