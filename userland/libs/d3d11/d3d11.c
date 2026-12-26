@@ -1328,6 +1328,20 @@ static const D3D11SwapChainVtbl g_d3d11sc_vtbl = {
 
 static D11_COLD D3D11SwapChainImpl* d3d11_swap_alloc(HWND hwnd, UINT w, UINT h)
 {
+    if (hwnd && (w == 0 || h == 0))
+    {
+        DxRect rect;
+        dx_memzero(&rect, sizeof(rect));
+        if (dx_win_get_rect(hwnd, &rect))
+        {
+            const long long client_w = (long long)rect.right - rect.left;
+            const long long client_h = (long long)rect.bottom - rect.top;
+            if (w == 0 && client_w > 0 && client_w <= 0xFFFFFFFFLL)
+                w = (UINT)client_w;
+            if (h == 0 && client_h > 0 && client_h <= 0xFFFFFFFFLL)
+                h = (UINT)client_h;
+        }
+    }
     D3D11SwapChainImpl* s = (D3D11SwapChainImpl*)dx_heap_alloc(sizeof(*s));
     if (!s)
         return NULL;

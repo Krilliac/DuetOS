@@ -2234,9 +2234,7 @@ void CmdCmp(u32 argc, char** argv)
 // it contained".
 //
 //   tee <src> <dst>           write src to console + dst
-//   tee -a <src> <dst>        append to dst (no-op for now — same
-//                             as the no-flag form; FAT32 append
-//                             requires a separate API path)
+//   tee -a <src> <dst>        append to dst, creating it if absent
 // ---------------------------------------------------------------------------
 
 void CmdTee(u32 argc, char** argv)
@@ -2274,16 +2272,27 @@ void CmdTee(u32 argc, char** argv)
         return;
     }
     MkdirParents(vol, argv[first + 1]);
-    // For v0: -a falls through to create-replace. Real FAT32
-    // append-to-existing requires routing through
-    // Fat32AppendInRoot, which is root-dir-only; expose that
-    // properly in a follow-on once nested append lands.
-    (void)append;
-    const auto wrote = duetos::fs::fat32::Fat32CreateAtPath(vol, argv[first + 1], src, src_len);
+    i64 wrote = -1;
+    if (append)
+    {
+        // An exclusive empty create preserves an existing destination, including
+        // one another task created before this call. Append failure never falls
+        // back to replacing its contents.
+        duetos::fs::fat32::DirEntry entry{};
+        const auto created = duetos::fs::fat32::Fat32CreateEmptyAtPath(vol, argv[first + 1], &entry);
+        if ((created == duetos::fs::fat32::Fat32CreateStatus::Created ||
+             created == duetos::fs::fat32::Fat32CreateStatus::Exists) &&
+            (entry.attributes & 0x10) == 0)
+            wrote = duetos::fs::fat32::Fat32AppendAtPath(vol, argv[first + 1], src, src_len);
+    }
+    else
+    {
+        wrote = duetos::fs::fat32::Fat32CreateAtPath(vol, argv[first + 1], src, src_len);
+    }
     if (wrote != static_cast<duetos::i64>(src_len))
     {
         ShellSetExit(1);
-        ConsoleWrite("TEE: CREATE FAIL ");
+        ConsoleWrite(append ? "TEE: APPEND FAIL " : "TEE: CREATE FAIL ");
         ConsoleWriteln(argv[first + 1]);
     }
     else

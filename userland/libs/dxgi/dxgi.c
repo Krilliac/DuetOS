@@ -483,6 +483,20 @@ static const IDXGISwapChainVtbl g_sc_vtbl = {
 
 static IDXGISwapChainImpl* swap_chain_alloc(HWND hwnd, UINT w, UINT h)
 {
+    if (hwnd && (w == 0 || h == 0))
+    {
+        DxRect rect;
+        dx_memzero(&rect, sizeof(rect));
+        if (dx_win_get_rect(hwnd, &rect))
+        {
+            const long long client_w = (long long)rect.right - rect.left;
+            const long long client_h = (long long)rect.bottom - rect.top;
+            if (w == 0 && client_w > 0 && client_w <= 0xFFFFFFFFLL)
+                w = (UINT)client_w;
+            if (h == 0 && client_h > 0 && client_h <= 0xFFFFFFFFLL)
+                h = (UINT)client_h;
+        }
+    }
     if (w == 0)
         w = 640;
     if (h == 0)
