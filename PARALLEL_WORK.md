@@ -907,10 +907,10 @@ Auto-managed by tools/parallel/claim.sh and release.sh — do not edit by hand.
 - **Claimed**: 2026-09-21T00:02:44Z
 - **Status**: COMPLETED @ 2026-09-22T02:28:06Z
 
-### [ACTIVE] top3-1226-contract-skips
+### [DONE] top3-1226-contract-skips
 - **Session**: `codex-duetos-top3-1226`
 - **Branch**: `codex/top3-1226-contract-skips`
 - **Files**: `tools/test/run-contract-tests.py,tools/test/test-run-contract-tests.py,wiki/advanced/Testing.md`
 - **Description**: DuetOS top-three fix contract-skips
 - **Claimed**: 2026-12-26T06:18:23Z
-- **Status**: IN PROGRESS
+- **Status**: COMPLETED @ 2026-12-26T06:25:20Z
