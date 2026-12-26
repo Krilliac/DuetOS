@@ -73,6 +73,46 @@ typedef struct
     UINT Flags;
 } ScDesc;
 
+/* Keep the window and returned COM references local to this UI thread. */
+static void CheckWindowSizedSwapChain(void)
+{
+    HWND hwnd = CreateWindowExA(0, "STATIC", "D3D11 size probe", WS_POPUP, 40, 40, 96, 64, NULL, NULL,
+                                GetModuleHandleA(NULL), NULL);
+    RECT client = {0};
+    ScDesc request = {0};
+    request.Format = 87;
+    request.SampleCount = 1;
+    request.BufferCount = 1;
+    request.OutputWindow = hwnd;
+    request.Windowed = TRUE;
+    void* swap = NULL;
+    void* device = NULL;
+    void* context = NULL;
+    UINT level = 0;
+    long hr = hwnd && GetClientRect(hwnd, &client)
+                  ? D3D11CreateDeviceAndSwapChain(NULL, 5 /* WARP */, NULL, 0, NULL, 0, 0, &request, &swap, &device,
+                                                  &level, &context)
+                  : -1;
+    int correct = 0;
+    if (hr == 0 && swap)
+    {
+        ScDesc actual = {0};
+        typedef long (*GetDescFn)(void*, void*);
+        typedef long (*PresentFn)(void*, UINT, UINT);
+        void** vtable = *(void***)swap;
+        correct = ((GetDescFn)vtable[12])(swap, &actual) == 0 && actual.Width == (UINT)(client.right - client.left) &&
+                  actual.Height == (UINT)(client.bottom - client.top) && actual.Width != 0 && actual.Height != 0 &&
+                  ((PresentFn)vtable[8])(swap, 0, 0) == 0;
+    }
+    SmokeCheck("[d3d11_smoke] window-sized swap chain = ", correct, "PASS\r\n", "FAIL\r\n");
+    IUnknown* objects[] = {(IUnknown*)context, (IUnknown*)swap, (IUnknown*)device};
+    for (UINT i = 0; i < sizeof(objects) / sizeof(objects[0]); ++i)
+        if (objects[i])
+            objects[i]->lpVtbl->Release(objects[i]);
+    if (hwnd)
+        DestroyWindow(hwnd);
+}
+
 void __cdecl mainCRTStartup(void)
 {
     SmokeOut("[d3d11_smoke] starting\r\n");
@@ -307,6 +347,8 @@ void __cdecl mainCRTStartup(void)
     ((PFN_Release)sc_vt[2])(sc);
     ((PFN_Release)dev_vt[2])(dev);
     SmokeOut("[d3d11_smoke] Release chain           = returned\r\n");
+
+    CheckWindowSizedSwapChain();
 
     SmokeOut("[d3d11_smoke] done\r\n");
     SmokeFinish("ring3-d3d11-smoke");
