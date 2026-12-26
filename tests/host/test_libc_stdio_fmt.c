@@ -11,6 +11,7 @@
 /* Must match userland/libc/include/stdio.h. */
 size_t print_fmt(const char* fmt, ...);
 size_t print_int(long v);
+size_t println(const char* s);
 ssize_t duet_stdio_host_write(int fd, const void* buf, size_t len);
 
 static char g_out[512];
@@ -86,6 +87,20 @@ int main(void)
     reset();
     r = print_int(0);
     expect("print_int 0", r, "0");
+
+    /* The newline goes out with the text, not after it. */
+    reset();
+    r = println("a line");
+    expect("println", r, "a line\n");
+    if (g_writes != 1)
+    {
+        fprintf(stderr, "FAIL println: %d writes, want 1\n", g_writes);
+        ++g_failures;
+    }
+
+    reset();
+    r = println(NULL);
+    expect("println NULL", r, "\n");
 
     /* Regression guard on %lx / %x path after unsigned helper split. */
     reset();

@@ -34,7 +34,9 @@ size_t print_int(long v);
  * and `v == 0`. */
 size_t print_hex(unsigned long v, unsigned width);
 
-/* Print a NUL-terminated string followed by a newline. */
+/* Print a NUL-terminated string followed by a newline, in one write.
+ * A line in several pieces can be split by another program's or the
+ * kernel's output: build it with one print_fmt call. */
 size_t println(const char* s);
 
 /* `printf`-style helper covering the format-specifier subset
