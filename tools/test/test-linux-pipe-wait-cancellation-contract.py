@@ -133,6 +133,7 @@ class LinuxPipeWaitCancellationContract(unittest.TestCase):
         cases = (
             (PIPE_SOURCE, r"i64\s+PipeMoveImpl", "PipePin src_pin", "src.read_sequence", "PipeWaitCancellable"),
             (EVENTFD_SOURCE, r"i64\s+EventfdRead", "EventfdPin pin", "e.read_sequence", "EventfdWaitCancellable"),
+            (EVENTFD_SOURCE, r"i64\s+EventfdWrite", "EventfdPin pin", "e.write_sequence", "EventfdWaitCancellable"),
         )
         for src, signature, pin, sequence, wait_helper in cases:
             body = function_body(src, signature)
@@ -201,7 +202,9 @@ class LinuxPipeWaitCancellationContract(unittest.TestCase):
             (EVENTFD_SOURCE, r"void\s+EventfdRelease", "WaitSequencePublishLocked(&e.read_sequence)",
              "WaitQueueWakeAll(&e.read_wq)"),
             (EVENTFD_SOURCE, r"i64\s+EventfdWrite", "WaitSequencePublishLocked(&e.read_sequence)",
-             "WaitQueueWakeOne(&e.read_wq)"),
+             "WaitQueueWakeAll(&e.read_wq)"),
+            (EVENTFD_SOURCE, r"i64\s+EventfdRead", "WaitSequencePublishLocked(&e.write_sequence)",
+             "WaitQueueWakeAll(&e.write_wq)"),
         )
         for src, signature, publish, wake in cases:
             require_order(function_body(src, signature), publish, wake)

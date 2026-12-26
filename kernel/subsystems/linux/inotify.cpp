@@ -370,6 +370,8 @@ u32 FsWatchMaskToInotify(u32 watch_mask)
         out |= kInMovedTo;
     if ((watch_mask & fs::FsWatchMask::kAttrib) != 0)
         out |= kInAttrib;
+    if ((watch_mask & fs::FsWatchMask::kCloseWrite) != 0)
+        out |= kInCloseWrite;
     if ((watch_mask & fs::FsWatchMask::kIsDir) != 0)
         out |= kInIsDir;
     return out;

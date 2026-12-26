@@ -140,7 +140,7 @@ the closest existing smoke before adding a new one.
 | `codepage_smoke`, `intl_smoke`, `nls_smoke`, `locale_smoke`, `locale2_smoke` | code page selection, NLS lookups, locale info |
 | `datetime_smoke` | `GetSystemTime`, `GetLocalTime`, `FileTimeToSystemTime` |
 | `mathlib_smoke` | float math |
-| `fpcontrol_smoke` | `_clearfp` returns 0 (STUB: pinned, the sticky INEXACT flag is not reported; see Win32-Surface-Status.md), `_statusfp` is clean afterwards (`_controlfp_s` not exercised) |
+| `fpcontrol_smoke` | `_clearfp` reports the sticky INEXACT flag, `_statusfp` is clean afterwards (`_controlfp_s`: `answers_smoke`) |
 | `signal_smoke` | `signal()` handler install + raise |
 | `sleep_smoke`, `time_smoke`, `timer_smoke` | `Sleep`, `GetTickCount`, multimedia timers |
 | `perf_smoke` | `QueryPerformanceCounter`, `QueryPerformanceFrequency` |
@@ -169,6 +169,7 @@ the closest existing smoke before adding a new one.
 | `interlock_smoke` | `InterlockedIncrement`, `InterlockedExchange`, `InterlockedCompareExchange` |
 | `iocp_overlapped_smoke`, `iocp2_smoke` | `CreateIoCompletionPort`, `GetQueuedCompletionStatus`, overlapped I/O |
 | `ipc_smoke`, `pipe_smoke` | anonymous + named pipes |
+| `answers_smoke` | calls that once reported success with the output buffer unwritten; a mapped view reaches its file whoever closes the file handle; `DuplicateHandle` on a pipe that another thread reads |
 | `msg_smoke`, `wndmsg_smoke` | `PostMessage`, `GetMessage`, `DispatchMessage` |
 | `nt_smoke`, `ntdll_smoke` | `Nt*` direct-syscall paths |
 | `jobobj_smoke` | `CreateJobObject`, job assignment |
@@ -239,7 +240,7 @@ the closest existing smoke before adding a new one.
 | `iphlpapi_smoke` | `GetAdaptersInfo`, `GetIpAddrTable`, `GetTcpTable`, `GetNetworkParams` |
 | `sock_opt_smoke` | `SO_KEEPALIVE` and `TCP_NODELAY` set/get round trips (PASS); `SO_RCVBUF`, `SO_SNDBUF` report `ACCEPTED-IGNORED` (GAP: option not mapped) |
 | `select_smoke` | `select` on a fresh socket, `WSACreateEvent` / `WSACloseEvent` |
-| `asyn_smoke` | waitable timers (`CreateWaitableTimer`, `SetWaitableTimer`, `CancelWaitableTimer`) |
+| `asyn_smoke` | waitable timers, timer-queue timers and registered waits, with their callbacks (also in `pe-threads`) |
 | `winsock_ext_smoke` | `WSA*Event`, `WSAGetLastError`, `WSAAsyncSelect` over loopback, `WSAAddressToStringA` |
 | `winhttp_smoke` | `WinHttpOpen`, `WinHttpConnect`, `WinHttpSendRequest` |
 | `wininet_smoke` | `InternetOpen`, `InternetReadFile` |

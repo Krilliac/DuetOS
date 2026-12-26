@@ -43,7 +43,7 @@ static ARGB expected(int x, int y, int with_alpha)
 static GpStatus load(const unsigned char* bytes, unsigned int len, void** bmp)
 {
     static const wchar_t16 name[] = {'C', ':', '\\', 'p', 'i', 'c', '\\', '.', '.', '\\', 'a', '.', 'x', 0};
-    g_fk_file[0].path = "/a.x";
+    g_fk_file[0].path = "/disk/0/a.x";
     g_fk_file[0].bytes = bytes;
     g_fk_file[0].len = len;
     *bmp = NULL;
@@ -146,7 +146,7 @@ int main(void)
         GdipDisposeImage(bmp);
     }
     static const wchar_t16 disk_name[] = {'b', '.', 'b', 'm', 'p', 0};
-    g_fk_file[1].path = "/disk/0/b.bmp"; /* not in the root: found on the disk */
+    g_fk_file[1].path = "/disk/0/b.bmp"; /* a relative name is in the current directory */
     g_fk_file[1].bytes = k_bmp_24;
     g_fk_file[1].len = sizeof(k_bmp_24);
     W2A_EXPECT(GdipCreateBitmapFromFile(disk_name, &bmp) == GP_OK && bmp != NULL);

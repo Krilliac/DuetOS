@@ -3,8 +3,9 @@
 //
 // Covers:
 //   userland/libs/kernel32_32/kernel32_32_paths.h
-//     (Duet32NormalizePathA — the Win32 → kernel path narrowing used
-//      by CreateFileA/W and GetFileAttributesA/W;
+//     (names become kernel paths in common/duet_win32_path.h: here only
+//      that it compiles as C++ and follows the drives; every form of
+//      name: test_k32_names.c and dp_win32_kernel32_32;
 //      Duet32WideToAscii — the UTF-16 low-byte narrowing on the W
 //      paths;
 //      Duet32ResolveSeekTarget — the SetFilePointer move resolution)
@@ -32,12 +33,11 @@ using namespace duetos_host_test;
 namespace
 {
 
-// Convenience: normalise into a static buffer so EXPECT_STREQ can
-// read it back.
-const char* norm(const char* in)
+// The kernel path of a name, or "" when it is refused.
+const char* path_of(const char* name)
 {
-    static char out[64];
-    Duet32NormalizePathA(in, out, static_cast<int>(sizeof(out)));
+    static char out[DUET_KERNEL_PATH_CAP];
+    (void)duet_resolve_process_path(name, out, nullptr);
     return out;
 }
 
@@ -72,39 +72,16 @@ unsigned resolve_whence(long long anchor, int distance, unsigned whence)
 
 int main()
 {
-    // ---------------------------------------------------------------
-    // Duet32NormalizePathA — unified drive mapping matching 64-bit kernel32:
-    // A:/B:/C:/X: -> /disk/0, D:..Z: -> /disk/<letter-'C'>, drive-less paths
-    // preserved with '\' flipped to '/', and overflow fails closed (returns 0).
-    // ---------------------------------------------------------------
-    EXPECT_STREQ(norm("C:\\Foo\\bar.txt"), "/disk/0/Foo/bar.txt");
-    EXPECT_STREQ(norm("c:\\Foo\\bar.txt"), "/disk/0/Foo/bar.txt");
-    EXPECT_STREQ(norm("D:\\Foo\\bar.txt"), "/disk/1/Foo/bar.txt");
-    EXPECT_STREQ(norm("X:\\unsorted.txt"), "/disk/0/unsorted.txt");
-    EXPECT_STREQ(norm("x:/sub\\file.bin"), "/disk/0/sub/file.bin");
-    EXPECT_STREQ(norm("X:rel.txt"), "/disk/0/rel.txt");
-    EXPECT_STREQ(norm("\\Foo\\bar.txt"), "/Foo/bar.txt");
-    EXPECT_STREQ(norm("/etc/version"), "/etc/version");
-    // Mixed separators — a real Win32 caller emits both.
-    EXPECT_STREQ(norm("C:\\Foo/bar"), "/disk/0/Foo/bar");
-    // A relative path keeps its shape; the kernel anchors it.
-    EXPECT_STREQ(norm("data\\cfg.ini"), "data/cfg.ini");
-    // Only a *drive* prefix is stripped — "ab:" is not one.
-    EXPECT_STREQ(norm("ab:\\x"), "ab:/x");
-    // Empty / null are rejected, not silently turned into "/".
-    EXPECT_EQ(Duet32NormalizePathA("", nullptr, 0), 0);
-    {
-        char buf[8] = {'z'};
-        EXPECT_EQ(Duet32NormalizePathA(nullptr, buf, sizeof(buf)), 0);
-        EXPECT_EQ(Duet32NormalizePathA("", buf, sizeof(buf)), 0);
-    }
-    // Overflow must fail closed (return 0, empty string) rather than silently truncating.
-    {
-        char small[5];
-        const int n = Duet32NormalizePathA("C:\\abcdefgh", small, static_cast<int>(sizeof(small)));
-        EXPECT_EQ(n, 0);
-        EXPECT_STREQ(small, "");
-    }
+    // Drives, separators and the current directory.
+    EXPECT_STREQ(path_of("C:\\Foo/bar.txt"), "/disk/0/Foo/bar.txt");
+    EXPECT_STREQ(path_of("d:\\Foo\\bar.txt"), "/disk/1/Foo/bar.txt");
+    EXPECT_STREQ(path_of("x:/sub\\file.bin"), "/disk/0/sub/file.bin");
+    EXPECT_STREQ(path_of("data\\cfg.ini"), "/disk/0/data/cfg.ini");
+    EXPECT_STREQ(path_of("/etc/version"), "/disk/0/etc/version");
+    EXPECT_STREQ(path_of("\\\\?\\GLOBALROOT\\etc\\version"), "/etc/version");
+    EXPECT_STREQ(path_of("ab:\\x"), "");
+    EXPECT_STREQ(path_of(""), "");
+    EXPECT_STREQ(path_of(nullptr), "");
 
     // ---------------------------------------------------------------
     // Duet32WideToAscii — low-byte narrowing, NUL-terminated,

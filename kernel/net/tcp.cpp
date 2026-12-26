@@ -337,8 +337,6 @@ void ResetTcbStorage(Tcb& t)
     t.backlog_tail = 0;
     for (u32 i = 0; i < kListenBacklogMax; ++i)
         t.backlog_ring[i] = 0;
-    t.accept_wq.head = nullptr;
-    t.accept_wq.tail = nullptr;
     t.parent_listener = 0;
     t.iss = 0;
     t.irs = 0;
@@ -660,16 +658,6 @@ TcbId AcceptNonblocking(TcbId listener, Ipv4Address* out_peer_ip, u16* out_peer_
     }
     sync::SpinLockRelease(g_tcb_lock, flags);
     return kInvalidTcbId;
-}
-
-sched::WaitQueue* AcceptWaitQueue(TcbId listener)
-{
-    using namespace internal;
-    sync::SpinLockGuard guard(g_tcb_lock);
-    Tcb* lp = TcbFromId(listener);
-    if (lp == nullptr || !lp->is_listener)
-        return nullptr;
-    return &lp->accept_wq;
 }
 
 TcbId Connect(u32 iface_index, Ipv4Address dst_ip, u16 dst_port, u16 local_port)

@@ -7,6 +7,7 @@
  */
 
 #include "../common/duet_nt_object_name.h"
+#include "../common/duet_reg_text.h"
 
 #ifndef DUETOS_NTDLL32_HOST_TEST
 #include "../common/duet32_syscall.h"
@@ -1222,15 +1223,16 @@ __declspec(dllexport) NTSTATUS __stdcall NtQueryValueKey(HANDLE KeyHandle, const
     ULONG vlen = 0u;
     if (!ntdll32_wstr_to_ascii_strict(ValueName, vname, sizeof(vname), &vlen))
         return STATUS_INVALID_PARAMETER;
-    BYTE payload[256];
-    ULONG packed[2] = {0u, 0u}; /* packed[0] = type, packed[1] = size_needed */
+    BYTE payload[DUET_REG_STORE_MAX]; /* text is UTF-8 here, UTF-16 for the caller */
+    ULONG packed[2] = {0u, 0u};       /* packed[0] = type, packed[1] = size_needed */
     NTSTATUS st =
         ntdll32_sys_reg_query_value((ULONG)(unsigned long)KeyHandle, vname, payload, (ULONG)sizeof(payload), packed);
     if (st != STATUS_SUCCESS && st != STATUS_BUFFER_TOO_SMALL &&
         st != (NTSTATUS)0x80000005u /* STATUS_BUFFER_OVERFLOW */)
         return st;
     const ULONG vtype = packed[0];
-    const ULONG dsize = packed[1];
+    const ULONG dsize =
+        st == STATUS_SUCCESS ? duet_reg_from_store(vtype, payload, packed[1], 1, (void*)0, 0u) : packed[1];
     if (InfoClass == 0u /* KeyValueBasicInformation */)
     {
         const ULONG nbytes = vlen * 2u;
@@ -1257,7 +1259,7 @@ __declspec(dllexport) NTSTATUS __stdcall NtQueryValueKey(HANDLE KeyHandle, const
         *ResultLen = need;
         if (Info == (void*)0 || Len < need)
             return STATUS_BUFFER_TOO_SMALL;
-        if (st != STATUS_SUCCESS || dsize > (ULONG)sizeof(payload))
+        if (st != STATUS_SUCCESS)
             return STATUS_BUFFER_OVERFLOW;
         RtlZeroMemory(Info, need);
         ULONG* hdr = (ULONG*)Info;
@@ -1269,7 +1271,7 @@ __declspec(dllexport) NTSTATUS __stdcall NtQueryValueKey(HANDLE KeyHandle, const
         WCHAR* dst = (WCHAR*)((BYTE*)Info + 20);
         for (ULONG i = 0; i < vlen; ++i)
             dst[i] = (WCHAR)(unsigned char)vname[i];
-        RtlCopyMemory((BYTE*)Info + data_off, payload, dsize);
+        (void)duet_reg_from_store(vtype, payload, packed[1], 1, (BYTE*)Info + data_off, dsize);
         return STATUS_SUCCESS;
     }
     /* Default: KeyValuePartialInformation (class 2) */
@@ -1279,13 +1281,13 @@ __declspec(dllexport) NTSTATUS __stdcall NtQueryValueKey(HANDLE KeyHandle, const
     *ResultLen = need;
     if (Info == (void*)0 || Len < need)
         return STATUS_BUFFER_TOO_SMALL;
-    if (st != STATUS_SUCCESS || dsize > (ULONG)sizeof(payload))
+    if (st != STATUS_SUCCESS)
         return STATUS_BUFFER_OVERFLOW;
     ULONG* hdr = (ULONG*)Info;
     hdr[0] = 0u;
     hdr[1] = vtype;
     hdr[2] = dsize;
-    RtlCopyMemory((BYTE*)Info + 12, payload, dsize);
+    (void)duet_reg_from_store(vtype, payload, packed[1], 1, (BYTE*)Info + 12, dsize);
     return STATUS_SUCCESS;
 }
 
@@ -1301,6 +1303,13 @@ __declspec(dllexport) NTSTATUS __stdcall NtSetValueKey(HANDLE KeyHandle, const U
     ULONG vlen = 0u;
     if (!ntdll32_wstr_to_ascii_strict(ValueName, vname, sizeof(vname), &vlen))
         return STATUS_INVALID_PARAMETER;
+    BYTE stored[DUET_REG_STORE_MAX];
+    if (Data != (const void*)0 && duet_reg_is_text(Type))
+    {
+        DataSize = duet_reg_to_store(Type, Data, DataSize, 1, stored, (ULONG)sizeof(stored));
+        Data = stored;
+    }
+    /* More than the kernel keeps is refused there, before it reads the data. */
     return ntdll32_sys_reg_set_value((ULONG)(unsigned long)KeyHandle, vname, Data, DataSize, Type);
 }
 
@@ -1368,7 +1377,6 @@ __declspec(dllexport) NTSTATUS __stdcall NtEnumerateValueKey(HANDLE KeyHandle, U
     if (st != STATUS_SUCCESS)
         return st;
     const ULONG vtype = stage[1];
-    const ULONG dsize = stage[2];
     ULONG name_chars = stage[3];
     const ULONG max_chars = (ULONG)sizeof(stage) - 33u;
     if (name_chars > max_chars)
@@ -1383,29 +1391,24 @@ __declspec(dllexport) NTSTATUS __stdcall NtEnumerateValueKey(HANDLE KeyHandle, U
     if (InfoClass == 1u /* KeyValueFullInformation */)
     {
         const ULONG data_off = (20u + name_bytes + 3u) & ~3u;
-        if (dsize > 0xFFFFFFFFu - data_off)
-            return STATUS_BUFFER_OVERFLOW;
-        const ULONG need = data_off + dsize;
-        if (ResultLen)
-            *ResultLen = need;
-        if (Info == (void*)0 || Len < need)
-            return STATUS_BUFFER_TOO_SMALL;
-        BYTE payload[256];
+        BYTE payload[DUET_REG_STORE_MAX]; /* text is UTF-8 here, UTF-16 for the caller */
         ULONG packed[2] = {0u, 0u};
         NTSTATUS qst = ntdll32_sys_reg_query_value((ULONG)(unsigned long)KeyHandle, aname, payload,
                                                    (ULONG)sizeof(payload), packed);
         if (qst != STATUS_SUCCESS && qst != STATUS_BUFFER_TOO_SMALL &&
             qst != (NTSTATUS)0x80000005u /* STATUS_BUFFER_OVERFLOW */)
             return qst;
-        const ULONG actual_dsize = packed[1];
+        /* Measured on the value read here: the size in the enumeration may be older. */
+        const ULONG actual_dsize =
+            qst == STATUS_SUCCESS ? duet_reg_from_store(packed[0], payload, packed[1], 1, (void*)0, 0u) : packed[1];
         if (actual_dsize > 0xFFFFFFFFu - data_off)
             return STATUS_BUFFER_OVERFLOW;
         const ULONG actual_need = data_off + actual_dsize;
         if (ResultLen)
             *ResultLen = actual_need;
-        if (actual_dsize > Len - data_off)
+        if (Info == (void*)0 || Len < actual_need)
             return STATUS_BUFFER_TOO_SMALL;
-        if (qst != STATUS_SUCCESS || actual_dsize > (ULONG)sizeof(payload))
+        if (qst != STATUS_SUCCESS)
             return STATUS_BUFFER_OVERFLOW;
         RtlZeroMemory(Info, actual_need);
         ULONG* hdr = (ULONG*)Info;
@@ -1417,7 +1420,7 @@ __declspec(dllexport) NTSTATUS __stdcall NtEnumerateValueKey(HANDLE KeyHandle, U
         WCHAR* dst = (WCHAR*)((BYTE*)Info + 20);
         for (ULONG i = 0; i < name_chars; ++i)
             dst[i] = (WCHAR)(unsigned char)aname[i];
-        RtlCopyMemory((BYTE*)Info + data_off, payload, actual_dsize);
+        (void)duet_reg_from_store(packed[0], payload, packed[1], 1, (BYTE*)Info + data_off, actual_dsize);
         return STATUS_SUCCESS;
     }
 
@@ -1459,10 +1462,10 @@ __declspec(dllexport) NTSTATUS __stdcall NtQueryKey(HANDLE KeyHandle, ULONG Info
         return STATUS_BUFFER_TOO_SMALL;
     RtlZeroMemory(Info, need);
     ULONG* u = (ULONG*)Info;
-    u[5] = q[0];      /* SubKeys */
-    u[6] = q[4] * 2u; /* MaxNameLen (bytes) */
-    u[8] = q[2];      /* Values */
-    u[9] = q[6] * 2u; /* MaxValueNameLen (bytes) */
-    u[10] = q[8];     /* MaxValueDataLen (bytes) */
+    u[5] = q[0];       /* SubKeys */
+    u[6] = q[4] * 2u;  /* MaxNameLen (bytes) */
+    u[8] = q[2];       /* Values */
+    u[9] = q[6] * 2u;  /* MaxValueNameLen (bytes) */
+    u[10] = q[8] * 2u; /* MaxValueDataLen (bytes): stored text doubles at most in UTF-16 */
     return STATUS_SUCCESS;
 }

@@ -108,7 +108,6 @@ MsiHost MakeHost(FakeSystem& sys)
             return MSI_ERR_INSTALL_FAILURE;
         return Sys(c).deny_writes ? MSI_ERR_ACCESS_DENIED : 0u;
     };
-    h.remove_dir = [](void*, const char*) {};
     h.file_exists = [](void* c, const char* p) -> int { return Sys(c).files.count(p) != 0; };
     h.write_file = [](void* c, const char* p, const u8* d, u32 n) -> u32
     {
@@ -356,6 +355,7 @@ void FailureRollsBack()
 {
     FakeSystem sys;
     EXPECT_EQ(Install(sys, kMsiFixture_bigvalue), static_cast<u32>(MSI_ERR_INSTALL_FAILURE));
+    EXPECT_TRUE(sys.last_message.find("folders stay") != std::string::npos); // nothing removes them
     EXPECT_TRUE(sys.files.empty());
     EXPECT_TRUE(sys.keys == FakeSystem{}.keys);
 

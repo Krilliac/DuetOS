@@ -60,7 +60,7 @@ run it by hand after changing a lookup.
   package decides what an uninstall deletes.
 - Components marked permanent stay behind on uninstall, and a later install
   keeps what it finds of them. A failed install still removes the files, values
-  and keys it created.
+  and keys it created; folders it made stay, and the message says so.
 - An uninstall removes the keys the package names once they are empty, and their
   empty parents below the first two levels (`Software\Vendor` stays). It does
   not know whether such an empty key was there before the install. A rollback
@@ -148,7 +148,9 @@ before anything changes and prints the reason.
   install. `Upgrade`, `LaunchCondition` and `CustomAction` rows are the usual
   reasons.
 - Packages over 64 MiB and strings of 64 KiB or more are refused.
-- Directories stay behind after uninstall: `RemoveDirectoryW` is a stub.
+- Directories stay behind after an uninstall or a rollback: nothing records which
+  ones the install created, and removing an empty one that was there before would
+  take the user's.
 - `.lnk` shortcuts are written ([MS-SHLLINK]) with target, arguments,
   description, working directory, hotkey and show command. `Icon_` and
   `IconIndex` are not applied, and the Start menu does not read the files.
@@ -183,7 +185,4 @@ before anything changes and prints the reason.
   destination during an install and the rollback cannot delete one of the
   package's own files: the uninstall the message asks for works from the cached
   package and removes the other program's file or value too.
-- An uninstall asks to remove every directory the package names, also one that
-  was there before. This has no effect yet, and `RemoveDirectory` only takes
-  empty ones; what the install created must be recorded before it lands.
 - PE32 (i386) programs have no `msi.dll`.

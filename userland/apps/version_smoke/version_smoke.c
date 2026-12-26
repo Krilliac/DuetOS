@@ -51,10 +51,10 @@ void __cdecl mainCRTStartup(void)
     {
         DWORD handle = 0;
         SetLastError(0);
-        DWORD sz = GetFileVersionInfoSizeW(L"\\bin\\hello.exe", &handle);
+        DWORD sz = GetFileVersionInfoSizeW(L"\\\\?\\GLOBALROOT\\bin\\hello.exe", &handle);
         SmokeCheck("[version_smoke] file without a version = ",
                    sz == 0 && GetLastError() == ERROR_RESOURCE_TYPE_NOT_FOUND, "PASS\r\n", "FAIL\r\n");
-        sz = GetFileVersionInfoSizeW(L"\\bin\\no-such-file.exe", &handle);
+        sz = GetFileVersionInfoSizeW(L"\\\\?\\GLOBALROOT\\bin\\no-such-file.exe", &handle);
         SmokeCheck("[version_smoke] missing file = ", sz == 0 && GetLastError() == ERROR_FILE_NOT_FOUND, "PASS\r\n",
                    "FAIL\r\n");
     }

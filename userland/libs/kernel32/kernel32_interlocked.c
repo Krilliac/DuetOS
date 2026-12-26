@@ -1,6 +1,7 @@
 #include "kernel32_internal.h"
 #include "kernel32_wpath.h"
 
+#include "../common/duet_win32_path.h"
 #include "../common/pe_unwind_bounds.h"
 
 /* ------------------------------------------------------------------
@@ -273,6 +274,7 @@ __declspec(dllexport) BOOL IsWow64Process2(HANDLE hProc, unsigned short* proc_ma
 /* SYS_DLL_BASE_BY_NAME = 172. Looks up a DLL in the calling
  * process's image table and returns its base VA, or 0 on miss.
  * Case-insensitive; tolerant of `.dll` suffix on either side.
+ * "/lib/<name>" finds the kernel's built-in DLL only.
  * An empty name (len = 0) requests the calling EXE's image base
  * — backs GetModuleHandleW(NULL). */
 #ifndef DUETOS_K32_MOD_HOST_TEST
@@ -281,9 +283,11 @@ static unsigned long long sys_dll_base_by_name(const char* name)
     int len = 0;
     if (name != (const char*)0)
     {
-        while (name[len] != 0 && len < 63)
+        while (name[len] != 0)
             ++len;
     }
+    if (len > 68) /* "/lib/" and 63; cut to what the kernel takes it could be another module */
+        return 0;
     long long rv;
     __asm__ volatile("int $0x80"
                      : "=a"(rv)
@@ -293,8 +297,36 @@ static unsigned long long sys_dll_base_by_name(const char* name)
 }
 #endif
 
-static const char* ExtractSafeDllLeaf(const char* name);
-static int NormalizeSafeDllSubpath(const char* name, char* out_subpath, int out_cap, const char** out_leaf);
+typedef struct
+{
+    char key[128];    /* the kernel's name: relative to the EXE's directory, '/' between parts */
+    const char* leaf; /* last part of key; modules are listed under it */
+    int with_path;    /* the program said where the DLL is */
+    int builtin;      /* only a built-in DLL will do */
+} K32DllName;
+static DWORD k32_dll_name(const char* name, K32DllName* out);
+
+/* The kernel's name for a built-in DLL and no other. */
+static const char* k32_builtin_name(const K32DllName* dll, char out[sizeof(dll->key) + 5])
+{
+    static const char kLib[5] = {'/', 'l', 'i', 'b', '/'};
+    for (int i = 0; i < (int)sizeof(kLib); ++i)
+        out[i] = kLib[i];
+    for (int i = 0; i < (int)sizeof(dll->key); ++i)
+        out[5 + i] = dll->key[i];
+    return out;
+}
+
+/* The loaded module `dll` names, or 0. The kernel lists modules by their last
+ * part only, so one with a path must also have come from there. */
+static unsigned long long k32_loaded_dll(const K32DllName* dll)
+{
+    char request[sizeof(dll->key) + 5];
+    if (dll->builtin && dll->with_path) /* a bare name is any module of that name */
+        return sys_dll_base_by_name(k32_builtin_name(dll, request));
+    const unsigned long long base = sys_dll_base_by_name(dll->leaf);
+    return base != 0ULL && (!dll->with_path || kernel32_module_came_from(base, dll->key)) ? base : 0ULL;
+}
 
 /* HMODULE GetModuleHandleW / GetModuleHandleA — return the base
  * VA of a loaded DLL, or the calling EXE's base when name is
@@ -305,17 +337,12 @@ __declspec(dllexport) void* GetModuleHandleA(const char* name)
 {
     if (name == (const char*)0)
         return (void*)(unsigned long long)sys_dll_base_by_name("");
-    void* h = (void*)(unsigned long long)sys_dll_base_by_name(name);
-    if (h != (void*)0)
-        return h;
-    const char* leaf = ExtractSafeDllLeaf(name);
-    if (leaf != (const char*)0)
-        return (void*)(unsigned long long)sys_dll_base_by_name(leaf);
-    char subpath[128];
-    const char* sub_leaf = (const char*)0;
-    if (NormalizeSafeDllSubpath(name, subpath, (int)sizeof(subpath), &sub_leaf))
-        return (void*)(unsigned long long)sys_dll_base_by_name(sub_leaf);
-    return (void*)0;
+    K32DllName dll;
+    const DWORD error = k32_dll_name(name, &dll);
+    const unsigned long long base = error == 0u ? k32_loaded_dll(&dll) : 0ULL;
+    if (base == 0ULL)
+        SetLastError(126u /* ERROR_MOD_NOT_FOUND */);
+    return (void*)(UINT_PTR)base;
 }
 
 __declspec(dllexport) void* GetModuleHandleW(const WCHAR_t* name)
@@ -371,166 +398,107 @@ static unsigned long long sys_dll_load_from_path(const char* name)
  *      GetModuleHandleW returns the same base.
  *
  * Returns NULL only if both lookups miss. `LoadLibraryExW`'s
- * `hFile` (reserved on Windows) and `flags` (DONT_RESOLVE_DLL_REFERENCES,
- * LOAD_LIBRARY_AS_DATAFILE, ...) are accepted but ignored in v0
- * — the kernel always maps + resolves the same way regardless. */
-static int LoadLibraryHasTraversal(const char* s)
-{
-    for (int i = 0; s[i] != '\0'; ++i)
-    {
-        int at_seg_start = (i == 0 || s[i - 1] == '\\' || s[i - 1] == '/');
-        if (at_seg_start && s[i] == '.' && s[i + 1] == '.' && (s[i + 2] == '\0' || s[i + 2] == '\\' || s[i + 2] == '/'))
-        {
-            return 1;
-        }
-    }
-    return 0;
-}
+ * `hFile` (reserved on Windows) is ignored. Of `flags`, those for data files
+ * and DONT_RESOLVE_DLL_REFERENCES keep DllMain from running, and
+ * LOAD_LIBRARY_SEARCH_SYSTEM32 alone keeps the EXE's directory out of the
+ * search; the kernel maps and binds the DLL the same way regardless. */
+__declspec(dllexport) DWORD GetModuleFileNameA(HANDLE module, char* buf, DWORD size);
 
-static char AsciiLower(char c)
-{
-    return (c >= 'A' && c <= 'Z') ? (char)(c - 'A' + 'a') : c;
-}
-
-static const char* MatchCaseInsensitivePathPrefix(const char* s, const char* prefix)
+/* The part of `path` behind the directory `directory` and a '/', or NULL when
+ * it is not in there; with `directly`, also when it is in a subdirectory. */
+static const char* k32_path_below(const char* path, const char* directory, int directly)
 {
     int i = 0;
-    while (prefix[i] != '\0')
-    {
-        char sc = s[i];
-        char pc = prefix[i];
-        if (sc == '\0')
+    for (; directory[i] != '\0'; ++i)
+        if (duet_name_upper(path[i]) != duet_name_upper(directory[i]))
             return (const char*)0;
-        if (pc == '/')
-        {
-            if (sc != '/' && sc != '\\')
-                return (const char*)0;
-        }
-        else if (AsciiLower(sc) != AsciiLower(pc))
-        {
-            return (const char*)0;
-        }
-        ++i;
-    }
-    return s + i;
-}
-
-/* Strip a safe single root / System32 directory prefix into a bare DLL
- * filename (no remaining slashes or traversal segments). Returns NULL
- * if `name` has any unsafe traversal or nested subdirectory. */
-static const char* ExtractSafeDllLeaf(const char* name)
-{
-    if (LoadLibraryHasTraversal(name))
+    if (path[i] != '/' || path[i + 1] == '\0')
         return (const char*)0;
-    static const char* const kSafePrefixes[] = {
-        "X:/Windows/System32/", "C:/Windows/System32/", "X:/System32/", "C:/System32/", "/disk/0/", "X:/", "C:/", "/",
-    };
-    const unsigned long count = sizeof(kSafePrefixes) / sizeof(kSafePrefixes[0]);
-    for (unsigned long p = 0; p < count; ++p)
-    {
-        const char* rest = MatchCaseInsensitivePathPrefix(name, kSafePrefixes[p]);
-        if (rest != (const char*)0 && rest[0] != '\0')
-        {
-            int has_sep = 0;
-            for (int i = 0; rest[i] != '\0'; ++i)
-            {
-                if (rest[i] == '/' || rest[i] == '\\')
-                {
-                    has_sep = 1;
-                    break;
-                }
-            }
-            if (!has_sep)
-                return rest;
+    const char* const rest = path + i + 1;
+    for (i = 0; directly && rest[i] != '\0'; ++i)
+        if (rest[i] == '/')
             return (const char*)0;
-        }
-    }
-    return (const char*)0;
+    return rest;
 }
 
-/* Normalize a safe nested DLL subpath under the process's SxS drive root
- * (e.g. "X:/MonoBleedingEdge/EmbedRuntime/mono-2.0-bdwgc.dll" ->
- * "MonoBleedingEdge/EmbedRuntime/mono-2.0-bdwgc.dll", leaf
- * "mono-2.0-bdwgc.dll"). Rejects System32 nested paths, "..", ":", "//",
- * leading/trailing slashes, and control characters. Returns 1 iff a valid
- * nested relative subpath (containing at least one '/') was written. */
-static int NormalizeSafeDllSubpath(const char* name, char* out_subpath, int out_cap, const char** out_leaf)
+/* The kernel path of a DLL's name with a path in it, and of the directory of
+ * the EXE. "sub\\x.dll" is looked for beside the EXE, as Windows does first;
+ * ".\\x.dll" is in the current directory. Returns 0 or the Win32 error. */
+static DWORD k32_dll_path(const char* name, char kpath[K32_KERNEL_PATH_CAP], char exe_directory[K32_KERNEL_PATH_CAP])
 {
-    if (name == (const char*)0 || out_subpath == (char*)0 || out_cap < 4 || out_leaf == (const char**)0)
-        return 0;
-    if (LoadLibraryHasTraversal(name))
-        return 0;
-    /* Keep System32 prefixes strictly leaf-only (handled by ExtractSafeDllLeaf). */
-    static const char* const kSys32Prefixes[] = {
-        "X:/Windows/System32/",
-        "C:/Windows/System32/",
-        "X:/System32/",
-        "C:/System32/",
-    };
-    for (unsigned long p = 0; p < sizeof(kSys32Prefixes) / sizeof(kSys32Prefixes[0]); ++p)
+    char path[K32_NAME_CAP];
+    int ends_in_sep = 0;
+    const DWORD length = GetModuleFileNameA((HANDLE)0, path, 260u);
+    int n = length < 260u ? (int)length : 0;
+    while (n > 0 && !duet_name_is_sep(path[n - 1]))
+        --n;
+    path[n] = '\0';
+    const DWORD error = kernel32_resolve_name(path, exe_directory, &ends_in_sep);
+    if (error != 0u)
+        return error;
+    const int dots = name[0] == '.' ? (name[1] == '.' ? 2 : 1) : 0;
+    if (duet_name_is_sep(name[0]) || name[1] == ':' || (dots != 0 && duet_name_is_sep(name[dots])))
+        return kernel32_resolve_name(name, kpath, (int*)0);
+    for (int i = 0; name[i] != '\0'; ++i)
     {
-        if (MatchCaseInsensitivePathPrefix(name, kSys32Prefixes[p]) != (const char*)0)
-            return 0;
+        if (n + 1 >= (int)sizeof(path))
+            return 206u /* ERROR_FILENAME_EXCED_RANGE */;
+        path[n++] = name[i];
     }
-    const char* rest = (const char*)0;
-    static const char* const kDrivePrefixes[] = {"/disk/0/", "X:/", "C:/"};
-    for (unsigned long p = 0; p < sizeof(kDrivePrefixes) / sizeof(kDrivePrefixes[0]); ++p)
-    {
-        rest = MatchCaseInsensitivePathPrefix(name, kDrivePrefixes[p]);
-        if (rest != (const char*)0)
-            break;
-    }
-    if (rest == (const char*)0)
-    {
-        /* Reject rooted paths without an explicit Win32 drive alias (e.g. "/etc/..."). */
-        if (name[0] == '/' || name[0] == '\\')
-            return 0;
-        rest = name;
-    }
-    /* Strip optional leading "./" or ".\\" on relative paths. */
-    while (rest[0] == '.' && (rest[1] == '/' || rest[1] == '\\'))
-        rest += 2;
-    if (rest[0] == '\0' || rest[0] == '/' || rest[0] == '\\')
-        return 0;
+    path[n] = '\0';
+    return kernel32_resolve_name(path, kpath, (int*)0);
+}
 
-    int o = 0;
-    int last_slash = -1;
-    int prev_slash = 0;
-    for (int i = 0; rest[i] != '\0'; ++i)
+/* What LoadLibrary and GetModuleHandle ask the kernel for. A bare name is a
+ * module's name: the kernel looks for a built-in DLL, then beside the EXE. A
+ * name with a path goes through the same resolver as every other file name; the
+ * kernel can load it when it is in the EXE's directory or below, or a built-in
+ * DLL when it is in the system directory or in X:\, where GetModuleFileName puts
+ * those. Anything else is not found: under its last part alone it would be
+ * another DLL. Returns 0 or the Win32 error. */
+// GAP: the kernel takes a built-in DLL of that name before the one beside the EXE, even when the path says the latter - revisit with a load call that takes a full path.
+static DWORD k32_dll_name(const char* name, K32DllName* out)
+{
+    static const char* const kSystem[] = {"/disk/0/Windows/System32", "/disk/0/System32", "/lib", "/disk/0"};
+    char exe_directory[K32_KERNEL_PATH_CAP];
+    char kpath[K32_KERNEL_PATH_CAP];
+    const char* key = name;
+    out->key[0] = '\0';
+    out->leaf = out->key;
+    out->with_path = 0;
+    out->builtin = 0;
+    for (int i = 0; name[i] != '\0'; ++i)
+        out->with_path |= duet_name_is_sep(name[i]) || name[i] == ':';
+    if (name[0] == '\0')
+        return 126u /* ERROR_MOD_NOT_FOUND */;
+    if (out->with_path)
     {
-        unsigned char uc = (unsigned char)rest[i];
-        if (uc < 0x20u || uc >= 0x7Fu || uc == (unsigned char)':')
-            return 0;
-        char c = (uc == (unsigned char)'\\') ? '/' : (char)uc;
-        if (c == '/')
+        const DWORD error = k32_dll_path(name, kpath, exe_directory);
+        if (error != 0u)
+            return error;
+        key = k32_path_below(kpath, exe_directory, 1);
+        for (unsigned i = 0; key == (const char*)0 && i < sizeof(kSystem) / sizeof(kSystem[0]); ++i)
         {
-            if (prev_slash)
-                return 0; /* Reject "//" */
-            prev_slash = 1;
-            last_slash = o;
+            key = k32_path_below(kpath, kSystem[i], 1);
+            out->builtin = key != (const char*)0;
         }
-        else
-        {
-            prev_slash = 0;
-        }
-        if (o + 1 >= out_cap)
-            return 0;
-        out_subpath[o++] = c;
+        /* A file that is really in X:\ is not the built-in DLL. */
+        if (out->builtin && k32_path_below(kpath, "/disk/0", 1) != (const char*)0 &&
+            kernel32_path_attributes(kpath) != 0xFFFFFFFFu)
+            return 126u /* ERROR_MOD_NOT_FOUND */;
+        if (key == (const char*)0)
+            key = k32_path_below(kpath, exe_directory, 0);
     }
-    if (o == 0 || last_slash <= 0 || last_slash >= o - 1)
-        return 0; /* Must have >= 1 '/' and non-empty leaf */
-    out_subpath[o] = '\0';
-    if (LoadLibraryHasTraversal(out_subpath))
-        return 0;
-    /* Reject bare "." segments as well. */
-    for (int i = 0; out_subpath[i] != '\0'; ++i)
+    for (int i = 0; key != (const char*)0 && key[i] != '\0'; ++i)
     {
-        int at_seg = (i == 0 || out_subpath[i - 1] == '/');
-        if (at_seg && out_subpath[i] == '.' && (out_subpath[i + 1] == '\0' || out_subpath[i + 1] == '/'))
-            return 0;
+        if (i + 1 >= (int)sizeof(out->key))
+            return 206u /* ERROR_FILENAME_EXCED_RANGE */;
+        out->key[i] = key[i];
+        out->key[i + 1] = '\0';
+        if (key[i] == '/')
+            out->leaf = out->key + i + 1;
     }
-    *out_leaf = out_subpath + last_slash + 1;
-    return 1;
+    return key != (const char*)0 ? 0u : 126u /* ERROR_MOD_NOT_FOUND */;
 }
 
 void EnterCriticalSection(void* cs);
@@ -649,14 +617,20 @@ static void* k32_finish_load_batch(unsigned long long batch_id, unsigned long lo
     return (void*)(UINT_PTR)base;
 }
 
-static void* k32_try_load_candidate(const char* cache_key, const char* load_key, DWORD flags)
+static void* k32_load_dll(const K32DllName* dll, DWORD flags)
 {
-    unsigned long long existing = sys_dll_base_by_name(cache_key);
+    const unsigned long long existing = k32_loaded_dll(dll);
     if (existing != 0ULL)
     {
         unsigned long long rv =
             (unsigned long long)kernel32_dll_lifecycle(5ULL /* AddRefOrPin */, existing, 0ULL, 0ULL);
         return (void*)(UINT_PTR)(rv != 0ULL ? rv : existing);
+    }
+    /* Another module of that name is loaded, and the kernel would hand it out. */
+    if (dll->with_path && sys_dll_base_by_name(dll->leaf) != 0ULL)
+    {
+        SetLastError(126u /* ERROR_MOD_NOT_FOUND */);
+        return (void*)0;
     }
 
     unsigned long long batch_id =
@@ -664,13 +638,20 @@ static void* k32_try_load_candidate(const char* cache_key, const char* load_key,
     if (batch_id == 0ULL)
         return (void*)0;
 
-    unsigned long long base = sys_dll_load_from_path(load_key);
+    char request[sizeof(dll->key) + 5];
+    unsigned long long base = sys_dll_load_from_path(dll->builtin ? k32_builtin_name(dll, request) : dll->key);
     if (base == 0ULL)
     {
         (void)kernel32_dll_lifecycle(4ULL /* RollbackBatch */, batch_id, 0ULL, 0ULL);
+        SetLastError(126u /* ERROR_MOD_NOT_FOUND */);
         return (void*)0;
     }
-    return k32_finish_load_batch(batch_id, base, flags);
+    /* Before DllMain runs: that is where a DLL asks for its own path. */
+    kernel32_note_module_path(base, dll->key);
+    void* const loaded = k32_finish_load_batch(batch_id, base, flags);
+    if (loaded == (void*)0)
+        kernel32_note_module_path(base, (const char*)0); /* rolled back: another DLL can get this address */
+    return loaded;
 }
 
 static void* LoadLibraryA_Internal(const char* name, DWORD flags)
@@ -678,23 +659,25 @@ static void* LoadLibraryA_Internal(const char* name, DWORD flags)
     if (name == (const char*)0)
         return (void*)(unsigned long long)sys_dll_base_by_name("");
 
-    EnterCriticalSection(g_loader_cs);
-    void* h = k32_try_load_candidate(name, name, flags);
-    if (h == (void*)0)
+    K32DllName dll;
+    DWORD error = k32_dll_name(name, &dll);
+    /* LOAD_LIBRARY_SEARCH_SYSTEM32 (0x800) without _APPLICATION_DIR (0x200) or
+     * _DEFAULT_DIRS (0x1000): not beside the EXE. There, "sub\x.dll" would be
+     * in a subdirectory of the system directory, which has none. */
+    if (error == 0u && (flags & 0x1A00u) == 0x800u)
     {
-        const char* leaf = ExtractSafeDllLeaf(name);
-        if (leaf != (const char*)0)
-        {
-            h = k32_try_load_candidate(leaf, leaf, flags);
-        }
-        else
-        {
-            char subpath[128];
-            const char* sub_leaf = (const char*)0;
-            if (NormalizeSafeDllSubpath(name, subpath, (int)sizeof(subpath), &sub_leaf))
-                h = k32_try_load_candidate(sub_leaf, subpath, flags);
-        }
+        if (!dll.with_path)
+            dll.builtin = 1;
+        else if (!duet_name_is_sep(name[0]) && name[1] != ':')
+            error = 126u /* ERROR_MOD_NOT_FOUND */;
     }
+    if (error != 0u)
+    {
+        SetLastError(error);
+        return (void*)0;
+    }
+    EnterCriticalSection(g_loader_cs);
+    void* h = k32_load_dll(&dll, flags);
     LeaveCriticalSection(g_loader_cs);
     return h;
 }
@@ -839,6 +822,7 @@ __declspec(dllexport) BOOL FreeLibrary(void* hModule)
         }
         if ((entries[i].flags & K32_DLL_FLAG_HAS_TLS_CBS) != 0u || entries[i].tls_cb_count != 0u)
             k32_run_tls_callbacks(entries[i].base_va, 0u /* DLL_PROCESS_DETACH */);
+        kernel32_note_module_path(entries[i].base_va, (const char*)0);
     }
     long long done =
         kernel32_dll_lifecycle(8ULL /* CompleteUnload */, (unsigned long long)(UINT_PTR)hModule, 0ULL, 0ULL);

@@ -23,6 +23,11 @@ static int g_named_calls = 0;
 static int g_unnamed_calls = 0;
 static int g_wait_multi_calls = 0;
 static unsigned g_next_handle = 0x1201u;
+static unsigned long long g_thread_stack_arg = 0;
+static unsigned long long g_thread_id_handle = 0;
+static int g_thread_create_result = 0x403;
+static int g_thread_id_result = 77;
+static int g_resume_result = 1;
 
 static void SetLastError(DWORD err)
 {
@@ -59,12 +64,17 @@ static int duet_syscall0(unsigned nr)
 static int duet_syscall1(unsigned nr, unsigned long long a1)
 {
     (void)a1;
+    if (nr == 136u /* SYS_THREAD_RESUME */)
+        return g_resume_result;
     return fake_syscall(nr);
 }
 static int duet_syscall2(unsigned nr, unsigned long long a1, unsigned long long a2)
 {
-    (void)a1;
-    (void)a2;
+    if (nr == 240u /* SYS_WIN32_EXT_OP */ && a1 == 22u /* kWin32ExtThreadIdOfHandle */)
+    {
+        g_thread_id_handle = a2;
+        return g_thread_id_result;
+    }
     return fake_syscall(nr);
 }
 static __attribute__((unused)) int duet_syscall3(unsigned nr, unsigned long long a1, unsigned long long a2,
@@ -72,7 +82,11 @@ static __attribute__((unused)) int duet_syscall3(unsigned nr, unsigned long long
 {
     (void)a1;
     (void)a2;
-    (void)a3;
+    if (nr == 45u /* SYS_THREAD_CREATE */)
+    {
+        g_thread_stack_arg = a3;
+        return g_thread_create_result;
+    }
     return fake_syscall(nr);
 }
 static int duet_syscall4(unsigned nr, unsigned long long a1, unsigned long long a2, unsigned long long a3,
@@ -109,6 +123,9 @@ DWORD GetTickCount(void)
 {
     return 1u;
 }
+
+/* kernel32_32_startup.c: ExitThread runs the thread's FLS callbacks first. */
+void k32_32_fls_thread_exit(void) {}
 
 #define __declspec(x)
 #define __stdcall
@@ -211,8 +228,44 @@ static void test_wait_covers_whole_handle_bands(void)
     W2A_EXPECT(g_wait_multi_calls == 0);
 }
 
+static DWORD thread_body(void* arg)
+{
+    (void)arg;
+    return 0u;
+}
+
+/* lpThreadId is the identifier that the thread itself sees, not the handle, and
+ * CREATE_SUSPENDED reaches the kernel as bit 31 of the stack size. */
+static void test_create_thread_id_and_suspended(void)
+{
+    DWORD tid = 1u;
+    W2A_EXPECT(CreateThread((void*)0, 0u, thread_body, (void*)0, 0u, &tid) == (HANDLE)0x403);
+    W2A_EXPECT(tid == 77u && g_thread_id_handle == 0x403u && g_thread_stack_arg == 0u);
+
+    W2A_EXPECT(CreateThread((void*)0, 0x20000u, thread_body, (void*)0, 4u /* CREATE_SUSPENDED */, &tid) != (HANDLE)0);
+    W2A_EXPECT(g_thread_stack_arg == 0x80020000u);
+
+    /* A huge stack size is only a size. */
+    W2A_EXPECT(CreateThread((void*)0, 0xFFFFFFFFu, thread_body, (void*)0, 0u, (DWORD*)0) != (HANDLE)0);
+    W2A_EXPECT(g_thread_stack_arg == 0x400000u);
+
+    g_thread_create_result = -1;
+    W2A_EXPECT(CreateThread((void*)0, 0u, thread_body, (void*)0, 0u, &tid) == (HANDLE)0 && tid == 0u);
+    g_thread_create_result = 0x403;
+
+    W2A_EXPECT(ResumeThread((HANDLE)0x403) == 1u);
+    g_resume_result = -1;
+    W2A_EXPECT(ResumeThread((HANDLE)0x403) == 0u); /* has ended */
+    W2A_EXPECT(ResumeThread((HANDLE)0x801) == 0xFFFFFFFFu && g_w2a_last_error == 5u /* ERROR_ACCESS_DENIED */);
+    g_thread_id_result = 0;
+    W2A_EXPECT(ResumeThread((HANDLE)0x55) == 0xFFFFFFFFu && g_w2a_last_error == 6u /* ERROR_INVALID_HANDLE */);
+    g_thread_id_result = 77;
+    g_resume_result = 1;
+}
+
 int main(void)
 {
+    test_create_thread_id_and_suspended();
     test_refused_name_is_no_private_object();
     test_every_open_asks_the_kernel();
     test_wide_names_are_not_cut_or_masked();

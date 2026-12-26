@@ -88,7 +88,17 @@ enum : u64 {
     kSysUserfaultfd = 323,
     kSysIoUringSetup = 425,
 };
-i64 Dispatch(TrapFrame* frame)
+LinuxRestart RestartRule(u64 nr)
+{
+    switch (nr)
+    {
+    case kSysRead:
+        return HasTimeout() ? LinuxRestart::Never : LinuxRestart::Always;
+    default:
+        return LinuxRestart::Never;
+    }
+}
+void LinuxSyscallDispatch(TrapFrame* frame)
 {
     i64 rv = kENOSYS;
     switch (nr)

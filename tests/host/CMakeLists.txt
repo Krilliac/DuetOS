@@ -360,6 +360,15 @@ add_test(
 )
 set_tests_properties(vmm_parser_vectors gap_scan_selftest gpt_image_lfn PROPERTIES TIMEOUT 180)
 
+# PE32 kernel32 carries the C-runtime startup set, and its difference from the
+# PE32+ export list is pinned so it can only shrink.
+add_test(NAME pe32_kernel32_export_contract
+         COMMAND Python3::Interpreter "${CMAKE_SOURCE_DIR}/../../tools/test/test-pe32-kernel32-exports.py")
+
+# The kernel32 DLLs' bare SYS_WIN32_EXT_OP literals match the kernel's constants.
+add_test(NAME kernel32_ext_op_numbers_contract
+         COMMAND Python3::Interpreter "${CMAKE_SOURCE_DIR}/../../tools/test/test-kernel32-ext-op-numbers.py")
+
 add_test(
     NAME kernel32_32_exports_complete
     COMMAND Python3::Interpreter
@@ -3168,6 +3177,7 @@ set(_dlc_proc_funcs
     "bool RetireActiveBatchLocked:dlc_retire_batch"
     "u64 ProcessFindDllBaseByNameForTid:dlc_find_by_name_tid"
     "u64 ProcessFindDllBaseByName:dlc_find_by_name"
+    "u64 ProcessFindBuiltinDllBaseByName:dlc_find_builtin_by_name"
     "u64 ProcessFindModuleBaseByVa:dlc_find_by_va"
     "bool ProcessRegisterDllImage:dlc_register"
     "u64 ProcessResolveDllExport:dlc_resolve_export"
@@ -8516,6 +8526,7 @@ host_kernel_function(linux_time_sig_w3ubh subsystems/linux/syscall_misc.cpp "i64
 # w3s-b4: G4 Linux syscall policy - B-S8 read/write on socket fds need kCapNet (DoWrite arm in linux_tty_serial_cap_deep, DoRead arm in linux_pipe_try_callsites), B-S20 openat2 validates struct open_how + RESOLVE_BENEATH/IN_ROOT/NO_SYMLINKS/NO_MAGICLINKS walk, B-S26 readlink of filesystem links needs kCapFsRead, B-S28 chdir resolves and requires a directory.
 host_kernel_function(linux_tty_serial_cap_deep subsystems/linux/syscall_io.cpp "bool LinuxSocketFdIoAllowed" lts_socket_fd_gate)
 host_kernel_function(linux_pipe_try_callsites subsystems/linux/syscall_io.cpp "bool LinuxSocketFdIoAllowed" lptc_socket_fd_gate)
+host_kernel_function(linux_pipe_try_callsites subsystems/linux/syscall_io.cpp "i64 SendfileReadRegular" lptc_sendfile_read)
 add_host_test(linux_path_policy_deep)
 target_compile_definitions(test_linux_path_policy_deep PRIVATE DUETOS_HOST_TEST=1)
 host_kernel_function(linux_path_policy_deep subsystems/linux/syscall_file.cpp "bool StrEq" lpp_str_eq)
@@ -11695,12 +11706,46 @@ if(NOT MSVC)
     if(CMAKE_C_COMPILER_ID STREQUAL "GNU")
         list(APPEND _dp_win32_c_flags -Wno-builtin-declaration-mismatch)
     endif()
-    foreach(_dpw advapi32 advapi32_32 ntdll_32 winhttp wininet kernel32_32 steam steam_32
+    foreach(_dpw advapi32 advapi32_32 ntdll_32 winhttp wininet kernel32_32 kernel32_32_fs steam steam_32
                  kernel32_sync kernel32_locale kernel32_io kernel32_fs kernel32_core kernel32_mod shlwapi)
         add_executable(test_dp_win32_${_dpw} test_dp_win32_${_dpw}.c)
         target_compile_options(test_dp_win32_${_dpw} PRIVATE ${_dp_win32_c_flags})
         add_test(NAME dp_win32_${_dpw} COMMAND test_dp_win32_${_dpw})
     endforeach()
+
+    # The current directory and the name resolver of kernel32, with the slot in
+    # the proc-env page that holds the directory replaced by a buffer.
+    set(_k32_path_src k32_path_unit.c)
+
+    # Every kernel32 call that takes a file name, over every form of name: the
+    # shipping sources linked together, only the syscalls replaced.
+    add_executable(test_k32_names test_k32_names.c k32_names_fs_unit.c k32_names_io_unit.c k32_names_mod_unit.c
+                                  ${_k32_path_src})
+    target_compile_options(test_k32_names PRIVATE ${_dp_win32_c_flags} -ffunction-sections -fdata-sections)
+    target_link_options(test_k32_names PRIVATE "-Wl,--gc-sections")
+    add_test(NAME k32_names COMMAND test_k32_names)
+    # The current directory, read by one thread while another one changes it.
+    add_executable(test_k32_directory_threads test_k32_directory_threads.c ${_k32_path_src})
+    target_compile_options(test_k32_directory_threads PRIVATE ${_dp_win32_c_flags})
+    target_link_libraries(test_k32_directory_threads PRIVATE Threads::Threads)
+    add_test(NAME k32_directory_threads COMMAND test_k32_directory_threads)
+    # Timers and registered waits of kernel32, with real threads.
+    add_executable(test_kernel32_timer test_kernel32_timer.c)
+    target_compile_options(test_kernel32_timer PRIVATE ${_dp_win32_c_flags})
+    target_link_libraries(test_kernel32_timer PRIVATE Threads::Threads)
+    add_test(NAME kernel32_timer COMMAND test_kernel32_timer)
+    add_executable(test_d3dcompile_file test_d3dcompile_file.c)
+    target_compile_options(test_d3dcompile_file PRIVATE ${_dp_win32_c_flags})
+    add_test(NAME d3dcompile_file COMMAND test_d3dcompile_file)
+
+    # w-win-misc: registry text is UTF-8 in the store, 1252 for A and UTF-16 for W and Nt callers.
+    foreach(_regt advapi32 advapi32_32 ntdll)
+        string(REPLACE "_32" "" _regt_src ${_regt})
+        add_executable(test_reg_text_${_regt} test_reg_text_${_regt_src}.c)
+        target_compile_options(test_reg_text_${_regt} PRIVATE ${_dp_win32_c_flags})
+        add_test(NAME reg_text_${_regt} COMMAND test_reg_text_${_regt})
+    endforeach()
+    target_compile_definitions(test_reg_text_advapi32_32 PRIVATE REG_TEXT_32=1)
 
     add_executable(test_kernel32_32_named_sync test_kernel32_32_named_sync.c)
     target_compile_options(test_kernel32_32_named_sync PRIVATE ${_dp_win32_c_flags})
@@ -14126,6 +14171,7 @@ target_compile_definitions(test_linux_socket_timeout PRIVATE DUETOS_HOST_TEST=1)
 host_kernel_function_optional(linux_socket_timeout subsystems/linux/syscall_socket.cpp "i64 SocketTimeoutToEagain" lst_result)
 host_kernel_function(linux_socket_timeout subsystems/linux/syscall_socket.cpp "i64 SocketFdWrite" lst_fd_write)
 host_kernel_function(linux_socket_timeout subsystems/linux/syscall_socket.cpp "static i64 SendBufferToSocket" lst_send_buffer)
+host_kernel_function(linux_socket_timeout subsystems/linux/syscall_socket.cpp "i64 SocketFdSendKernel" lst_send_kernel)
 fuvm_extract_span(linux_socket_timeout subsystems/linux/syscall_socket.cpp "constexpr i64 kEAfNoSupport" "    i32 cmsg_type;\n};" lst_types)
 if(NOT MSVC)
     target_compile_options(test_linux_socket_timeout PRIVATE -Wno-unused-const-variable -Wno-unused-function)
@@ -14314,6 +14360,32 @@ if(NOT MSVC)
     host_kernel_function(linux_timerfd_poll_latency subsystems/linux/syscall_misc.cpp "i64 SleepPollTimeoutMs" ltip_sleep)
     host_kernel_function(linux_timerfd_poll_latency subsystems/linux/syscall_misc.cpp "i64 DoSelectCommon" ltip_select)
     host_kernel_function(linux_timerfd_poll_latency subsystems/linux/syscall_misc.cpp "i64 DoPoll" ltip_poll)
+    # w-linux-io: the same over the real descriptor core of process.cpp (linux_fd_core_rig.h), from several threads.
+    add_linux_async_io_test(linux_epoll_close)
+    target_compile_options(test_linux_epoll_close PRIVATE -Wno-conversion -Wno-shadow -Wno-unused-function)
+    target_link_libraries(test_linux_epoll_close PRIVATE Threads::Threads)
+    fuvm_extract_span(linux_epoll_close proc/process.cpp "constexpr u32 kLinuxFdHardCap" "return (lf.flags & Process::kLinuxFdFlagCloexec) != 0;\n}" lfc_fd_core)
+    add_linux_async_io_test(linux_close_write)
+    target_compile_options(test_linux_close_write PRIVATE -Wno-conversion -Wno-shadow -Wno-unused-function)
+    fuvm_extract_span(linux_close_write proc/process.cpp "constexpr u32 kLinuxFdHardCap" "return (lf.flags & Process::kLinuxFdFlagCloexec) != 0;\n}" lcw_fd_core)
+    target_compile_definitions(test_linux_close_write PRIVATE LFC_FD_CORE_INC="lcw_fd_core.inc")
+    add_linux_async_io_test(linux_eventfd_wait)
+    target_compile_options(test_linux_eventfd_wait PRIVATE -Wno-conversion -Wno-shadow -Wno-unused-function)
+    target_link_libraries(test_linux_eventfd_wait PRIVATE Threads::Threads)
+    fuvm_extract_span(linux_eventfd_wait proc/process.cpp "constexpr u32 kLinuxFdHardCap" "return (lf.flags & Process::kLinuxFdFlagCloexec) != 0;\n}" lew_fd_core)
+    target_compile_definitions(test_linux_eventfd_wait PRIVATE LFC_FD_CORE_INC="lew_fd_core.inc")
+    add_linux_async_io_test(linux_close_range)
+    target_compile_options(test_linux_close_range PRIVATE -Wno-conversion -Wno-shadow -Wno-unused-function)
+    fuvm_extract_span(linux_close_range proc/process.cpp "constexpr u32 kLinuxFdHardCap" "return (lf.flags & Process::kLinuxFdFlagCloexec) != 0;\n}" lcr_fd_core)
+    host_kernel_function(linux_close_range subsystems/linux/extra_syscalls.cpp "i64 DoCloseRange" lcr_close_range)
+    target_compile_definitions(test_linux_close_range PRIVATE LFC_FD_CORE_INC="lcr_fd_core.inc")
+    add_linux_async_io_test(linux_poll_queues)
+    target_sources(test_linux_poll_queues PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/subsystems/linux/fanotify.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/subsystems/linux/msg_queues.cpp")
+    target_compile_options(test_linux_poll_queues PRIVATE -Wno-conversion -Wno-shadow -Wno-unused-function)
+    fuvm_extract_span(linux_poll_queues proc/process.cpp "constexpr u32 kLinuxFdHardCap" "return (lf.flags & Process::kLinuxFdFlagCloexec) != 0;\n}" lpq_fd_core)
+    target_compile_definitions(test_linux_poll_queues PRIVATE LFC_FD_CORE_INC="lpq_fd_core.inc")
 endif()
 if(NOT MSVC)
     add_host_test(linux_posix_timer_clock)
@@ -15209,6 +15281,29 @@ if(NOT MSVC)
 endif()
 # d-linux-proc: futex words in shared pages wake waiters of other processes.
 if(NOT MSVC)
+    # signal(7): a caught signal ends wait4, waitid, futex, semop, msgsnd/msgrcv and the mq calls.
+    add_host_test(linux_wait_signals)
+    target_link_libraries(test_linux_wait_signals PRIVATE Threads::Threads)
+    host_kernel_function(linux_wait_signals proc/process.cpp "void AdvanceStableEventSequenceAtomic" lws_advance_sequence)
+    host_kernel_function_optional(linux_wait_signals proc/process.cpp "void WakeLinuxSignalWaits" lws_wake_waits)
+    host_kernel_function(linux_wait_signals proc/process.cpp "void WakeLinuxSignalReaders" lws_wake_readers)
+    host_kernel_function(linux_wait_signals proc/process.cpp "bool ProcessLinuxSignalRaisePending" lws_raise_pending)
+    host_kernel_function_optional(linux_wait_signals proc/process.cpp "void ProcessLinuxSignalWaitRegister" lws_wait_register)
+    host_kernel_function_optional(linux_wait_signals proc/process.cpp "void ProcessLinuxSignalWaitUnregister" lws_wait_unregister)
+    host_kernel_function_optional(linux_wait_signals subsystems/linux/signal_deliver.cpp "LinuxWaitResult LinuxWaitOnObject" lws_wait_on_object)
+    host_kernel_function(linux_wait_signals subsystems/linux/syscall_stub.cpp "i32 EncodeWStatus" lws_encode_wstatus)
+    host_kernel_function_optional(linux_wait_signals subsystems/linux/syscall_stub.cpp "bool WaitForChildEvent" lws_child_event)
+    host_kernel_function(linux_wait_signals subsystems/linux/syscall_stub.cpp "i64 DoWait4" lws_do_wait4)
+    host_kernel_function(linux_wait_signals subsystems/linux/syscall_stub.cpp "i64 DoWaitid" lws_do_waitid)
+    fuvm_extract_span(linux_wait_signals subsystems/linux/syscall_misc.cpp "constexpr u64 kFutexMaxWaiters" "u64 MsToTicksCeil" lws_waiter_pool)
+    host_kernel_function(linux_wait_signals subsystems/linux/syscall_misc.cpp "u64 NsToTicksCeil" lws_ns_to_ticks)
+    host_kernel_function(linux_wait_signals subsystems/linux/syscall_misc.cpp "i32 SignExtend12" lws_sign_extend12)
+    host_kernel_function(linux_wait_signals subsystems/linux/syscall_misc.cpp "i64 DoFutex" lws_do_futex)
+    fuvm_extract_span(linux_wait_signals subsystems/linux/sysv_ipc.cpp "struct SemDeadline\n" "\n}" lws_sem_deadline)
+    host_kernel_function(linux_wait_signals subsystems/linux/sysv_ipc.cpp "i64 SemWaitCancellable" lws_sem_wait)
+    host_kernel_function(linux_wait_signals subsystems/linux/msg_queues.cpp "void WaitSequencePublishLocked" lws_mq_publish)
+    host_kernel_function(linux_wait_signals subsystems/linux/msg_queues.cpp "bool WaitForSequenceChangeCancellable" lws_mq_wait)
+    host_kernel_function(linux_wait_signals subsystems/linux/msg_queues.cpp "i64 WaitWithDeadline" lws_mq_deadline)
     add_host_test(linux_futex_shared)
     target_link_libraries(test_linux_futex_shared PRIVATE Threads::Threads)
     fuvm_extract_span(linux_futex_shared subsystems/linux/syscall_misc.cpp "constexpr u64 kFutexMaxWaiters" "u64 MsToTicksCeil" lfs_waiter_pool)
@@ -15216,6 +15311,7 @@ if(NOT MSVC)
     host_kernel_function(linux_futex_shared subsystems/linux/syscall_misc.cpp "i32 SignExtend12" lfs_sign_extend12)
     fuvm_extract_span(linux_futex_shared subsystems/linux/syscall_misc.cpp "i64 LinuxFutexWakeAddress(core::Process* proc, u64 uaddr, u32 max_wake, u32 bitset)" "\n}\n" lfs_wake_address)
     host_kernel_function(linux_futex_shared subsystems/linux/syscall_misc.cpp "i64 DoFutex" lfs_do_futex)
+    host_kernel_function(linux_futex_shared subsystems/linux/signal_deliver.cpp "LinuxWaitResult LinuxWaitOnObject" lfs_wait_on_object)
 endif()
 # d-linux-proc: clear_child_tid is zeroed and woken for a thread that is killed too.
 add_host_test(linux_clear_tid_per_task)
@@ -15225,6 +15321,8 @@ host_kernel_function(linux_clear_tid_per_task sched/sched.cpp "[[noreturn]] void
 # d-linux-proc: signal frames are found from the user stack pointer (whole signal_deliver.cpp).
 if(NOT MSVC)
     add_host_test(linux_signal_frame_from_rsp)
+    host_kernel_function(linux_signal_frame_from_rsp subsystems/linux/syscall.cpp "LinuxRestart SyscallRestartRule" lsf_restart_rule)
+    fuvm_extract_span(linux_signal_frame_from_rsp subsystems/linux/syscall.cpp "    const LinuxRestart restart =" "// rt_sigsuspend: when" lsf_finish_syscall)
 endif()
 # d-linux-proc: SIGCHLD set to SIG_IGN or SA_NOCLDWAIT leaves no zombie row.
 add_host_test(linux_sigchld_ignore)
@@ -15610,6 +15708,21 @@ host_kernel_function(shell_wget_transfer shell/shell_wget.cpp "void CmdWget" wge
 foreach(interrupt_test shell_local_interrupt serial_input_interrupt shell_pipeline_interrupt w3s_e2_shell)
     target_sources(test_${interrupt_test} PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/shell/shell_depth.cpp")
 endforeach()
+# g-win-answers: a Windows call does its job or fails; none reports success and
+# leaves the caller's buffer unwritten.
+add_test(NAME win32_thunk_answers_contract COMMAND ${Python3_EXECUTABLE} "${CMAKE_SOURCE_DIR}/../../tools/test/test-win32-thunk-answers-contract.py")
+add_host_test(gwa_qpc_sleep)
+host_kernel_function(gwa_qpc_sleep syscall/time_syscall.cpp "void DoNowNs" gwa_do_now_ns)
+host_kernel_function(gwa_qpc_sleep syscall/time_syscall.cpp "void DoPerfCounter" gwa_do_perf_counter)
+if(NOT MSVC)
+    foreach(_gwa env_expand kernel32_ansi module_name advapi32_answers msvcrt_names dwm_attributes)
+        add_executable(test_gwa_${_gwa} test_gwa_${_gwa}.c)
+        target_compile_options(test_gwa_${_gwa} PRIVATE ${_dp_win32_c_flags})
+        add_test(NAME gwa_${_gwa} COMMAND test_gwa_${_gwa})
+    endforeach()
+    target_link_libraries(test_gwa_msvcrt_names PRIVATE m)
+    host_kernel_function(gwa_module_name ../userland/libs/kernel32_32/kernel32_32.c "static DWORD k32_module_path" gwa_module_path32)
+endif()
 # b1-launch-time: launch phase clock (proc/launch_timing.h).
 add_host_test(launch_timing)
 # b1-launch-time: which built-in DLLs a launch maps (proc/dll_preload_policy.h).
@@ -16028,6 +16141,7 @@ host_kernel_function(app_path_grants fs/file_route.cpp "u64 CreateForProcess" ap
 host_kernel_function(app_path_grants fs/file_route.cpp "bool UnlinkForProcess" apg_unlink)
 host_kernel_function(app_path_grants fs/file_route.cpp "bool RenameForProcess" apg_rename)
 host_kernel_function(app_path_grants fs/file_route.cpp "bool MkdirForProcess" apg_mkdir)
+host_kernel_function(app_path_grants fs/file_route.cpp "bool RmdirForProcess" apg_rmdir)
 host_kernel_function(app_path_grants fs/file_route.cpp "bool StatPathForProcess" apg_stat)
 host_kernel_function(app_path_grants syscall/cap_gate.cpp "Cap FirstMissingCap" apg_first_missing_cap)
 host_kernel_function(app_path_grants syscall/cap_gate.cpp "bool GrantCoversGate" apg_grant_covers_gate)
@@ -16037,6 +16151,7 @@ host_kernel_function(app_path_grants proc/process.cpp "bool ProcessSetPathGrants
 host_kernel_function(app_path_grants proc/process.cpp "Process* ProcessCreate" apg_process_create)
 host_kernel_function(app_path_grants fs/file_route.cpp "u64 DuplicateForChild" apg_duplicate_for_child)
 host_kernel_function(app_path_grants subsystems/win32/file_syscall.cpp "void DoFileUnlink" apg_do_file_unlink)
+host_kernel_function(app_path_grants subsystems/win32/compat_ext_syscall.cpp "u64 OpRemoveDirectory" apg_op_remove_directory)
 host_kernel_function(app_path_grants security/auth.cpp "void LocalAccountOpenedLocked" apg_local_account_opened)
 host_kernel_function(app_path_grants shell/shell_exec.cpp "void ShellUserLaunchInit" apg_shell_launch_init)
 host_kernel_function(app_path_grants proc/desktop_turn.cpp "bool DesktopTurnPrepareChild" apg_turn_prepare_child)

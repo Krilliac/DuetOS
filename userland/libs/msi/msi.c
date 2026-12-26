@@ -26,7 +26,6 @@ IMPORT void* HeapAlloc(HANDLE heap, DWORD flags, size_t bytes);
 IMPORT BOOL HeapFree(HANDLE heap, DWORD flags, void* mem);
 IMPORT DWORD GetLastError(void);
 IMPORT BOOL CreateDirectoryA(const char* path, void* sec);
-IMPORT BOOL RemoveDirectoryA(const char* path);
 IMPORT DWORD GetFileAttributesA(const char* path);
 IMPORT HANDLE CreateFileA(const char* path, DWORD access, DWORD share, void* sec, DWORD disposition, DWORD flags,
                           HANDLE tmpl);
@@ -114,13 +113,6 @@ static u32 HostMakeDir(void* ctx, const char* path)
     if (CreateDirectoryA(path, 0) || GetLastError() == 183 /* already exists */)
         return 0;
     return Win32Status();
-}
-
-// GAP: kernel32 RemoveDirectory is a stub, so directories stay - when it lands.
-static void HostRemoveDir(void* ctx, const char* path)
-{
-    (void)ctx;
-    (void)RemoveDirectoryA(path);
 }
 
 /* Only "file not found" and "path not found" say that something is not there. */
@@ -324,7 +316,6 @@ static void MakeHost(MsiHost* h, char profile[PROFILE_CAP])
     h->ctx = 0;
     h->profile = profile;
     h->make_dir = HostMakeDir;
-    h->remove_dir = HostRemoveDir;
     h->file_exists = HostFileExists;
     h->write_file = HostWriteFile;
     h->read_file = HostReadFile;

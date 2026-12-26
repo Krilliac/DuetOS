@@ -592,6 +592,9 @@ i64 DoMqNotify(u64 mqdes, u64 user_notification);
 i64 DoMqGetsetattr(u64 mqdes, u64 user_new, u64 user_old);
 void PosixMqRetain(u32 idx);
 void PosixMqRelease(u32 idx);
+// What poll() may report for a message queue. `*token` changes with every
+// message queued or taken.
+void PosixMqPollState(u32 idx, bool* readable, bool* writable, u64* token);
 
 // Extra modern fs / mm / fd / numa / namespacing surface
 // (extra_syscalls.cpp). Real implementations: statx,

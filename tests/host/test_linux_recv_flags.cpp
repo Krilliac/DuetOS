@@ -5,6 +5,8 @@
 //   - MSG_TRUNC returns the real datagram length;
 //   - recvmsg() reports MSG_TRUNC and MSG_CTRUNC in msg_flags;
 //   - flags that cannot be ignored are refused.
+// And how a sleeping receive or accept() ends: by its event, a signal, a kill or
+// SO_RCVTIMEO.
 
 #include "host_test_helper.h"
 #include "linux_socket_tu_rig.h"
@@ -529,6 +531,97 @@ void TestWireReceiveSleeps(i32 fd, u32 iss)
     EXPECT_EQ(got, i64{-4});
 }
 
+void WaitUntilParked()
+{
+    for (u32 i = 0; i < 2000 && g_parked == 0; ++i)
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    EXPECT_TRUE(g_parked != 0);
+}
+
+// accept() on a listener without a client. `end` ends the wait; if it does not
+// within two seconds, a client connects, so the test fails instead of hanging.
+template <typename End> i64 AcceptUntil(End end)
+{
+    constexpr net::Ipv4Address kLoop{{127, 0, 0, 1}};
+    constexpr u16 kAcceptPort = 7070;
+    const i64 listener = li::DoSocket(2, kStream, 0);
+    const u32 sock = g_fds[listener].sock;
+    EXPECT_TRUE(net::SocketBind(sock, kLoop, kAcceptPort));
+    EXPECT_EQ(li::DoListen(static_cast<u64>(listener), 4), i64{0});
+    std::atomic<bool> done{false};
+    i64 result = 0;
+    std::thread server(
+        [&]
+        {
+            result = li::DoAccept(static_cast<u64>(listener), 0, 0);
+            done = true;
+        });
+    WaitUntilParked();
+    const i32 client = net::SocketAlloc(net::kSocketDomainInet, net::kSocketTypeStream);
+    end(static_cast<u32>(client), kLoop, kAcceptPort);
+    for (u32 i = 0; i < 2000 && !done.load(); ++i)
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    const bool in_time = done.load();
+    EXPECT_TRUE(in_time);
+    if (!in_time)
+        (void)net::SocketConnect(static_cast<u32>(client), kLoop, kAcceptPort);
+    server.join();
+    if (result >= 0)
+        Close(static_cast<i32>(result));
+    net::SocketRelease(static_cast<u32>(client));
+    Close(static_cast<i32>(listener));
+    return in_time ? result : i64{-1000};
+}
+
+void TestAcceptSleeps()
+{
+    constexpr i64 kIntr = -4;
+    // A sent signal and a kill end the wait.
+    EXPECT_EQ(AcceptUntil(
+                  [](u32, net::Ipv4Address, u16)
+                  {
+                      g_signal_pending = true;
+                      li::LinuxPollEventWake();
+                  }),
+              kIntr);
+    g_signal_pending = false;
+    EXPECT_EQ(AcceptUntil(
+                  [](u32, net::Ipv4Address, u16)
+                  {
+                      g_killed = true;
+                      li::LinuxPollEventWake();
+                  }),
+              kIntr);
+    g_killed = false;
+    // A client ends it by its own wake, not by the next look.
+    g_wake_only = true;
+    EXPECT_TRUE(AcceptUntil([](u32 client, net::Ipv4Address ip, u16 port)
+                            { EXPECT_TRUE(net::SocketConnect(client, ip, port)); }) >= 0);
+    g_wake_only = false;
+}
+
+// socket(7): SO_RCVTIMEO bounds accept() too.
+void TestAcceptTimeout()
+{
+    const i64 listener = li::DoSocket(2, kStream, 0);
+    const u32 sock = g_fds[listener].sock;
+    EXPECT_TRUE(net::SocketBind(sock, net::Ipv4Address{{127, 0, 0, 1}}, 7071));
+    EXPECT_EQ(li::DoListen(static_cast<u64>(listener), 4), i64{0});
+    net::SocketSetRecvTimeout(sock, 30);
+    std::atomic<i64> got{1};
+    std::thread server([&] { got = li::DoAccept(static_cast<u64>(listener), 0, 0); });
+    for (u32 i = 0; i < 2000 && got.load() == 1; ++i)
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    EXPECT_EQ(got.load(), kAgain);
+    if (got.load() == 1)
+    {
+        const i32 client = net::SocketAlloc(net::kSocketDomainInet, net::kSocketTypeStream);
+        (void)net::SocketConnect(static_cast<u32>(client), net::Ipv4Address{{127, 0, 0, 1}}, 7071);
+    }
+    server.join();
+    Close(static_cast<i32>(listener));
+}
+
 void TestWireTcp()
 {
     net::NetStackInit("net.static=10.0.0.5/24 net.static-iface=0");
@@ -558,8 +651,14 @@ void TestWireTcp()
     EXPECT_TRUE(answered);
     if (!answered)
         return;
+    // The handshake of a client on the wire wakes a sleeping accept().
+    i64 accepted = -1;
+    g_wake_only = true;
+    std::thread server([&] { accepted = li::DoAccept(static_cast<u64>(listener), 0, 0); });
+    WaitUntilParked();
     InjectTcp(0x1001, iss + 1, kAck, nullptr, 0);
-    const i64 accepted = li::DoAccept(static_cast<u64>(listener), 0, 0);
+    server.join();
+    g_wake_only = false;
     EXPECT_TRUE(accepted >= 0);
     if (accepted < 0)
         return;
@@ -647,6 +746,8 @@ int main()
     TestRecvmsgDescriptors();
     TestRecvmsgWaitallScatters();
     TestFlagsThatCannotBeIgnored();
+    TestAcceptSleeps();
+    TestAcceptTimeout();
     TestWireTcp();
     TestPeekUdp();
     return ::duetos_host_test::finish_main("linux_recv_flags");

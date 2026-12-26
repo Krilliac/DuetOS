@@ -138,9 +138,16 @@ BOOL CreateDirectoryA(const char* path, void*)
         return g_dirs.insert(path).second;
     return 0;
 }
-BOOL RemoveDirectoryA(const char*)
+BOOL RemoveDirectoryA(const char* path) // an empty one goes, as in kernel32
 {
-    return 0;
+    const std::string below = std::string(path) + "\\";
+    for (const auto& dir : g_dirs)
+        if (dir.compare(0, below.size(), below) == 0)
+            return 0;
+    for (const auto& file : g_files)
+        if (file.first.compare(0, below.size(), below) == 0)
+            return 0;
+    return g_dirs.erase(path) != 0;
 }
 DWORD GetFileAttributesA(const char* path)
 {
@@ -593,6 +600,24 @@ int main()
     EXPECT_EQ(MsiConfigureProductA(MSI_FIXTURE_PRODUCT, 0, INSTALLSTATE_ABSENT), 0u);
     EXPECT_EQ(g_files.size(), 1u);
     EXPECT_TRUE(g_values.empty());
+
+    // A folder that was there before the install is not the product's to remove,
+    // after an uninstall as after a rollback.
+    const std::string folder = kProfile + "\\AppData\\Local\\Programs\\MsiSmoke";
+    for (const bool rollback : {false, true})
+    {
+        Reset();
+        for (size_t at = folder.find('\\'); at != std::string::npos; at = folder.find('\\', at + 1))
+            g_dirs.insert(folder.substr(0, at));
+        g_dirs.insert(folder);
+        g_write_limit = rollback ? kHello : std::string();
+        EXPECT_EQ(MsiInstallProductA(kPackage.c_str(), ""), rollback ? 1603u : 0u);
+        if (!rollback)
+            EXPECT_EQ(MsiConfigureProductA(MSI_FIXTURE_PRODUCT, 0, INSTALLSTATE_ABSENT), 0u);
+        EXPECT_EQ(g_files.size(), 1u);
+        EXPECT_EQ(g_dirs.count(folder), 1u);
+    }
+    Reset();
 
     // What the program added to its own Uninstall entry goes with it.
     const std::string entry = std::string(MSI_UNINSTALL_KEY) + MSI_FIXTURE_PRODUCT;

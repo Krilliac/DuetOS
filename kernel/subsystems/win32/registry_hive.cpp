@@ -1,5 +1,6 @@
 #include "subsystems/win32/registry.h"
 #include "subsystems/win32/registry_hive_store.h"
+#include "subsystems/win32/registry_hive_text.h"
 
 #include "arch/x86_64/serial.h"
 #include "fs/fat32.h"
@@ -18,11 +19,17 @@
  * static .rodata-backed key tree stays the source of truth fo
  * built-in defaults.
  *
- * On-disk frame: a 16-byte header -- magic "DHIV", u32 version (1), u32
+ * On-disk frame: a 16-byte header -- magic "DHIV", u32 version (2), u32
  * payload length, u32 CRC-32 (IEEE) of the payload, all little-endian --
  * followed by the payload. Load accepts a file only if the magic, version,
  * length (== file size - 16) and CRC all check out, so a torn or corrupt
  * file is never applied.
+ *
+ * Version 1 differs in one point: its text values may be UTF-16 (written by a
+ * 64-bit program) or Windows-1252. Load turns both into the UTF-8 that version
+ * 2 holds (registry_hive_text.h). Which one it was is a judgement, so the save
+ * that writes version 2 first keeps the old file as REGISTRY.V1 (or .V1B to
+ * .V1D when that name holds something else); without that copy it does not save.
  *
  * Payload (line-oriented ASCII; comment lines start `#`):
  *   k|<root_hex>|<path>
@@ -48,6 +55,11 @@
  *                   exotic names.
  *   - <type_dec>  : decimal REG_* code (1..4)
  *   - <data_hex>  : 0..2*kSidecarDataMax hex chars, two per byte.
+ *
+ * When: changes are saved by the lazy writer (registry_hive_writer.cpp), 2 s
+ * after the first unsaved one; RegFlushKey, shutdown, restart and sleep save at
+ * once. A power cut or a kernel panic can lose the last seconds of changes,
+ * never the hive.
  *
  * Throttle: RegistryHiveSave formats the payload, byte-compares
  * against the last successful write, and skips the FAT32 op when
@@ -86,20 +98,25 @@ constexpr const char kHivePath[] = "REGISTRY.HIV";
 // Verified staging copy written before REGISTRY.HIV is replaced (8.3 name,
 // same shape as SESSION.CFG / SESSION.TMP in core/session_restore.cpp).
 constexpr const char kHiveStagingPath[] = "REGISTRY.TMP";
+// Where the last version 1 hive is kept, and the staging name for the copy.
+constexpr const char* kLegacyCopyPaths[] = {"REGISTRY.V1", "REGISTRY.V1B", "REGISTRY.V1C", "REGISTRY.V1D"};
+constexpr const char kLegacyCopyStagingPath[] = "REGISTRY.V1T";
 
 // Worst case per value entry:
-//   "v|XXXXXXXX|<path:127>|<name:63>|<type:10>|<data: 2*256>|<owner:67>\n"
-// Round up to 1024 bytes per entry (512 entries -> 512 KiB).
+//   "v|XXXXXXXX|<path:127>|<name:63>|<type:10>|<data: 2*768>|<owner:67>\n"
+// Round up to 1856 bytes per entry (512 entries -> 928 KiB).
 // Worst case per key record: "k|XXXXXXXX|<path:127>|<owner:67>\n" = 207 bytes;
 // round up to 256; 64 keys -> 16 KiB. Header comment lines -> 1 KiB.
-constexpr u64 kValueLinesCap = u64{detail::kSidecarPoolSize} * 1024;
+constexpr u64 kValueLinesCap = u64{detail::kSidecarPoolSize} * 1856;
+static_assert(2 + 8 + 1 + 127 + 1 + 63 + 1 + 10 + 1 + 2 * detail::kSidecarDataMax + 1 + 67 + 1 <= 1856);
 constexpr u64 kKeyLinesCap = u64{detail::kDynKeyPoolSize} * 256;
 constexpr u64 kPayloadCap = kValueLinesCap + kKeyLinesCap + 1024;
 
 // File frame (see the top comment): magic, version, length, CRC-32.
 constexpr u64 kHiveHeaderBytes = 16;
 constexpr u32 kHiveMagic = 0x56494844u; // "DHIV" little-endian
-constexpr u32 kHiveVersion = 1;
+constexpr u32 kHiveVersion = 2;
+constexpr u32 kHiveVersionLegacyText = 1;
 constexpr u64 kHiveFileCap = kHiveHeaderBytes + kPayloadCap;
 // A read error is retried this many times before the file counts as
 // unreadable (distinct from "fails verification").
@@ -115,6 +132,8 @@ constinit char g_hive_disk_buf[kHiveFileCap] = {};
 // Set when load could not read REGISTRY.HIV (I/O error, not corruption):
 // the live pool may be missing its contents, so saves must not replace it.
 constinit bool g_persist_blocked = false;
+// Set while the store may still hold a version 1 hive (guarded by g_hive_mutex).
+constinit bool g_disk_is_legacy = false;
 
 // Mutex serializing concurrent hive saves / loads / selftest against the shared
 // static scratch buffers (`g_last_payload` / `buf`) and FAT32 hive persistence.
@@ -504,8 +523,9 @@ bool ApplyKeyLine(const char* line, u64 len)
 // (true). A `k|`, `v|` or `t|` record returns whether it was applied:
 // false for a malformed record and for one the registry refused (bad
 // root, full key or value pool, tombstone on a non-built-in key), so
-// the loader can report what a later save would drop.
-bool ApplyLine(const char* line, u64 len)
+// the loader can report what a later save would drop. `legacy_text`: the
+// record comes from a version 1 hive.
+bool ApplyLine(const char* line, u64 len, bool legacy_text)
 {
     if (len == 0 || line[0] == '#')
     {
@@ -598,6 +618,17 @@ bool ApplyLine(const char* line, u64 len)
             return false;
         }
         s.size = size32;
+        if (legacy_text && detail::RegTypeIsText(s.type))
+        {
+            // A version 1 value has at most 256 bytes and always fits, but the
+            // file is only CRC-checked: a longer one is refused, not cut.
+            u8 scratch[sizeof(s.data)];
+            s.size = detail::LegacyTextToStore(s.type, s.data, s.size, sizeof(s.data), scratch);
+            if (s.size > sizeof(s.data))
+            {
+                return false;
+            }
+        }
     }
 
     if (nfields == base_fields + 1u)
@@ -616,7 +647,7 @@ bool ApplyLine(const char* line, u64 len)
 }
 
 // Apply every line; returns how many records were rejected.
-u32 ApplyPayload(const char* buf, u64 len)
+u32 ApplyPayload(const char* buf, u64 len, bool legacy_text)
 {
     u32 rejected = 0;
     u64 i = 0;
@@ -627,7 +658,7 @@ u32 ApplyPayload(const char* buf, u64 len)
         {
             ++i;
         }
-        if (!ApplyLine(buf + line_start, i - line_start))
+        if (!ApplyLine(buf + line_start, i - line_start, legacy_text))
         {
             ++rejected;
         }
@@ -668,7 +699,10 @@ u64 SealHive(char* file, u64 payload_len)
 // True when `file[0..file_len)` is a complete, intact hive frame.
 bool VerifyHive(const char* file, u64 file_len)
 {
-    if (file_len < kHiveHeaderBytes || GetU32(file) != kHiveMagic || GetU32(file + 4) != kHiveVersion)
+    if (file_len < kHiveHeaderBytes || GetU32(file) != kHiveMagic)
+        return false;
+    const u32 version = GetU32(file + 4);
+    if (version != kHiveVersion && version != kHiveVersionLegacyText)
         return false;
     const u64 payload_len = GetU32(file + 8);
     if (payload_len != file_len - kHiveHeaderBytes || payload_len > kPayloadCap)
@@ -829,6 +863,33 @@ bool ReplaceCommitted(HiveReplace r)
     return r == HiveReplace::Committed || r == HiveReplace::CommittedStagingRetained;
 }
 
+// Before the first version 2 save: copy a version 1 REGISTRY.HIV to a name of
+// its own. True when that copy is on the disk, or there is no such file. Never
+// touches a file that already has one of the names. Uses g_hive_disk_buf.
+bool KeepLegacyHive(const Store& store)
+{
+    char* const old = g_hive_disk_buf;
+    u64 len = 0;
+    const HiveRead hive = ReadHiveFile(store, kHivePath, old, &len);
+    if (hive == HiveRead::Unreadable)
+        return false;
+    if (hive != HiveRead::Valid || GetU32(old + 4) != kHiveVersionLegacyText)
+        return true; // already replaced by a save that was cut off
+    // Only this function writes the staging name, and REGISTRY.HIV still has all of it.
+    if (StoreHasFile(store, kLegacyCopyStagingPath) && !StoreRemove(store, kLegacyCopyStagingPath))
+        return false;
+    for (const char* path : kLegacyCopyPaths)
+    {
+        if (!StoreHasFile(store, path))
+            return ReplaceCommitted(StoreReplace(store, path, kLegacyCopyStagingPath, old, len));
+        u64 kept_len = 0;
+        if (ReadHiveFile(store, path, g_hive_verify_buf, &kept_len) == HiveRead::Valid &&
+            BytewiseEqual(g_hive_verify_buf, kept_len, old, len))
+            return true;
+    }
+    return false;
+}
+
 void WarnVolatileOnce()
 {
     if (!g_volatile_warned)
@@ -907,7 +968,8 @@ void RegistryHiveLoad()
     const u64 payload_len = n - kHiveHeaderBytes;
     detail::SidecarReset();
     detail::DynKeysReset();
-    const u32 rejected = ApplyPayload(payload, payload_len);
+    const bool legacy_text = GetU32(buf + 4) == kHiveVersionLegacyText;
+    const u32 rejected = ApplyPayload(payload, payload_len, legacy_text);
     if (rejected != 0)
     {
         // The rest of the hive is applied; the next save rewrites the file
@@ -917,7 +979,9 @@ void RegistryHiveLoad()
     // Seed g_last_payload so the first SetValueKey-driven save
     // doesn't write a no-op file. Recompute from the live pool —
     // round-tripping through FormatPayload normalises whitespace.
-    g_last_len = FormatPayload(g_last_payload, kPayloadCap);
+    // Not after a version 1 hive: the next save is to write version 2.
+    g_disk_is_legacy = legacy_text;
+    g_last_len = legacy_text ? 0 : FormatPayload(g_last_payload, kPayloadCap);
     if (from_staging)
     {
         // The staging bytes match REGISTRY.TMP exactly, so the replace
@@ -1018,6 +1082,11 @@ HiveSaveResult RegistryHiveSave()
         }
         (void)StoreRemove(store, kHiveStagingPath);
     }
+    if (g_disk_is_legacy && !KeepLegacyHive(store))
+    {
+        KLOG_WARN("win32/reg-hive", "REGISTRY.HIV not saved: cannot keep the version 1 file as REGISTRY.V1");
+        return HiveSaveResult::Failed;
+    }
     const HiveReplace replace = StoreReplace(store, kHivePath, kHiveStagingPath, buf, len);
     if (!ReplaceCommitted(replace))
     {
@@ -1039,7 +1108,68 @@ HiveSaveResult RegistryHiveSave()
         g_last_payload[i] = buf[kHiveHeaderBytes + i];
     }
     g_last_len = payload_len;
+    g_disk_is_legacy = false;
     return HiveSaveResult::Saved;
+}
+
+namespace
+{
+
+using WakeFn = void (*)();
+constinit WakeFn g_lazy_wake = nullptr; // atomic
+constinit u64 g_change_seq = 0;         // atomic; moves after each change is in the pool
+
+// RegistryHiveLazyStep's own: only its one caller touches them.
+constinit u64 g_lazy_saved_seq = 0;
+constinit u64 g_lazy_due_ms = 0;
+constinit u64 g_lazy_next_ms = 0; // no save before this
+constinit bool g_lazy_pending = false;
+
+} // namespace
+
+void RegistryHiveSetLazyWriter(void (*wake)())
+{
+    __atomic_store_n(&g_lazy_wake, wake, __ATOMIC_RELEASE);
+}
+
+void RegistryHiveChanged()
+{
+    const WakeFn wake = __atomic_load_n(&g_lazy_wake, __ATOMIC_ACQUIRE);
+    if (wake == nullptr)
+    {
+        (void)RegistryHiveSave();
+        return;
+    }
+    __atomic_add_fetch(&g_change_seq, 1u, __ATOMIC_RELEASE);
+    wake();
+}
+
+u64 RegistryHiveLazyStep(u64 now_ms)
+{
+    if (!g_lazy_pending)
+    {
+        if (__atomic_load_n(&g_change_seq, __ATOMIC_ACQUIRE) == g_lazy_saved_seq)
+            return kHiveLazyIdle;
+        g_lazy_pending = true;
+        g_lazy_due_ms = now_ms + kHiveLazyDelayMs;
+        if (g_lazy_due_ms < g_lazy_next_ms)
+            g_lazy_due_ms = g_lazy_next_ms;
+    }
+    if (now_ms < g_lazy_due_ms)
+        return g_lazy_due_ms - now_ms;
+
+    // Read before the save: a change that comes while it runs may have missed it.
+    const u64 seq = __atomic_load_n(&g_change_seq, __ATOMIC_ACQUIRE);
+    if (RegistryHiveSave() == HiveSaveResult::Failed)
+    {
+        g_lazy_due_ms = now_ms + kHiveLazyRetryMs;
+        return kHiveLazyRetryMs;
+    }
+    // Saved, or there is no store to save to in this boot.
+    g_lazy_saved_seq = seq;
+    g_lazy_next_ms = now_ms + kHiveLazyIntervalMs;
+    g_lazy_pending = false;
+    return __atomic_load_n(&g_change_seq, __ATOMIC_ACQUIRE) == seq ? kHiveLazyIdle : 0u;
 }
 
 void RegistryHiveSelfTest()
@@ -1117,7 +1247,7 @@ void RegistryHiveSelfTest()
     // Wipe the pool again, then re-apply the payload — the probe
     // slot should come back identically.
     detail::SidecarReset();
-    ApplyPayload(scratch, fmt_len);
+    ApplyPayload(scratch, fmt_len, false);
 
     detail::HiveSnapshot back{};
     bool found_probe = false;

@@ -133,7 +133,7 @@ static int IsOpaqueFileHandle(HANDLE handle)
  */
 static int FileIoProbe(void)
 {
-    const char* kPath = "/etc/version";
+    const char* kPath = "\\\\?\\GLOBALROOT\\etc\\version";
     char buf[16];
     DWORD hi = 0;
     DWORD got = 0;
@@ -182,7 +182,8 @@ static int FileIoProbe(void)
         return 11;
 
     /* A miss must be an honest failure, not a bogus handle. */
-    if (CreateFileA("/no/such/file", GENERIC_READ, 0, (void*)0, OPEN_EXISTING, 0, (HANDLE)0) != INVALID_HANDLE_VALUE)
+    if (CreateFileA("\\\\?\\GLOBALROOT\\no\\such\\file", GENERIC_READ, 0, (void*)0, OPEN_EXISTING, 0, (HANDLE)0) !=
+        INVALID_HANDLE_VALUE)
         return 12;
 
     /* Unknown creation dispositions fail instead of silently behaving

@@ -1,11 +1,13 @@
 /*
  * userland/libs/winmm/winmm.c — multimedia timer + sound stubs.
  * timeGetTime returns ms since boot; timeSetEvent runs callbacks
- * from a polling service thread (~10 ms cadence); waveOut* plays
+ * from a service thread that sleeps until the next one is due;
+ * waveOut* plays
  * through common/duet_waveout.h; waveIn* reads the kernel's capture
  * ring; PlaySound and MCI do nothing.
  */
 
+#include "../common/duet_ms_clock.h"
 #include "../common/duet_waveout.h"
 
 typedef unsigned int UINT;
@@ -22,25 +24,34 @@ typedef void* HANDLE;
 #define MMSYSERR_INVALPARAM 11U /* MMSYSERR_BASE + 11 */
 #define TIME_PERIODIC 0x0001U
 
-/* timeGetTime — ms since boot via SYS_PERF_COUNTER (13) * 10. */
-__declspec(dllexport) DWORD timeGetTime(void)
-{
-    long long rv;
-    __asm__ volatile("int $0x80" : "=a"(rv) : "a"((long long)13) /* SYS_PERF_COUNTER */ : "memory");
-    return (DWORD)((unsigned long long)rv * 10ULL);
-}
-
 typedef DWORD (*WINMM_THREAD_FN)(void*);
 
 /* Host tests (tests/host/test_w3eg4_winmm.c) supply these. */
 #ifndef DUETOS_WINMM_HOST_TEST
-/* GetTickCount64 equivalent for the timer service. SYS_PERF_COUNTER
- * (13) returns 10-ms ticks since boot; multiply for ms. */
-static ULONGLONG winmm_now_ms(void)
+static long long winmm_syscall0(long long nr)
 {
     long long rv;
-    __asm__ volatile("int $0x80" : "=a"(rv) : "a"((long long)13) /* SYS_PERF_COUNTER */ : "memory");
-    return (ULONGLONG)rv * 10ULL;
+    __asm__ volatile("int $0x80" : "=a"(rv) : "a"(nr) : "memory");
+    return rv;
+}
+
+static unsigned winmm_ticks(void)
+{
+    return (unsigned)winmm_syscall0(13 /* SYS_PERF_COUNTER */);
+}
+static unsigned winmm_now_ns(void)
+{
+    return (unsigned)winmm_syscall0(18 /* SYS_NOW_NS */);
+}
+
+/* Milliseconds since boot, for timeGetTime and the timers. */
+static ULONGLONG winmm_now_ms(void)
+{
+    static ULONGLONG point;
+    /* The clock counts in 32 bits; the ticks, never far from it, have the rest. */
+    const ULONGLONG tick_ms = (ULONGLONG)winmm_syscall0(13 /* SYS_PERF_COUNTER */) * 10u;
+    const unsigned ms = duet_ms_clock_read(&point, winmm_ticks, winmm_now_ns);
+    return tick_ms + (ULONGLONG)(long long)(int)(ms - (unsigned)tick_ms);
 }
 
 /* The build pipeline links each stub DLL standalone (no
@@ -65,6 +76,15 @@ static void winmm_sleep_ms(DWORD ms)
     long long rv;
     __asm__ volatile("int $0x80" : "=a"(rv) : "a"((long long)19) /* SYS_SLEEP_MS */, "D"((long long)ms) : "memory");
     (void)rv;
+}
+/* Sleep until winmm_wake(addr), *addr != expected, or `ms` have passed. */
+static void winmm_wait(UINT* addr, UINT expected, DWORD ms)
+{
+    duet_ae_sys_wait(addr, expected, ms);
+}
+static void winmm_wake(UINT* addr)
+{
+    duet_ae_sys_wake(addr);
 }
 static void winmm_event_set(void* handle)
 {
@@ -97,6 +117,12 @@ static DWORD winmm_current_tid(void)
 }
 #endif /* !DUETOS_WINMM_HOST_TEST */
 
+/* In 1 ms steps, whatever timeBeginPeriod was given. */
+__declspec(dllexport) DWORD timeGetTime(void)
+{
+    return (DWORD)winmm_now_ms();
+}
+
 __declspec(dllexport) MMRESULT timeBeginPeriod(UINT period)
 {
     (void)period;
@@ -121,9 +147,10 @@ __declspec(dllexport) MMRESULT timeGetDevCaps(void* caps, UINT size)
     return MMSYSERR_NOERROR;
 }
 
-/* timeSetEvent v0. A polling service thread runs every 10 ms,
- * fires callbacks whose due time has arrived, and re-arms periodic
- * ones. Single-shot timers self-deactivate on fire. timeKillEvent
+/* timeSetEvent v0. A service thread sleeps until the next timer is
+ * due (for good while none is armed), fires what has come due and
+ * re-arms periodic timers from their due time, so they keep their
+ * rate; periods that were missed are skipped. Single-shot timers self-deactivate on fire. timeKillEvent
  * deactivates a slot by id.
  *
  * Callback shapes honoured (low nibble of `flags`):
@@ -142,7 +169,7 @@ __declspec(dllexport) MMRESULT timeGetDevCaps(void* caps, UINT size)
  *                                    workaround.
  *
  * Out of scope:
- *   - Sub-10 ms resolution (the polling cadence is the floor).
+ *   - Sub-10 ms resolution (a sleep ends on a kernel tick).
  */
 typedef void(__stdcall* TIMECALLBACK)(UINT uTimerID, UINT uMsg, DWORD_PTR dwUser, DWORD_PTR dw1, DWORD_PTR dw2);
 
@@ -180,6 +207,7 @@ static int g_mmtimer_lock = 0;
 /* 0 = no service thread, 1 = being created, 2 = running. */
 static int g_mmtimer_thread_state = 0;
 static DWORD g_mmtimer_service_tid = 0;
+static UINT g_mmtimer_armed_seq = 0; /* moves with every timeSetEvent; the service thread waits on it */
 
 static void winmm_mmtimer_lock(void)
 {
@@ -244,10 +272,35 @@ static void winmm_mmtimer_service_pass(ULONGLONG now)
         winmm_mmtimer_lock();
         /* Rearm only if the callback did not kill (or replace) the timer. */
         if ((flags & TIME_PERIODIC) != 0 && t->active && t->generation == gen)
-            t->due_ms = now + t->delay_ms;
+        {
+            t->due_ms += t->delay_ms;
+            if (t->due_ms <= now)
+                t->due_ms += ((now - t->due_ms) / t->delay_ms + 1U) * t->delay_ms;
+        }
         __atomic_store_n(&t->in_flight, 0, __ATOMIC_RELEASE);
         winmm_mmtimer_unlock();
     }
+}
+
+#define WINMM_WAIT_FOREVER 0xFFFFFFFFU
+
+/* How long nothing is due. */
+static DWORD winmm_mmtimer_idle_ms(void)
+{
+    ULONGLONG next = ~0ULL;
+    winmm_mmtimer_lock();
+    for (int i = 0; i < WINMM_MMTIMER_MAX; ++i)
+    {
+        if (g_mmtimers[i].active && g_mmtimers[i].due_ms < next)
+            next = g_mmtimers[i].due_ms;
+    }
+    winmm_mmtimer_unlock();
+    if (next == ~0ULL)
+        return WINMM_WAIT_FOREVER;
+    const ULONGLONG now = winmm_now_ms();
+    if (next <= now)
+        return 0;
+    return next - now < WINMM_WAIT_FOREVER ? (DWORD)(next - now) : WINMM_WAIT_FOREVER - 1U;
 }
 
 static DWORD winmm_mmtimer_service_thread(void* arg)
@@ -256,8 +309,12 @@ static DWORD winmm_mmtimer_service_thread(void* arg)
     __atomic_store_n(&g_mmtimer_service_tid, winmm_current_tid(), __ATOMIC_RELEASE);
     for (;;)
     {
+        /* Read first: a timer armed from here on ends the wait at once. */
+        const UINT seq = __atomic_load_n(&g_mmtimer_armed_seq, __ATOMIC_ACQUIRE);
         winmm_mmtimer_service_pass(winmm_now_ms());
-        winmm_sleep_ms(10);
+        const DWORD idle_ms = winmm_mmtimer_idle_ms();
+        if (idle_ms != 0)
+            winmm_wait(&g_mmtimer_armed_seq, seq, idle_ms);
     }
     return 0;
 }
@@ -290,11 +347,12 @@ static int winmm_ensure_mmtimer_service(void)
 
 __declspec(dllexport) UINT timeSetEvent(UINT delay, UINT resolution, void* cb, unsigned long long user, UINT flags)
 {
-    (void)resolution; /* Polling cadence is fixed at 10 ms. */
+    (void)resolution; /* Always the finest there is: a kernel tick. */
     if (delay == 0 || cb == (void*)0)
         return 0;
     if (!winmm_ensure_mmtimer_service())
         return 0; /* No thread to fire it: fail instead of a dead timer. */
+    const ULONGLONG now = winmm_now_ms();
     winmm_mmtimer_lock();
     int slot = -1;
     for (int i = 0; i < WINMM_MMTIMER_MAX; ++i)
@@ -316,10 +374,12 @@ __declspec(dllexport) UINT timeSetEvent(UINT delay, UINT resolution, void* cb, u
     t->user = (DWORD_PTR)user;
     t->delay_ms = delay;
     t->flags = flags;
-    t->due_ms = winmm_now_ms() + delay;
+    t->due_ms = now + delay;
     t->active = 1;
     const UINT id = winmm_mmtimer_id(slot, t->generation);
     winmm_mmtimer_unlock();
+    (void)__atomic_add_fetch(&g_mmtimer_armed_seq, 1U, __ATOMIC_RELEASE);
+    winmm_wake(&g_mmtimer_armed_seq);
     return id;
 }
 

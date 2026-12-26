@@ -26,6 +26,7 @@
 
 #include "subsystems/linux/linux_ipc_scope.h"
 #include "subsystems/linux/signal_deliver.h"
+#include "subsystems/linux/linux_exit_work.h"
 #include "subsystems/linux/syscall_internal.h"
 
 #include "arch/x86_64/cpu.h"
@@ -1043,11 +1044,6 @@ struct SemDeadline
     u64 deadline_tick;
 };
 
-bool SemDeadlineReached(u64 now, u64 deadline)
-{
-    return static_cast<i64>(now - deadline) >= 0;
-}
-
 i64 LoadSemDeadline(u64 user_timeout, SemDeadline* deadline)
 {
     deadline->finite = user_timeout != 0;
@@ -1085,38 +1081,19 @@ i64 LoadSemDeadline(u64 user_timeout, SemDeadline* deadline)
     return 0;
 }
 
-i64 SemWaitCancellable(sched::WaitQueue* wq, const u64* sequence, u64 observed_sequence, const SemDeadline& deadline)
+// One sleep of a semaphore operation. 0: look at the set again.
+i64 SemWaitCancellable(sched::WaitQueue* wq, u64* sequence, u64 observed_sequence, const SemDeadline& deadline)
 {
-    const u64 now = sched::SchedNowTicks();
-
-    sched::WaitQueueBlockResult result;
-    if (!deadline.finite && observed_sequence != ~u64{0})
+    switch (LinuxWaitOnObject(core::CurrentProcess(), wq, sequence, observed_sequence,
+                              deadline.finite ? deadline.deadline_tick : ~u64{0}))
     {
-        result = sched::WaitQueueBlockIfSequenceUnchangedCancellable(wq, sequence, observed_sequence);
-    }
-    else
-    {
-        // A zero-tick scheduler call still classifies cancellation and a
-        // concurrent sequence publication before reporting timeout.
-        u64 wait_ticks =
-            deadline.finite ? (SemDeadlineReached(now, deadline.deadline_tick) ? 0 : deadline.deadline_tick - now) : 1;
-        if (observed_sequence == ~u64{0} && wait_ticks > 1)
-            wait_ticks = 1;
-        result =
-            sched::WaitQueueBlockIfSequenceUnchangedTimeoutCancellable(wq, sequence, observed_sequence, wait_ticks);
-    }
-
-    if (result == sched::WaitQueueBlockResult::Cancelled)
-        return kEINTR;
-    if (result == sched::WaitQueueBlockResult::TimedOut)
-    {
-        if (!deadline.finite)
-            return 0;
-        if (observed_sequence == ~u64{0} && !SemDeadlineReached(sched::SchedNowTicks(), deadline.deadline_tick))
-            return 0;
+    case LinuxWaitResult::Ready:
+        return 0;
+    case LinuxWaitResult::Deadline:
         return kEAGAIN;
+    default:
+        return kEINTR; // a caught signal or a kill
     }
-    return 0;
 }
 
 i32 SemFindByKeyLocked(i32 key, const ipc::NamedKObjectScope& scope)

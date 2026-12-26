@@ -297,8 +297,9 @@ static void test_ntdll32_registry_abi(void)
     {
         const ULONG* h = (const ULONG*)qbuf;
         W2A_EXPECT(h[1] == 1u /* REG_SZ */);
-        W2A_EXPECT(h[2] == 3u);
-        W2A_EXPECT(memcmp(qbuf + 12, "ok", 3u) == 0);
+        static const WCHAR kOk[] = {'o', 'k', 0};
+        W2A_EXPECT(h[2] == 6u);
+        W2A_EXPECT(memcmp(qbuf + 12, kOk, 6u) == 0);
     }
 
     /* 5. NtQueryKey: must pass buf_cap >= 40 and decode [1]=values, [2]=max_subkey */
@@ -310,7 +311,7 @@ static void test_ntdll32_registry_abi(void)
     W2A_EXPECT(kinfo[6] == 26u);  /* MaxNameLen = 13 * 2 */
     W2A_EXPECT(kinfo[8] == 11u);  /* Values */
     W2A_EXPECT(kinfo[9] == 34u);  /* MaxValueNameLen = 17 * 2 */
-    W2A_EXPECT(kinfo[10] == 19u); /* MaxValueDataLen */
+    W2A_EXPECT(kinfo[10] == 38u); /* MaxValueDataLen */
 
     /* 6. NtEnumerateKey: must parse 32-byte kernel stage header + name at +32 */
     unsigned char ekbuf[128];
@@ -378,6 +379,24 @@ static void test_ntdll32_registry_abi(void)
             W2A_EXPECT(rlen == data_off + 32u);
             free(tight_buf);
         }
+    }
+
+    /* 11. Text is UTF-8 in the store and UTF-16 for the caller, in every class. */
+    {
+        static const WCHAR kText[] = {'a', 0x00E9, 0x65E5, 0};
+        static const char kStored[] = "a\xC3\xA9\xE6\x97\xA5";
+        W2A_EXPECT(NtSetValueKey(hk, &uv, 0u, 1u, kText, sizeof(kText)) == STATUS_SUCCESS);
+        W2A_EXPECT(g_set_size == sizeof(kStored) && memcmp(g_set_data, kStored, sizeof(kStored)) == 0);
+        g_mock_query_type = 1u; /* REG_SZ */
+        g_mock_query_size = sizeof(kStored);
+        memcpy(g_mock_query_data, kStored, sizeof(kStored));
+        rlen = 0u;
+        W2A_EXPECT(NtQueryValueKey(hk, &uv, 2u, qbuf, sizeof(qbuf), &rlen) == STATUS_SUCCESS);
+        W2A_EXPECT(rlen == 12u + sizeof(kText) && memcmp((char*)qbuf + 12, kText, sizeof(kText)) == 0);
+        W2A_EXPECT(NtQueryValueKey(hk, &uv, 1u, qbuf, sizeof(qbuf), &rlen) == STATUS_SUCCESS);
+        W2A_EXPECT(rlen == 28u + sizeof(kText) && memcmp((char*)qbuf + 28, kText, sizeof(kText)) == 0);
+        W2A_EXPECT(NtEnumerateValueKey(hk, 0u, 1u, qbuf, sizeof(qbuf), &rlen) == STATUS_SUCCESS);
+        W2A_EXPECT(memcmp((char*)qbuf + rlen - sizeof(kText), kText, sizeof(kText)) == 0);
     }
 
     W2A_EXPECT(g_reg_bad_abi == 0);

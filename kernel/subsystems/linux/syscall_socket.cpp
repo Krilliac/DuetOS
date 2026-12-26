@@ -586,6 +586,43 @@ i64 DoListen(u64 fd, u64 backlog)
     return result;
 }
 
+// Run `try_receive` (a non-blocking receive or accept on socket `idx`) until it gives
+// something other than -EAGAIN. A caught signal or a kill ends the wait with
+// -EINTR, SO_RCVTIMEO with -EAGAIN. Sleeps on the poll queue, which socket
+// activity and sent signals both wake. An arriving TCP segment does not wake
+// that queue, so a socket on the wire sleeps on its connection instead and
+// looks for signals every tick; a listener is not `may_be_on_wire`, its new
+// connections do wake the queue. No lock or socket pin is held meanwhile, and
+// the caller's descriptor reference keeps the socket.
+template <typename TryReceive>
+static i64 ReceiveOrSleep(core::Process* p, u32 idx, TryReceive try_receive, bool may_be_on_wire = true)
+{
+    constexpr u64 kFallbackTicks = 10; // as poll() does
+    const u64 timeout = ::duetos::net::SocketGetRecvTimeout(idx);
+    const u64 now = sched::SchedNowTicks();
+    const u64 deadline = (timeout == 0 || timeout > ~u64{0} - now) ? ~u64{0} : now + timeout;
+    while (true)
+    {
+        ::duetos::net::tcp::StreamWait wire{};
+        const bool on_wire =
+            may_be_on_wire && ::duetos::net::tcp::RecvWaitSnapshot(::duetos::net::SocketTcbOf(idx), &wire);
+        const u64 observed = LinuxPollEventSequenceSnapshot();
+        const i64 got = try_receive();
+        if (got != kEAGAIN)
+            return got;
+        if (LinuxWaitInterrupted(p))
+            return kEINTR;
+        const u64 step = LinuxWaitClampTicks(p, deadline, on_wire ? 1 : kFallbackTicks);
+        if (step == 0)
+            return kEAGAIN;
+        const auto woken = on_wire ? ::duetos::net::tcp::StreamWaitPark(wire, step)
+                                   : sched::WaitQueueBlockIfSequenceUnchangedTimeoutCancellable(
+                                         LinuxPollEventWq(), LinuxPollEventSequenceAddress(), observed, step);
+        if (woken == sched::WaitQueueBlockResult::Cancelled)
+            return kEINTR;
+    }
+}
+
 i64 DoAccept(u64 fd, u64 user_addr, u64 user_addrlen)
 {
     return DoAccept4(fd, user_addr, user_addrlen, 0);
@@ -612,20 +649,16 @@ i64 DoAccept4(u64 fd, u64 user_addr, u64 user_addrlen, u64 flags)
     ::duetos::net::Ipv4Address peer_ip = {};
     ::duetos::net::Ipv6Address peer_ip6 = {};
     u16 peer_port = 0;
-    i32 new_sock = -1;
-    if (family == kAfInet6)
+    const auto try_accept = [&]() -> i64
     {
-        new_sock = nonblocking ? ::duetos::net::SocketAcceptNonblockingV6(listen_idx, &peer_ip6, &peer_port)
-                               : ::duetos::net::SocketAcceptV6(listen_idx, &peer_ip6, &peer_port);
-    }
-    else
-    {
-        new_sock = nonblocking ? ::duetos::net::SocketAcceptNonblocking(listen_idx, &peer_ip, &peer_port)
-                               : ::duetos::net::SocketAccept(listen_idx, &peer_ip, &peer_port);
-    }
+        return family == kAfInet6 ? ::duetos::net::SocketAcceptNonblockingV6(listen_idx, &peer_ip6, &peer_port)
+                                  : ::duetos::net::SocketAcceptNonblocking(listen_idx, &peer_ip, &peer_port);
+    };
+    const i64 new_sock =
+        nonblocking ? try_accept() : ReceiveOrSleep(p, listen_idx, try_accept, /*may_be_on_wire=*/false);
     ::duetos::core::LinuxFdAcquiredRelease(&listener);
-    if (new_sock == -11)
-        return kEAGAIN;
+    if (new_sock == kEAGAIN || new_sock == kEINTR)
+        return new_sock;
     if (new_sock < 0)
         return kEINVAL;
     // Held by the KFile BindSocket creates (see DoSocket); no native owner.
@@ -751,6 +784,22 @@ static i64 SendBufferToSocket(u32 idx, const u8* stage, u32 len, u64 flags, u64 
                        : SocketTimeoutToEagain(::duetos::net::SocketSendStream(idx, stage, len));
 }
 
+i64 SocketFdSendKernel(u32 idx, const u8* data, u64 len, bool nonblocking)
+{
+    u64 sent = 0;
+    do
+    {
+        const i64 took =
+            SendBufferToSocket(idx, data + sent, static_cast<u32>(len - sent), 0, 0, 0, /*fd_nonblocking=*/nonblocking);
+        if (took < 0)
+            return sent > 0 ? static_cast<i64>(sent) : took;
+        if (took == 0)
+            break;
+        sent += static_cast<u64>(took);
+    } while (!nonblocking && sent < len);
+    return static_cast<i64>(sent);
+}
+
 static i64 SendToSocket(u32 idx, u64 user_buf, u64 len, u64 flags, u64 user_dest_addr, u64 addrlen, bool fd_nonblocking)
 {
     // An IP datagram socket may send more than one frame's payload (the stack fragments it); everything
@@ -824,40 +873,6 @@ static bool ScatterToUser(const LinuxIovec* iovs, u64 iov_count, u64 offset, con
         offset = 0;
     }
     return true;
-}
-
-// Run `try_receive` (a non-blocking receive on socket `idx`) until it gives
-// something other than -EAGAIN. A caught signal or a kill ends the wait with
-// -EINTR, SO_RCVTIMEO with -EAGAIN. Sleeps on the poll queue, which socket
-// activity and sent signals both wake. An arriving TCP segment does not wake
-// that queue, so a socket on the wire sleeps on its connection instead and
-// looks for signals every tick. No lock or socket pin is held meanwhile, and
-// the caller's descriptor reference keeps the socket.
-template <typename TryReceive> static i64 ReceiveOrSleep(core::Process* p, u32 idx, TryReceive try_receive)
-{
-    constexpr u64 kFallbackTicks = 10; // as poll() does
-    const u64 timeout = ::duetos::net::SocketGetRecvTimeout(idx);
-    const u64 now = sched::SchedNowTicks();
-    const u64 deadline = (timeout == 0 || timeout > ~u64{0} - now) ? ~u64{0} : now + timeout;
-    while (true)
-    {
-        ::duetos::net::tcp::StreamWait wire{};
-        const bool on_wire = ::duetos::net::tcp::RecvWaitSnapshot(::duetos::net::SocketTcbOf(idx), &wire);
-        const u64 observed = LinuxPollEventSequenceSnapshot();
-        const i64 got = try_receive();
-        if (got != kEAGAIN)
-            return got;
-        if (LinuxWaitInterrupted(p))
-            return kEINTR;
-        const u64 step = LinuxWaitClampTicks(p, deadline, on_wire ? 1 : kFallbackTicks);
-        if (step == 0)
-            return kEAGAIN;
-        const auto woken = on_wire ? ::duetos::net::tcp::StreamWaitPark(wire, step)
-                                   : sched::WaitQueueBlockIfSequenceUnchangedTimeoutCancellable(
-                                         LinuxPollEventWq(), LinuxPollEventSequenceAddress(), observed, step);
-        if (woken == sched::WaitQueueBlockResult::Cancelled)
-            return kEINTR;
-    }
 }
 
 static i64 ReceiveDgram(core::Process* p, u32 idx, u16 family, u8* out, u32 cap, u32* truth, RecvSource* src,

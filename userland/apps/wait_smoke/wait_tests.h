@@ -76,6 +76,24 @@ static ULONGLONG ProcessCpuMs(void)
     return (ULONGLONG)(times[2] + times[3]) / 10000ULL;
 }
 
+/* "name=<ms>" for a failed CPU check: a busy wait uses all the time that
+ * passes, a slow machine only a small part of it. */
+static void PrintMs(const char* name, ULONGLONG ms)
+{
+    char line[80];
+    char digits[21];
+    int i = 20;
+    DWORD len = SmokeAppend(line, 0, sizeof(line), WAIT_TAG);
+    len = SmokeAppend(line, len, sizeof(line), name);
+    digits[20] = '\0';
+    do
+        digits[--i] = (char)('0' + (int)(ms % 10));
+    while ((ms /= 10) != 0);
+    len = SmokeAppend(line, len, sizeof(line), digits + i);
+    SmokeAppend(line, len, sizeof(line), "\r\n");
+    SmokeOut(line);
+}
+
 static void TestInfiniteCpu(void)
 {
     HANDLE h[2];
@@ -85,10 +103,17 @@ static void TestInfiniteCpu(void)
     d.delay_ms = 2000;
     d.event = h[1];
     HANDLE t = CreateThread(0, 0, SetAfterDelay, &d, 0, 0);
+    const ULONGLONG started = GetTickCount64();
     const ULONGLONG before = ProcessCpuMs();
     const DWORD rc = WaitForMultipleObjects(2, h, FALSE, INFINITE);
     const ULONGLONG used = ProcessCpuMs() - before;
+    const ULONGLONG passed = GetTickCount64() - started;
     Join(t);
+    if (used > 200)
+    {
+        PrintMs("infinite-wait cpu_ms=", used);
+        PrintMs("infinite-wait wall_ms=", passed);
+    }
     CHECK(before != ~0ULL && rc == WAIT_OBJECT_0 + 1 && used <= 200, "infinite-wait-uses-no-cpu");
     CloseHandle(h[0]);
     CloseHandle(h[1]);

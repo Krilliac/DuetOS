@@ -21,6 +21,7 @@
 #include "log/klog_persist.h"
 #include "power/shutdown.h"
 #include "power/suspend.h"
+#include "subsystems/win32/registry.h"
 
 #include <atomic>
 #include <chrono>
@@ -55,6 +56,7 @@ struct HookRow
 std::vector<HookRow> g_hooks;
 std::string g_serial;
 duetos::u64 g_writes_at_controller_off = 0;
+duetos::u32 g_registry_saves = 0;
 bool g_clean_at_controller_off = false;
 
 void NoteControllerOff()
@@ -101,6 +103,15 @@ bool KlogPersistFlush()
     return true;
 }
 } // namespace duetos::core
+
+namespace duetos::subsystems::win32::registry
+{
+HiveSaveResult RegistryHiveSave()
+{
+    ++g_registry_saves;
+    return HiveSaveResult::Saved;
+}
+} // namespace duetos::subsystems::win32::registry
 
 namespace duetos::fs::quota
 {
@@ -542,9 +553,25 @@ void BusyVolumeStaysDirty()
 
 } // namespace
 
+namespace
+{
+// Registry changes reach the disk up to some seconds late, so every way to
+// switch the machine off, restart it or put it to sleep saves them first.
+void RegistryIsSavedFirst()
+{
+    (void)Mount();
+    g_registry_saves = 0;
+    RunPhases(false);
+    EXPECT_EQ(g_registry_saves, 1u);
+    RunPhases(true);
+    EXPECT_EQ(g_registry_saves, 2u);
+}
+} // namespace
+
 int main()
 {
     power::PowerShutdownInit();
+    RegistryIsSavedFirst();
     EXPECT_TRUE(Fat32RegisterIdentityProbe(&Held));
     ShutdownMarksClean();
     NothingIsWrittenAfterTheCleanMark();

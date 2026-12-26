@@ -64,6 +64,7 @@ struct ThreadPrepareContext
     u64 stack_slot_lo;
     u64 tid;
     bool is_pe32;
+    bool start_suspended;
 };
 
 void PrepareWin32ThreadTask(sched::Task* task, void* raw_context)
@@ -76,6 +77,9 @@ void PrepareWin32ThreadTask(sched::Task* task, void* raw_context)
     // Task may fault, exit and reach the reaper on another CPU as soon as
     // this callback returns.
     sched::SchedPrepareOwnedUserStack(task, context->user_stack, context->stack_reservation);
+
+    if (context->start_suspended)
+        sched::SchedPrepareInitialSuspend(task);
 
     if (context->user_gs_base != 0)
     {
@@ -880,6 +884,10 @@ void DoThreadCreate(arch::TrapFrame* frame, u64 requested_stack_bytes)
         return;
     }
 
+    const bool start_suspended = (requested_stack_bytes >> 31) == 1;
+    if (start_suspended)
+        requested_stack_bytes &= ~kThreadCreateSuspended;
+
     const bool is_pe32 = proc->user_is_pe32;
     const u64 start_va = frame->rdi;
     const u64 param = frame->rsi;
@@ -1257,7 +1265,8 @@ void DoThreadCreate(arch::TrapFrame* frame, u64 requested_stack_bytes)
     thread_name[nlen] = '\0';
 
     ThreadPrepareContext prepare_context{
-        proc, slot, claim_generation, user_stack, stack_reservation, desc->user_gs_base, stack_slot_lo, 0, is_pe32};
+        proc,          slot, claim_generation, user_stack,     stack_reservation, desc->user_gs_base,
+        stack_slot_lo, 0,    is_pe32,          start_suspended};
     const sched::TaskCreateResult result = sched::SchedCreateUserPrepared(&Ring3ThreadEntry, desc, thread_name, proc,
                                                                           &PrepareWin32ThreadTask, &prepare_context);
     if (!result.created)

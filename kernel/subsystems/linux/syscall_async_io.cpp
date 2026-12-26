@@ -38,6 +38,7 @@
 
 #include "subsystems/linux/devpts_linux.h"
 #include "subsystems/linux/epoll_trigger.h"
+#include "subsystems/linux/fanotify.h"
 #include "subsystems/linux/inotify.h"
 #include "subsystems/linux/linux_exit_work.h"
 #include "subsystems/linux/linux_time_rules.h"
@@ -116,6 +117,9 @@ struct EpollWatch
     u32 _pad2;
     u64 user_data;        // epoll_event.data, opaque to us
     EpollTrigger trigger; // used by EPOLLET / EPOLLONESHOT watches only
+    // Which description `acquired` belongs to (LinuxFdWatchAcquire); 0 = tty.
+    // GAP: a dup of a boot tty has no description, so its watch outlives close() -- revisit when ttys get one.
+    u64 description;
     core::LinuxFdAcquired acquired;
 };
 
@@ -1173,8 +1177,41 @@ void EpollRelease(u32 idx)
     }
 
     for (u32 i = 0; i < detached_count; ++i)
-        core::LinuxFdAcquiredRelease(&detached[i]);
+        core::LinuxFdWatchRelease(&detached[i]);
     if (published_close)
+        LinuxPollEventWake();
+}
+
+// The last descriptor of the description is closed: take it out of every
+// interest list. Runs in the release funnel (linux_ofd::OfdReleaseAndReap)
+// with no lock held. One pass is enough: nobody can add the description again,
+// and an epoll_ctl that is adding it still holds a receipt, whose release
+// brings us back here.
+void EpollForgetDescription(u64 description)
+{
+    bool dropped = false;
+    for (u32 i = 0; i < kEpollPoolCap; ++i)
+    {
+        for (u32 w = 0; w < kEpollWatchCap; ++w)
+        {
+            core::LinuxFdAcquired detached{};
+            {
+                sync::SpinLockGuard guard(g_async_lock);
+                Epoll& e = g_epoll_pool[i];
+                EpollWatch& watch = e.watches[w];
+                if (!watch.in_use || watch.description != description)
+                    continue;
+                detached = watch.acquired;
+                watch = {};
+                --e.watch_count;
+            }
+            // May end the object itself, and with it (a socket that carried
+            // descriptors) other descriptions, which come through here again.
+            core::LinuxFdWatchRelease(&detached);
+            dropped = true;
+        }
+    }
+    if (dropped)
         LinuxPollEventWake();
 }
 
@@ -1227,7 +1264,7 @@ u32 LinuxFdEpollReady(const core::LinuxFdAcquired& acquired, u32 interest_mask, 
     case 5: // eventfd
         if ((interest_mask & kEpollIn) && EventfdReady(slot.first_cluster))
             ready |= kEpollIn;
-        if (interest_mask & kEpollOut) // eventfd writes never block in v0
+        if ((interest_mask & kEpollOut) && EventfdWriteReady(slot.first_cluster))
             ready |= kEpollOut;
         break;
     case 6: // socket
@@ -1296,6 +1333,27 @@ u32 LinuxFdEpollReady(const core::LinuxFdAcquired& acquired, u32 interest_mask, 
                 ready |= kEpollIn;
         }
         break;
+    case 13: // POSIX message queue
+    {
+        bool readable = false;
+        bool writable = false;
+        u64 token = 0;
+        PosixMqPollState(slot.first_cluster, &readable, &writable, &token);
+        ready = (readable ? interest_mask & kEpollIn : 0u) | (writable ? interest_mask & kEpollOut : 0u);
+        break;
+    }
+    case 11: // directory
+    case 14: // memfd: like any file without a poll method, always ready
+        ready = interest_mask & (kEpollIn | kEpollOut);
+        break;
+    case 15: // fanotify: readable while events are queued
+    {
+        u64 token = 0;
+        if ((interest_mask & kEpollIn) != 0 && FanotifyPollState(slot.first_cluster, &token))
+            ready |= kEpollIn;
+        break;
+    }
+    // GAP: a ring (state 16) never reports waiting completions -- revisit when fs/io_uring counts them outside its lock.
     default:
         break;
     }
@@ -1325,7 +1383,7 @@ EpollTokens LinuxFdPollTokens(const core::LinuxFdAcquired& acquired, core::Proce
         ::duetos::ipc::PipePollTokens(slot.first_cluster, &tokens.in, &tokens.out);
         break;
     case 5:
-        tokens.in = EventfdPollToken(slot.first_cluster);
+        EventfdPollTokens(slot.first_cluster, &tokens.in, &tokens.out);
         break;
     case 6:
         SocketFdPollTokens(slot.first_cluster, &tokens.in, &tokens.out);
@@ -1348,6 +1406,17 @@ EpollTokens LinuxFdPollTokens(const core::LinuxFdAcquired& acquired, core::Proce
         break;
     case 10:
         (void)InotifyPollState(slot.first_cluster, &tokens.in);
+        break;
+    case 13:
+    {
+        bool readable = false;
+        bool writable = false;
+        PosixMqPollState(slot.first_cluster, &readable, &writable, &tokens.in);
+        tokens.out = tokens.in;
+        break;
+    }
+    case 15:
+        (void)FanotifyPollState(slot.first_cluster, &tokens.in);
         break;
     default:
         break;
@@ -1481,7 +1550,15 @@ i64 DoEpollCtl(u64 epfd, u64 op, u64 fd, u64 user_event)
         return kEPERM;
     }
 
-    core::LinuxFdAcquired detached{};
+    // Prepared before the lock; the watch that is not used, or that EPOLL_CTL_DEL
+    // takes out, is released after it, and `candidate` last (LinuxFdWatchAcquire).
+    core::LinuxFdAcquired watch_receipt{};
+    u64 description = 0;
+    if (op == kEpollCtlAdd && !core::LinuxFdWatchAcquire(&candidate, &watch_receipt, &description))
+    {
+        core::LinuxFdAcquiredRelease(&candidate);
+        return kEBADF;
+    }
     i64 result = kEINVAL;
     {
         sync::SpinLockGuard guard(g_async_lock);
@@ -1519,8 +1596,9 @@ i64 DoEpollCtl(u64 epfd, u64 op, u64 fd, u64 user_event)
                         watch.events = ev.events;
                         watch.user_data = ev.data;
                         watch.trigger = EpollTriggerArmed(++e.next_epoch);
-                        watch.acquired = candidate;
-                        candidate = {};
+                        watch.description = description;
+                        watch.acquired = watch_receipt;
+                        watch_receipt = {};
                         ++e.watch_count;
                         result = 0;
                         break;
@@ -1533,7 +1611,7 @@ i64 DoEpollCtl(u64 epfd, u64 op, u64 fd, u64 user_event)
                 if (found >= 0)
                 {
                     EpollWatch& watch = e.watches[static_cast<u32>(found)];
-                    detached = watch.acquired;
+                    watch_receipt = watch.acquired;
                     watch = {};
                     --e.watch_count;
                     result = 0;
@@ -1554,8 +1632,8 @@ i64 DoEpollCtl(u64 epfd, u64 op, u64 fd, u64 user_event)
         }
     }
 
+    core::LinuxFdWatchRelease(&watch_receipt);
     core::LinuxFdAcquiredRelease(&candidate);
-    core::LinuxFdAcquiredRelease(&detached);
     if (result == 0)
         LinuxPollEventWake();
     return result;
