@@ -18,6 +18,7 @@
 #include "../common/duet32_process_exit.h"
 #include "../common/duet_checked_mul.h"
 #include "../common/duet_math_ieee754.h"
+#include "../common/duet_thread_create.h"
 #include "../common/crt_strftime.h"
 #include "../common/duet_strtod.h"
 #include "../kernel32_32/kernel32_32_paths.h"
@@ -2436,10 +2437,12 @@ __declspec(dllexport) unsigned _beginthreadex(void* sec, unsigned stack_sz, unsi
                                               void* arg, unsigned flags, unsigned* tid)
 {
     (void)sec;
-    (void)flags;
-    int h = duet_syscall3(45 /* SYS_THREAD_CREATE */, (ULONG)start, (ULONG)arg, stack_sz);
+    int h = duet_syscall3(45 /* SYS_THREAD_CREATE */, (ULONG)start, (ULONG)arg,
+                          DuetThreadSizeArg(stack_sz, (flags & DUET_CREATE_SUSPENDED) != 0));
     if (tid)
-        *tid = h > 0 ? (unsigned)h : 0u;
+        *tid = h > 0 ? (unsigned)duet_syscall2(240 /* SYS_WIN32_EXT_OP */, 22u /* kWin32ExtThreadIdOfHandle */,
+                                               (unsigned)h)
+                     : 0u;
     return h > 0 ? (unsigned)h : 0u;
 }
 

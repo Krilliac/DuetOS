@@ -253,8 +253,8 @@ it before assuming a named export is real. Page-level limits:
 | `imm32` | 31 | `userland/libs/imm32/` |
 | `iphlpapi_32` | 4 | `userland/libs/iphlpapi_32/` |
 | `iphlpapi` | 57 | `userland/libs/iphlpapi/` |
-| `kernel32_32` | 297 | `userland/libs/kernel32_32/` |
-| `kernel32` | 668 | `userland/libs/kernel32/` |
+| `kernel32_32` | 298 | `userland/libs/kernel32_32/` |
+| `kernel32` | 673 | `userland/libs/kernel32/` |
 | `kernelbase` | 0 | `userland/libs/kernelbase/` |
 | `mmdevapi` | 3 | `userland/libs/mmdevapi/` |
 | `mpr` | 17 | `userland/libs/mpr/` |

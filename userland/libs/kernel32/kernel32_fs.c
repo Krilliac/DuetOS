@@ -2151,21 +2151,8 @@ __declspec(dllexport) BOOL CheckRemoteDebuggerPresent(HANDLE p, BOOL* present)
     return 1;
 }
 
-/* GetProcessId / GetThreadId — return the current process / thread
- * id regardless of the input handle. v0 doesn't track foreign-
- * process or foreign-thread identities, so the contract is "for any
- * handle that names this process, return GetCurrentProcessId(); for
- * any handle that names a thread of this process, return
- * GetCurrentThreadId()." That's the case the smoke tests exercise
- * (GetCurrentProcess() pseudo-handle = -1, GetCurrentThread() = -2).
- *
- * Fix history: the previous impl wired these to the wrong syscall
- * numbers — 5 (SYS_READ, path-based file read) and 6 (SYS_DROPCAPS).
- * Both clobber-checked their caller's caps and returned -1 on every
- * v0 PE, breaking [debug_smoke] GetProcessId == self / GetThreadId
- * == self. The correct paths are SYS_GETPROCID (= 8) for the pid
- * and SYS_GETPID (= 1) for the scheduler task id, mirroring
- * GetCurrentProcessId / GetCurrentThreadId. */
+/* GetProcessId - the pid behind a process handle, or the caller's own for
+ * anything else. (GetThreadId is in kernel32_sync.c.) */
 extern unsigned long NtQueryInformationProcess(HANDLE ProcessHandle, ULONG ProcessInformationClass,
                                                void* ProcessInformation, ULONG ProcessInformationLength,
                                                ULONG* ReturnLength);
@@ -2188,14 +2175,6 @@ __declspec(dllexport) DWORD GetProcessId(HANDLE p)
     }
     long long rv;
     __asm__ volatile("int $0x80" : "=a"(rv) : "a"((long long)8) : "memory");
-    return (DWORD)rv;
-}
-
-__declspec(dllexport) DWORD GetThreadId(HANDLE t)
-{
-    (void)t;
-    long long rv;
-    __asm__ volatile("int $0x80" : "=a"(rv) : "a"((long long)1) : "memory");
     return (DWORD)rv;
 }
 

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""The kernel32 DLLs pass SYS_WIN32_EXT_OP operation numbers as bare literals
+"""The kernel32 DLLs and the C runtimes pass SYS_WIN32_EXT_OP operation numbers as bare literals
 (inline asm and freestanding helpers), which no compiler checks against the
 kernel. Every literal annotated with a kernel constant's name, `/* <Name> */` or
 `/* kWin32Ext<Name> */`, must equal it, so a renumbering cannot leave one behind.
@@ -13,7 +13,7 @@ import sys
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 # name -> annotated call sites expected at least
-NAMES = {"RemoveDirectory": 1, "FileDuplicate": 2, "PipeFlush": 2, "FileSeek64": 1}
+NAMES = {"RemoveDirectory": 1, "FileDuplicate": 2, "PipeFlush": 2, "FileSeek64": 1, "ThreadIdOfHandle": 6}
 
 
 def main():
@@ -25,7 +25,7 @@ def main():
     for name, kernel in constants.items():
         least = NAMES.get(name, 0)
         sites = 0
-        for dll in ("kernel32", "kernel32_32"):
+        for dll in ("kernel32", "kernel32_32", "msvcrt", "ucrtbase", "ucrtbase_32", "msvcp140"):
             for path in sorted((ROOT / "userland/libs" / dll).glob("*.[ch]")):
                 text = path.read_text(encoding="utf-8")
                 for literal in re.finditer(rf"\b(\d+)u?\)?\s*/\* (?:kWin32Ext)?{name} \*/", text):

@@ -317,6 +317,12 @@ u64 LookupThreadHandleTid(Process* caller, u64 handle)
     return 0;
 }
 
+// A handle from the caller's own SYS_THREAD_CREATE, never a foreign one.
+bool IsLocalThreadHandle(u64 handle)
+{
+    return handle >= Process::kWin32ThreadBase && handle < Process::kWin32ThreadBase + Process::kWin32ThreadCap;
+}
+
 // TID behind a foreign-thread handle that the spawn syscall minted for the
 // caller's own child; 0 for any other handle. Reads the row and its flag under
 // one lock hold so a concurrent close/reopen cannot mix the two.
@@ -4464,14 +4470,15 @@ void SyscallDispatch(arch::TrapFrame* frame)
         // threads via a NtOpenThread-style foreign handle and deny
         // service to the rest of the system. The handle lookup below
         // accepts both local-thread and foreign-thread handles; the
-        // foreign-thread path is the dangerous one, but gating on
-        // the local-only path is harmless (a process can already
-        // self-DoS by other means).
-        // Exception: resuming the primary thread of a child the caller spawned
-        // (CreateProcess CREATE_SUSPENDED + ResumeThread) needs no kCapDebug.
+        // foreign-thread path is the dangerous one.
+        // Exceptions, both for RESUME only: a thread of the caller itself
+        // (CreateThread CREATE_SUSPENDED + ResumeThread), and the primary
+        // thread of a child the caller spawned (CreateProcess CREATE_SUSPENDED).
+        // Suspending stays gated for local handles as well.
         Process* caller = CurrentProcess();
         const u64 child_tid = num == SYS_THREAD_RESUME ? SpawnedChildThreadTid(caller, frame->rdi) : 0;
-        if (caller == nullptr || (child_tid == 0 && !ProcessHasCap(caller, kCapDebug)))
+        const bool own_resume = num == SYS_THREAD_RESUME && IsLocalThreadHandle(frame->rdi);
+        if (caller == nullptr || (child_tid == 0 && !own_resume && !ProcessHasCap(caller, kCapDebug)))
         {
             if (caller != nullptr)
             {

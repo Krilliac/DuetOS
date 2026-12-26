@@ -522,6 +522,8 @@ enum SyscallNumber : u64
     // thread entry or [esp+4] on i386 PE32 __stdcall entry),
     // rdx = requested stack reserve in bytes (0 = default
     // 64 KiB; clamped to [64 KiB, 4 MiB] and page-aligned).
+    // Bit 31 of rdx, with the bits above it clear, starts the
+    // thread suspended: it runs after SYS_THREAD_RESUME.
     // Spawns a new Task sharing the caller's Process +
     // AddressSpace + cap set with a guarded demand-grown stack
     // from `UserStackArena` and a private per-thread TEB/TLS.
@@ -1385,7 +1387,8 @@ enum SyscallNumber : u64
     // with prior count > 1 just decrements without unparking.
     // The thread handle a spawn returned for the caller's own child
     // needs no kCapDebug while the child's authority stays within
-    // the caller's (ProcessMayControlChild).
+    // the caller's (ProcessMayControlChild). Nor does a handle to a
+    // thread of the caller itself.
     SYS_THREAD_RESUME = 136,
 
     // SYS_THREAD_GET_CONTEXT — read the suspended target's

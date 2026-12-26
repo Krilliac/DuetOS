@@ -44,6 +44,7 @@ SRC_FILES=(
     "${SRC_DIR}/kernel32_io.c"
     "${SRC_DIR}/kernel32_console.c"
     "${SRC_DIR}/kernel32_sync.c"
+    "${SRC_DIR}/kernel32_timer.c"
     "${SRC_DIR}/kernel32_fs.c"
     "${SRC_DIR}/kernel32_path.c"
     "${SRC_DIR}/kernel32_psapi.c"

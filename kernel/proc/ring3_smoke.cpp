@@ -3492,6 +3492,10 @@ void StartRing3SmokeTask()
             SpawnPeFile("ring3-thread3-smoke", fs::generated::kBinThread3SmokeBytes,
                         fs::generated::kBinThread3SmokeBytes_len, CapSetTrusted(), fs::RamfsTrustedRoot(),
                         mm::kFrameBudgetTrusted, kTickBudgetTrusted);
+            // Timers and registered waits, whose callbacks run on threads
+            // that kernel32 starts.
+            SpawnPeFile("ring3-asyn-smoke", fs::generated::kBinAsynSmokeBytes, fs::generated::kBinAsynSmokeBytes_len,
+                        CapSetTrusted(), fs::RamfsTrustedRoot(), mm::kFrameBudgetTrusted, kTickBudgetTrusted);
             // WaitForMultipleObjects contract, 64-bit and 32-bit builds of
             // the same checks.
             SpawnPeFile("ring3-wait-smoke", fs::generated::kBinWaitSmokeBytes, fs::generated::kBinWaitSmokeBytes_len,

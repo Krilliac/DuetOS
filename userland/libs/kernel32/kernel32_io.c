@@ -1628,23 +1628,6 @@ __declspec(dllexport) BOOL GetOverlappedResult(HANDLE hFile, void* lpOverlapped,
     return GetOverlappedResultEx(hFile, lpOverlapped, lpNumberOfBytesTransferred, bWait ? 0xFFFFFFFFUL : 0UL, 0);
 }
 
-/* CreateTimerQueue / DeleteTimerQueue — sentinel handle. */
-__declspec(dllexport) HANDLE CreateTimerQueue(void)
-{
-    return (HANDLE)0x8801ULL;
-}
-
-__declspec(dllexport) BOOL DeleteTimerQueue(HANDLE q)
-{
-    (void)q;
-    return 1;
-}
-
-/* CreateWaitableTimerW / SetWaitableTimer / CancelWaitableTimer
- * land below CreateThread (which the service-thread spawn depends
- * on). See the comment block on the implementation for the v0
- * polling-thread design. */
-
 /* WTSGetActiveConsoleSessionId stub — return 1. */
 __declspec(dllexport) DWORD WTSGetActiveConsoleSessionId(void)
 {
@@ -3886,6 +3869,7 @@ __declspec(dllexport) BOOL WriteConsoleW(HANDLE hConsole, const wchar_t16* buf, 
 static int kernel32_try_close_local(HANDLE h, BOOL* out_ok)
 {
     const unsigned long long handle_v = (unsigned long long)(UINT_PTR)h;
+    kernel32_timer_closed(h);
     if (handle_v >= 0x6000ULL && handle_v < 0x6000ULL + DUETOS_FILEMAPPING_MAX)
     {
         int slot = (int)(handle_v - 0x6000ULL);

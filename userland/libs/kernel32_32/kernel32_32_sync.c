@@ -29,6 +29,7 @@
  */
 
 #include "../common/duet_handle_bands.h"
+#include "../common/duet_thread_create.h"
 #include "kernel32_32_internal.h"
 #include "../kernel32/kernel32_wpath.h"
 
@@ -698,14 +699,31 @@ __declspec(dllexport) void __stdcall ReleaseSRWLockShared(void* lock)
 
 typedef DWORD(__stdcall* Duet32ThreadStartFn)(void*);
 
+/* The identifier of the thread behind a handle, also of one that has ended;
+ * 0 for anything that is not an open thread handle. */
+static DWORD duet32_thread_id_of_handle(unsigned h)
+{
+    return (DWORD)duet_syscall2(240 /* SYS_WIN32_EXT_OP */, 22u /* kWin32ExtThreadIdOfHandle */, h);
+}
+
+__declspec(dllexport) DWORD __stdcall GetThreadId(HANDLE hThread)
+{
+    if ((int)(unsigned long)hThread == -2) /* GetCurrentThread() */
+        return duet32_tid();
+    const DWORD tid = duet32_thread_id_of_handle((unsigned)(unsigned long)hThread);
+    if (tid == 0u)
+        SetLastError(6u /* ERROR_INVALID_HANDLE */);
+    return tid;
+}
+
 __declspec(dllexport) HANDLE __stdcall CreateThread(void* lpThreadAttributes, unsigned dwStackSize,
                                                     Duet32ThreadStartFn lpStartAddress, void* lpParameter,
                                                     DWORD dwCreationFlags, DWORD* lpThreadId)
 {
     (void)lpThreadAttributes;
-    (void)dwCreationFlags; /* CREATE_SUSPENDED is not modelled; see ResumeThread. */
     const int rv = duet_syscall3(45 /* SYS_THREAD_CREATE */, (unsigned)(unsigned long)lpStartAddress,
-                                 (unsigned)(unsigned long)lpParameter, dwStackSize);
+                                 (unsigned)(unsigned long)lpParameter,
+                                 DuetThreadSizeArg(dwStackSize, (dwCreationFlags & DUET_CREATE_SUSPENDED) != 0));
     if (rv < 0)
     {
         if (lpThreadId != (DWORD*)0)
@@ -713,8 +731,24 @@ __declspec(dllexport) HANDLE __stdcall CreateThread(void* lpThreadAttributes, un
         return (HANDLE)0;
     }
     if (lpThreadId != (DWORD*)0)
-        *lpThreadId = (DWORD)rv;
+        *lpThreadId = duet32_thread_id_of_handle((unsigned)rv);
     return (HANDLE)(unsigned long)(unsigned)rv;
+}
+
+__declspec(dllexport) DWORD __stdcall ResumeThread(HANDLE hThread)
+{
+    const unsigned h = (unsigned)(unsigned long)hThread;
+    if ((int)h == -2) /* GetCurrentThread(): it runs, so it is not suspended */
+        return 0u;
+    const int previous = duet_syscall1(136 /* SYS_THREAD_RESUME */, h);
+    if (previous >= 0)
+        return (DWORD)previous;
+    const int is_thread = duet32_thread_id_of_handle(h) != 0u;
+    /* A thread of this process that has ended is not suspended either. */
+    if (is_thread && !duet_is_foreign_thread_handle(h))
+        return 0u;
+    SetLastError(is_thread ? 5u /* ERROR_ACCESS_DENIED */ : 6u /* ERROR_INVALID_HANDLE */);
+    return 0xFFFFFFFFu;
 }
 
 __declspec(dllexport) BOOL __stdcall GetExitCodeThread(HANDLE hThread, DWORD* lpExitCode)

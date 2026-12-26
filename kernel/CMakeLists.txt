@@ -824,6 +824,7 @@ if(MINGW_W64_GCC)
             "${CMAKE_SOURCE_DIR}/userland/apps/pe32_wait/kernel32_x86.def"
             "${CMAKE_SOURCE_DIR}/userland/apps/smoke_common.h"
             "${CMAKE_SOURCE_DIR}/userland/apps/wait_smoke/wait_tests.h"
+            "${CMAKE_SOURCE_DIR}/userland/apps/thread3_smoke/thread_create_tests.h"
         COMMENT    "Compiling + embedding pe32_wait.exe (i386 WaitForMultipleObjects)")
     # /bin/pe32_exit.exe - exits with a waveOut stream open; proc3_smoke starts
     # it and waits for the process to end.
@@ -1603,8 +1604,10 @@ duetos_embed_blob(generated_kernel32_dll.h
         "${CMAKE_SOURCE_DIR}/userland/libs/kernel32/kernel32_console_input.h"
         "${CMAKE_SOURCE_DIR}/userland/libs/kernel32/kernel32_wpath.h"
         "${CMAKE_SOURCE_DIR}/userland/libs/kernel32/kernel32_sync.c"
+        "${CMAKE_SOURCE_DIR}/userland/libs/kernel32/kernel32_timer.c"
         "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_handle_bands.h"
         "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_srwlock.h"
+        "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_thread_create.h"
         "${CMAKE_SOURCE_DIR}/userland/libs/kernel32/kernel32_fs.c"
         "${CMAKE_SOURCE_DIR}/userland/libs/kernel32/kernel32_path.c"
         "${CMAKE_SOURCE_DIR}/userland/libs/kernel32/kernel32_fattr.h"
@@ -1730,6 +1733,7 @@ macro(duetos_embed_32bit_stub_dll name base_va symbol)
         list(APPEND _extra_32_deps
             "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_handle_bands.h"
             "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_nt_object_name.h"
+        "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_thread_create.h"
             "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_seh32.h")
     elseif("${name}" STREQUAL "version")
         list(APPEND _extra_32_deps
@@ -1812,6 +1816,7 @@ duetos_embed_blob(generated_msvcrt_dll.h
     SRC     "${CMAKE_SOURCE_DIR}/userland/libs/msvcrt/msvcrt.c"
     EXTRA_DEPS
         "${CMAKE_SOURCE_DIR}/userland/libs/msvcrt/msvcrt_exc.h"
+        "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_thread_create.h"
         "${CMAKE_SOURCE_DIR}/userland/libs/kernel32/kernel32_wpath.h"
         "${CMAKE_SOURCE_DIR}/userland/libs/msvcrt/msvcrt_names.c"
     COMMENT "Compiling + embedding msvcrt.dll (string intrinsics, CRT locks, std::exception)")
@@ -1952,6 +1957,7 @@ duetos_embed_blob(generated_ucrtbase_dll.h
         "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_strtod.h"
         "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_math_ieee754.h"
         "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_process_exit.h"
+        "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_thread_create.h"
         "${CMAKE_SOURCE_DIR}/userland/libs/kernel32/kernel32_wpath.h"
     COMMENT "Compiling + embedding ucrtbase.dll (heap + exit + CRT startup + IEEE-754 math)")
 

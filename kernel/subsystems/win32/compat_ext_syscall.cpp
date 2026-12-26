@@ -36,6 +36,7 @@
 #include "subsystems/win32/named_pipe_syscall.h"
 #include "syscall/syscall.h"
 #include "time/timekeeper.h"
+#include "util/nospec.h"
 
 namespace duetos::subsystems::win32
 {
@@ -321,6 +322,30 @@ u64 OpThreadAlive(core::Process* proc, u64 tid)
     return sched::SchedTaskBelongsToProcessByTid(tid, proc) ? 1 : 0;
 }
 
+u64 OpThreadIdOfHandle(core::Process* proc, u64 handle)
+{
+    using core::Process;
+    u64 tid = 0;
+    const sync::IrqFlags flags = sync::SpinLockAcquire(proc->win32_thread_lock);
+    if (handle >= Process::kWin32ThreadBase && handle < Process::kWin32ThreadBase + Process::kWin32ThreadCap)
+    {
+        const auto& row =
+            proc->win32_threads[util::MaskedIndex(handle - Process::kWin32ThreadBase, Process::kWin32ThreadCap)];
+        if (row.in_use && row.handle_open && !row.creating)
+            tid = row.tid;
+    }
+    else if (handle >= Process::kWin32ForeignThreadBase &&
+             handle < Process::kWin32ForeignThreadBase + Process::kWin32ForeignThreadCap)
+    {
+        const auto& row = proc->win32_foreign_threads[util::MaskedIndex(handle - Process::kWin32ForeignThreadBase,
+                                                                        Process::kWin32ForeignThreadCap)];
+        if (row.in_use)
+            tid = row.tid;
+    }
+    sync::SpinLockRelease(proc->win32_thread_lock, flags);
+    return tid;
+}
+
 // ---------------------------------------------------------------------
 // Keyboard layout
 // ---------------------------------------------------------------------
@@ -571,6 +596,9 @@ void DoWin32ExtOp(arch::TrapFrame* frame)
         return;
     case kWin32ExtThreadAlive:
         frame->rax = OpThreadAlive(proc, frame->rsi);
+        return;
+    case kWin32ExtThreadIdOfHandle:
+        frame->rax = OpThreadIdOfHandle(proc, frame->rsi);
         return;
     case kWin32ExtSignalAndWait:
         frame->rax = OpSignalAndWait(proc, frame->rsi, frame->rdx, frame->r10);

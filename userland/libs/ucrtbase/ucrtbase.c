@@ -24,6 +24,7 @@
 typedef unsigned int UINT;
 typedef unsigned long long size_t;
 
+#include "../common/duet_thread_create.h"
 #include "../common/duet_win32_path.h"
 #include "../kernel32/kernel32_wpath.h"
 
@@ -235,15 +236,26 @@ __declspec(dllexport) int _configthreadlocale(int per_thread)
 
 typedef unsigned long long uintptr_t;
 
-static inline long long ucrt_thread_create(void* start, void* arg, unsigned stack_size)
+static inline long long ucrt_thread_create(void* start, void* arg, unsigned size_arg)
 {
     long long rv;
     __asm__ volatile("int $0x80"
                      : "=a"(rv)
                      : "a"((long long)45) /* SYS_THREAD_CREATE */, "D"((long long)(unsigned long long)start),
-                       "S"((long long)(unsigned long long)arg), "d"((long long)(unsigned long long)stack_size)
+                       "S"((long long)(unsigned long long)arg), "d"((long long)(unsigned long long)size_arg)
                      : "memory");
     return rv;
+}
+
+static unsigned int ucrt_thread_id(long long handle)
+{
+    long long rv;
+    __asm__ volatile("int $0x80"
+                     : "=a"(rv)
+                     : "a"((long long)240) /* SYS_WIN32_EXT_OP */, "D"((long long)22 /* kWin32ExtThreadIdOfHandle */),
+                       "S"(handle)
+                     : "memory");
+    return (unsigned int)rv;
 }
 
 __declspec(dllexport) uintptr_t _beginthread(void (*start)(void*), unsigned stack_size, void* arg)
@@ -252,7 +264,7 @@ __declspec(dllexport) uintptr_t _beginthread(void (*start)(void*), unsigned stac
     {
         return (uintptr_t)-1L;
     }
-    const long long handle = ucrt_thread_create((void*)start, arg, stack_size);
+    const long long handle = ucrt_thread_create((void*)start, arg, DuetThreadSizeArg(stack_size, 0));
     return handle < 0 ? (uintptr_t)-1L : (uintptr_t)handle;
 }
 
@@ -260,12 +272,12 @@ __declspec(dllexport) uintptr_t _beginthreadex(void* security, unsigned stack_si
                                                unsigned initflag, unsigned* thrdaddr)
 {
     (void)security;
-    (void)initflag;
     if (start == 0)
     {
         return 0;
     }
-    const long long handle = ucrt_thread_create((void*)start, arg, stack_size);
+    const long long handle =
+        ucrt_thread_create((void*)start, arg, DuetThreadSizeArg(stack_size, (initflag & DUET_CREATE_SUSPENDED) != 0));
     if (handle < 0)
     {
         if (thrdaddr != 0)
@@ -276,9 +288,7 @@ __declspec(dllexport) uintptr_t _beginthreadex(void* security, unsigned stack_si
     }
     if (thrdaddr != 0)
     {
-        // Use the low bits of the handle as the thread-id surrogate.
-        // Win32 thread IDs are u32; the handle base 0x400 fits.
-        *thrdaddr = (unsigned)((uintptr_t)handle & 0xFFFFFFFFu);
+        *thrdaddr = ucrt_thread_id(handle);
     }
     return (uintptr_t)handle;
 }

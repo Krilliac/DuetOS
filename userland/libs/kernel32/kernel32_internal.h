@@ -62,6 +62,7 @@ typedef unsigned short wchar_t16; /* Win32 wchar_t is UTF-16 */
 #define STARTF_USESTDHANDLES 0x00000100
 
 typedef DWORD (*ThreadStartFn)(void*);
+typedef void(__stdcall* PAPCFUNC)(unsigned long long ulData);
 
 /* Helpers that cross a slice boundary. Defined non-static in
  * kernel32.c (the common TU). */
@@ -113,6 +114,17 @@ __declspec(dllexport) BOOL CloseHandle(HANDLE h);
 __declspec(dllexport) void* VirtualAlloc(void* lpAddress, SIZE_T dwSize, DWORD flAllocationType, DWORD flProtect);
 __declspec(dllexport) BOOL VirtualFree(void* lpAddress, SIZE_T dwSize, DWORD dwFreeType);
 __declspec(dllexport) BOOL VirtualProtect(void* lpAddress, SIZE_T dwSize, DWORD flNewProtect, DWORD* lpflOldProtect);
+
+/* kernel32_timer.c: CloseHandle calls it first, with every handle. */
+void kernel32_timer_closed(HANDLE h);
+/* kernel32_sync.c */
+__declspec(dllexport) HANDLE CreateEventW(void* sec, BOOL bManualReset, BOOL bInitialState, const WCHAR_t* name);
+__declspec(dllexport) BOOL SetEvent(HANDLE h);
+__declspec(dllexport) BOOL ResetEvent(HANDLE h);
+__declspec(dllexport) DWORD QueueUserAPC(PAPCFUNC pfn, HANDLE hThread, unsigned long long dwData);
+__declspec(dllexport) void GetSystemTimeAsFileTime(long long* lpFileTime);
+DWORD kernel32_wait_multiple_objects_ex(DWORD nCount, const HANDLE* lpHandles, BOOL bWaitAll, DWORD dwMilliseconds,
+                                        BOOL bAlertable);
 
 /* What the kernel says about a file handle (kernel32_io.c). out = {FILE_TYPE_*
  * (1 disk, 2 terminal, 3 pipe), flags (1 write end, 2 nobody on the other

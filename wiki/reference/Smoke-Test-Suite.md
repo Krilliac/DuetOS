@@ -240,7 +240,7 @@ the closest existing smoke before adding a new one.
 | `iphlpapi_smoke` | `GetAdaptersInfo`, `GetIpAddrTable`, `GetTcpTable`, `GetNetworkParams` |
 | `sock_opt_smoke` | `SO_KEEPALIVE` and `TCP_NODELAY` set/get round trips (PASS); `SO_RCVBUF`, `SO_SNDBUF` report `ACCEPTED-IGNORED` (GAP: option not mapped) |
 | `select_smoke` | `select` on a fresh socket, `WSACreateEvent` / `WSACloseEvent` |
-| `asyn_smoke` | waitable timers (`CreateWaitableTimer`, `SetWaitableTimer`, `CancelWaitableTimer`) |
+| `asyn_smoke` | waitable timers, timer-queue timers and registered waits, with their callbacks (also in `pe-threads`) |
 | `winsock_ext_smoke` | `WSA*Event`, `WSAGetLastError`, `WSAAsyncSelect` over loopback, `WSAAddressToStringA` |
 | `winhttp_smoke` | `WinHttpOpen`, `WinHttpConnect`, `WinHttpSendRequest` |
 | `wininet_smoke` | `InternetOpen`, `InternetReadFile` |

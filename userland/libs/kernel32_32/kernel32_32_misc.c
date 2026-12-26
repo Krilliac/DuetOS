@@ -2736,14 +2736,9 @@ __declspec(dllexport) unsigned __stdcall SetThreadAffinityMask(HANDLE hThread, u
     return mask ? mask : 1u;
 }
 
-__declspec(dllexport) DWORD __stdcall ResumeThread(HANDLE hThread)
-{
-    (void)hThread;
-    return 0u;
-}
-
 __declspec(dllexport) DWORD __stdcall SuspendThread(HANDLE hThread)
 {
+    // STUB: the thread goes on running - a real suspend can stop it inside one of this DLL's own locks.
     (void)hThread;
     return 0u;
 }

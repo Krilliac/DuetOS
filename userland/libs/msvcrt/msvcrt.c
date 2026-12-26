@@ -19,6 +19,7 @@
 typedef unsigned long long size_t;
 typedef unsigned short wchar_t16; /* Win32 wchar_t is UTF-16, 16 bits */
 
+#include "../common/duet_thread_create.h"
 #include "../common/duet_win32_path.h"
 #include "../kernel32/kernel32_wpath.h"
 #include "msvcrt_exc.h"
@@ -2509,22 +2510,33 @@ __declspec(dllexport) int _fstat64i32(int fd, struct msvcrt_stat64i32* st)
     return 0;
 }
 
-static long long msvcrt_thread_create(void* start, void* arg, unsigned stack_size)
+static long long msvcrt_thread_create(void* start, void* arg, unsigned size_arg)
 {
     long long rv;
     __asm__ volatile("int $0x80"
                      : "=a"(rv)
                      : "a"((long long)45) /* SYS_THREAD_CREATE */, "D"((long long)(msvcrt_uintptr_t)start),
-                       "S"((long long)(msvcrt_uintptr_t)arg), "d"((long long)(msvcrt_uintptr_t)stack_size)
+                       "S"((long long)(msvcrt_uintptr_t)arg), "d"((long long)(msvcrt_uintptr_t)size_arg)
                      : "memory");
     return rv;
+}
+
+static unsigned msvcrt_thread_id(long long handle)
+{
+    long long rv;
+    __asm__ volatile("int $0x80"
+                     : "=a"(rv)
+                     : "a"((long long)240) /* SYS_WIN32_EXT_OP */, "D"((long long)22 /* kWin32ExtThreadIdOfHandle */),
+                       "S"(handle)
+                     : "memory");
+    return (unsigned)rv;
 }
 
 __declspec(dllexport) msvcrt_uintptr_t _beginthread(void (*start)(void*), unsigned stack_size, void* arg)
 {
     if (!start)
         return (msvcrt_uintptr_t)-1L;
-    long long h = msvcrt_thread_create((void*)start, arg, stack_size);
+    long long h = msvcrt_thread_create((void*)start, arg, DuetThreadSizeArg(stack_size, 0));
     return h < 0 ? (msvcrt_uintptr_t)-1L : (msvcrt_uintptr_t)h;
 }
 
@@ -2532,10 +2544,10 @@ __declspec(dllexport) msvcrt_uintptr_t _beginthreadex(void* security, unsigned s
                                                       void* arg, unsigned initflag, unsigned* thrdaddr)
 {
     (void)security;
-    (void)initflag;
     if (!start)
         return 0;
-    long long h = msvcrt_thread_create((void*)start, arg, stack_size);
+    long long h =
+        msvcrt_thread_create((void*)start, arg, DuetThreadSizeArg(stack_size, (initflag & DUET_CREATE_SUSPENDED) != 0));
     if (h < 0)
     {
         if (thrdaddr)
@@ -2543,7 +2555,7 @@ __declspec(dllexport) msvcrt_uintptr_t _beginthreadex(void* security, unsigned s
         return 0;
     }
     if (thrdaddr)
-        *thrdaddr = (unsigned)((msvcrt_uintptr_t)h & 0xFFFFFFFFu);
+        *thrdaddr = msvcrt_thread_id(h);
     return (msvcrt_uintptr_t)h;
 }
 

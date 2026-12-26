@@ -512,6 +512,10 @@ ULONGLONG GetTickCount64(void)
     return g_now_ms;
 }
 static void (*g_on_sleep)(void) = (void (*)(void))0;
+void kernel32_timer_closed(HANDLE h)
+{
+    (void)h;
+}
 void Sleep(DWORD ms)
 {
     g_now_ms += ms;

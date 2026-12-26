@@ -6,6 +6,8 @@
 
 #define WAIT_TAG "[pe32_wait] "
 #include "../wait_smoke/wait_tests.h"
+#define THREAD_TAG WAIT_TAG
+#include "../thread3_smoke/thread_create_tests.h"
 
 /* The calls a Visual C++ runtime makes before main. A kernel32 export missing
  * from the PE32 DLL ends this process with 0xDEAD0042 at the first call. */
@@ -67,5 +69,6 @@ void __cdecl mainCRTStartup(void)
     RunStartupExportTests();
     RunPipeReadTest();
     RunWaitTests();
+    RunThreadCreateTests();
     SmokeFinish("ring3-pe32-wait");
 }

@@ -22045,3 +22045,27 @@ Ruled out:
 - A look at the epoll sets in `close`: dup2, exec, exit, `close_range`, a dropped
   `SCM_RIGHTS` message and an I/O call that outlives the close end a description too.
 - A watch without references: a poll in progress would read an object that is freed.
+
+## 2026-12-25: one service thread for kernel32's timers and registered waits (w-win-sync)
+
+- **`kernel32_timer.c` replaces the 10 ms poll of the waitable timers** (T11-04
+  above; winmm keeps its own) with one kernel wait until the earliest due time,
+  which also holds the objects of the registered waits.
+- **A row's lock word is the owner's thread id.** A waiter takes the lock from
+  an owner that has ended (`kWin32ExtThreadAlive`; ids are never reused). The
+  service thread only tries locks, so a thread suspended inside one holds up
+  calls on that one timer and nothing else.
+- **A callback runs on a thread of its own**, not on pooled workers. Flags that
+  ask for a timer, wait or persistent thread lead to one shared callback thread,
+  never to the service thread: a callback there would stop every timer.
+
+Ruled out:
+
+- One lock over the table: a thread killed or suspended inside it stops every
+  timer of the process.
+- A pool of workers for the callbacks: its count of idle workers is wrong for
+  good once one of them is killed.
+- Returning from `UnregisterWait` while the service thread may still wait for
+  the object: it could take the next signal of an auto-reset event.
+- A real `SuspendThread` in kernel32 now: other locks of the DLL, the table
+  lock of the thread-pool timers for one, would hang the whole process.

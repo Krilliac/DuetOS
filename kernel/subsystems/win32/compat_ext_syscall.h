@@ -131,6 +131,11 @@ inline constexpr u64 kWin32ExtRemoveDirectory = 19;
 /// and outlives the source.
 /// rax = the new handle, u64(-1) dead / foreign handle or table full.
 inline constexpr u64 kWin32ExtFileDuplicate = 21;
+/// rsi = thread handle of the caller: a local one (SYS_THREAD_CREATE) or one
+/// to a thread of another process that the caller was given or opened. Works
+/// until the handle is closed, also after the thread has ended.
+/// rax = the thread's id (what GetCurrentThreadId returns in it) or 0.
+inline constexpr u64 kWin32ExtThreadIdOfHandle = 22;
 
 inline constexpr u64 kWin32ExtKbdLayoutActive = 0xFFFFFFFFu;
 

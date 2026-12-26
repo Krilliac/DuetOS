@@ -1,8 +1,8 @@
 #include "../common/duet_handle_bands.h"
 #include "../common/duet_srwlock.h"
+#include "../common/duet_thread_create.h"
 #include "kernel32_internal.h"
 #include "kernel32_wpath.h"
-#include "wtimer_apc.h"
 
 typedef unsigned long NTSTATUS;
 
@@ -909,8 +909,6 @@ __declspec(dllexport) DWORD WaitForSingleObject(HANDLE h, DWORD timeout_ms)
 #define STATUS_ALERTED_ 0x00000101UL
 #define WIN32_APC_QUEUE_SLOTS 16
 
-typedef void(__stdcall* PAPCFUNC)(unsigned long long ulData);
-
 typedef struct Win32ApcSlot
 {
     DWORD target_tid;
@@ -1778,12 +1776,10 @@ __declspec(dllexport) BOOL InitOnceComplete(void* InitOnce, unsigned long dwFlag
 /* ------------------------------------------------------------------
  * Thread management
  *
- * SYS_THREAD_CREATE = 45 (rdi=start_va, rsi=param, rdx=stack_size) -> handle
+ * SYS_THREAD_CREATE = 45 (rdi=start_va, rsi=param, rdx=stack_size | suspended)
+ *   -> handle; the size argument is described in common/duet_thread_create.h
  * SYS_THREAD_EXIT_CODE = 55 (rdi=handle) -> exit code
  * SYS_EXIT = 0 (rdi=code, [[noreturn]])
- *
- * CreateThread never creates a suspended thread, so ResumeThread only
- * reaches the kernel for the 0x800 band (spawned children).
  * ------------------------------------------------------------------ */
 
 typedef DWORD (*ThreadStartFn)(void*);
@@ -1822,11 +1818,46 @@ static DWORD k32_thread_trampoline(void* arg)
     ExitThread(rc);
 }
 
+#ifndef DUETOS_K32_SYNC_HOST_TEST
+static long long k32_sync_sys_thread_create(void* entry, void* param, unsigned long long size_arg, long long real_start,
+                                            long long real_start_magic)
+{
+    /* Pinned register variables are declared right before the asm, with no
+     * code in between (GCC only guarantees the binding at the asm itself;
+     * tools/test/check-syscall-arg-contracts.py checks the same shape). */
+    register long long r10 __asm__("r10") = real_start;
+    register long long r8 __asm__("r8") = real_start_magic;
+    long long rv;
+    __asm__ volatile("int $0x80"
+                     : "=a"(rv)
+                     : "a"((long long)45) /* SYS_THREAD_CREATE */, "D"((long long)entry), "S"((long long)param),
+                       "d"((long long)size_arg), "r"(r10), "r"(r8)
+                     : "memory");
+    return rv;
+}
+#endif
+
+/* The identifier of the thread behind a handle, also of one that has ended.
+ * 0 for anything that is not an open thread handle. */
+static DWORD k32_thread_id_of_handle(HANDLE h)
+{
+    return (DWORD)kernel32_pipe_ext_op(22 /* kWin32ExtThreadIdOfHandle */, (unsigned long long)h, 0);
+}
+
+__declspec(dllexport) DWORD GetThreadId(HANDLE hThread)
+{
+    if ((long long)hThread == -2) /* GetCurrentThread() */
+        return (DWORD)syscall_get_tid();
+    const DWORD tid = k32_thread_id_of_handle(hThread);
+    if (tid == 0)
+        SetLastError(6u /* ERROR_INVALID_HANDLE */);
+    return tid;
+}
+
 __declspec(dllexport) HANDLE CreateThread(void* lpThreadAttributes, SIZE_T dwStackSize, ThreadStartFn lpStartAddress,
                                           void* lpParameter, DWORD dwCreationFlags, DWORD* lpThreadId)
 {
     (void)lpThreadAttributes;
-    (void)dwCreationFlags;
     ThreadStartFn entry = lpStartAddress;
     void* entry_param = lpParameter;
     K32ThreadStartSlot* claimed = (K32ThreadStartSlot*)0;
@@ -1854,17 +1885,9 @@ __declspec(dllexport) HANDLE CreateThread(void* lpThreadAttributes, SIZE_T dwSta
         real_start = (long long)lpStartAddress;
         real_start_magic = (long long)K32_THREAD_CREATE_REAL_START_MAGIC;
     }
-    /* Pinned register variables are declared right before the asm, with no
-     * code in between (GCC only guarantees the binding at the asm itself;
-     * tools/test/check-syscall-arg-contracts.py checks the same shape). */
-    register long long r10 __asm__("r10") = real_start;
-    register long long r8 __asm__("r8") = real_start_magic;
-    long long rv;
-    __asm__ volatile("int $0x80"
-                     : "=a"(rv)
-                     : "a"((long long)45) /* SYS_THREAD_CREATE */, "D"((long long)entry), "S"((long long)entry_param),
-                       "d"((long long)dwStackSize), "r"(r10), "r"(r8)
-                     : "memory");
+    const long long rv = k32_sync_sys_thread_create(
+        (void*)entry, entry_param, DuetThreadSizeArg(dwStackSize, (dwCreationFlags & DUET_CREATE_SUSPENDED) != 0),
+        real_start, real_start_magic);
     /* Win32 contract: NULL on failure. The kernel returns a
      * negative errno on failure; translate every negative value. */
     if (rv < 0)
@@ -1880,7 +1903,7 @@ __declspec(dllexport) HANDLE CreateThread(void* lpThreadAttributes, SIZE_T dwSta
         return (HANDLE)0;
     }
     if (lpThreadId != (DWORD*)0)
-        *lpThreadId = (DWORD)rv;
+        *lpThreadId = k32_thread_id_of_handle((HANDLE)rv);
     return (HANDLE)rv;
 }
 
@@ -1899,22 +1922,19 @@ static long long k32_sync_sys_thread_resume(unsigned long long handle)
 
 __declspec(dllexport) DWORD ResumeThread(HANDLE hThread)
 {
-    const unsigned long long handle = (unsigned long long)hThread;
-    /* The 0x800 band holds threads of other processes, including the primary
-     * thread CreateProcess(CREATE_SUSPENDED) returns. */
-    if (duet_is_foreign_thread_handle(handle))
+    if ((long long)hThread == -2) /* GetCurrentThread(): it runs, so it is not suspended */
+        return 0;
+    const long long previous = k32_sync_sys_thread_resume((unsigned long long)hThread);
+    if (previous < 0)
     {
-        const long long previous = k32_sync_sys_thread_resume(handle);
-        if (previous < 0)
-        {
-            SetLastError(5u /* ERROR_ACCESS_DENIED */);
-            return 0xFFFFFFFFu;
-        }
-        return (DWORD)previous;
+        const int is_thread = k32_thread_id_of_handle(hThread) != 0;
+        /* A thread of this process that has ended is not suspended either. */
+        if (is_thread && !duet_is_foreign_thread_handle((unsigned long long)hThread))
+            return 0;
+        SetLastError(is_thread ? 5u /* ERROR_ACCESS_DENIED */ : 6u /* ERROR_INVALID_HANDLE */);
+        return 0xFFFFFFFFu;
     }
-    /* Local threads are never created suspended in v0, so there is nothing to
-     * resume: report "was not suspended". */
-    return 0;
+    return (DWORD)previous;
 }
 
 /* SetThreadStackGuarantee — Windows reserves additional stack
@@ -1943,292 +1963,6 @@ __declspec(dllexport) BOOL SetThreadStackGuarantee(unsigned long* pStackSizeInBy
     }
     SetLastError(87u); /* ERROR_INVALID_PARAMETER */
     return 0;
-}
-
-/* Waitable-timer v0. CreateWaitableTimerW allocates a manual-reset
- * Event in the unsignaled state and reserves a slot in the per-process
- * timer table. SetWaitableTimer records the absolute due time (and
- * period for periodic timers), then resets the event. A single
- * lazily-spawned service thread polls the table every 10 ms and calls
- * SetEvent on any timer whose due time has arrived. CancelWaitableTimer
- * marks the slot inactive without touching the event signal state.
- *
- * A completion routine is delivered as a user APC to the thread that called
- * SetWaitableTimer: the service thread queues wtimer_apc_trampoline to the
- * owner's scheduler TID through the kernel APC queue (SYS_QUEUE_USER_APC
- * accepts a same-process raw TID), and the owner runs it in its next
- * alertable wait. wtimer_apc.h holds the per-timer generation / coalescing
- * state; g_wtimer_lock serialises every slot mutation.
- *
- * Out of scope:
- *   - Resume from suspend (`fResume == TRUE` succeeds with
- *     ERROR_NOT_SUPPORTED — ACPI S3 not implemented).
- *   - Sub-10ms resolution. The polling cadence is the floor.
- */
-typedef struct
-{
-    HANDLE event_handle;
-    unsigned long long due_ms;    /* absolute boot-relative ms */
-    unsigned long long period_ms; /* 0 = single-shot */
-    int active;
-    DuetTimerApc apc; /* pfnCompletionRoutine state; see wtimer_apc.h */
-} DUETOS_WTIMER_SLOT;
-#define DUETOS_WTIMER_MAX 16
-_Static_assert(DUETOS_WTIMER_MAX <= 256, "wtimer APC data packs the slot index in 8 bits");
-static DUETOS_WTIMER_SLOT g_wtimers[DUETOS_WTIMER_MAX];
-static volatile int g_wtimer_thread_started = 0;
-
-/* Serialises g_wtimers[*] (active/due/period/apc) between SetWaitableTimer,
- * CancelWaitableTimer, the service thread and the APC trampoline. Never held
- * while calling a user completion routine or queueing an APC. */
-static volatile int g_wtimer_lock = 0;
-
-static void wtimer_lock(void)
-{
-    while (__atomic_exchange_n(&g_wtimer_lock, 1, __ATOMIC_ACQUIRE) != 0)
-        syscall_yield();
-}
-
-static void wtimer_unlock(void)
-{
-    __atomic_store_n(&g_wtimer_lock, 0, __ATOMIC_RELEASE);
-}
-
-static int wtimer_find_slot(HANDLE h)
-{
-    for (int i = 0; i < DUETOS_WTIMER_MAX; ++i)
-    {
-        if (g_wtimers[i].event_handle == h)
-            return i;
-    }
-    return -1;
-}
-
-static int wtimer_alloc_slot(HANDLE h)
-{
-    int found = -1;
-    wtimer_lock();
-    for (int i = 0; i < DUETOS_WTIMER_MAX; ++i)
-    {
-        if (g_wtimers[i].event_handle == (HANDLE)0)
-        {
-            g_wtimers[i].event_handle = h;
-            g_wtimers[i].due_ms = 0;
-            g_wtimers[i].period_ms = 0;
-            g_wtimers[i].active = 0;
-            duet_tapc_cancel(&g_wtimers[i].apc); /* keep gen advancing: APCs queued by an old owner stay stale */
-            found = i;
-            break;
-        }
-    }
-    wtimer_unlock();
-    return found;
-}
-
-/* Runs on the SetWaitableTimer caller's thread from the alertable APC drain.
- * data = gen << 8 | slot. A stale gen (re-armed / cancelled) is a no-op. */
-static void wtimer_apc_trampoline(unsigned long long data)
-{
-    const unsigned int slot = (unsigned int)(data & 0xFFu);
-    const unsigned int gen = (unsigned int)(data >> 8);
-    if (slot >= DUETOS_WTIMER_MAX)
-        return;
-    DuetTimerApcRoutine routine = (DuetTimerApcRoutine)0;
-    void* arg = (void*)0;
-    unsigned long long ft = 0;
-    wtimer_lock();
-    const int ok = duet_tapc_take(&g_wtimers[slot].apc, gen, &routine, &arg, &ft);
-    wtimer_unlock();
-    if (ok) /* outside the lock: the routine may re-arm this timer */
-        routine(arg, (unsigned int)(ft & 0xFFFFFFFFu), (unsigned int)(ft >> 32));
-}
-
-static DWORD wtimer_service_thread(void* arg)
-{
-    (void)arg;
-    /* Poll every 10 ms — same cadence as the kernel scheduler tick.
-     * Sub-tick resolution would just spin the CPU without delivering
-     * a finer signal. */
-    for (;;)
-    {
-        for (int i = 0; i < DUETOS_WTIMER_MAX; ++i)
-        {
-            int enqueue = 0;
-            unsigned int gen = 0;
-            unsigned long long owner = 0;
-            wtimer_lock();
-            const ULONGLONG now = GetTickCount64();
-            if (g_wtimers[i].active && now >= g_wtimers[i].due_ms)
-            {
-                SetEvent(g_wtimers[i].event_handle);
-                if (g_wtimers[i].apc.routine != (DuetTimerApcRoutine)0)
-                {
-                    long long ft = 0;
-                    GetSystemTimeAsFileTime(&ft);
-                    if (duet_tapc_fire(&g_wtimers[i].apc, (unsigned long long)ft, &gen))
-                    {
-                        enqueue = 1;
-                        owner = g_wtimers[i].apc.owner_tid;
-                    }
-                }
-                if (g_wtimers[i].period_ms > 0)
-                {
-                    /* Re-arm: bump due_ms by period so a slow service
-                     * pass that misses several intervals catches up
-                     * by firing once at the next quantum rather than
-                     * burst-firing every missed interval. */
-                    g_wtimers[i].due_ms = now + g_wtimers[i].period_ms;
-                }
-                else
-                {
-                    g_wtimers[i].active = 0;
-                }
-            }
-            wtimer_unlock();
-            /* Queue outside the lock. A re-arm in between bumps gen, so the
-             * trampoline drops this APC. */
-            if (enqueue && QueueUserAPC(wtimer_apc_trampoline, (HANDLE)(UINT_PTR)owner,
-                                        ((unsigned long long)gen << 8) | (unsigned long long)i) == 0)
-            {
-                wtimer_lock();
-                duet_tapc_abort(&g_wtimers[i].apc, gen);
-                wtimer_unlock();
-            }
-        }
-        Sleep(10);
-    }
-    return 0;
-}
-
-static void wtimer_ensure_service(void)
-{
-    /* Single-flag race is acceptable: spawning two service threads
-     * by accident still produces correct behaviour (both threads see
-     * the same table); the only cost is one extra thread of memory.
-     * A real CompareAndSwap would be overkill for this case. */
-    if (g_wtimer_thread_started)
-        return;
-    g_wtimer_thread_started = 1;
-    DWORD tid = 0;
-    HANDLE h = CreateThread((void*)0, 0, wtimer_service_thread, (void*)0, 0, &tid);
-    (void)h;
-}
-
-__declspec(dllexport) HANDLE CreateWaitableTimerW(void* sa, BOOL manualReset, const WCHAR_t* name)
-{
-    (void)sa;
-    (void)name;
-    /* Allocate via SYS_EVENT_CREATE = 30 (rdi = bManualReset,
-     * rsi = bInitialState) — caller-chosen reset mode, INITIALLY
-     * UNSIGNALED, flipping signaled when the timer fires. Same
-     * number and arg shape CreateEventW above uses.
-     *
-     * (This called syscall 33 under the name "SYS_HANDLE_CREATE_EVENT",
-     * which does not exist; 33 is SYS_EVENT_WAIT. It therefore waited
-     * on `manualReset` (0 or 1) as if it were an event handle and
-     * returned WAIT_FAILED — and because that is non-zero, the
-     * null-handle bail-out below did not fire, so callers received
-     * (HANDLE)-1 as a "timer" that a later WaitForSingleObject
-     * satisfies immediately instead of at the due time.) */
-    long long h;
-    __asm__ volatile("int $0x80"
-                     : "=a"(h)
-                     : "a"((long long)30),                                      /* SYS_EVENT_CREATE */
-                       "D"((long long)(manualReset ? 1 : 0)), "S"((long long)0) /* initially unsignaled */
-                     : "memory");
-    if (h == 0)
-        return (HANDLE)0;
-    int slot = wtimer_alloc_slot((HANDLE)h);
-    if (slot < 0)
-    {
-        /* Out of slots — return failure. The event is leaked, but
-         * the leak is bounded by DUETOS_WTIMER_MAX failures. */
-        return (HANDLE)0;
-    }
-    return (HANDLE)h;
-}
-
-__declspec(dllexport) HANDLE CreateWaitableTimerA(void* sa, BOOL manualReset, const char* name)
-{
-    (void)name;
-    return CreateWaitableTimerW(sa, manualReset, (const WCHAR_t*)0);
-}
-
-__declspec(dllexport) BOOL SetWaitableTimer(HANDLE t, void* due, long period, void* completion, void* arg, BOOL resume)
-{
-    if (t == (HANDLE)0)
-    {
-        SetLastError(6 /* ERROR_INVALID_HANDLE */);
-        return 0;
-    }
-    if (due == (void*)0)
-    {
-        SetLastError((DWORD)ERROR_INVALID_PARAMETER);
-        return 0;
-    }
-    int slot = wtimer_find_slot(t);
-    if (slot < 0)
-    {
-        SetLastError(6 /* ERROR_INVALID_HANDLE */);
-        return 0;
-    }
-    /* due is a LARGE_INTEGER*: negative => relative 100-ns intervals from
-     * now, positive => absolute UTC FILETIME (100-ns units since 1601). */
-    long long lq = *(long long*)due;
-    unsigned long long delay_ms;
-    if (lq < 0)
-    {
-        delay_ms = (unsigned long long)(-lq) / 10000ULL;
-    }
-    else
-    {
-        long long now_ft = 0;
-        GetSystemTimeAsFileTime(&now_ft);
-        // GAP: an absolute due time is converted once at arm; a later wall-clock change does not move it - revisit with a clock-change notification.
-        delay_ms = (lq > now_ft) ? (unsigned long long)(lq - now_ft) / 10000ULL : 0ULL;
-    }
-    const unsigned long long owner = (unsigned long long)syscall_get_tid();
-    // GAP: a completion routine cannot be armed from a thread whose scheduler TID is in the kernel's thread-handle band (0x400..0x417): QueueUserAPC would resolve it as a handle - revisit with an owner-handle or raw-TID flag on SYS_QUEUE_USER_APC.
-    // GAP: the owner is a raw scheduler TID with no liveness binding: if the arming thread exits while a periodic timer with a routine stays armed and the TID is reused, the service thread queues the trampoline to the new thread, and SYS_QUEUE_USER_APC accepts a raw TID outside the caller's process from a Debug-capability holder, so the kernel32 trampoline VA can be queued into another process (a no-op there only when the same kernel32 image is mapped at that address; the generation check makes it harmless in the same process) - revisit by cancelling the routine on thread exit or carrying an owner thread handle.
-    if (completion != (void*)0 && !duet_tapc_owner_targetable(owner))
-    {
-        SetLastError(50 /* ERROR_NOT_SUPPORTED */);
-        return 0;
-    }
-    wtimer_lock();
-    /* Stop first so the service thread cannot fire the old arm while the
-     * routine is swapped; re-arming cancels any APC the old arm queued. */
-    g_wtimers[slot].active = 0;
-    if (completion != (void*)0)
-        (void)duet_tapc_arm(&g_wtimers[slot].apc, (DuetTimerApcRoutine)completion, arg, owner);
-    else
-        duet_tapc_cancel(&g_wtimers[slot].apc);
-    ResetEvent(t);
-    g_wtimers[slot].due_ms = GetTickCount64() + delay_ms;
-    g_wtimers[slot].period_ms = (period > 0) ? (unsigned long long)period : 0;
-    g_wtimers[slot].active = 1;
-    wtimer_unlock();
-    wtimer_ensure_service();
-    if (resume)
-    {
-        // GAP: no ACPI S3 wake source, fResume never wakes a suspended system - revisit with S3 resume.
-        SetLastError(50 /* ERROR_NOT_SUPPORTED: documented 'succeeds, but no restore' answer */);
-    }
-    return 1;
-}
-
-__declspec(dllexport) BOOL CancelWaitableTimer(HANDLE t)
-{
-    if (t == (HANDLE)0)
-        return 0;
-    int slot = wtimer_find_slot(t);
-    if (slot < 0)
-        return 0;
-    wtimer_lock();
-    g_wtimers[slot].active = 0;
-    duet_tapc_cancel(&g_wtimers[slot].apc); /* also cancels outstanding APCs */
-    wtimer_unlock();
-    return 1;
 }
 
 __declspec(dllexport) BOOL GetExitCodeThread(HANDLE hThread, DWORD* lpExitCode)
@@ -2411,6 +2145,7 @@ __declspec(dllexport) void DeleteProcThreadAttributeList(void* lpAttributeList)
 
 __declspec(dllexport) DWORD SuspendThread(HANDLE hThread)
 {
+    // STUB: the thread goes on running - a real suspend can stop it inside one of this DLL's own locks.
     (void)hThread;
     return 0u;
 }
@@ -2432,63 +2167,6 @@ __declspec(dllexport) BOOL PulseEvent(HANDLE hEvent)
 {
     (void)SetEvent(hEvent);
     return ResetEvent(hEvent);
-}
-
-__declspec(dllexport) BOOL CreateTimerQueueTimer(HANDLE* phNewTimer, HANDLE TimerQueue, void* Callback, void* Parameter,
-                                                 DWORD DueTime, DWORD Period, ULONG Flags)
-{
-    (void)TimerQueue;
-    (void)Callback;
-    (void)Parameter;
-    (void)DueTime;
-    (void)Period;
-    (void)Flags;
-    if (phNewTimer != (HANDLE*)0)
-        *phNewTimer = (HANDLE)0x54515401ULL;
-    return 1;
-}
-
-__declspec(dllexport) BOOL ChangeTimerQueueTimer(HANDLE TimerQueue, HANDLE Timer, ULONG DueTime, ULONG Period)
-{
-    (void)TimerQueue;
-    (void)Timer;
-    (void)DueTime;
-    (void)Period;
-    return 1;
-}
-
-__declspec(dllexport) BOOL DeleteTimerQueueTimer(HANDLE TimerQueue, HANDLE Timer, HANDLE CompletionEvent)
-{
-    (void)TimerQueue;
-    (void)Timer;
-    (void)CompletionEvent;
-    return 1;
-}
-
-__declspec(dllexport) BOOL RegisterWaitForSingleObject(HANDLE* phNewWaitObject, HANDLE hObject, void* Callback,
-                                                       void* Context, ULONG dwMilliseconds, ULONG dwFlags)
-{
-    (void)hObject;
-    (void)Callback;
-    (void)Context;
-    (void)dwMilliseconds;
-    (void)dwFlags;
-    if (phNewWaitObject != (HANDLE*)0)
-        *phNewWaitObject = (HANDLE)0x57414901ULL;
-    return 1;
-}
-
-__declspec(dllexport) BOOL UnregisterWait(HANDLE WaitHandle)
-{
-    (void)WaitHandle;
-    return 1;
-}
-
-__declspec(dllexport) BOOL UnregisterWaitEx(HANDLE WaitHandle, HANDLE CompletionEvent)
-{
-    (void)WaitHandle;
-    (void)CompletionEvent;
-    return 1;
 }
 
 /* SignalObjectAndWait -- SYS_WIN32_EXT_OP op 10 (SignalAndWait) does
@@ -2647,13 +2325,6 @@ __declspec(dllexport) HANDLE CreateSemaphoreExW(void* lpSemaphoreAttributes, LON
     (void)dwFlags;
     (void)dwDesiredAccess;
     return CreateSemaphoreW(lpSemaphoreAttributes, lInitialCount, lMaximumCount, lpName);
-}
-
-__declspec(dllexport) HANDLE CreateWaitableTimerExW(void* lpTimerAttributes, const WCHAR_t* lpTimerName, DWORD dwFlags,
-                                                    DWORD dwDesiredAccess)
-{
-    (void)dwDesiredAccess;
-    return CreateWaitableTimerW(lpTimerAttributes, (dwFlags & 1u) ? 1 : 0, lpTimerName);
 }
 
 __declspec(dllexport) void GetSystemTime(void* lpSystemTime)

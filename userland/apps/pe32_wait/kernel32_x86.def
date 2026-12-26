@@ -39,3 +39,7 @@ EXPORTS
     GetFileType@4
     ReadFile@20
     WriteFile@20
+    GetCurrentThread@0
+    GetCurrentThreadId@0
+    GetThreadId@4
+    ResumeThread@4

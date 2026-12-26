@@ -157,7 +157,6 @@
 -GetThreadDescription
 -GetThreadErrorMode
 -GetThreadIOPendingFlag
--GetThreadId
 -GetThreadIdealProcessorEx
 -GetThreadLocale
 -GetThreadPriorityBoost

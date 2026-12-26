@@ -97,3 +97,8 @@ static long long k32_io_sys_thread_open(unsigned int tid)
 #define __stdcall
 #define asm __asm__
 #include "../../userland/libs/kernel32/kernel32_io.c"
+
+void kernel32_timer_closed(HANDLE h)
+{
+    (void)h;
+}

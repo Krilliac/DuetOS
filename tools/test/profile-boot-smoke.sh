@@ -628,7 +628,17 @@ case "${PROFILE}" in
             "[thread3_smoke] local context round-trip= PASS"
             "[thread3_smoke] foreign close/reuse      = PASS"
             "[thread3_smoke] exited context quiescent= PASS"
+            "[thread3_smoke] thread id is the thread's own = PASS"
+            "[thread3_smoke] suspended thread does not run = PASS"
+            "[thread3_smoke] ResumeThread starts it = PASS"
             "[ring3-thread3-smoke] PASS"
+            'pe spawn name="ring3-asyn-smoke"'
+            "[asyn_smoke] 100 timers in turn = PASS"
+            "[asyn_smoke] queue timer calls back = PASS"
+            "[asyn_smoke] periodic until deleted = PASS"
+            "[asyn_smoke] registered wait calls back = PASS"
+            "[asyn_smoke] registered wait times out = PASS"
+            "[ring3-asyn-smoke] PASS"
             'pe spawn name="ring3-wait-smoke"'
             "[wait_smoke] infinite-wait-uses-no-cpu = PASS"
             "[ring3-wait-smoke] PASS"
@@ -636,6 +646,9 @@ case "${PROFILE}" in
             "[pe32_wait] any-second-handle = PASS"
             "[pe32_wait] startup-exports = PASS"
             "[pe32_wait] pipe-short-read = PASS"
+            "[pe32_wait] thread id is the thread's own = PASS"
+            "[pe32_wait] suspended thread does not run = PASS"
+            "[pe32_wait] ResumeThread starts it = PASS"
             "[ring3-pe32-wait] PASS"
             'pe spawn name="ring3-pipe-smoke"'
             "[pipe_smoke] ReadFile(partial)  = PASS"

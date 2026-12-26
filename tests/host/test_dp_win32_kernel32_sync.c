@@ -86,6 +86,22 @@ __attribute__((unused)) static long long k32_sync_sys_thread_resume(unsigned lon
     return g_resume_result;
 }
 
+static unsigned long long g_thread_stack_arg = 0;
+static unsigned long long g_thread_id_handle = 0;
+static long long g_thread_create_result = 0x403;
+static long long g_thread_id_result = 77;
+
+__attribute__((unused)) static long long k32_sync_sys_thread_create(void* entry, void* param, unsigned long long stack,
+                                                                    long long real_start, long long real_start_magic)
+{
+    (void)entry;
+    (void)param;
+    (void)real_start;
+    (void)real_start_magic;
+    g_thread_stack_arg = stack;
+    return g_thread_create_result;
+}
+
 #define __declspec(x)
 #define __stdcall
 #define asm __asm__
@@ -126,6 +142,11 @@ void Sleep(DWORD ms)
 long long kernel32_pipe_ext_op(unsigned long long op, unsigned long long a, unsigned long long b)
 {
     (void)b;
+    if (op == 22u /* kWin32ExtThreadIdOfHandle */)
+    {
+        g_thread_id_handle = a;
+        return g_thread_id_result;
+    }
     W2A_EXPECT(op == 9u); /* kWin32ExtThreadAlive */
     return (long long)a != g_dead_tid;
 }
@@ -390,6 +411,44 @@ static void test_resume_spawned_thread(void)
     W2A_EXPECT(g_w2a_last_error == 5u /* ERROR_ACCESS_DENIED */);
 }
 
+static DWORD thread_body(void* arg)
+{
+    (void)arg;
+    return 0u;
+}
+
+/* lpThreadId is the identifier that the thread itself sees, not the handle, and
+ * CREATE_SUSPENDED reaches the kernel as bit 31 of the stack size. */
+static void test_create_thread_id_and_suspended(void)
+{
+    DWORD tid = 1u;
+    W2A_EXPECT(CreateThread((void*)0, 0u, thread_body, (void*)0, 0u, &tid) == (HANDLE)0x403);
+    W2A_EXPECT(tid == 77u && g_thread_id_handle == 0x403u && g_thread_stack_arg == 0u);
+
+    W2A_EXPECT(CreateThread((void*)0, 0x20000u, thread_body, (void*)0, 4u /* CREATE_SUSPENDED */, &tid) != (HANDLE)0);
+    W2A_EXPECT(g_thread_stack_arg == 0x80020000u);
+
+    /* A huge stack size is only a size, on either side of 32 bits. */
+    W2A_EXPECT(CreateThread((void*)0, 0x80000000u, thread_body, (void*)0, 0u, (DWORD*)0) != (HANDLE)0);
+    W2A_EXPECT(g_thread_stack_arg == 0x400000u);
+    W2A_EXPECT(CreateThread((void*)0, 0x100000000ULL, thread_body, (void*)0, 4u, (DWORD*)0) != (HANDLE)0);
+    W2A_EXPECT(g_thread_stack_arg == 0x80400000u);
+
+    g_thread_create_result = -1;
+    W2A_EXPECT(CreateThread((void*)0, 0u, thread_body, (void*)0, 0u, &tid) == (HANDLE)0 && tid == 0u);
+    g_thread_create_result = 0x403;
+
+    /* A suspended thread of this process is resumed by the kernel too. */
+    g_resume_calls = 0;
+    g_resume_result = 1;
+    W2A_EXPECT(ResumeThread((HANDLE)0x403ULL) == 1u);
+    W2A_EXPECT(g_resume_calls == 1 && g_resume_handle == 0x403ULL);
+    g_resume_result = -1;
+    g_thread_id_result = 0;
+    W2A_EXPECT(ResumeThread((HANDLE)0x55ULL) == 0xFFFFFFFFu && g_w2a_last_error == 6u /* ERROR_INVALID_HANDLE */);
+    g_thread_id_result = 77;
+}
+
 static int g_init_calls = 0;
 static int g_init_result = 0;
 static char g_init_value;
@@ -582,6 +641,7 @@ int main(void)
     test_wait_on_process_handle();
     test_wait_multiple_failure_sets_last_error();
     test_resume_spawned_thread();
+    test_create_thread_id_and_suspended();
     test_named_denied_never_falls_back_to_unnamed();
     test_no_local_named_cache_and_strict_wide_names();
     test_create_reports_existing_object();

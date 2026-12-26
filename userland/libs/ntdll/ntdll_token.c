@@ -1,3 +1,4 @@
+#include "../common/duet_thread_create.h"
 #include "ntdll_internal.h"
 #include "ntdll_file_name.h"
 
@@ -1462,10 +1463,9 @@ __declspec(dllexport) NTSTATUS ZwQueryFullAttributesFile(void* ObjectAttributes,
  * v0 honours ProcessHandle == NtCurrentProcess() (-1) only —
  * cross-process thread injection (the substrate of process
  * hollowing's kick-off path) needs cross-AS handle plumbing
- * we don't have on the SYS_THREAD_CREATE side yet. CreateFlags
- * other than 0 (no CREATE_SUSPENDED yet — needs an extra
- * arg to SchedCreateUser to start the task pre-suspended)
- * return NOT_IMPLEMENTED.
+ * we don't have on the SYS_THREAD_CREATE side yet. Of the
+ * CreateFlags only THREAD_CREATE_FLAGS_CREATE_SUSPENDED (1) is
+ * known; any other returns NOT_IMPLEMENTED.
  * ------------------------------------------------------------------ */
 __declspec(dllexport) NTSTATUS NtCreateThreadEx(HANDLE* ThreadHandle, ULONG DesiredAccess, void* ObjectAttributes,
                                                 HANDLE hProcess, void* StartRoutine, void* Argument, ULONG CreateFlags,
@@ -1478,7 +1478,7 @@ __declspec(dllexport) NTSTATUS NtCreateThreadEx(HANDLE* ThreadHandle, ULONG Desi
     (void)AttributeList;
     if (hProcess != (HANDLE)-1)
         return NTSTATUS_NOT_IMPLEMENTED;
-    if (CreateFlags != 0)
+    if ((CreateFlags & ~1u) != 0)
         return NTSTATUS_NOT_IMPLEMENTED;
     const SIZE_T requested_stack = (MaximumStackSize != 0) ? MaximumStackSize : StackSize;
     long long handle;
@@ -1486,7 +1486,7 @@ __declspec(dllexport) NTSTATUS NtCreateThreadEx(HANDLE* ThreadHandle, ULONG Desi
     __asm__ volatile("int $0x80"
                      : "=a"(handle)
                      : "a"((long long)45), "D"((long long)StartRoutine), "S"((long long)Argument),
-                       "d"((long long)requested_stack)
+                       "d"((long long)DuetThreadSizeArg(requested_stack, (CreateFlags & 1u) != 0))
                      : "memory");
     if (handle < 0)
         return NTSTATUS_NO_MEMORY;
