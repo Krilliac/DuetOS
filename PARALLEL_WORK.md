@@ -906,3 +906,11 @@ Auto-managed by tools/parallel/claim.sh and release.sh — do not edit by hand.
 - **Description**: Make line delivery and FAT32 persistence SMP-safe with a bounded MPMC handoff
 - **Claimed**: 2026-09-21T00:02:44Z
 - **Status**: COMPLETED @ 2026-09-22T02:28:06Z
+
+### [ACTIVE] desktop-1226-narrator
+- **Session**: `codex-duetos-desktop-1226`
+- **Branch**: `codex/desktop-1226-narrator`
+- **Files**: `kernel/apps/settings.cpp,kernel/apps/settings_display.cpp,kernel/apps/settings.h,tests/host/test_lg_apps_settings_keys.cpp,wiki/subsystems/AppWidgets.md`
+- **Description**: DuetOS desktop follow-up narrator
+- **Claimed**: 2026-12-26T07:39:19Z
+- **Status**: IN PROGRESS
