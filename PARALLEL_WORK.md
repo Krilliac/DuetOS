@@ -907,10 +907,10 @@ Auto-managed by tools/parallel/claim.sh and release.sh — do not edit by hand.
 - **Claimed**: 2026-09-21T00:02:44Z
 - **Status**: COMPLETED @ 2026-09-22T02:28:06Z
 
-### [ACTIVE] desktop-1226-roadmap
+### [DONE] desktop-1226-roadmap
 - **Session**: `codex-duetos-desktop-verify-1226`
 - **Branch**: `codex/desktop-1226-verify`
 - **Files**: `wiki/reference/Roadmap.md`
 - **Description**: Reconcile completed desktop fixes in the combined candidate roadmap
 - **Claimed**: 2026-12-26T09:53:03Z
-- **Status**: IN PROGRESS
+- **Status**: COMPLETED @ 2026-12-26T09:53:33Z
