@@ -18,14 +18,14 @@ USAGE
     python tools/test/run-contract-tests.py --jsonl out.jsonl
 
 EXIT CODES
-    0  every selected test passed
+    0  every selected test passed or skipped
     1  at least one test failed or timed out
 
 NOTES
     Tests run side by side (--jobs, default: one per processor, at most 8). A
-    test that does not pass next to others runs again alone and that verdict
-    counts; a NOTE line names it, because needing to be alone is a finding
-    about the test. A test selected on its own, or run with --jobs 1, gets no
+    test that fails next to others runs again alone and that verdict counts
+    unless the retry skips; a NOTE line names it, because needing to be alone
+    is a finding about the test. A test selected on its own, or run with --jobs 1, gets no
     second run. WALL is the time the run took, SUM the time of all tests.
 
     The default per-test timeout is deliberately generous:
@@ -77,10 +77,14 @@ def run_one(test: Path, timeout: int) -> dict:
             "tail": f"exceeded {timeout}s",
         }
 
-    output = (completed.stdout + completed.stderr).strip()
+    output = "\n".join(stream.strip() for stream in (completed.stdout, completed.stderr) if stream.strip())
+    status = "PASS" if completed.returncode == 0 else "FAIL"
+    lines = [line.strip() for line in output.splitlines() if line.strip()]
+    if completed.returncode == 0 and lines and all(line.startswith("SKIP:") for line in lines):
+        status = "SKIP"
     return {
         "test": test.name,
-        "status": "PASS" if completed.returncode == 0 else "FAIL",
+        "status": status,
         "returncode": completed.returncode,
         "seconds": round(time.monotonic() - started, 1),
         "tail": "\n".join(output.splitlines()[-8:]),
@@ -94,9 +98,14 @@ def run_all(tests: list[Path], timeout: int, jobs: int) -> list[dict]:
     with ThreadPoolExecutor(jobs) as pool:
         results = list(pool.map(lambda test: run_one(test, timeout), tests))
     for i, first in enumerate(results):  # nothing else runs any more
-        if first["status"] == "PASS":
+        if first["status"] in ("PASS", "SKIP"):
             continue
-        results[i] = run_one(tests[i], timeout)
+        retry = run_one(tests[i], timeout)
+        if retry["status"] == "SKIP":
+            print(f"NOTE: {first['test']} skipped its retry alone; keeping "
+                  f"{first['status']} rc={first['returncode']}; retry output:\n{retry['tail']}\n")
+            continue
+        results[i] = retry
         if results[i]["status"] == "PASS":
             print(f"NOTE: {first['test']} failed next to other tests and passed alone; "
                   f"{first['status']} rc={first['returncode']}, output:\n{first['tail']}\n")
@@ -129,14 +138,17 @@ def main() -> int:
             for result in results:
                 handle.write(json.dumps(result) + "\n")
 
-    bad = [r for r in results if r["status"] != "PASS"]
+    bad = [r for r in results if r["status"] in ("FAIL", "TIMEOUT")]
     total_seconds = round(sum(r["seconds"] for r in results), 1)
-    print(f"TOTAL={len(results)} PASS={len(results) - len(bad)} "
+    print(f"TOTAL={len(results)} PASS={sum(1 for r in results if r['status'] == 'PASS')} "
           f"FAIL={sum(1 for r in bad if r['status'] == 'FAIL')} "
           f"TIMEOUT={sum(1 for r in bad if r['status'] == 'TIMEOUT')} "
+          f"SKIP={sum(1 for r in results if r['status'] == 'SKIP')} "
           f"WALL={wall_seconds}s SUM={total_seconds}s JOBS={args.jobs}")
 
-    for result in bad:
+    for result in results:
+        if result["status"] == "PASS":
+            continue
         print(f"\n### {result['status']} rc={result['returncode']} "
               f"{result['test']} ({result['seconds']}s)\n{result['tail']}")
 

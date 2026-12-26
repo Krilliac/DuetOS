@@ -32,6 +32,14 @@ python3 tools/test/run-contract-tests.py
 these tests. Tests live in `tests/host/`. Each test file builds into a small executable
 that links against the units under test as object libraries.
 
+The Python contract runner reports `PASS`, `FAIL`, `TIMEOUT`, and `SKIP`
+separately in its summary and JSONL output. An exit-zero test whose entire
+nonempty output consists of `SKIP:` lines is skipped, with the reason retained
+in the output. Tests that report a skipped subcase alongside other output
+retain their normal exit-code verdict. A selection containing only skipped
+tests exits zero and reports `PASS=0`. A skipped retry cannot erase an earlier
+failure or timeout.
+
 ## Boot Smoke
 
 The QEMU smoke gate is the canonical "did it run?" test. See

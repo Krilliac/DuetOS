@@ -116,6 +116,80 @@ class RunnerTest(unittest.TestCase):
         self.assertGreaterEqual(float(times[2]), 6.0)
         self.assertLess(float(times[1]), float(times[2]) * 0.8)
 
+    def test_only_whole_test_skip_output_is_a_skip(self) -> None:
+        self.fake("skipped", "print('SKIP: needs a POSIX bash')\n")
+        self.fake("embedded", "print('fixture says SKIP: optional case')\n")
+        self.fake("partial", "print('SKIP: optional case')\nprint('remaining checks PASS')\n")
+        self.fake("failed", "import sys\nprint('SKIP: unavailable')\nsys.exit(2)\n")
+        for jobs in ("1", "4"):
+            with self.subTest(jobs=jobs):
+                code, out, rows = self.run_all("--jobs", jobs)
+                self.assertEqual(code, 1, out)
+                self.assertEqual(rows["test-skipped.py"]["status"], "SKIP")
+                self.assertEqual(rows["test-skipped.py"]["returncode"], 0)
+                self.assertEqual(rows["test-skipped.py"]["tail"], "SKIP: needs a POSIX bash")
+                self.assertEqual(rows["test-embedded.py"]["status"], "PASS")
+                self.assertEqual(rows["test-partial.py"]["status"], "PASS")
+                self.assertEqual(rows["test-failed.py"]["status"], "FAIL")
+                self.assertRegex(out, r"(?m)^TOTAL=4 PASS=2 FAIL=1 TIMEOUT=0 SKIP=1 ")
+                self.assertIn("### SKIP rc=0 test-skipped.py", out)
+                self.assertIn("needs a POSIX bash", out)
+
+    def test_all_skipped_selection_succeeds_with_zero_passes(self) -> None:
+        self.fake("skip-a", "print('SKIP: unavailable tool')\n")
+        self.fake("skip-b", "print('SKIP: unavailable host')\n")
+        for jobs in ("1", "4"):
+            with self.subTest(jobs=jobs):
+                code, out, rows = self.run_all("--jobs", jobs)
+                self.assertEqual(code, 0, out)
+                self.assertRegex(out, r"(?m)^TOTAL=2 PASS=0 FAIL=0 TIMEOUT=0 SKIP=2 ")
+                self.assertEqual({row["status"] for row in rows.values()}, {"SKIP"})
+
+    def test_skip_detection_preserves_output_stream_boundaries(self) -> None:
+        self.fake("stdout-skip", "import sys\nsys.stdout.write('SKIP: unavailable environment')\n"
+                  "sys.stderr.write('ordinary diagnostic')\n")
+        self.fake("stderr-skip", "import sys\nsys.stdout.write('ordinary diagnostic')\n"
+                  "sys.stderr.write('SKIP: unavailable environment')\n")
+        self.fake("both-skip", "import sys\nsys.stdout.write('SKIP: unavailable environment')\n"
+                  "sys.stderr.write('SKIP: unavailable tool')\n")
+        for jobs in ("1", "4"):
+            with self.subTest(jobs=jobs):
+                code, out, rows = self.run_all("--jobs", jobs)
+                self.assertEqual(code, 0, out)
+                self.assertEqual(rows["test-stdout-skip.py"]["status"], "PASS")
+                self.assertEqual(rows["test-stderr-skip.py"]["status"], "PASS")
+                self.assertEqual(rows["test-both-skip.py"]["status"], "SKIP")
+                self.assertEqual(rows["test-both-skip.py"]["tail"],
+                                 "SKIP: unavailable environment\nSKIP: unavailable tool")
+                self.assertRegex(out, r"(?m)^TOTAL=3 PASS=2 FAIL=0 TIMEOUT=0 SKIP=1 ")
+
+    def test_a_skipped_test_is_not_retried(self) -> None:
+        self.fake("good", "print('PASS')\n")
+        self.fake("skipped", "import pathlib\np = pathlib.Path(__file__).with_suffix('.count')\n"
+                  "p.write_text(p.read_text() + 'x' if p.exists() else 'x')\n"
+                  "print('SKIP: unavailable environment')\n")
+        code, out, rows = self.run_all("--jobs", "4")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(rows["test-skipped.py"]["status"], "SKIP")
+        self.assertEqual((self.dir / "test-skipped.count").read_text(), "x")
+
+    def test_a_skipped_retry_preserves_the_initial_failure(self) -> None:
+        for initial_status in ("FAIL", "TIMEOUT"):
+            with self.subTest(initial_status=initial_status):
+                marker = self.dir / "retry-marker"
+                marker.unlink(missing_ok=True)
+                self.fake("good", "print('PASS')\n")
+                first = "print('initial failure')\nsys.exit(7)" if initial_status == "FAIL" else "time.sleep(60)"
+                self.fake("retry", "import pathlib, sys, time\n"
+                          "mark = pathlib.Path(__file__).parent / 'retry-marker'\n"
+                          "if mark.exists():\n    print('SKIP: retry environment unavailable')\n    sys.exit(0)\n"
+                          "mark.touch()\n" + first + "\n")
+                code, out, rows = self.run_all("--jobs", "4", "--timeout", "1")
+                self.assertEqual(code, 1, out)
+                self.assertEqual(rows["test-retry.py"]["status"], initial_status)
+                self.assertIn("retry environment unavailable", out)
+                self.assertEqual(rows["test-retry.py"]["returncode"], 7 if initial_status == "FAIL" else None)
+
 
 if __name__ == "__main__":
     sys.exit(unittest.main())

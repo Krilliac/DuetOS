@@ -531,19 +531,13 @@ call sites remain in `kernel/`).
   + DXGI swap-chain present into compositor windows landed; the
   software back end remains for WARP/SOFTWARE + fallback.)
 
-### DXGI swap chain — size 0 takes the window's
+### DXGI output geometry
 
-- **Problem:** `Width` or `Height` 0 in a swap chain description means "the
-  size of the window". `swap_chain_alloc` (`dxgi.c`) and `d3d11_swap_alloc`
-  (`d3d11.c`) make it 640x480, so the program draws into a corner. DXGI also
-  writes the size it took into the description, and the output rectangle and
-  mode list are fixed at 1280x720.
-- **Approach:** one helper in `dx_shared.h` that asks `dx_win_get_rect`, as
-  `d3d11sc_ResizeBuffers` does, with 640x480 only without a window; the output
-  description and mode list from the real screen size.
-- **Test first:** `dx_win_get_rect` returns 1280x800; a 0x0 swap chain through
-  each DLL reports 1280x800. The wave 16, 24 and 25 host tests replace
-  `dx_shared.h` with their own copy, which needs the helper too.
+- **Residual:** the output rectangle and mode list are fixed at 1280x720.
+  Read the real screen size for output descriptions and mode enumeration.
+- Swap-chain creation now resolves each zero dimension from the window's
+  client rectangle in DXGI and D3D11. Explicit dimensions are preserved;
+  unavailable dimensions use the existing 640x480 fallback.
 
 ### D3D11 / DXGI atomic reference counts
 

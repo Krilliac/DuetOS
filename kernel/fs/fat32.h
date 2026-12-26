@@ -597,8 +597,8 @@ enum class Fat32CreateStatus : u8
 };
 
 /// open(O_CREAT): create the empty file `path` unless the name is taken.
-/// The check, the create and the read-back of the new entry (`out`, set on
-/// Created only) are one Fat32VolumeGuard hold, so of two racing creators
+/// The check, the create and the read-back of the entry (`out`, set on
+/// Created or Exists) are one Fat32VolumeGuard hold, so of two racing creators
 /// exactly one gets Created. Task context; may sleep.
 Fat32CreateStatus Fat32CreateEmptyAtPath(const Volume* v, const char* path, DirEntry* out);
 /// Files only: a directory is refused, empty or not (Fat32RmdirAtPath).

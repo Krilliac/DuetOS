@@ -51,16 +51,67 @@ static void dx_bb_destroy(DxBackBuffer* bb)
     free(bb);
 }
 
+/* Client geometry supplied by the host; no kernel syscall runs. */
+static DxRect g_client_rect = {0, 0, 1280, 800};
+static int g_rect_available = 1;
+static int host_window_rect(HWND hwnd, DxRect* out)
+{
+    (void)hwnd;
+    if (!g_rect_available)
+        return 0;
+    *out = g_client_rect;
+    return 1;
+}
+
+#define dx_win_get_rect host_window_rect
 #define __declspec(x)
 #include "../../userland/libs/dxgi/dxgi.c"
 #undef __declspec
+#undef dx_win_get_rect
 
 /* IDXGISurface: {cafcb56c-6ac3-4889-bf47-9e23bbd260ec} */
 static const DxGuid kIID_TestDxgiSurface = {
     0xcafcb56c, 0x6ac3, 0x4889, {0xbf, 0x47, 0x9e, 0x23, 0xbb, 0xd2, 0x60, 0xec}};
 
+static void check_window_sized_creation(void)
+{
+    const UINT cases[][4] = {{0, 0, 1280, 800}, {320, 0, 320, 800}, {0, 200, 1280, 200}, {320, 200, 320, 200}};
+    for (unsigned i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i)
+    {
+        IDXGISwapChainImpl* sc = swap_chain_alloc((HWND)(size_t)0x1234, cases[i][0], cases[i][1]);
+        W2A_EXPECT(sc != NULL);
+        if (!sc)
+            continue;
+        unsigned char description[72];
+        W2A_EXPECT(sc_GetDesc(sc, description) == DX_S_OK);
+        UINT dimensions[2];
+        memcpy(dimensions, description, sizeof(dimensions));
+        W2A_EXPECT(dimensions[0] == cases[i][2]);
+        W2A_EXPECT(dimensions[1] == cases[i][3]);
+        W2A_EXPECT(sc_Release(sc) == 0);
+    }
+    g_rect_available = 0;
+    IDXGISwapChainImpl* fallback = swap_chain_alloc((HWND)(size_t)0x1234, 0, 0);
+    W2A_EXPECT(fallback && fallback->bb->width == 640 && fallback->bb->height == 480);
+    if (fallback)
+        sc_Release(fallback);
+    g_rect_available = 1;
+    g_client_rect.right = 0;
+    IDXGISwapChainImpl* partial = swap_chain_alloc((HWND)(size_t)0x1234, 0, 0);
+    W2A_EXPECT(partial && partial->bb->width == 640 && partial->bb->height == 800);
+    if (partial)
+        sc_Release(partial);
+    g_client_rect.right = 1280;
+    IDXGISwapChainImpl* offscreen = swap_chain_alloc(NULL, 0, 200);
+    W2A_EXPECT(offscreen && offscreen->bb->width == 640 && offscreen->bb->height == 200);
+    if (offscreen)
+        sc_Release(offscreen);
+    W2A_EXPECT(g_bb_live == 0);
+}
+
 int main(void)
 {
+    check_window_sized_creation();
     IDXGISwapChainImpl* sc = (IDXGISwapChainImpl*)calloc(1, sizeof(*sc));
     sc->refcount = 1;
     sc->bb = dx_bb_create((HWND)(size_t)0x1234, 64, 32);

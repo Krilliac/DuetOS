@@ -56,9 +56,23 @@ static void dx_bb_destroy(DxBackBuffer* bb)
     free(bb);
 }
 
+/* Client geometry supplied by the host; no kernel syscall runs. */
+static DxRect g_client_rect = {0, 0, 1280, 800};
+static int g_rect_available = 1;
+static int host_window_rect(HWND hwnd, DxRect* out)
+{
+    (void)hwnd;
+    if (!g_rect_available)
+        return 0;
+    *out = g_client_rect;
+    return 1;
+}
+
+#define dx_win_get_rect host_window_rect
 #define __declspec(x)
 #include "../../userland/libs/d3d11/d3d11.c"
 #undef __declspec
+#undef dx_win_get_rect
 
 /* A stand-in for dxgi.dll's bridge COM object: counts AddRef / Release. */
 static ULONG g_fake_refs = 0;
@@ -139,8 +153,46 @@ static void check_swapchain_resize(void)
     W2A_EXPECT(g_bb_live == 0);
 }
 
+static void check_window_sized_creation(void)
+{
+    g_d3d11_vk_allowed = 0;
+    const UINT cases[][4] = {{0, 0, 1280, 800}, {320, 0, 320, 800}, {0, 200, 1280, 200}, {320, 200, 320, 200}};
+    for (unsigned i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i)
+    {
+        D3D11SwapChainImpl* sc = d3d11_swap_alloc((HWND)(size_t)0x1234, cases[i][0], cases[i][1]);
+        W2A_EXPECT(sc != NULL);
+        if (!sc)
+            continue;
+        unsigned char description[72];
+        W2A_EXPECT(d3d11sc_GetDesc(sc, description) == DX_S_OK);
+        UINT dimensions[2];
+        memcpy(dimensions, description, sizeof(dimensions));
+        W2A_EXPECT(dimensions[0] == cases[i][2]);
+        W2A_EXPECT(dimensions[1] == cases[i][3]);
+        W2A_EXPECT(d3d11sc_Release(sc) == 0);
+    }
+    g_rect_available = 0;
+    D3D11SwapChainImpl* fallback = d3d11_swap_alloc((HWND)(size_t)0x1234, 0, 0);
+    W2A_EXPECT(fallback && fallback->bb->width == 640 && fallback->bb->height == 480);
+    if (fallback)
+        d3d11sc_Release(fallback);
+    g_rect_available = 1;
+    g_client_rect.right = 0;
+    D3D11SwapChainImpl* partial = d3d11_swap_alloc((HWND)(size_t)0x1234, 0, 0);
+    W2A_EXPECT(partial && partial->bb->width == 640 && partial->bb->height == 800);
+    if (partial)
+        d3d11sc_Release(partial);
+    g_client_rect.right = 1280;
+    D3D11SwapChainImpl* offscreen = d3d11_swap_alloc(NULL, 0, 200);
+    W2A_EXPECT(offscreen && offscreen->bb->width == 640 && offscreen->bb->height == 200);
+    if (offscreen)
+        d3d11sc_Release(offscreen);
+    W2A_EXPECT(g_bb_live == 0);
+}
+
 int main(void)
 {
+    check_window_sized_creation();
     check_bridge_views();
     check_swapchain_resize();
     return w2a_finish("w3eg4_d3d11_lifetime");
