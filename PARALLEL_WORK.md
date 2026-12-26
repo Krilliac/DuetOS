@@ -906,3 +906,11 @@ Auto-managed by tools/parallel/claim.sh and release.sh — do not edit by hand.
 - **Description**: Make line delivery and FAT32 persistence SMP-safe with a bounded MPMC handoff
 - **Claimed**: 2026-09-21T00:02:44Z
 - **Status**: COMPLETED @ 2026-09-22T02:28:06Z
+
+### [ACTIVE] top3-1226-runtime-verify
+- **Session**: `codex-duetos-top3-1226`
+- **Branch**: `codex/top3-1226-verify`
+- **Files**: `kernel/proc/ring3_smoke.cpp,tools/test/profile-boot-smoke.sh`
+- **Description**: Verification branch only: run the swap-chain sizing PE in QEMU CI
+- **Claimed**: 2026-12-26T06:19:51Z
+- **Status**: IN PROGRESS
