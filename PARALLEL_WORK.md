@@ -914,3 +914,11 @@ Auto-managed by tools/parallel/claim.sh and release.sh — do not edit by hand.
 - **Description**: DuetOS top-three fix tee
 - **Claimed**: 2026-12-26T06:18:14Z
 - **Status**: IN PROGRESS
+
+### [ACTIVE] top3-1226-tee-api-doc
+- **Session**: `codex-duetos-top3-1226`
+- **Branch**: `codex/top3-1226-tee`
+- **Files**: `kernel/fs/fat32.h`
+- **Description**: Document the existing DirEntry output on exclusive-create Exists
+- **Claimed**: 2026-12-26T06:22:07Z
+- **Status**: IN PROGRESS
