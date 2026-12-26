@@ -15,6 +15,7 @@
 // settings.cpp, and the Keyboard panel's real key handler from
 // settings_keyboard.cpp, by tests/host/CMakeLists.txt.
 
+#include "accessibility/speech_output.h"
 #include "apps/settings.h"
 #include "drivers/input/ps2kbd.h"
 #include "drivers/video/notify.h"
@@ -58,6 +59,29 @@ namespace duetos::drivers::video
 {
 void NotifyShow(const char*) {}
 } // namespace duetos::drivers::video
+
+// Only the engine is substituted. Preserve its clamps, including the upper
+// clamp that would turn an unsigned volume underflow into full volume.
+namespace duetos::accessibility::speech
+{
+static u32 rate = 100U, volume = 50U;
+u32 SpeechRate()
+{
+    return rate;
+}
+void SpeechSetRate(u32 pct)
+{
+    rate = pct < kSpeechRateMinPct ? kSpeechRateMinPct : (pct > kSpeechRateMaxPct ? kSpeechRateMaxPct : pct);
+}
+u32 SpeechVolume()
+{
+    return volume;
+}
+void SpeechSetVolume(u32 pct)
+{
+    volume = pct > 100U ? 100U : pct;
+}
+} // namespace duetos::accessibility::speech
 
 namespace duetos::apps::settings
 {
@@ -262,6 +286,46 @@ void TestUnclaimedDigitsStillSwitch()
     EXPECT_TRUE(g_active_panel == Panel::Sound);
 }
 
+void TestNarratorStepsOnDisplay()
+{
+    using namespace duetos::accessibility::speech;
+    ResetAll();
+    SettingsRegisterPanel(Panel::Display, nullptr, [](char c) { return StepNarrator(c) != NarratorSetting::None; });
+    EXPECT_TRUE(SettingsFeedChar('1'));
+    SpeechSetRate(100U);
+    SpeechSetVolume(50U);
+    EXPECT_TRUE(SettingsFeedChar('D'));
+    EXPECT_EQ(SpeechRate(), 90U);
+    EXPECT_EQ(SpeechVolume(), 50U);
+    EXPECT_TRUE(SettingsFeedChar('f'));
+    EXPECT_EQ(SpeechRate(), 100U);
+    EXPECT_TRUE(SettingsFeedChar('C'));
+    EXPECT_EQ(SpeechVolume(), 40U);
+    EXPECT_TRUE(SettingsFeedChar('v'));
+    EXPECT_EQ(SpeechVolume(), 50U);
+    // Values can be set to arbitrary percentages from the shell.
+    SpeechSetRate(55U);
+    SpeechSetVolume(3U);
+    EXPECT_TRUE(SettingsFeedChar('d'));
+    EXPECT_TRUE(SettingsFeedChar('c'));
+    EXPECT_TRUE(SettingsFeedChar('c'));
+    EXPECT_EQ(SpeechRate(), kSpeechRateMinPct);
+    EXPECT_EQ(SpeechVolume(), 0U);
+    SpeechSetRate(299U);
+    SpeechSetVolume(97U);
+    EXPECT_TRUE(SettingsFeedChar('F'));
+    EXPECT_TRUE(SettingsFeedChar('V'));
+    EXPECT_EQ(SpeechRate(), kSpeechRateMaxPct);
+    EXPECT_EQ(SpeechVolume(), 100U);
+    for (char c : std::string("lro[]+-mkwbyu,.th012345"))
+        EXPECT_TRUE(StepNarrator(c) == NarratorSetting::None);
+    EXPECT_TRUE(SettingsFeedChar('3'));
+    EXPECT_TRUE(SettingsFeedChar('d'));
+    EXPECT_TRUE(SettingsFeedChar('f'));
+    EXPECT_EQ(g_typematic_sets, 2);
+    EXPECT_EQ(SpeechRate(), kSpeechRateMaxPct);
+}
+
 // Tab is the panel switch no panel can shadow: it steps and wraps.
 void TestTabCyclesPanels()
 {
@@ -322,6 +386,7 @@ int main()
     TestKeyboardLayoutKeysReachable();
     TestMouseDigitKeysReachable();
     TestUnclaimedDigitsStillSwitch();
+    TestNarratorStepsOnDisplay();
     TestTabCyclesPanels();
     TestKKeepsATrialFromEveryPanel();
     return duetos_host_test::finish_main("lg_apps_settings_keys");

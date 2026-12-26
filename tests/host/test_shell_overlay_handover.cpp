@@ -79,6 +79,7 @@ struct FakeWindow
     duetos::u64 owner_pid; // 0 = a kernel app's window
     bool has_role;         // ThemeRoleForWindow knows it
     bool user_minimized;   // the minimize box / taskbar / Ctrl+Alt+Down marked it
+    bool hidden_by_desktop = false;
 };
 std::vector<FakeWindow> g_windows;
 
@@ -236,6 +237,10 @@ u32 WindowPublicHandle(WindowHandle h)
 bool WindowIsVisible(WindowHandle h)
 {
     return h < g_windows.size() && g_windows[h].visible;
+}
+bool WindowHiddenByShowDesktop(WindowHandle h)
+{
+    return h < g_windows.size() && g_windows[h].hidden_by_desktop;
 }
 u64 WindowOwnerPid(WindowHandle h)
 {
@@ -734,6 +739,22 @@ void TestTheQuickLauncherListsOnlyRealWindows()
     ExpectOnlyRealWindows(video::g_launcher);
 }
 
+void TestLauncherFindsWindowsHiddenByShowDesktop()
+{
+    ResetAll();
+    SeedDesktopWindows();
+    g_windows.push_back({"Invoice - Notes", 0x246u, false, 0u, true, false, true});
+    g_windows.push_back({"Travel - Notes", 0x247u, false, 0u, true, false, true});
+    video::QuickLauncherOpenPalette("invoice");
+    EXPECT_TRUE(WindowEntry(video::g_launcher, "Calculator") == nullptr);
+    EXPECT_TRUE(WindowEntry(video::g_launcher, "Travel - Notes") != nullptr);
+    const video::QuickLaunchItem* row = video::g_launcher.MatchedItem(0);
+    EXPECT_TRUE(row != nullptr && row->window_minimized && !row->window_active);
+    const video::QuickLaunchAction picked = LauncherPress(video::kQuickKeyEnter);
+    EXPECT_TRUE(picked.cmd == video::QuickLaunchCommand::FocusWindow);
+    EXPECT_EQ(picked.target, 0x246u);
+}
+
 // ---- folders and files of the main drive ---------------------------------
 
 void PublishDrive(std::initializer_list<std::pair<const char*, bool>> rows)
@@ -847,6 +868,7 @@ int main()
     TestDrivePathsNeverCrowdOutCommands();
     TestTheDuetMenuListsOnlyRealWindows();
     TestTheQuickLauncherListsOnlyRealWindows();
+    TestLauncherFindsWindowsHiddenByShowDesktop();
     TestHandoverResetsTheDuetStartMenu();
     TestHandoverResetsTheQuickLauncher();
     TestHandoverResetsTheAeroStartMenu();

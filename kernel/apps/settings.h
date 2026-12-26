@@ -1,5 +1,6 @@
 #pragma once
 
+#include "accessibility/speech_output.h"
 #include "apps/files_filter.h"
 #include "drivers/video/app_widgets/app_palette.h"
 #include "drivers/video/contrast.h"
@@ -169,6 +170,34 @@ void SettingsSoundInit();
 void SettingsKeyboardInit();
 void SettingsMouseInit();
 void SettingsDateTimeInit();
+
+// Display's buttons and shortcuts use the same ten-point steps. Let the
+// speech engine clamp the bounds, guarding the unsigned subtraction first.
+enum class NarratorSetting : u8
+{
+    None,
+    Rate,
+    Volume,
+};
+
+inline NarratorSetting StepNarrator(char c)
+{
+    using namespace duetos::accessibility::speech;
+    constexpr u32 step = 10U;
+    if (c == 'd' || c == 'D' || c == 'f' || c == 'F')
+    {
+        const u32 rate = SpeechRate();
+        SpeechSetRate((c == 'f' || c == 'F') ? rate + step : rate - step);
+        return NarratorSetting::Rate;
+    }
+    if (c == 'c' || c == 'C' || c == 'v' || c == 'V')
+    {
+        const u32 volume = SpeechVolume();
+        SpeechSetVolume((c == 'v' || c == 'V') ? volume + step : (volume >= step ? volume - step : 0U));
+        return NarratorSetting::Volume;
+    }
+    return NarratorSetting::None;
+}
 
 /// Pass D per-sub-panel self-tests. Each verifies the panel's
 /// AppLabel / AppButton chrome binds + paints without crash and

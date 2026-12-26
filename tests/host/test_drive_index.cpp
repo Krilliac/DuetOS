@@ -248,10 +248,12 @@ void TestCatalogRows()
 // Which hidden windows a catalog offers.
 void TestWhichWindowsAreListed()
 {
-    EXPECT_TRUE(QuickLaunchListsWindow(true, false, false));   // open
-    EXPECT_FALSE(QuickLaunchListsWindow(false, false, false)); // a kernel app nobody opened
-    EXPECT_TRUE(QuickLaunchListsWindow(false, true, false));   // the user minimized it
-    EXPECT_TRUE(QuickLaunchListsWindow(false, false, true));   // a ring-3 program's hidden window
+    EXPECT_TRUE(QuickLaunchListsWindow(true, false, false));          // open
+    EXPECT_FALSE(QuickLaunchListsWindow(false, false, false));        // a kernel app nobody opened
+    EXPECT_TRUE(QuickLaunchListsWindow(false, true, false));          // the user minimized it
+    EXPECT_TRUE(QuickLaunchListsWindow(false, false, true));          // a ring-3 program's hidden window
+    EXPECT_TRUE(QuickLaunchListsWindow(false, false, false, true));   // hidden by Show Desktop
+    EXPECT_FALSE(QuickLaunchListsWindow(false, false, false, false)); // closed or never opened
 }
 
 } // namespace

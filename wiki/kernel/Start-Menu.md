@@ -65,6 +65,10 @@ top), 500 px wide, the same size whether or not a query is typed:
   minimized set) or a ring-3 program owns it (`QuickLaunchListsWindow`).
   The kernel's own app windows are registered hidden at boot, with or
   without a ThemeRole; they are apps in the list above, not windows.
+  The Quick Launcher also lists windows hidden by **Show Desktop**.
+  Choosing one restores and focuses that window by its existing handle.
+  The next Show Desktop toggle restores the remaining windows, skipping
+  any that were explicitly hidden or closed in the meantime.
 - **Keys.** Arrows move (grid, then list, then power section; the list
   scrolls), Tab cycles the three zones, Enter activates, Backspace edits
   (emptying the field returns to the home view), Esc closes. Home / End /

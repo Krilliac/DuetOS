@@ -169,7 +169,8 @@ void QuickLauncherOpen()
         const u32 pub = WindowPublicHandle(h);
         const bool vis = WindowIsVisible(h);
         if (title == nullptr || title[0] == '\0' || pub == 0 ||
-            !QuickLaunchListsWindow(vis, AltTabHudIsMinimized(pub), WindowOwnerPid(h) != 0))
+            !QuickLaunchListsWindow(vis, AltTabHudIsMinimized(pub), WindowOwnerPid(h) != 0,
+                                    WindowHiddenByShowDesktop(h)))
         {
             continue;
         }

@@ -1313,15 +1313,10 @@ constinit WindowHandle g_active_window = kWindowInvalid;
 // engineering at v0 scale.
 constinit DisplayMode g_display_mode = DisplayMode::Desktop;
 
-// Show-Desktop snapshot: bitmask over `kMaxWindows` slots
-// recording which windows were visible at the moment the user
-// last triggered "show desktop". When `g_show_desktop_active` is
-// true, the toggle is in its "windows hidden" state; the next
-// trigger re-shows the marked windows. The snapshot is taken at
-// activation time (not at every redraw) so windows that the user
-// closes WHILE the desktop is shown don't get resurrected when
-// the toggle releases.
-constinit u32 g_show_desktop_mask = 0;
+// Slots still hidden by Show Desktop. An explicit show, hide or close
+// supersedes the snapshot for that slot only, including before slot reuse.
+static_assert(kMaxWindows <= 64);
+constinit u64 g_show_desktop_mask = 0;
 constinit bool g_show_desktop_active = false;
 
 // Desktop fill colour observed on the most recent DesktopCompose
@@ -1994,6 +1989,7 @@ void WindowRaise(WindowHandle h)
     // overlapping panels; the Start menu's role-raise handler
     // expects WindowRaise to be the single "make it visible and
     // active" entry point.
+    g_show_desktop_mask &= ~(1ULL << h);
     g_windows[h].visible = true;
     g_windows[h].no_focus_fallback = false;
     // Activation tracks the raise even when the window is
@@ -2118,6 +2114,7 @@ void WindowShowNoActivateLocked(WindowHandle h)
 {
     if (!WindowValid(h))
         return;
+    g_show_desktop_mask &= ~(1ULL << h);
     g_windows[h].visible = true;
     WindowDemoteBelowActive(h);
 }
@@ -3222,10 +3219,7 @@ void WindowClose(WindowHandle h)
         DesktopApplyBspTiling();
     }
 
-    if (h < 32)
-    {
-        g_show_desktop_mask &= ~(1u << h);
-    }
+    g_show_desktop_mask &= ~(1ULL << h);
     if (g_active_window == h)
     {
         // Promote the next topmost alive window, if any, so
@@ -5452,6 +5446,9 @@ void WindowSetVisible(WindowHandle h, bool visible)
     {
         return;
     }
+    // A kernel app closes by hiding its still-live window, even if
+    // Show Desktop has already hidden it.
+    g_show_desktop_mask &= ~(1ULL << h);
     const bool was_visible = g_windows[h].visible;
     g_windows[h].visible = visible;
     if (!visible && !g_tooltip_is_taskbar && g_tooltip_widget != kWidgetInvalid && g_tooltip_widget < g_widget_count &&
@@ -6588,44 +6585,35 @@ u32 WindowDrainPaints()
     return posted;
 }
 
+bool WindowHiddenByShowDesktop(WindowHandle h)
+{
+    return g_show_desktop_active && WindowValid(h) && !g_windows[h].visible && (g_show_desktop_mask & (1ULL << h)) != 0;
+}
+
 bool WindowShowDesktopToggle()
 {
     if (g_show_desktop_active)
     {
-        // Restore phase: re-show every window in the snapshot
-        // mask that's still alive. Windows the user closed
-        // during the "showing desktop" interval drop off the
-        // mask implicitly (their slot may still be alive but
-        // we honor whatever the visible-flag logic decides;
-        // restoring "visible" on a dead window is a no-op).
-        for (u32 i = 0; i < g_window_count && i < 32; ++i)
+        for (u32 i = 0; i < g_window_count; ++i)
         {
-            if ((g_show_desktop_mask & (1u << i)) == 0)
-                continue;
-            if (!g_windows[i].alive)
-                continue;
-            g_windows[i].visible = true;
+            if (WindowHiddenByShowDesktop(i))
+                g_windows[i].visible = true;
         }
         g_show_desktop_mask = 0;
         g_show_desktop_active = false;
         return false;
     }
-    // Activate phase: snapshot which windows are currently
-    // visible, then hide them all. The mask is bounded to 32
-    // bits; if kMaxWindows ever grows past that the snapshot
-    // gets truncated and the extra-slot windows stay hidden
-    // until reopened — kMaxWindows is 16 today so we have
-    // headroom.
+    // Snapshot visible windows only, leaving previously hidden ones alone.
     g_show_desktop_mask = 0;
     bool any_alive = false;
-    for (u32 i = 0; i < g_window_count && i < 32; ++i)
+    for (u32 i = 0; i < g_window_count; ++i)
     {
-        if (!g_windows[i].alive)
+        if (!WindowValid(i))
             continue;
         any_alive = true;
         if (g_windows[i].visible)
         {
-            g_show_desktop_mask |= (1u << i);
+            g_show_desktop_mask |= (1ULL << i);
             g_windows[i].visible = false;
         }
     }

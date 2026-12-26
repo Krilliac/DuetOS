@@ -1040,14 +1040,14 @@ struct QuickLauncherLayout
 }
 
 /// Whether a search catalog offers a window. A visible one always. A hidden
-/// one only when it really is minimized: the user minimized it (the
-/// Alt+Tab minimized set) or a ring-3 program owns it. The kernel registers
-/// its own app windows hidden at boot and hides them again on close; those
-/// are apps the catalog already lists, and offering them as "Minimized"
-/// put every unopened app in the results twice.
-[[nodiscard]] constexpr bool QuickLaunchListsWindow(bool visible, bool user_minimized, bool ring3_owned) noexcept
+/// one when the user minimized it (the Alt+Tab minimized set), a ring-3
+/// program owns it or the launcher found it in the Show Desktop snapshot.
+/// The kernel registers its app windows hidden at boot and hides them
+/// again on close. Offering these as "Minimized" would list apps twice.
+[[nodiscard]] constexpr bool QuickLaunchListsWindow(bool visible, bool user_minimized, bool ring3_owned,
+                                                    bool hidden_by_desktop = false) noexcept
 {
-    return visible || user_minimized || ring3_owned;
+    return visible || user_minimized || ring3_owned || hidden_by_desktop;
 }
 
 class QuickLauncherCoreState

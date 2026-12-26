@@ -3,15 +3,16 @@
 // WindowPaintFocusGlow strokes a ring rounded with the theme's window
 // radius. A field that fills a square body first and then asks for that
 // ring leaves its four square corners sticking out past the ring. The
-// production AppInput painter is compiled as it is and every framebuffer
-// primitive it calls is recorded, so the test can ask what was painted on
-// the field's corner pixel and with which radius.
+// test records framebuffer operations from the production AppInput and
+// Aurora dialog frame painters to check their corner pixels and radii.
 
 #include "host_test_helper.h"
 
 #include "drivers/video/app_widgets/app_input.h"
 #include "drivers/video/app_widgets/app_palette.h"
 #include "drivers/video/chrome_text.h"
+#include "drivers/video/dialog.h"
+#include "drivers/video/field_frame.h"
 #include "drivers/video/framebuffer.h"
 #include "drivers/video/theme.h"
 #include "drivers/video/widget.h"
@@ -204,6 +205,38 @@ void PaintField(bool focused)
     input.Paint(compose);
 }
 
+void CheckDialogFrame(const DialogRect& rect, bool highlighted, u32 expected_radius)
+{
+    constexpr u32 fill = 0x00102030u;
+    constexpr u32 border = 0x00304050u;
+    g_ops.clear();
+    DialogControlFramePaint(rect, fill, border, highlighted);
+    const bool glow = highlighted && g_tactility && g_theme.focus_glow_colour != 0u;
+    const auto expected_count = glow ? 3u : 2u;
+    EXPECT_EQ(g_ops.size(), expected_count);
+    if (g_ops.size() != expected_count)
+    {
+        return;
+    }
+    if (glow)
+    {
+        EXPECT_TRUE(g_ops.front().kind == Kind::FocusGlow);
+    }
+    const Op& body = g_ops[g_ops.size() - 2u];
+    EXPECT_TRUE(body.kind == Kind::FillRoundRect);
+    EXPECT_EQ(body.rgb, fill);
+    EXPECT_TRUE(g_ops.back().kind == Kind::DrawRoundRect);
+    EXPECT_EQ(g_ops.back().rgb, border);
+    for (const Op& op : g_ops)
+    {
+        EXPECT_EQ(op.radius, expected_radius);
+        EXPECT_EQ(op.x, rect.x);
+        EXPECT_EQ(op.y, rect.y);
+        EXPECT_EQ(op.w, rect.w);
+        EXPECT_EQ(op.h, rect.h);
+    }
+}
+
 } // namespace
 
 int main()
@@ -285,6 +318,24 @@ int main()
         EXPECT_EQ(CountKind(Kind::FocusGlow), 0u);
         EXPECT_EQ(CountKind(Kind::FillRoundRect), 0u);
         g_theme.focus_glow_colour = 0x0038D6C4u;
+    }
+
+    // Aurora controls keep the same corners at rest, on hover and on focus.
+    {
+        constexpr auto layout = DialogComputeLayout(1024u, 768u);
+        CheckDialogFrame(layout.input_box, true, g_theme.window_radius);
+        CheckDialogFrame(layout.ok_btn, true, g_theme.window_radius);
+        CheckDialogFrame(layout.cancel_btn, false, g_theme.window_radius);
+        g_theme.window_radius = 0u;
+        CheckDialogFrame(layout.ok_btn, true, 0u);
+        g_theme.window_radius = 10u;
+        CheckDialogFrame(layout.input_box, true, 10u);
+        g_tactility = false;
+        CheckDialogFrame(layout.input_box, true, 6u);
+        g_tactility = true;
+        g_theme.focus_glow_colour = 0u;
+        CheckDialogFrame(layout.ok_btn, true, 6u);
+        CheckDialogFrame(layout.cancel_btn, false, 6u);
     }
 
     // ---- Nothing is painted for an empty field --------------------------
