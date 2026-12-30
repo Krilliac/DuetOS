@@ -843,9 +843,9 @@ static unsigned int msvcp_thrd_trampoline(void* raw)
      * `done` is published: a joiner then sees the unlock and the broadcast. */
     _Cnd_do_broadcast_at_thread_exit();
     st->result = rc;
-    __atomic_store_n(&st->done, 1u, __ATOMIC_RELEASE);
+    __atomic_store_n(&st->done, 1u, __ATOMIC_SEQ_CST);
     msvcp_wake_addr(&st->done, 1);
-    if (__atomic_load_n(&st->detached, __ATOMIC_ACQUIRE))
+    if (__atomic_load_n(&st->detached, __ATOMIC_SEQ_CST))
     {
         (void)msvcp_thrd_ptr_unregister(st);
         msvcp_free(st);
@@ -949,8 +949,8 @@ __declspec(dllexport) int _Thrd_detach(DuetThrdT thr)
         return THRD_SUCCESS;
     }
     DuetThrdState* st = (DuetThrdState*)thr.hnd;
-    __atomic_store_n(&st->detached, 1u, __ATOMIC_RELEASE);
-    if (__atomic_load_n(&st->done, __ATOMIC_ACQUIRE) != 0u)
+    __atomic_store_n(&st->detached, 1u, __ATOMIC_SEQ_CST);
+    if (__atomic_load_n(&st->done, __ATOMIC_SEQ_CST) != 0u)
     {
         (void)msvcp_thrd_ptr_unregister(st);
         msvcp_free(st);
