@@ -133,7 +133,7 @@ static DWORD __stdcall event_worker(LPVOID arg)
 static DWORD __stdcall file_worker(LPVOID arg)
 {
     (void)arg;
-    static const WCHAR path[] = L"/tmp/pe_stress.tmp";
+    static const WCHAR path[] = L"\\\\?\\GLOBALROOT\\tmp\\pe_stress.tmp";
     while (WaitForSingleObject(g_run_event, 0) == WAIT_TIMEOUT)
     {
         HANDLE f = CreateFileW(path, GENERIC_READ | GENERIC_WRITE, 0, 0, CREATE_ALWAYS, 0, 0);

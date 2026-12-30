@@ -144,6 +144,7 @@ phase order, then registration order within a phase:
 | Phase | Hook (`PowerShutdownInit`) | Job |
 |---|---|---|
 | `Filesystem` | `session-restore` | `SessionRestoreSave()` (was a per-menu-entry call) |
+| `Filesystem` | `registry-save` | `RegistryHiveSave()`: writes registry changes the lazy writer has not saved yet to `/REGISTRY.HIV` |
 | `Filesystem` | `quota-save` | `QuotaPolicyFlush()`: writes the quota limits and usage to `/QUOTA.DAT` |
 | `Filesystem` | `klog-persist` | `KlogPersistFlush()`, retried while another writer holds it |
 | `BlockFlush` | `block-flush` | `BlockDeviceFlush` on every live whole device (partitions and RAM disks skipped) |

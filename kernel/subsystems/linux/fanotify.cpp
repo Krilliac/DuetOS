@@ -425,6 +425,18 @@ void FanotifyRelease(u32 idx)
     }
 }
 
+bool FanotifyPollState(u32 idx, u64* token)
+{
+    *token = 0;
+    if (idx >= kFanotifyPoolCap)
+        return false;
+    sync::SpinLockGuard guard(g_fan_lock);
+    const FanInstance& inst = g_fan_pool[idx];
+    // As in InotifyPollState: the ring tail makes a partial read a change too.
+    *token = inst.read_sequence * kFanotifyRingCap + inst.tail;
+    return inst.in_use && !inst.closing && inst.count > 0;
+}
+
 i64 FanotifyRead(u32 idx, u64 user_dst, u64 len, bool nonblocking)
 {
     if (idx >= kFanotifyPoolCap)

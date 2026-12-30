@@ -78,7 +78,8 @@ static void check_fn(const char* src, const char* sig)
 {
     char body[4096];
     W2A_EXPECT(body_of(src, sig, body, sizeof(body)));
-    W2A_EXPECT(strstr(body, "Win32WidePathToNarrow(") != (char*)0);
+    /* kernel32_path.c: Win32WidePathToNarrow plus the last error. */
+    W2A_EXPECT(strstr(body, "kernel32_narrow_name(") != (char*)0);
     W2A_EXPECT(strstr(body, "& 0xFF") == (char*)0);
 }
 

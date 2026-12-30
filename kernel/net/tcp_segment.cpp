@@ -1017,7 +1017,6 @@ bool NotifyParentAccept(Tcb& child)
     if (parent->syn_backlog_count > 0)
         --parent->syn_backlog_count;
     child.parent_listener = 0; // one-shot push
-    sched::WaitQueueWakeAll(&parent->accept_wq);
     return true;
 }
 
@@ -1083,7 +1082,6 @@ void DropTcb(u32 idx)
     SignalTcb(t, t.read_wq);
     SignalTcb(t, t.write_wq);
     SignalTcb(t, t.connect_wq);
-    sched::WaitQueueWakeAll(&t.accept_wq);
     FreeTcbBuffers(t);
     const u64 gen = t.generation + 1;
     t.cc_algo = CcAlgo::Cubic;
@@ -2422,6 +2420,9 @@ u32 RetireInterface(NetInterfaceBinding binding)
         ++retired;
     }
     sync::SpinLockRelease(g_tcb_lock, lock_flags);
+    // A listener may be among them: its accept() has to look again.
+    if (retired != 0)
+        InvokeAcceptWakeCallback();
     return retired;
 }
 

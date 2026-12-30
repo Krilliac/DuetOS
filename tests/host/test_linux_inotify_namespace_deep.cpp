@@ -602,6 +602,24 @@ void TestPollState()
     EXPECT_NE(drained, two);
 }
 
+// IN_CLOSE_WRITE is how a watcher learns that a file is complete.
+void TestCloseWrite()
+{
+    core::Process* trusted = &g_procs[0];
+    const fs::FsWatchVolume vol = Vol(fs::VfsBackend::Fat32, 0);
+    EXPECT_TRUE(Watch(trusted, "/disk/0/closed", kInCloseWrite) > 0);
+    (void)Drain(trusted);
+    fs::FsWatchPublishOnVolume(vol, "/closed/a", kFsCreate);
+    EXPECT_EQ(Drain(trusted), 0u);
+    fs::FsWatchPublishOnVolume(vol, "/closed/a", 1u << 7 /* FsWatchMask::kCloseWrite */);
+    u8 record[64] = {};
+    EXPECT_TRUE(InotifyRead(g_inotify_idx[trusted], reinterpret_cast<u64>(record), sizeof(record), true) > 16);
+    u32 mask = 0;
+    std::memcpy(&mask, record + 4, sizeof(mask));
+    EXPECT_EQ(mask, kInCloseWrite);
+    EXPECT_EQ(std::strcmp(reinterpret_cast<const char*>(record + 16), "a"), 0);
+}
+
 void TestDontFollowAndErrors()
 {
     core::Process* trusted = &g_procs[0];
@@ -635,6 +653,7 @@ int main()
     TestRenameCookie();
     TestIdenticalEventsCoalesce();
     TestPollState();
+    TestCloseWrite();
     TestDontFollowAndErrors();
     return duetos_host_test::finish_main("linux_inotify_namespace_deep");
 }

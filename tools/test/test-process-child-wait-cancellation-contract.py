@@ -83,17 +83,19 @@ class ProcessChildWaitCancellationContract(unittest.TestCase):
         cls.linux_waits = read("kernel/subsystems/linux/syscall_stub.cpp")
 
     def test_process_boundary_returns_result_bearing_cancellable_outcome(self) -> None:
+        step = function_body(self.linux_waits, r"bool\s+WaitForChildEvent")
         self.assertRegex(
-            self.process_h,
-            r"sched::WaitQueueBlockResult\s+ProcessWaitForLinuxChildEvent\s*\(",
+            step,
+            r"LinuxWaitOnObject\s*\(\s*p,\s*&p->linux_wait_wq,\s*&p->linux_child_event_sequence,\s*observed_sequence",
         )
-        body = function_body(
-            self.process_cpp,
-            r"sched::WaitQueueBlockResult\s+ProcessWaitForLinuxChildEvent",
-        )
-        self.assertIn("WaitQueueBlockIfSequenceUnchangedCancellable", body)
-        self.assertIn("WaitQueueBlockTimeoutCancellable", body)
-        self.assertRegex(body, r"observed_sequence\s*==\s*~u64\s*\{\s*0\s*\}")
+        # The one wait step under wait4, futex, semop, msg* and mq_*.
+        body = function_body(read("kernel/subsystems/linux/signal_deliver.cpp"), r"LinuxWaitResult\s+LinuxWaitOnObject")
+        self.assertIn("WaitQueueBlockIfSequenceUnchangedTimeoutCancellable", body)
+        self.assertRegex(body, r"observed\s*==\s*~u64\s*\{\s*0\s*\}\s*\?\s*1\s*:")
+        order = [body.index(name) for name in ("ProcessLinuxSignalWaitRegister", "LinuxWaitInterrupted(",
+                                              "WaitQueueBlockIf", "ProcessLinuxSignalWaitUnregister")]
+        self.assertEqual(order, sorted(order))
+        self.assertEqual(body.count("return "), 1, "every path unregisters")
         self.assertNotRegex(body, r"(?<!Cancellable)\bWaitQueueBlockIfSequenceUnchanged\s*\(")
         self.assertNotRegex(body, r"\bSchedExit\s*\(")
 
@@ -104,15 +106,15 @@ class ProcessChildWaitCancellationContract(unittest.TestCase):
         self.assertRegex(stable, r"__atomic_store_n\s*\([^;]*previous\s*\+\s*1[^;]*__ATOMIC_RELEASE")
         self.assertNotRegex(stable, r"previous\s*=\s*0")
 
-    def test_wait4_and_waitid_return_eintr_only_for_explicit_cancellation(self) -> None:
+    def test_wait4_and_waitid_return_eintr_only_when_the_wait_was_ended(self) -> None:
         for signature in (r"i64\s+DoWait4", r"i64\s+DoWaitid"):
             body = function_body(self.linux_waits, signature)
-            call = body.index("ProcessWaitForLinuxChildEvent")
+            call = body.index("WaitForChildEvent")
             nonblocking = body.index("if (nonblocking)")
             self.assertLess(nonblocking, call, "WNOHANG must return before any blocking operation")
             self.assertRegex(
                 body[call:],
-                r"block_result\s*==\s*sched::WaitQueueBlockResult::Cancelled\s*\)\s*return\s+kEINTR\s*;",
+                r"WaitForChildEvent\s*\(\s*p,\s*observed_sequence\s*\)\s*\)\s*return\s+kEINTR\s*;",
             )
             self.assertEqual(body.count("return kEINTR"), 1)
             self.assertNotRegex(body, r"\bSpinLock(?:Acquire|Guard)\b")

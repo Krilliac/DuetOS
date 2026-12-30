@@ -10,6 +10,7 @@
 #include "mm/uaccess_bounds.h"
 #include "proc/process.h"
 #include "sched/sched.h"
+#include "subsystems/linux/linux_exit_work.h"
 #include "subsystems/linux/syscall_internal.h"
 #include "sync/spinlock.h"
 
@@ -64,6 +65,9 @@ Process* CurrentProcess()
 {
     return t_process;
 }
+// Signals: test_linux_wait_signals.
+void ProcessLinuxSignalWaitRegister(Process*, Process::LinuxSignalWait*) {}
+void ProcessLinuxSignalWaitUnregister(Process*, Process::LinuxSignalWait*) {}
 } // namespace duetos::core
 
 namespace duetos::mm
@@ -154,6 +158,18 @@ u64 NowNs()
 {
     return sched::SchedNowTicks() * 10'000'000ULL;
 }
+bool LinuxWaitInterrupted(core::Process*)
+{
+    return false;
+}
+u64 LinuxWaitClampTicks(const core::Process*, u64 deadline_tick, u64 max_step)
+{
+    const u64 now = sched::SchedNowTicks();
+    if (now >= deadline_tick)
+        return 0;
+    return deadline_tick - now < max_step ? deadline_tick - now : max_step;
+}
+#include "lfs_wait_on_object.inc"
 constexpr i64 kFutexEtimedout = -110;
 constexpr u64 kMiscUserHalfMaxExclusive = ::duetos::mm::kUserCanonicalTopExclusive;
 #include "lfs_ns_to_ticks.inc"

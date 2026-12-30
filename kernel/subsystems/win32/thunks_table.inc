@@ -283,7 +283,6 @@
     {"advapi32.dll", "GetUserNameW", kOffGetUserNameW},
     {"advapi32.dll", "GetUserNameA", kOffGetUserNameW}, // ASCII caller gets ASCII-range bytes OK
     {"kernel32.dll", "GetComputerNameW", kOffGetComputerNameW},
-    {"kernel32.dll", "GetComputerNameA", kOffGetComputerNameW},
 
     // system-directory queries. GetTempPathW shares
     // GetCurrentDirectoryW's (size, buffer) signature so it
@@ -295,7 +294,6 @@
     {"kernel32.dll", "GetWindowsDirectoryA", kOffGetWinDirW}, {"kernel32.dll", "GetSystemDirectoryW", kOffGetWinDirW},
     {"kernel32.dll", "GetSystemDirectoryA", kOffGetWinDirW},
     {"kernel32.dll", "GetSystemWindowsDirectoryW", kOffGetWinDirW},
-    {"kernel32.dll", "GetSystemWindowsDirectoryA", kOffGetWinDirW},
 
     // drives, error modes, format messages.
     // GetLogicalDrives returns bit 23 set (only X: mounted).
@@ -306,7 +304,6 @@
     {"kernel32.dll", "GetLogicalDrives", kOffGetLogicalDrives}, {"kernel32.dll", "GetDriveTypeW", kOffGetDriveType},
     {"kernel32.dll", "GetDriveTypeA", kOffGetDriveType}, {"kernel32.dll", "SetErrorMode", kOffPinReturn0},
     {"kernel32.dll", "GetErrorMode", kOffPinReturn0},
-    {"kernel32.dll", "SetThreadErrorMode", kOffPinReturn1}, // return TRUE, ignore mode
     // FormatMessageW stays NO-OP: our v0 stub writes ASCII bytes
     // which would corrupt a WCHAR* buffer. A proper UTF-16 variant
     // is a follow-up.
@@ -370,8 +367,6 @@
     {"kernel32.dll", "GetUserDefaultLCID", kOffPinLcidEnUs}, {"kernel32.dll", "GetSystemDefaultLCID", kOffPinLcidEnUs},
     {"kernel32.dll", "GetUserDefaultUILanguage", kOffPinLcidEnUs},
     {"kernel32.dll", "GetSystemDefaultUILanguage", kOffPinLcidEnUs},
-    {"kernel32.dll", "GetTimeZoneInformation", kOffPinReturn1},
-    {"kernel32.dll", "GetDynamicTimeZoneInformation", kOffPinReturn1},
     // GetCurrentProcessorNumber: pin 0 — DuetOS user code always
     // observes a single logical CPU from ring 3 in v0 (no
     // user-visible SMP API surface yet).
@@ -385,7 +380,6 @@
     // pointer from lpDesktop / hStdInput and faulted).
     {"kernel32.dll", "GetStartupInfoW", kOffGetStartupInfo}, {"kernel32.dll", "GetStartupInfoA", kOffGetStartupInfo},
     {"kernel32.dll", "VerSetConditionMask", kOffPinReturn0}, {"kernel32.dll", "VerifyVersionInfoW", kOffPinReturn1},
-    {"kernel32.dll", "VerifyVersionInfoA", kOffPinReturn1},
     // Paired with 's InitializeSListHead — more InterlockedX
     // SList ops all no-op (return NULL = empty list).
     {"kernel32.dll", "InterlockedPushEntrySList", kOffPinReturn0},
@@ -438,7 +432,6 @@
     {"kernel32.dll", "CreateSemaphoreW", kOffCreateSemaphoreW},
     {"kernel32.dll", "CreateSemaphoreA", kOffCreateSemaphoreW},
     {"kernel32.dll", "CreateSemaphoreExW", kOffCreateSemaphoreW},
-    {"kernel32.dll", "CreateSemaphoreExA", kOffCreateSemaphoreW},
     {"kernel32.dll", "ReleaseSemaphore", kOffReleaseSemaphore},
     // === SRW locks, condition variables, one-time
     // init, waitable timers, file mapping. All NO-OP-correct for
@@ -470,9 +463,8 @@
     {"kernel32.dll", "SleepConditionVariableSRW", kOffPinReturn1},
     // InitOnceInitialize zeroes the 8-byte INIT_ONCE slot. Same
     // byte sequence as InitializeSRWLock, so share the stub.
-    {"kernel32.dll", "InitOnceInitialize", kOffSrwInit}, {"kernel32.dll", "InitializeInitOnce", kOffPinVoidNop},
+    {"kernel32.dll", "InitOnceInitialize", kOffSrwInit},
     {"kernel32.dll", "InitOnceComplete", kOffPinReturn1}, {"kernel32.dll", "InitOnceExecuteOnce", kOffInitOnceExec},
-    {"kernel32.dll", "InitOnceBeginInitialize", kOffPinReturn1},
     // Waitable timer fallback rows: pin 0. The real implementations
     // live in the userland kernel32.dll's CreateWaitableTimer{W,A} /
     // SetWaitableTimer / CancelWaitableTimer exports (T11-04). The
@@ -502,19 +494,16 @@
     // multi-CPU affinity knobs (v0 is uni-processor from the user
     // angle — AffinityMask set always "succeeds"), no fibers (real
     // stack-swap fibers need SwapContext which isn't hooked up).
-    // File locking + async-I/O cancel: pin TRUE — v0 has no
-    // concurrent writers and no overlapped-I/O backlog, so "success
-    // without taking a lock / nothing to cancel" is faithful.
+    // File locking: pin TRUE — v0 has no concurrent writers, so
+    // "success without taking a lock" is faithful.
     {"kernel32.dll", "LockFile", kOffPinReturn1}, {"kernel32.dll", "LockFileEx", kOffPinReturn1},
     {"kernel32.dll", "UnlockFile", kOffPinReturn1}, {"kernel32.dll", "UnlockFileEx", kOffPinReturn1},
-    {"kernel32.dll", "CancelIo", kOffPinReturn1}, {"kernel32.dll", "CancelIoEx", kOffPinReturn1},
-    {"kernel32.dll", "CancelSynchronousIo", kOffPinReturn1},
+    {"kernel32.dll", "CancelIo", kOffPinReturn1},
     // Thread/process scheduling knobs: pin TRUE — v0 accepts the
     // request but the scheduler observes its own policy.
     {"kernel32.dll", "SetThreadAffinityMask", kOffPinReturn1},
     {"kernel32.dll", "SetProcessAffinityMask", kOffPinReturn1},
     {"kernel32.dll", "SetThreadIdealProcessor", kOffPinReturn0}, // prev ideal = 0
-    {"kernel32.dll", "GetThreadIdealProcessorEx", kOffPinReturn1},
     {"kernel32.dll", "DisableThreadLibraryCalls", kOffPinReturn1},
     // Fiber API: retired to kernel32 DLL (real fibers via SYS_FIBER_*).
     {"kernel32.dll", "DebugBreak", kOffPinVoidNop}, // void — no int3 (would kill us)
@@ -747,8 +736,7 @@
     {"kernel32.dll", "LCMapStringEx", kOffPinReturn0}, {"kernel32.dll", "GetLocaleInfoW", kOffPinReturn0},
     {"kernel32.dll", "GetLocaleInfoA", kOffPinReturn0}, {"kernel32.dll", "GetLocaleInfoEx", kOffPinReturn0},
     {"kernel32.dll", "EnumSystemLocalesW", kOffPinReturn1}, // pretend iteration done
-    {"kernel32.dll", "EnumSystemLocalesA", kOffPinReturn1}, {"kernel32.dll", "GetStringTypeW", kOffPinReturn1},
-    {"kernel32.dll", "GetStringTypeA", kOffPinReturn1}, {"kernel32.dll", "GetStringTypeExW", kOffPinReturn1},
+    {"kernel32.dll", "EnumSystemLocalesA", kOffPinReturn1},
     {"kernel32.dll", "IsDBCSLeadByte", kOffPinReturn0}, // FALSE — no DBCS
 
     // === shell32 / ole32 / winmm / shlwapi / psapi ==
@@ -760,9 +748,9 @@
     // shell32 — folder paths + shell-execute.
     {"shell32.dll", "SHGetFolderPathW", kOffPinReturn0}, {"shell32.dll", "SHGetFolderPathA", kOffPinReturn0},
     {"shell32.dll", "SHGetKnownFolderPath", kOffPinReturn0}, {"shell32.dll", "SHCreateDirectoryW", kOffPinReturn0},
-    {"shell32.dll", "SHCreateDirectoryExW", kOffPinReturn0}, {"shell32.dll", "SHGetPathFromIDListW", kOffPinReturn1},
+    {"shell32.dll", "SHCreateDirectoryExW", kOffPinReturn0},
     {"shell32.dll", "CommandLineToArgvW", kOffPinReturn0}, {"shell32.dll", "ShellExecuteW", kOffPinReturn1},
-    {"shell32.dll", "ShellExecuteExW", kOffPinReturn1}, {"shell32.dll", "SHGetSpecialFolderPathW", kOffPinReturn1},
+    {"shell32.dll", "ShellExecuteExW", kOffPinReturn1},
     {"shell32.dll", "SHFileOperationW", kOffPinReturn0}, {"shell32.dll", "ExtractIconW", kOffPinReturn0},
     {"shell32.dll", "ExtractIconExW", kOffPinReturn0},
 
@@ -827,7 +815,7 @@
     {"kernelbase.dll", "GetCommandLineA", kOffGetCmdLineA},
     {"kernelbase.dll", "GetModuleHandleW", kOffGetModuleHandleW},
     {"kernelbase.dll", "GetModuleFileNameW", kOffGetModFileNameW},
-    {"kernelbase.dll", "VerifyVersionInfoW", kOffPinReturn1}, {"kernelbase.dll", "IsWow64Process", kOffIsWow64},
+    {"kernelbase.dll", "IsWow64Process", kOffIsWow64},
     {"kernelbase.dll", "GetVersionExW", kOffGetVersionExW}, {"kernelbase.dll", "lstrlenW", kOffLstrlenW},
     {"kernelbase.dll", "lstrcmpW", kOffLstrcmpW}, {"kernelbase.dll", "lstrcmpiW", kOffWcsicmp},
     {"kernelbase.dll", "lstrcmpiA", kOffStricmp}, {"kernelbase.dll", "MultiByteToWideChar", kOffMBtoWC},
@@ -1032,7 +1020,6 @@
     {"kernel32.dll", "GetEnvironmentVariableW", kOffPinReturn0},
     {"kernel32.dll", "GetEnvironmentVariableA", kOffPinReturn0},
     {"kernel32.dll", "GetEnvironmentStringsW", kOffGetEnvBlockW},
-    {"kernel32.dll", "GetEnvironmentStrings", kOffGetEnvBlockW},
     {"kernel32.dll", "FreeEnvironmentStringsW", kOffFreeEnvStringsW},
     {"kernel32.dll", "FreeEnvironmentStringsA", kOffFreeEnvStringsW},
     {"kernel32.dll", "SetEnvironmentVariableW", kOffPinReturn1}, // pretend success
@@ -1171,7 +1158,7 @@
     // exit code the program passes survives into the kernel —
     // kOffTerminate would clobber it with the std::terminate
     // sentinel value 3.
-    {"msvcrt.dll", "exit", kOffExitProcess}, {"msvcrt.dll", "_exit", kOffExitProcess},
+    {"msvcrt.dll", "exit", kOffExitProcess},
     // MSVCRT stdio — real SYS_WRITE to fd=1, ignore FILE*.
     {"msvcrt.dll", "fputs", kOffFputs}, {"msvcrt.dll", "puts", kOffFputs}, // close enough for the help-text path
     {"msvcrt.dll", "fwrite", kOffFwrite},
@@ -1202,7 +1189,7 @@
     // run real ctors yet (no static-init runtime), but a ret-only
     // stub is correct: any program that depends on its ctors
     // running won't get them, but at least won't fault here.
-    {"msvcrt.dll", "_initterm", kOffInitterm}, {"msvcrt.dll", "_initterm_e", kOffInittermE},
+    {"msvcrt.dll", "_initterm", kOffInitterm},
     // __getmainargs / __wgetmainargs: populate argc/argv/env from
     // proc-env so the CRT's argv-parsing path doesn't deref NULL.
     // ReturnZero stub left a NULL argv in place and busybox-w32
@@ -1333,8 +1320,7 @@
     // sentinel anyway.
 
     // kernel32: locale / code-page sanity probes.
-    {"kernel32.dll", "IsValidLocale", kOffPinReturn1}, {"kernel32.dll", "GetCPInfo", kOffPinReturn1},
-    {"kernel32.dll", "GetCPInfoExA", kOffPinReturn1}, {"kernel32.dll", "GetCPInfoExW", kOffPinReturn1},
+    {"kernel32.dll", "IsValidLocale", kOffPinReturn1},
 
     // winmm: multimedia-timer — fake a valid timer ID + silent kill.
     {"winmm.dll", "timeSetEvent", kOffPinReturn1}, {"winmm.dll", "timeKillEvent", kOffPinReturn0},
@@ -1353,8 +1339,8 @@
     {"user32.dll", "DestroyWindow", kOffPinReturn1}, {"user32.dll", "DefWindowProcA", kOffPinReturn0},
     {"user32.dll", "DefWindowProcW", kOffPinReturn0}, {"user32.dll", "CallWindowProcA", kOffPinReturn0},
     {"user32.dll", "CallWindowProcW", kOffPinReturn0}, {"user32.dll", "ShowWindow", kOffPinReturn0},
-    {"user32.dll", "UpdateWindow", kOffWinUpdateWindow}, {"user32.dll", "GetClientRect", kOffPinReturn1},
-    {"user32.dll", "GetWindowRect", kOffPinReturn1}, {"user32.dll", "MoveWindow", kOffPinReturn1},
+    {"user32.dll", "UpdateWindow", kOffWinUpdateWindow},
+    {"user32.dll", "MoveWindow", kOffPinReturn1},
     {"user32.dll", "SetWindowPos", kOffPinReturn1}, {"user32.dll", "InvalidateRect", kOffWinInvalidateRect},
     {"user32.dll", "BeginPaint", kOffWinBeginPaint}, {"user32.dll", "EndPaint", kOffWinEndPaint},
     {"user32.dll", "GetDC", kOffWinGetDC}, {"user32.dll", "ReleaseDC", kOffWinReleaseDC},
@@ -1384,7 +1370,7 @@
     // user32: cursor + caret + misc — most callers treat non-zero
     // as "ok, previous state returned".
     {"user32.dll", "SetCursor", kOffPinReturn0}, {"user32.dll", "ShowCursor", kOffPinReturn0},
-    {"user32.dll", "GetCursorPos", kOffPinReturn1}, {"user32.dll", "SetCursorPos", kOffPinReturn1},
+    {"user32.dll", "SetCursorPos", kOffPinReturn1},
     {"user32.dll", "ClipCursor", kOffPinReturn1}, {"user32.dll", "GetSystemMetrics", kOffPinReturn0},
     {"user32.dll", "MessageBoxA", kOffPinReturn1}, {"user32.dll", "MessageBoxW", kOffPinReturn1},
     {"user32.dll", "MessageBoxExA", kOffPinReturn1}, {"user32.dll", "MessageBoxExW", kOffPinReturn1},
@@ -1401,8 +1387,7 @@
     // tracks the currently-selected HBITMAP per memory DC; stock
     // + solid brushes live in the brush registry.
     {"gdi32.dll", "SelectObject", kOffGdiSelectObject}, {"gdi32.dll", "DeleteObject", kOffGdiDeleteObject},
-    {"gdi32.dll", "GetStockObject", kOffGdiGetStockObject}, {"gdi32.dll", "GetObjectA", kOffPinReturn1},
-    {"gdi32.dll", "GetObjectW", kOffPinReturn1},
+    {"gdi32.dll", "GetStockObject", kOffGdiGetStockObject},
 
     // gdi32: bitmap + brush creation. CompatibleBitmap + SolidBrush
     // allocate real kernel state; the rest remain dummies until we
@@ -1497,16 +1482,14 @@
     {"kernel32.dll", "FindNextVolumeW", kOffPinReturn0},
     {"kernel32.dll", "GetCompressedFileSizeA", kOffReturnMinus1}, // INVALID_FILE_SIZE
     {"kernel32.dll", "GetCompressedFileSizeW", kOffReturnMinus1},
-    {"kernel32.dll", "GetDiskFreeSpaceExA", kOffPinReturn1}, {"kernel32.dll", "GetDiskFreeSpaceA", kOffPinReturn1},
     {"kernel32.dll", "GetFileAttributesExA", kOffPinReturn0}, {"kernel32.dll", "GetFileAttributesExW", kOffPinReturn0},
     {"kernel32.dll", "GetFullPathNameA", kOffPinReturn0}, // 0 = caller's buf too small / error
-    {"kernel32.dll", "GetVolumeInformationA", kOffPinReturn1},
-    {"kernel32.dll", "GetVolumeInformationW", kOffPinReturn1}, {"kernel32.dll", "MoveFileExA", kOffPinReturn1},
+    {"kernel32.dll", "MoveFileExA", kOffPinReturn1},
     {"kernel32.dll", "MoveFileExW", kOffPinReturn1}, {"kernel32.dll", "MoveFileA", kOffPinReturn1},
     // NOTE: ReadDirectoryChangesW is retired into kernel32.dll (backed by
     // SYS_DIR_NOTIFY = 157; listed in thunk_retirement_wave1.inc).
     {"kernel32.dll", "DeviceIoControl", kOffPinReturn0}, // FALSE — not supported
-    {"kernel32.dll", "SetFileTime", kOffPinReturn1}, {"kernel32.dll", "SetSystemTime", kOffPinReturn1},
+    {"kernel32.dll", "SetFileTime", kOffPinReturn1},
     {"kernel32.dll", "SizeofResource", kOffPinReturn0}, {"kernel32.dll", "LoadResource", kOffPinReturn0},
     {"kernel32.dll", "LockResource", kOffPinReturn0}, {"kernel32.dll", "VirtualLock", kOffPinReturn1},
     {"kernel32.dll", "VirtualUnlock", kOffPinReturn1}, {"kernel32.dll", "HeapCompact", kOffPinReturn0},
@@ -1538,8 +1521,6 @@
     {"kernel32.dll", "IsBadStringPtrW", kOffPinBadPtrSafe}, {"kernel32.dll", "IsBadCodePtr", kOffPinBadPtrSafe},
     {"kernel32.dll", "ReadProcessMemory", kOffPinReturn0},  // FALSE — not allowed
     {"kernel32.dll", "WriteProcessMemory", kOffPinReturn0}, // FALSE — not allowed
-    {"kernel32.dll", "MsgWaitForMultipleObjects", kOffPinReturn0},
-    {"kernel32.dll", "MsgWaitForMultipleObjectsEx", kOffPinReturn0},
 
     // ---- KERNEL32 file-pointer (legacy form). The 64-bit form
     //      kOffSetFilePtrEx is real; the 32-bit form returns the
@@ -1558,14 +1539,11 @@
     {"advapi32.dll", "CheckTokenMembership", kOffPinReturn0},
     {"advapi32.dll", "OpenServiceW", kOffPinReturn0}, // NULL handle
     {"advapi32.dll", "OpenServiceA", kOffPinReturn0},
-    {"advapi32.dll", "GetSecurityInfo", kOffPinReturn0}, // ERROR_SUCCESS
-    {"advapi32.dll", "SetSecurityInfo", kOffPinReturn0},
     {"advapi32.dll", "SaferComputeTokenFromLevel", kOffPinReturn0},
     {"advapi32.dll", "SaferCreateLevel", kOffPinReturn0}, {"advapi32.dll", "SaferCloseLevel", kOffPinReturn1},
     {"advapi32.dll", "EventRegister", kOffPinReturn0}, // ERROR_SUCCESS
     {"advapi32.dll", "EventUnregister", kOffPinReturn0}, {"advapi32.dll", "EventWrite", kOffPinReturn0},
     {"advapi32.dll", "EventWriteTransfer", kOffPinReturn0}, {"advapi32.dll", "EventEnabled", kOffPinReturn0}, // FALSE
-    {"advapi32.dll", "EventActivityIdControl", kOffPinReturn0},
     {"advapi32.dll", "CryptAcquireContextA", kOffPinReturn0}, // FALSE — no provider
     {"advapi32.dll", "CryptReleaseContext", kOffPinReturn1}, {"advapi32.dll", "CryptCreateHash", kOffPinReturn0},
     {"advapi32.dll", "CryptDestroyHash", kOffPinReturn1}, {"advapi32.dll", "CryptHashData", kOffPinReturn0},
@@ -1666,10 +1644,6 @@
     {"api-ms-win-crt-runtime-l1-1-0.dll", "abort", kOffTerminate},
     {"api-ms-win-crt-runtime-l1-1-0.dll", "_set_invalid_parameter_handler", kOffPinReturn0},
     {"api-ms-win-crt-runtime-l1-1-0.dll", "_get_invalid_parameter_handler", kOffPinReturn0},
-    {"api-ms-win-crt-runtime-l1-1-0.dll", "_clearfp", kOffPinReturn0},
-    {"api-ms-win-crt-runtime-l1-1-0.dll", "_statusfp", kOffPinReturn0},
-    {"api-ms-win-crt-runtime-l1-1-0.dll", "_controlfp", kOffPinReturn0},
-    {"api-ms-win-crt-runtime-l1-1-0.dll", "_controlfp_s", kOffPinReturn0},
     {"api-ms-win-crt-runtime-l1-1-0.dll", "_crt_at_quick_exit", kOffPinReturn0},
     {"api-ms-win-crt-runtime-l1-1-0.dll", "_configure_wide_argv", kOffPinReturn0},
     {"api-ms-win-crt-runtime-l1-1-0.dll", "_initialize_wide_environment", kOffPinReturn0},
@@ -1702,14 +1676,12 @@
     // the frame's __except filters and __finally handlers are skipped.
     {"api-ms-win-crt-runtime-l1-1-0.dll", "__C_specific_handler", kOffPinReturn1},
     {"ucrtbase.dll", "abort", kOffTerminate}, {"ucrtbase.dll", "_set_invalid_parameter_handler", kOffPinReturn0},
-    {"ucrtbase.dll", "_clearfp", kOffPinReturn0}, {"ucrtbase.dll", "_statusfp", kOffPinReturn0},
     {"ucrtbase.dll", "__C_specific_handler", kOffPinReturn1},
     // vcruntime140.dll!__C_specific_handler is a PE forwarder to
     // ntdll's real walker, so no fallback row (see the msvcrt SEH block
     // below).
     {"msvcrt.dll", "abort", kOffTerminate},
-    {"msvcrt.dll", "_set_invalid_parameter_handler", kOffPinReturn0}, {"msvcrt.dll", "_clearfp", kOffPinReturn0},
-    {"msvcrt.dll", "_statusfp", kOffPinReturn0}, {"msvcrt.dll", "_controlfp", kOffPinReturn0},
+    {"msvcrt.dll", "_set_invalid_parameter_handler", kOffPinReturn0},
 
     // ---- UCRT string helpers (real ASCII case-folding + bounded comparators) ----
     {"api-ms-win-crt-string-l1-1-0.dll", "_stricmp", kOffStricmp},
@@ -1800,15 +1772,12 @@
 
     // ---- UCRT utility / heap details ----
     {"api-ms-win-crt-utility-l1-1-0.dll", "qsort", kOffPinVoidNop}, // pretend "sorted in-place"
-    {"api-ms-win-crt-heap-l1-1-0.dll", "_msize", kOffPinReturn0}, {"ucrtbase.dll", "_msize", kOffPinReturn0},
-    {"msvcrt.dll", "_msize", kOffPinReturn0}, {"api-ms-win-crt-heap-l1-1-0.dll", "_aligned_malloc", kOffMalloc},
+    {"api-ms-win-crt-heap-l1-1-0.dll", "_aligned_malloc", kOffMalloc},
     {"api-ms-win-crt-heap-l1-1-0.dll", "_aligned_free", kOffFree}, {"ucrtbase.dll", "_aligned_malloc", kOffMalloc},
     {"ucrtbase.dll", "_aligned_free", kOffFree},
 
     // ---- UCRT math (real engine deferred; constant returners) ----
     {"api-ms-win-crt-math-l1-1-0.dll", "_dclass", kOffPinReturn0}, // FP_NORMAL
-    {"api-ms-win-crt-math-l1-1-0.dll", "_finite", kOffPinReturn1},
-    {"api-ms-win-crt-math-l1-1-0.dll", "_isnan", kOffPinReturn0},
 
     // ---- UCRT runtime — wide-env helpers + alias names ----
     {"ucrtbase.dll", "_initterm", kOffInitterm}, {"ucrtbase.dll", "_initterm_e", kOffInittermE},

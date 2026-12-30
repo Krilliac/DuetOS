@@ -324,9 +324,10 @@ enum class SilenceResult : u8
     DeviceStuck,
 };
 
-/// HD Audio loops over its ring for ever, so the end of a line has to be
-/// followed by a full ring of silence or it would be heard again and again.
-/// A USB device gets silence by itself once its ring is empty.
+/// HD Audio loops over its ring. The playback service silences what was played,
+/// but the stream is stopped right after the line, so a full ring of silence is
+/// written to know that the line was heard and that nothing of it stays. A USB
+/// device gets silence by itself once its ring is empty.
 SilenceResult WriteSilentRing()
 {
     if (UsbOutput())

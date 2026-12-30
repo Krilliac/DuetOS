@@ -1230,6 +1230,44 @@ i64 LinuxMprotect(u64 addr, u64 len, u64 prot)
     return DoMprotect(addr, len, prot);
 }
 
+namespace
+{
+// How a call that returned -EINTR restarts, from signal(7). Only calls that did
+// nothing before they gave up and whose arguments still mean the same are here:
+// a relative timeout would start again.
+// GAP: a timed FUTEX_WAIT, semtimedop or SO_RCVTIMEO receive also returns -EINTR when another thread ran the handler - keep the time left to restart them.
+// GAP: connect, send, write, flock, poll and other interrupted calls return -EINTR although Linux restarts them - revisit when a program without its own retry loop needs one.
+LinuxRestart SyscallRestartRule(core::Process* p, u64 nr, const arch::TrapFrame* frame)
+{
+    switch (nr)
+    {
+    case kSysRead:
+    case kSysReadv:
+    case kSysRecvfrom:
+    case kSysRecvmsg:
+    case kSysAccept:
+    case kSysAccept4:
+        return SocketFdHasReceiveTimeout(p, frame->rdi) ? LinuxRestart::Never : LinuxRestart::WithSaRestart;
+    case kSysWait4:
+    case kSysWaitid:
+    case kSysMqTimedsend: // the mq timeouts are absolute
+    case kSysMqTimedreceive:
+        return LinuxRestart::WithSaRestart;
+    case kSysFutex:
+        if (frame->r10 == 0)
+            return LinuxRestart::WithSaRestart;
+        // FUTEX_WAIT_BITSET (9) is the wait whose timeout is a point in time.
+        return (frame->rsi & 0x7F) == 9 ? LinuxRestart::IfNoHandler : LinuxRestart::Never;
+    case kSysSemop:
+    case kSysMsgsnd:
+    case kSysMsgrcv:
+        return LinuxRestart::IfNoHandler;
+    default:
+        return LinuxRestart::Never;
+    }
+}
+} // namespace
+
 extern "C" void LinuxSyscallDispatch(arch::TrapFrame* frame)
 {
     // Linux exec may nest the native dispatcher. The scheduler guard is a
@@ -2546,30 +2584,17 @@ extern "C" void LinuxSyscallDispatch(arch::TrapFrame* frame)
     (void)sched::SchedCurrentTaskTakeUserWork();
     LinuxAlarmCheckAndRaise(const_cast<core::Process*>(proc));
 
-    // SA_RESTART: a read or receive that a signal ended before any data came
-    // runs again after the handler. Back up over the two-byte `syscall`; the
-    // argument registers are untouched and rax gets the number back. The frame
-    // saved for the handler then resumes at the call itself.
-    // GAP: other interrupted calls (accept, connect, send, futex, wait4) return -EINTR although Linux restarts them - revisit when a program without its own retry loop needs one.
-    if (rv == kEINTR && proc != nullptr)
-    {
-        constexpr u64 kSyscallInsnBytes = 2;
-        const bool restartable = nr == kSysRead || nr == kSysReadv || nr == kSysRecvfrom || nr == kSysRecvmsg;
-        auto* self = const_cast<core::Process*>(proc);
-        if (restartable && !SocketFdHasReceiveTimeout(self, frame->rdi) && LinuxPendingSignalRestarts(self))
-        {
-            frame->rip -= kSyscallInsnBytes;
-            frame->rax = nr;
-        }
-    }
-
     // Pending-signal check — if a user-installed handler is due,
     // mutate the trap frame so iretq lands at the handler instead
     // of the original syscall caller. The handler eventually
     // returns through sa_restorer -> rt_sigreturn which restores
     // the saved frame (including the rax we just wrote, so the
     // post-signal world sees the original syscall's return value).
-    LinuxSignalCheckAndDeliver(frame);
+    // A call that a signal ended may run again: see LinuxRestart.
+    const LinuxRestart restart = (rv == kEINTR && proc != nullptr)
+                                     ? SyscallRestartRule(const_cast<core::Process*>(proc), nr, frame)
+                                     : LinuxRestart::Never;
+    LinuxSignalCheckAndDeliver(frame, restart, nr);
 
     // rt_sigsuspend: when no handler frame took the original mask over, put
     // it back now (no-op unless this thread is returning from sigsuspend).

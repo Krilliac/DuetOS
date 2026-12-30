@@ -188,6 +188,7 @@ EXPORTS
     CreateFileMappingA
     MapViewOfFile
     UnmapViewOfFile
+    FlushViewOfFile
     FlushFileBuffers
     DuplicateHandle
     CreateIoCompletionPort
@@ -240,9 +241,11 @@ EXPORTS
     MulDiv
     OpenMutexA
     PeekNamedPipe
+    CreatePipe
     GetThreadPriority
     SetThreadPriority
     SetThreadAffinityMask
+    GetThreadId
     ResumeThread
     SuspendThread
     TerminateThread
@@ -252,3 +255,33 @@ EXPORTS
     SetStdHandle
     RtlUnwind
     lstrcpynA
+    ; --- C-runtime startup set (kernel32_32_startup.c) ----------------
+    InitializeSListHead
+    InterlockedPushEntrySList
+    InterlockedPopEntrySList
+    InterlockedFlushSList
+    QueryDepthSList
+    EncodePointer
+    DecodePointer
+    FlsAlloc
+    FlsFree
+    FlsGetValue
+    FlsSetValue
+    GetTickCount64
+    GetConsoleCP
+    GetConsoleOutputCP
+    lstrlenA
+    lstrlenW
+    lstrcpyA
+    lstrcpyW
+    lstrcmpA
+    lstrcmpW
+    lstrcatA
+    lstrcatW
+    DeleteFileW
+    CreateDirectoryW
+    FindFirstFileW
+    FindFirstFileExA
+    FindFirstFileExW
+    FindNextFileW
+    GetFullPathNameW

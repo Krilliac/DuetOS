@@ -1,4 +1,5 @@
 #include "ntdll_internal.h"
+#include "ntdll_file_name.h"
 
 #include "../common/duet_security_acl.h"
 
@@ -747,88 +748,6 @@ __declspec(dllexport) NTSTATUS ZwCreateProcessEx(HANDLE* ProcessHandle, ULONG De
  */
 #define NTDLL_PP_OFFSET_IMAGE_PATH 0x60
 
-/* Translate a Windows-shaped image path (UNICODE_STRING.Buffer +
- * Length-in-bytes) into the kernel's "/disk/N/..." form. Mirrors
- * the kernel32 NormalizePathW translator inline so ntdll stays
- * freestanding (kernel32 isn't guaranteed loaded yet at the time
- * a PE may issue NtCreateUserProcess).
- *
- * Strips up to one "\??\" or "\\?\" extended-length prefix, maps
- * a drive letter ("C:") to "/disk/N" (C → /disk/0, D → /disk/1,
- * ...), and converts "\" to "/" for the rest. Returns 1 on success, 0
- * on capacity overrun / no recognisable shape / a code unit with no byte
- * form (above U+00FF), which would otherwise name another program. */
-static int ntdll_translate_image_path(const wchar_t16* buf, unsigned chars, char* out, unsigned cap)
-{
-    if (out == (char*)0 || cap == 0)
-        return 0;
-    out[0] = '\0';
-    if (buf == (wchar_t16*)0 || chars == 0)
-        return 0;
-
-    unsigned ci = 0;
-    /* "\??\" or "\\?\" extended-length prefix — strip once. */
-    if (chars >= 4)
-    {
-        unsigned short a = buf[0];
-        unsigned short b = buf[1];
-        unsigned short c = buf[2];
-        unsigned short d = buf[3];
-        if ((a == L'\\' || a == L'/') && (b == L'\\' || b == L'?' || b == L'/') && (c == L'?' || c == L'\\') &&
-            (d == L'\\' || d == L'/'))
-        {
-            ci = 4;
-        }
-    }
-
-    unsigned oi = 0;
-    /* Drive-letter prefix? */
-    if (ci + 1 < chars)
-    {
-        unsigned short letter = buf[ci];
-        unsigned short colon = buf[ci + 1];
-        if (((letter >= L'A' && letter <= L'Z') || (letter >= L'a' && letter <= L'z')) && colon == L':')
-        {
-            char upper = (letter >= L'a' && letter <= L'z') ? (char)(letter - L'a' + L'A') : (char)letter;
-            int idx = (upper < 'C') ? 0 : (upper - 'C');
-            const char* prefix = "/disk/";
-            for (unsigned p = 0; prefix[p] != '\0'; ++p)
-            {
-                if (oi + 1 >= cap)
-                    return 0;
-                out[oi++] = prefix[p];
-            }
-            if (idx >= 10)
-            {
-                if (oi + 1 >= cap)
-                    return 0;
-                out[oi++] = (char)('0' + (idx / 10));
-            }
-            if (oi + 1 >= cap)
-                return 0;
-            out[oi++] = (char)('0' + (idx % 10));
-            ci += 2;
-        }
-    }
-
-    while (ci < chars)
-    {
-        unsigned short w = buf[ci++];
-        char c;
-        if (w == L'\\')
-            c = '/';
-        else if (w != 0 && w <= 0xFFu)
-            c = (char)(unsigned char)w;
-        else
-            return 0;
-        if (oi + 1 >= cap)
-            return 0;
-        out[oi++] = c;
-    }
-    out[oi] = '\0';
-    return 1;
-}
-
 /* Narrow the UNICODE_STRING at `us` (x64 layout: USHORT Length at +0,
  * PWSTR Buffer at +8) into `out` as NUL-terminated bytes. Returns 1 when a
  * non-empty string fit, 0 when it is absent or oversized and -1 when a code
@@ -893,9 +812,10 @@ __declspec(dllexport) NTSTATUS NtCreateUserProcess(HANDLE* ProcessHandle, HANDLE
     if (buffer == (wchar_t16*)0 || length_bytes == 0)
         return NTSTATUS_INVALID_PARAMETER;
 
-    char path[128];
-    const unsigned chars = (unsigned)(length_bytes / 2);
-    if (!ntdll_translate_image_path(buffer, chars, path, sizeof(path)))
+    char path[DUET_KERNEL_PATH_CAP];
+    unsigned path_length = 0;
+    int ends_in_sep = 0;
+    if (ntdll_file_name((const void*)0, buffer, length_bytes, path, &path_length, &ends_in_sep) != 0u || ends_in_sep)
         return NTSTATUS_INVALID_PARAMETER;
 
     /* CommandLine (+0x70) and CurrentDirectory.DosPath (+0x38), narrowed

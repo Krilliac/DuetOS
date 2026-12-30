@@ -19,6 +19,8 @@
 typedef unsigned long long size_t;
 typedef unsigned short wchar_t16; /* Win32 wchar_t is UTF-16, 16 bits */
 
+#include "../common/duet_thread_create.h"
+#include "../common/duet_win32_path.h"
 #include "../kernel32/kernel32_wpath.h"
 #include "msvcrt_exc.h"
 
@@ -710,57 +712,16 @@ static int msvcrt_is_file_handle(long long handle)
     return raw <= 0x7FFFFFFFULL && generation != 0 && tag >= 0x100ULL && tag < 0x110ULL;
 }
 
-static long long msvcrt_norm_path(const char* in, char* out, int cap, int* is_rel_out)
+/* The kernel path of a file name, by the rules of kernel32. Returns its length,
+ * or 0 for a name that is none of a file DuetOS has. */
+static long long msvcrt_kernel_path(const char* path, char kpath[DUET_KERNEL_PATH_CAP], int* ends_in_sep)
 {
-    if (!in || !out || cap < 16)
+    long long n = 0;
+    if (duet_resolve_process_path(path, kpath, ends_in_sep) != 0u)
         return 0;
-    int i = 0;
-    while ((in[i] == '\\' || in[i] == '/') && (in[i + 1] == '\\' || in[i + 1] == '/') && in[i + 2] == '?' &&
-           (in[i + 3] == '\\' || in[i + 3] == '/'))
-        i += 4;
-    int o = 0;
-    int rel = 1;
-    if (((in[i] >= 'A' && in[i] <= 'Z') || (in[i] >= 'a' && in[i] <= 'z')) && in[i + 1] == ':')
-    {
-        char up = (in[i] >= 'a' && in[i] <= 'z') ? (char)(in[i] - 'a' + 'A') : in[i];
-        int idx = (up < 'C') ? 0 : (up == 'X' ? 0 : (up - 'C'));
-        const char* pfx = "/disk/";
-        const int need_pfx = 6 + (idx >= 10 ? 2 : 1) + ((in[i + 2] != '\\' && in[i + 2] != '/') ? 1 : 0);
-        if (o + need_pfx >= cap)
-        {
-            out[0] = 0;
-            return 0;
-        }
-        for (int k = 0; pfx[k]; ++k)
-            out[o++] = pfx[k];
-        if (idx >= 10)
-            out[o++] = (char)('0' + (idx / 10));
-        out[o++] = (char)('0' + (idx % 10));
-        i += 2;
-        if (in[i] != '\\' && in[i] != '/')
-            out[o++] = '/';
-        rel = 0;
-    }
-    else if (in[i] == '/' || in[i] == '\\')
-    {
-        rel = 0;
-    }
-    while (rel && in[i] == '.' && (in[i + 1] == '/' || in[i + 1] == '\\'))
-        i += 2;
-    while (in[i] && o < cap - 1)
-    {
-        out[o++] = (in[i] == '\\') ? '/' : in[i];
-        ++i;
-    }
-    if (in[i] != 0)
-    {
-        out[0] = 0;
-        return 0;
-    }
-    out[o] = 0;
-    if (is_rel_out)
-        *is_rel_out = rel;
-    return (long long)o;
+    while (kpath[n] != '\0')
+        ++n;
+    return n;
 }
 
 #ifndef DUETOS_MSVCRT_HOST_TEST
@@ -845,26 +806,11 @@ static void msvcrt_sys_heap_free_raw(void* p)
 static long long msvcrt_open_or_create_path(const char* path, int want_create, int want_trunc, int want_append,
                                             int want_excl)
 {
-    char norm[256];
-    int rel = 0;
-    long long n = msvcrt_norm_path(path, norm, (int)sizeof(norm), &rel);
+    char kpath[DUET_KERNEL_PATH_CAP];
+    const long long n = msvcrt_kernel_path(path, kpath, (int*)0);
     if (n <= 0)
         return -1;
-    char disk_path[264];
-    int has_disk_path = 0;
-    if (rel && n + 8 < (long long)sizeof(disk_path))
-    {
-        const char* d0 = "/disk/0/";
-        int k = 0;
-        for (; d0[k]; ++k)
-            disk_path[k] = d0[k];
-        for (int j = 0; j <= n; ++j)
-            disk_path[k + j] = norm[j];
-        has_disk_path = 1;
-    }
-    long long h = msvcrt_sys_open_raw(norm, n);
-    if (h < 0 && has_disk_path)
-        h = msvcrt_sys_open_raw(disk_path, n + 8);
+    long long h = msvcrt_sys_open_raw(kpath, n);
     if (h >= 0)
     {
         if (want_excl)
@@ -891,9 +837,7 @@ static long long msvcrt_open_or_create_path(const char* path, int want_create, i
     }
     if (!want_create)
         return -1;
-    long long created = msvcrt_sys_create_raw(norm, n);
-    if (!msvcrt_is_file_handle(created) && has_disk_path)
-        created = msvcrt_sys_create_raw(disk_path, n + 8);
+    const long long created = msvcrt_sys_create_raw(kpath, n);
     return msvcrt_is_file_handle(created) ? created : -1;
 }
 
@@ -2234,23 +2178,11 @@ __declspec(dllexport) int remove(const char* path)
 {
     if (!path)
         return -1;
-    char norm[256];
-    int rel = 0;
-    long long n = msvcrt_norm_path(path, norm, (int)sizeof(norm), &rel);
+    char kpath[DUET_KERNEL_PATH_CAP];
+    const long long n = msvcrt_kernel_path(path, kpath, (int*)0);
     if (n <= 0)
         return -1;
-    long long rv = msvcrt_sys_unlink_raw(norm, n);
-    if ((unsigned long long)rv == 0xC0000034ULL /* STATUS_OBJECT_NAME_NOT_FOUND */ && rel && n + 8 < 264)
-    {
-        char dp[272];
-        const char* d0 = "/disk/0/";
-        int k = 0;
-        for (; d0[k]; ++k)
-            dp[k] = d0[k];
-        for (int j = 0; j <= n; ++j)
-            dp[k + j] = norm[j];
-        rv = msvcrt_sys_unlink_raw(dp, n + 8);
-    }
+    const long long rv = msvcrt_sys_unlink_raw(kpath, n);
     return rv == 0 ? 0 : -1;
 }
 
@@ -2492,24 +2424,15 @@ static int msvcrt_fill_stat64(const char* path, struct msvcrt_stat64* st)
 {
     if (!path || !st)
         return -1;
-    char norm[256];
-    int rel = 0;
-    long long n = msvcrt_norm_path(path, norm, (int)sizeof(norm), &rel);
+    char kpath[DUET_KERNEL_PATH_CAP];
+    int ends_in_sep = 0;
+    const long long n = msvcrt_kernel_path(path, kpath, &ends_in_sep);
     if (n <= 0)
         return -1;
     unsigned char fni[56];
-    long long status = msvcrt_query_attrs_syscall(norm, n, fni);
-    if (status != 0 && rel && n + 8 < 264)
-    {
-        char dp[272];
-        const char* d0 = "/disk/0/";
-        int k = 0;
-        for (; d0[k]; ++k)
-            dp[k] = d0[k];
-        for (int j = 0; j <= n; ++j)
-            dp[k + j] = norm[j];
-        status = msvcrt_query_attrs_syscall(dp, n + 8, fni);
-    }
+    long long status = msvcrt_query_attrs_syscall(kpath, n, fni);
+    if (status == 0 && ends_in_sep && (fni[48] & 0x10u) == 0u) /* "file.txt\\" */
+        status = -1;
     if (status != 0)
         return -1;
     unsigned long long eof_sz = 0;
@@ -2587,22 +2510,33 @@ __declspec(dllexport) int _fstat64i32(int fd, struct msvcrt_stat64i32* st)
     return 0;
 }
 
-static long long msvcrt_thread_create(void* start, void* arg, unsigned stack_size)
+static long long msvcrt_thread_create(void* start, void* arg, unsigned size_arg)
 {
     long long rv;
     __asm__ volatile("int $0x80"
                      : "=a"(rv)
                      : "a"((long long)45) /* SYS_THREAD_CREATE */, "D"((long long)(msvcrt_uintptr_t)start),
-                       "S"((long long)(msvcrt_uintptr_t)arg), "d"((long long)(msvcrt_uintptr_t)stack_size)
+                       "S"((long long)(msvcrt_uintptr_t)arg), "d"((long long)(msvcrt_uintptr_t)size_arg)
                      : "memory");
     return rv;
+}
+
+static unsigned msvcrt_thread_id(long long handle)
+{
+    long long rv;
+    __asm__ volatile("int $0x80"
+                     : "=a"(rv)
+                     : "a"((long long)240) /* SYS_WIN32_EXT_OP */, "D"((long long)22 /* kWin32ExtThreadIdOfHandle */),
+                       "S"(handle)
+                     : "memory");
+    return (unsigned)rv;
 }
 
 __declspec(dllexport) msvcrt_uintptr_t _beginthread(void (*start)(void*), unsigned stack_size, void* arg)
 {
     if (!start)
         return (msvcrt_uintptr_t)-1L;
-    long long h = msvcrt_thread_create((void*)start, arg, stack_size);
+    long long h = msvcrt_thread_create((void*)start, arg, DuetThreadSizeArg(stack_size, 0));
     return h < 0 ? (msvcrt_uintptr_t)-1L : (msvcrt_uintptr_t)h;
 }
 
@@ -2610,10 +2544,10 @@ __declspec(dllexport) msvcrt_uintptr_t _beginthreadex(void* security, unsigned s
                                                       void* arg, unsigned initflag, unsigned* thrdaddr)
 {
     (void)security;
-    (void)initflag;
     if (!start)
         return 0;
-    long long h = msvcrt_thread_create((void*)start, arg, stack_size);
+    long long h =
+        msvcrt_thread_create((void*)start, arg, DuetThreadSizeArg(stack_size, (initflag & DUET_CREATE_SUSPENDED) != 0));
     if (h < 0)
     {
         if (thrdaddr)
@@ -2621,7 +2555,7 @@ __declspec(dllexport) msvcrt_uintptr_t _beginthreadex(void* security, unsigned s
         return 0;
     }
     if (thrdaddr)
-        *thrdaddr = (unsigned)((msvcrt_uintptr_t)h & 0xFFFFFFFFu);
+        *thrdaddr = msvcrt_thread_id(h);
     return (msvcrt_uintptr_t)h;
 }
 
@@ -2852,8 +2786,12 @@ __declspec(dllexport) unsigned int ___lc_codepage_func(void)
 
 __declspec(dllexport) long long _time64(long long* out)
 {
-    const unsigned long long ms = *(const volatile unsigned long long*)(msvcrt_uintptr_t)0x7FFE0320ULL;
-    const long long t = 1704067200LL + (long long)(ms / 1000ULL);
+    /* The kernel's wall clock as a FILETIME (100 ns since 1601), the source
+     * ucrtbase uses. An unreadable clock gives a value before 1970: -1. */
+    long long ft;
+    __asm__ volatile("int $0x80" : "=a"(ft) : "a"((long long)17) /* SYS_GETTIME_FT */ : "memory");
+    const long long epoch_ft = 116444736000000000LL;
+    const long long t = ft > epoch_ft ? (ft - epoch_ft) / 10000000LL : -1LL;
     if (out)
         *out = t;
     return t;
@@ -2872,27 +2810,42 @@ struct msvcrt_tm
     int tm_sec, tm_min, tm_hour, tm_mday, tm_mon, tm_year, tm_wday, tm_yday, tm_isdst;
 };
 
+/* UTC calendar fields of a Unix time; shared with msvcrt_names.c. */
+void msvcrt_tm_from_time(long long t, struct msvcrt_tm* out);
+
 __declspec(dllexport) struct msvcrt_tm* _localtime64(const long long* timer)
 {
+    /* The time zone is UTC (_tzname). */
     static struct msvcrt_tm tm_val;
-    long long t = timer ? *timer : 1704067200LL;
-    long long sod = t >= 0 ? (t % 86400LL) : 0;
-    tm_val.tm_sec = (int)(sod % 60LL);
-    tm_val.tm_min = (int)((sod / 60LL) % 60LL);
-    tm_val.tm_hour = (int)(sod / 3600LL);
-    tm_val.tm_mday = 1;
-    tm_val.tm_mon = 0;
-    tm_val.tm_year = 124;
-    tm_val.tm_wday = 1;
-    tm_val.tm_yday = 0;
-    tm_val.tm_isdst = 0;
+    msvcrt_tm_from_time(timer ? *timer : 0LL, &tm_val);
     return &tm_val;
 }
 
 __declspec(dllexport) long long _mktime64(struct msvcrt_tm* tm)
 {
-    (void)tm;
-    return 1704067200LL;
+    if (!tm)
+        return -1;
+    /* Out-of-range fields carry over, as the C standard asks. Days since the
+     * epoch come from the civil calendar with the year starting in March. */
+    long long mon = (long long)tm->tm_mon;
+    long long year = (long long)tm->tm_year + 1900LL + mon / 12LL;
+    mon %= 12LL;
+    if (mon < 0)
+    {
+        mon += 12LL;
+        --year;
+    }
+    if (mon < 2)
+        --year;
+    const long long era = (year >= 0 ? year : year - 399LL) / 400LL;
+    const long long yoe = year - era * 400LL;
+    const long long doy = (153LL * ((mon + 10LL) % 12LL) + 2LL) / 5LL + (long long)tm->tm_mday - 1LL;
+    const long long days = era * 146097LL + yoe * 365LL + yoe / 4LL - yoe / 100LL + doy - 719468LL;
+    const long long t = days * 86400LL + tm->tm_hour * 3600LL + tm->tm_min * 60LL + tm->tm_sec;
+    if (t < 0)
+        return -1;
+    msvcrt_tm_from_time(t, tm);
+    return t;
 }
 
 __declspec(dllexport) char* _ctime64(const long long* timer)
@@ -3374,25 +3327,37 @@ __declspec(dllexport) int freopen_s(DUETOS_FILE** pFile, const char* path, const
     return *pFile ? 0 : 2;
 }
 
-static wchar_t16 g_msvcrt_cwd_w[512] = {'X', ':', '\\', 0};
-
 __declspec(dllexport) int _wchdir(const wchar_t16* path)
 {
-    if (!path || !path[0])
+    char directory[DUET_FULL_PATH_CAP];
+    char name[DUET_FULL_PATH_CAP];
+    char full[DUET_FULL_PATH_CAP];
+    char kpath[DUET_KERNEL_PATH_CAP];
+    unsigned char info[56];
+    int n = 0;
+    if (!path || Win32WidePathToNarrow(path, name, (int)sizeof(name)) < 0)
         return -1;
-    size_t i = 0;
-    while (path[i] && i + 1 < 512)
-    {
-        g_msvcrt_cwd_w[i] = (path[i] == '/') ? (wchar_t16)'\\' : path[i];
-        ++i;
-    }
-    g_msvcrt_cwd_w[i] = 0;
-    return 0;
+    duet_process_directory(directory);
+    if (duet_directory_names(directory, name, full, kpath) != 0u)
+        return -1;
+    while (kpath[n])
+        ++n;
+    /* The root of the system disk is there even when nothing is mounted. */
+    const int system_root = n == 7 && kpath[6] == '0';
+    if (msvcrt_query_attrs_syscall(kpath, n, info) != 0 ? !system_root : (info[48] & 0x10u) == 0u)
+        return -1;
+    return duet_set_process_directory(full) ? 0 : -1;
 }
 
 __declspec(dllexport) wchar_t16* _wgetcwd(wchar_t16* buf, int maxlen)
 {
-    size_t len = wcslen(g_msvcrt_cwd_w);
+    char directory[DUET_FULL_PATH_CAP];
+    size_t len = 0;
+    duet_process_directory(directory);
+    if (duet_directory_is_elsewhere(directory))
+        return (wchar_t16*)0;
+    while (directory[len])
+        ++len;
     if (!buf)
     {
         size_t alloc_chars = (maxlen > 0 && (size_t)maxlen > len + 1) ? (size_t)maxlen : (len + 1);
@@ -3404,7 +3369,7 @@ __declspec(dllexport) wchar_t16* _wgetcwd(wchar_t16* buf, int maxlen)
     if (maxlen <= 0 || (size_t)maxlen <= len)
         return (wchar_t16*)0;
     for (size_t i = 0; i <= len; ++i)
-        buf[i] = g_msvcrt_cwd_w[i];
+        buf[i] = (wchar_t16)(unsigned char)directory[i];
     return buf;
 }
 
@@ -3675,18 +3640,16 @@ __declspec(dllexport) int _memicmp(const void* a, const void* b, size_t n)
     return 0;
 }
 
-__declspec(dllexport) struct msvcrt_tm* _gmtime64(const long long* timer)
+void msvcrt_tm_from_time(long long t, struct msvcrt_tm* out)
 {
-    static struct msvcrt_tm g_tm;
-    long long t = timer ? *timer : 0LL;
     if (t < 0)
         t = 0;
     long long days = t / 86400LL;
     long long rem = t % 86400LL;
-    g_tm.tm_hour = (int)(rem / 3600LL);
-    g_tm.tm_min = (int)((rem % 3600LL) / 60LL);
-    g_tm.tm_sec = (int)(rem % 60LL);
-    g_tm.tm_wday = (int)((days + 4LL) % 7LL);
+    out->tm_hour = (int)(rem / 3600LL);
+    out->tm_min = (int)((rem % 3600LL) / 60LL);
+    out->tm_sec = (int)(rem % 60LL);
+    out->tm_wday = (int)((days + 4LL) % 7LL);
     long long z = days + 719468LL;
     long long era = (z >= 0 ? z : z - 146096LL) / 146097LL;
     long long doe = z - era * 146097LL;
@@ -3697,11 +3660,18 @@ __declspec(dllexport) struct msvcrt_tm* _gmtime64(const long long* timer)
     long long d = doy - (153LL * mp + 2LL) / 5LL + 1LL;
     long long m = mp + (mp < 10LL ? 3LL : -9LL);
     y += (m <= 2LL);
-    g_tm.tm_year = (int)(y - 1900LL);
-    g_tm.tm_mon = (int)(m - 1LL);
-    g_tm.tm_mday = (int)d;
-    g_tm.tm_yday = (int)((doy + 59LL) % 365LL);
-    g_tm.tm_isdst = 0;
+    out->tm_year = (int)(y - 1900LL);
+    out->tm_mon = (int)(m - 1LL);
+    out->tm_mday = (int)d;
+    const int leap = (y % 4LL == 0 && y % 100LL != 0) || y % 400LL == 0;
+    out->tm_yday = (int)((doy + 59LL) % 365LL) + (m > 2LL && leap ? 1 : 0);
+    out->tm_isdst = 0;
+}
+
+__declspec(dllexport) struct msvcrt_tm* _gmtime64(const long long* timer)
+{
+    static struct msvcrt_tm g_tm;
+    msvcrt_tm_from_time(timer ? *timer : 0LL, &g_tm);
     return &g_tm;
 }
 

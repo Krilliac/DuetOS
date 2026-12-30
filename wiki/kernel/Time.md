@@ -240,15 +240,17 @@ monotonicity). It does not measure the IRQ rate.
   a DST or manual RTC step while asleep skews it. S0ix adds nothing: the
   clocksources keep counting through it (unlike Linux s2idle). Pinned by
   `test_timekeeper_boottime_l21a`.
-- **Win32 tick counts include S3 sleep; 64-bit QPC does not.** Windows
+- **Win32 tick counts and QPC include S3 sleep.** Windows
   counts time asleep in GetTickCount* and in QueryPerformanceCounter
   (Microsoft Learn, "Acquiring high-resolution time stamps"). `DoPerfCounter`
   (`SYS_PERF_COUNTER`: GetTickCount, GetTickCount64, the 32-bit QPC shim,
   NtQueryPerformanceCounter) returns the scheduler tick plus
   `NsToTicks(BoottimeOffsetNs())`, saturating (pinned by
-  `test_win32_perf_counter_boottime_l21a`). GAP: 64-bit kernel32
-  `QueryPerformanceCounter` reads `SYS_NOW_NS` = `MonotonicNs`, which leaves S3
-  sleep out, unlike Windows; revisit by adding `BoottimeOffsetNs` to that path.
+  `test_win32_perf_counter_boottime_l21a`). `DoNowNs` (`SYS_NOW_NS`) returns
+  `BoottimeNs()`. The 64-bit `QueryPerformanceCounter` returns it; the 32-bit
+  one gets its low word and counts the 2^32 ns wraps with `SYS_PERF_COUNTER`
+  ticks, which is exact because both values include the same sleep total
+  (pinned by `test_gwa_qpc_sleep`).
   The KUSER_SHARED_DATA `TickCountQuad` and `InterruptTime` seeded at PE load
   (`Win32KuserSharedDataPopulate`) include the S3 sleep total (pinned by
   `test_win32_kusd_boottime_l21a`). Linux `sysinfo(2).uptime` and

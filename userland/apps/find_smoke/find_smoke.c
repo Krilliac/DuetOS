@@ -39,7 +39,7 @@ void __cdecl mainCRTStartup(void)
     /* FindFirstFileW + FindNextFileW iteration. */
     {
         WIN32_FIND_DATAW fd = {0};
-        HANDLE h = FindFirstFileW(L"/etc/*", &fd);
+        HANDLE h = FindFirstFileW(L"\\\\?\\GLOBALROOT\\etc\\*", &fd);
         SmokeOut("[find_smoke] FindFirstFileW(/etc) = ");
         if (h == INVALID_HANDLE_VALUE)
         {
@@ -62,7 +62,8 @@ void __cdecl mainCRTStartup(void)
     /* FindFirstFileExW. */
     {
         WIN32_FIND_DATAW fd = {0};
-        HANDLE h = FindFirstFileExW(L"/etc/*", FindExInfoStandard, &fd, FindExSearchNameMatch, NULL, 0);
+        HANDLE h =
+            FindFirstFileExW(L"\\\\?\\GLOBALROOT\\etc\\*", FindExInfoStandard, &fd, FindExSearchNameMatch, NULL, 0);
         SmokeOut("[find_smoke] FindFirstFileExW    = ");
         SmokeExpect(h != INVALID_HANDLE_VALUE, "PASS\r\n", "FAIL\r\n");
         if (h == INVALID_HANDLE_VALUE || !FindClose(h))
@@ -72,7 +73,7 @@ void __cdecl mainCRTStartup(void)
     /* Find on missing pattern. */
     {
         WIN32_FIND_DATAW fd = {0};
-        HANDLE h = FindFirstFileW(L"/does/not/exist/*", &fd);
+        HANDLE h = FindFirstFileW(L"\\\\?\\GLOBALROOT\\does\\not\\exist\\*", &fd);
         SmokeOut("[find_smoke] FindFirstFileW(?)    = ");
         SmokeExpect(h == INVALID_HANDLE_VALUE, "PASS (INVALID, as expected)\r\n", "FAIL\r\n");
         if (h != INVALID_HANDLE_VALUE)
@@ -84,7 +85,7 @@ void __cdecl mainCRTStartup(void)
 
     {
         WIN32_FIND_DATAW fd = {0};
-        HANDLE h = FindFirstFileW(L"/etc/version", &fd);
+        HANDLE h = FindFirstFileW(L"\\\\?\\GLOBALROOT\\etc\\version", &fd);
         int exact = h != INVALID_HANDLE_VALUE;
         if (exact)
         {

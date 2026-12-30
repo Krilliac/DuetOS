@@ -9122,7 +9122,7 @@
       },
       "returns": "op-specific result; u64(-1) (or 0 where the op documents it) on bad argument, faulting user pointer, or denied capability",
       "status": "implemented",
-      "summary": "SYS_WIN32_EXT_OP - versioned, register-multiplexed Win32 compatibility ops (64-bit file seek, file timestamps, window owner/title read-back, thread timers, keyboard layout tables, own-thread liveness, atomic signal-and-wait, IOCP create-with-capacity / post-with-full-status, file-handle IOCP association and overlapped file completion packets, pipe state, peek and flush, named-pipe disconnect and lookup, file-handle duplication). Op table and per-op registers: kernel/subsystems/win32/compat_ext_syscall.h.",
+      "summary": "SYS_WIN32_EXT_OP - versioned, register-multiplexed Win32 compatibility ops (64-bit file seek, file timestamps, window owner/title read-back, thread timers, keyboard layout tables, own-thread liveness, atomic signal-and-wait, IOCP create-with-capacity / post-with-full-status, file-handle IOCP association and overlapped file completion packets, pipe state, peek and flush, named-pipe disconnect and lookup, file-handle duplication, RemoveDirectory). Op table and per-op registers: kernel/subsystems/win32/compat_ext_syscall.h.",
       "trace": {
         "category": "system",
         "sensitive": false

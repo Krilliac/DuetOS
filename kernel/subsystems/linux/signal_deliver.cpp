@@ -325,7 +325,7 @@ void LinuxFillClaimedSiginfo(::duetos::core::Process* p, LinuxClaimedSignal& cla
                            info.uid);
 }
 
-bool LinuxSignalCheckAndDeliver(::duetos::arch::TrapFrame* frame)
+bool LinuxSignalCheckAndDeliver(::duetos::arch::TrapFrame* frame, LinuxRestart restart, u64 nr)
 {
     using ::duetos::core::CurrentProcess;
     using ::duetos::core::Process;
@@ -420,8 +420,23 @@ bool LinuxSignalCheckAndDeliver(::duetos::arch::TrapFrame* frame)
             }
         }
     }
+    // To run a call again, go back over its two-byte `syscall`. The argument
+    // registers are untouched and rax gets the number back.
+    constexpr u64 kSyscallInsnBytes = 2;
     if (sig == 0)
+    {
+        if (restart != LinuxRestart::Never)
+        {
+            frame->rip -= kSyscallInsnBytes;
+            frame->rax = nr;
+        }
         return false;
+    }
+    // The handler returns to the call itself. `frame` stays as it is until the
+    // handler is entered, so a delivery that fails leaves -EINTR.
+    const bool restart_after_handler = restart == LinuxRestart::WithSaRestart && (sa_flags & kSaRestart) != 0;
+    const u64 resume_rip = restart_after_handler ? frame->rip - kSyscallInsnBytes : frame->rip;
+    const u64 resume_rax = restart_after_handler ? nr : frame->rax;
     if (fatal)
     {
         // Default action of a signal that was blocked when it was sent:
@@ -523,8 +538,8 @@ bool LinuxSignalCheckAndDeliver(::duetos::arch::TrapFrame* frame)
     stage.saved_rdx = frame->rdx;
     stage.saved_rcx = frame->rcx;
     stage.saved_rbx = frame->rbx;
-    stage.saved_rax = frame->rax;
-    stage.saved_rip = frame->rip;
+    stage.saved_rax = resume_rax;
+    stage.saved_rip = resume_rip;
     stage.saved_rflags = frame->rflags;
     stage.saved_rsp = frame->rsp;
     stage.saved_cs = frame->cs;
@@ -547,8 +562,8 @@ bool LinuxSignalCheckAndDeliver(::duetos::arch::TrapFrame* frame)
         .rdx = frame->rdx,
         .rcx = frame->rcx,
         .rbx = frame->rbx,
-        .rax = frame->rax,
-        .rip = frame->rip,
+        .rax = resume_rax,
+        .rip = resume_rip,
         .rflags = frame->rflags,
         .rsp = frame->rsp,
         .cs = frame->cs,
@@ -1079,31 +1094,6 @@ bool LinuxWaitInterrupted(::duetos::core::Process* p)
     return interrupt;
 }
 
-bool LinuxPendingSignalRestarts(::duetos::core::Process* p)
-{
-    if (p == nullptr)
-        return false;
-    const u64 pending = PendingForThread(p, ::duetos::sched::CurrentTaskId());
-    bool restarts = false;
-    const ::duetos::sync::IrqFlags flags = ::duetos::sync::SpinLockAcquire(g_signal_deliver_lock);
-    const u64 live = pending & ~::duetos::sched::SchedLinuxSigBlocked(::duetos::sched::CurrentTask());
-    for (u32 sig = 1; sig < ::duetos::core::Process::kLinuxSignalCount && live != 0; ++sig)
-    {
-        if ((live & ::duetos::core::ProcessLinuxSignalBit(sig)) == 0)
-            continue;
-        const auto& slot = p->linux_sigactions[sig];
-        const LinuxUnblockedSignalAction action =
-            LinuxClassifyUnblockedSignal(sig, slot.handler_va, LinuxSignalIsFatalDefault(sig));
-        if (action == LinuxUnblockedSignalAction::Keep)
-            continue;
-        // PickEligible takes the lowest one that has an action.
-        restarts = action == LinuxUnblockedSignalAction::RunHandler && (slot.flags & kSaRestart) != 0;
-        break;
-    }
-    ::duetos::sync::SpinLockRelease(g_signal_deliver_lock, flags);
-    return restarts;
-}
-
 LinuxWaitResult LinuxInterruptibleWait(::duetos::core::Process* p, u64 deadline_tick)
 {
     return LinuxInterruptibleWaitUntil(p, deadline_tick, nullptr, nullptr);
@@ -1133,6 +1123,38 @@ LinuxWaitResult LinuxInterruptibleWaitUntil(::duetos::core::Process* p, u64 dead
         if (wr == ::duetos::sched::WaitQueueBlockResult::Cancelled)
             return LinuxWaitResult::Cancelled;
     }
+}
+
+LinuxWaitResult LinuxWaitOnObject(::duetos::core::Process* p, ::duetos::sched::WaitQueue* wq, u64* sequence,
+                                  u64 observed, u64 deadline_tick, u64 max_step)
+{
+    // The other half of the no-lost-wakeup argument is at
+    // ProcessLinuxSignalWaitRegister: from here on a signal moves `*sequence`.
+    ::duetos::core::Process::LinuxSignalWait wait{wq, sequence, nullptr};
+    if (p != nullptr)
+        ::duetos::core::ProcessLinuxSignalWaitRegister(p, &wait);
+    LinuxWaitResult result = LinuxWaitResult::Ready;
+    if (LinuxWaitInterrupted(p))
+    {
+        if (__atomic_load_n(sequence, __ATOMIC_ACQUIRE) == observed)
+            result = LinuxWaitResult::Interrupted;
+    }
+    else
+    {
+        // A sequence that stopped at its maximum shows no change any more: poll it.
+        const u64 longest = observed == ~u64{0} ? 1 : max_step;
+        // Zero ticks still report a kill or a change before the deadline.
+        const u64 step = LinuxWaitClampTicks(p, deadline_tick, longest);
+        const ::duetos::sched::WaitQueueBlockResult woken =
+            ::duetos::sched::WaitQueueBlockIfSequenceUnchangedTimeoutCancellable(wq, sequence, observed, step);
+        if (woken == ::duetos::sched::WaitQueueBlockResult::Cancelled)
+            result = LinuxWaitResult::Cancelled;
+        else if (woken == ::duetos::sched::WaitQueueBlockResult::TimedOut && step == 0)
+            result = LinuxWaitResult::Deadline;
+    }
+    if (p != nullptr)
+        ::duetos::core::ProcessLinuxSignalWaitUnregister(p, &wait);
+    return result;
 }
 
 bool LinuxSigsuspendBegin(::duetos::core::Process* p, u64 tid, u64 temp_mask)

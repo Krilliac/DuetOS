@@ -65,6 +65,7 @@ inline fs::RamfsNode g_sandbox_root{};
 inline core::CapSet g_caps{};
 inline core::Process::Win32FileHandle g_rows[16] = {};
 inline bool g_row_used[16] = {};
+inline u32 g_denials = 0;                         // RecordSandboxDenial calls
 inline bool g_tmp_graft = false;                  // the sandbox root shows the /tmp mount
 inline bool g_disk_graft = false;                 // the sandbox root shows /disk/0
 inline u32 g_pins = 0;                            // Fat32PinnedVolumeGuard objects alive
@@ -223,6 +224,7 @@ bool ProcessHasCap(const Process* proc, Cap cap)
 }
 u64 RecordSandboxDenial(Cap)
 {
+    ++model::g_denials;
     return 0;
 }
 void RecordFsChange(Process*, FsChange, u64) {}
@@ -636,6 +638,16 @@ bool Fat32MkdirAtPath(const Volume*, const char* path)
     model::g_unpinned_mkdirs += (model::g_pins == 0) ? 1u : 0u;
     return model::Add(path, true);
 }
+bool Fat32RmdirAtPath(const Volume*, const char* path)
+{
+    const std::string key = model::Key(path);
+    if (key == "/" || !model::IsDir(key))
+        return false;
+    const auto below = model::g_tree.lower_bound(key + "/");
+    if (below != model::g_tree.end() && below->first.compare(0, key.size() + 1, key + "/") == 0)
+        return false; // not empty
+    return model::g_tree.erase(key) != 0;
+}
 i64 Fat32WriteAtSlot(const Volume*, u64 pos, u64, u64 at, const void* src, u64 len, Fat32SlotWriteMode, u64* before,
                      DirEntry* after)
 {
@@ -675,6 +687,12 @@ extern "C"
     {
         if (out_id != nullptr)
             *out_id = 55u;
+        return duetos::fs::duetfs::kStatusOk;
+    }
+    u32 duetfs_lookup(const duetos::fs::duetfs::Device*, const u8*, usize, duetos::fs::duetfs::LookupResult* out)
+    {
+        *out = {};
+        out->kind = duetos::fs::duetfs::kKindDir;
         return duetos::fs::duetfs::kStatusOk;
     }
     u32 duetfs_write_at(const duetos::fs::duetfs::Device*, u32, u32, const void*, usize len, usize* wrote)

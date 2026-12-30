@@ -7,6 +7,10 @@
 // records its step, moves the clock by it and runs an optional hook. User
 // pointers are plain host pointers.
 //
+// With LINUX_ASYNC_RIG_REAL_FDS defined the fd table is the real one as well
+// (linux_fd_core_rig.h): descriptions, KFiles and handles, with real locks, so
+// a test may use it from several threads.
+//
 // Include exactly once, from the test's own .cpp.
 
 // The target defines DUETOS_HOST_TEST for pipe_pool.cpp. The kernel headers
@@ -28,7 +32,11 @@ namespace linux_async_rig
 using namespace duetos;
 
 inline core::Process g_proc;
+#ifdef LINUX_ASYNC_RIG_REAL_FDS
+inline auto& g_fds = g_proc.linux_fds;
+#else
 inline core::Process::LinuxFd g_fds[16];
+#endif
 inline u16 g_generation = 1;
 inline u64 g_now_tick = 1000;
 inline u64 g_mono_ns = 0; // time::MonotonicNs, which programs never see
@@ -106,6 +114,7 @@ void SerialWrite(const char*) {}
 void SerialWriteHex(u64) {}
 } // namespace duetos::arch
 
+#ifndef LINUX_ASYNC_RIG_REAL_FDS
 namespace duetos::sync
 {
 // One thread: a lock taken twice is a self-deadlock in the kernel.
@@ -124,6 +133,7 @@ void SpinLockRelease(SpinLock& lock, IrqFlags)
     lock.now_serving = lock.now_serving + 1;
 }
 } // namespace duetos::sync
+#endif
 
 namespace duetos::sched
 {
@@ -139,6 +149,7 @@ core::Process* SchedFindProcessByPidRetained(u64)
 {
     return nullptr;
 }
+#ifndef LINUX_ASYNC_RIG_REAL_WAITS
 Task* WaitQueueWakeOne(WaitQueue*)
 {
     return nullptr;
@@ -160,8 +171,10 @@ WaitQueueBlockResult WaitQueueBlockIfSequenceUnchangedTimeoutCancellable(WaitQue
 {
     return linux_async_rig::Block(sequence, observed, ticks);
 }
+#endif
 } // namespace duetos::sched
 
+#ifndef LINUX_ASYNC_RIG_REAL_FDS
 namespace duetos::ipc
 {
 core::Result<KFile*> KFileCreate(KFileKind, u32, KFilePoolRelease, void*, u32)
@@ -171,6 +184,7 @@ core::Result<KFile*> KFileCreate(KFileKind, u32, KFilePoolRelease, void*, u32)
 }
 void KObjectRelease(KObject*) {}
 } // namespace duetos::ipc
+#endif
 
 namespace duetos::core
 {
@@ -188,6 +202,7 @@ u64 RecordSandboxDenial(Cap)
 {
     return 1;
 }
+#ifndef LINUX_ASYNC_RIG_REAL_FDS
 bool LinuxFdAcquire(Process*, u32 fd, u8 expected_state, LinuxFdAcquired* acquired)
 {
     using linux_async_rig::g_fds;
@@ -206,7 +221,17 @@ void LinuxFdAcquiredRelease(LinuxFdAcquired* acquired)
 {
     *acquired = LinuxFdAcquired{};
 }
-void LinuxFdDetachedRelease(LinuxFdDetached*) {}
+bool LinuxFdWatchAcquire(const LinuxFdAcquired* source, LinuxFdAcquired* watch, u64* description_out)
+{
+    *watch = *source;
+    *description_out = 0;
+    return true;
+}
+void LinuxFdWatchRelease(LinuxFdAcquired* watch)
+{
+    *watch = LinuxFdAcquired{};
+}
+void LinuxFdDetachedRelease(LinuxFdDetached*, const Process*) {}
 bool LinuxFdUnbindAcquired(Process*, u32, const LinuxFdAcquired*, LinuxFdDetached*)
 {
     return false;
@@ -242,6 +267,7 @@ bool LinuxFdBindPairLowest(Process* p, u32 lo, LinuxFdPrepared* first, LinuxFdPr
     *second_fd = static_cast<u32>(LinuxFdBindLowest(p, lo, second, false, nullptr));
     return *first_fd < 16 && *second_fd < 16;
 }
+#endif
 u64 ProcessLinuxSignalPendingSnapshot(const Process*)
 {
     return linux_async_rig::g_signal_pending;
@@ -326,11 +352,11 @@ u64 LinuxClockAxisNowNs(LinuxClockAxis axis)
 }
 void LinuxPollEventWake()
 {
-    ++linux_async_rig::g_poll_sequence;
+    __atomic_add_fetch(&linux_async_rig::g_poll_sequence, 1, __ATOMIC_ACQ_REL);
 }
 u64 LinuxPollEventSequenceSnapshot()
 {
-    return linux_async_rig::g_poll_sequence;
+    return __atomic_load_n(&linux_async_rig::g_poll_sequence, __ATOMIC_ACQUIRE);
 }
 const u64* LinuxPollEventSequenceAddress()
 {
@@ -393,7 +419,23 @@ bool InotifyPollState(u32, u64* token)
     *token = linux_async_rig::g_inotify_changes;
     return linux_async_rig::g_inotify_readable;
 }
+#ifndef LINUX_ASYNC_RIG_REAL_QUEUES // msg_queues.cpp and fanotify.cpp are linked in
+bool FanotifyPollState(u32, u64* token)
+{
+    *token = 0;
+    return false;
+}
+void PosixMqPollState(u32, bool* readable, bool* writable, u64* token)
+{
+    *readable = *writable = false;
+    *token = 0;
+}
+#endif
 } // namespace duetos::subsystems::linux::internal
+
+#ifdef LINUX_ASYNC_RIG_REAL_FDS
+#include "linux_fd_core_rig.h"
+#endif
 
 namespace linux_async_rig
 {
@@ -406,6 +448,10 @@ template <typename T> u64 User(T* pointer)
 
 inline void Reset()
 {
+#ifdef LINUX_ASYNC_RIG_REAL_FDS
+    CloseAll(g_proc);
+    g_proc.linux_rlimit_nofile_cur = 16;
+#endif
     for (auto& fd : g_fds)
         fd = {};
     for (u32 i = 0; i < 3; ++i)
@@ -441,12 +487,21 @@ inline i32 OpenFake(u8 state, u32 idx)
     payload.state = state;
     payload.first_cluster = idx;
     core::LinuxFdPrepared prepared{};
+#ifdef LINUX_ASYNC_RIG_REAL_FDS
+    if (!core::LinuxFdPrepare(&prepared, payload, nullptr, 0))
+        return -1;
+#else
     prepared.snapshot = payload;
+#endif
     return core::LinuxFdBindLowest(&g_proc, 3, &prepared, false, nullptr);
 }
 
 inline void Close(i32 fd)
 {
+#ifdef LINUX_ASYNC_RIG_REAL_FDS
+    core::LinuxFdClose(&g_proc, static_cast<u32>(fd));
+#else
     g_fds[fd] = {};
+#endif
 }
 } // namespace linux_async_rig

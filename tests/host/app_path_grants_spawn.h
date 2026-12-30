@@ -2,7 +2,8 @@
 
 // Included by test_app_path_grants.cpp: what the real ProcessCreate
 // (proc/process.cpp), DuplicateForChild (fs/file_route.cpp) and DoFileUnlink
-// (subsystems/win32/file_syscall.cpp) need around them. The security owners
+// (subsystems/win32/file_syscall.cpp) and OpRemoveDirectory
+// (subsystems/win32/compat_ext_syscall.cpp) need around them. The security owners
 // (domain, credentials, authorization) always grant: this test is about the
 // path grants alone.
 
@@ -175,4 +176,9 @@ namespace duetos::fs::routing
 namespace duetos::subsystems::win32
 {
 #include "apg_do_file_unlink.inc"
+namespace
+{
+constexpr u64 kFail = static_cast<u64>(-1);
+#include "apg_op_remove_directory.inc"
+} // namespace
 } // namespace duetos::subsystems::win32

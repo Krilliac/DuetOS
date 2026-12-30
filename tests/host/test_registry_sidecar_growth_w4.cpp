@@ -93,6 +93,8 @@ std::mutex g_lock_mu;
 std::mutex g_hive_mu;
 std::mutex g_fat_mu;
 
+std::atomic<u32> g_replace_calls{0};
+std::atomic<bool> g_fail_replace{false};
 std::atomic<bool> g_fail_kmalloc{false};
 std::atomic<u64> g_kmalloc_calls{0};
 std::atomic<u64> g_kfree_calls{0};
@@ -323,6 +325,9 @@ Fat32ReplaceStatus Fat32ReplaceAtPathPreservingOld(const Volume*, const char* fi
     std::lock_guard<std::mutex> g(g_fat_mu);
     const std::string f = NormPath(final_path);
     const std::string s = NormPath(staging_path);
+    g_replace_calls.fetch_add(1, std::memory_order_relaxed);
+    if (g_fail_replace.load(std::memory_order_relaxed))
+        return Fat32ReplaceStatus::OldPreserved;
     std::vector<u8> bytes(static_cast<const u8*>(buf), static_cast<const u8*>(buf) + len);
     g_files[s] = bytes;
     g_files[f] = std::move(bytes);
@@ -911,8 +916,101 @@ void TestDurableValueOwnerQuotaPersistsAcrossReload()
 
 } // namespace
 
+namespace
+{
+
+// w-win-misc: with the lazy writer a burst of changes is one save, two seconds
+// after the first of them; RegFlushKey still saves before it returns.
+std::atomic<u32> g_lazy_wakes{0};
+
+void TestLazyWriter()
+{
+    ResetAll();
+    reg::RegistryHiveLoad();
+    core::Process p = MakeProc(700, 7, 1);
+    g_current = &p;
+    g_replace_calls.store(0);
+    g_lazy_wakes.store(0);
+    reg::RegistryHiveSetLazyWriter([]() { g_lazy_wakes.fetch_add(1); });
+    EXPECT_EQ(reg::RegistryHiveLazyStep(1000), reg::kHiveLazyIdle);
+
+    u64 h = 0;
+    EXPECT_EQ(CreateKey(reg::kHkeyCurrentUser, "Software\\Lazy", &h), kStatusSuccess);
+    for (u32 i = 0; i < 100; ++i)
+        EXPECT_EQ(SetDword(h, ("L" + std::to_string(i)).c_str(), i), kStatusSuccess);
+    EXPECT_EQ(g_replace_calls.load(), 0u);
+    EXPECT_EQ(g_lazy_wakes.load(), 101u);
+    EXPECT_EQ(reg::RegistryHiveLazyStep(10000), reg::kHiveLazyDelayMs);
+    EXPECT_EQ(reg::RegistryHiveLazyStep(11999), 1u);
+    EXPECT_EQ(g_replace_calls.load(), 0u);
+    EXPECT_EQ(reg::RegistryHiveLazyStep(12000), reg::kHiveLazyIdle);
+    EXPECT_EQ(g_replace_calls.load(), 1u);
+
+    // The next change waits for the interval; without a change nothing is due.
+    EXPECT_EQ(reg::RegistryHiveLazyStep(12500), reg::kHiveLazyIdle);
+    EXPECT_EQ(DeleteValue(h, "L99"), kStatusSuccess);
+    EXPECT_EQ(reg::RegistryHiveLazyStep(13000), 4000u);
+    EXPECT_EQ(reg::RegistryHiveLazyStep(17000), reg::kHiveLazyIdle);
+    EXPECT_EQ(g_replace_calls.load(), 2u);
+
+    // RegFlushKey does not wait, and leaves the writer nothing to write.
+    EXPECT_EQ(SetDword(h, "L0", 4711), kStatusSuccess);
+    EXPECT_EQ(FlushKey(h), kStatusSuccess);
+    EXPECT_EQ(g_replace_calls.load(), 3u);
+    EXPECT_EQ(reg::RegistryHiveLazyStep(30000), reg::kHiveLazyDelayMs);
+    EXPECT_EQ(reg::RegistryHiveLazyStep(32000), reg::kHiveLazyIdle);
+    EXPECT_EQ(g_replace_calls.load(), 3u);
+
+    // A save that fails is tried again, without a new change.
+    g_fail_replace.store(true);
+    EXPECT_EQ(SetDword(h, "L1", 4712), kStatusSuccess);
+    EXPECT_EQ(reg::RegistryHiveLazyStep(40000), reg::kHiveLazyDelayMs);
+    EXPECT_EQ(reg::RegistryHiveLazyStep(42000), reg::kHiveLazyRetryMs);
+    g_fail_replace.store(false);
+    EXPECT_EQ(reg::RegistryHiveLazyStep(72000), reg::kHiveLazyIdle);
+
+    // A change while the writer saves is not taken for saved: a program writes
+    // while it steps, and after its last step the disk has every value.
+    std::atomic<bool> done{false};
+    std::thread writer(
+        [&]()
+        {
+            for (u64 now = 100000; !done.load(); now += 1000)
+                (void)reg::RegistryHiveLazyStep(now);
+        });
+    for (u32 round = 0; round < 20; ++round)
+        for (u32 i = 0; i < 99; ++i)
+            EXPECT_EQ(SetDword(h, ("L" + std::to_string(i)).c_str(), round * 1000 + i), kStatusSuccess);
+    done.store(true);
+    writer.join();
+    u64 now = 1ull << 40;
+    for (u64 wait = 0; wait != reg::kHiveLazyIdle; now += wait)
+        wait = reg::RegistryHiveLazyStep(now);
+    EXPECT_EQ(CloseKey(h), kStatusSuccess);
+
+    reg::RegistryHiveSetLazyWriter(nullptr);
+    reg::detail::SidecarReset();
+    reg::detail::DynKeysReset();
+    reg::RegistryHiveLoad();
+    EXPECT_EQ(OpenKey(reg::kHkeyCurrentUser, "Software\\Lazy", &h), kStatusSuccess);
+    for (u32 i = 0; i < 99; ++i)
+    {
+        u32 got = 0;
+        EXPECT_EQ(QueryDword(h, ("L" + std::to_string(i)).c_str(), &got), kStatusSuccess);
+        EXPECT_EQ(got, 19000u + i);
+    }
+    // Without a writer each change is saved at once, as before.
+    const u32 before = g_replace_calls.load();
+    EXPECT_EQ(SetDword(h, "L0", 1), kStatusSuccess);
+    EXPECT_EQ(g_replace_calls.load(), before + 1u);
+    EXPECT_EQ(CloseKey(h), kStatusSuccess);
+}
+
+} // namespace
+
 int main()
 {
+    TestLazyWriter();
     TestGrowthBeyond32AndHiveRoundTrip();
     TestPerSpawnTreeValueQuota();
     TestGlobalExhaustionAndOom();

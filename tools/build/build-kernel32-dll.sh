@@ -44,11 +44,14 @@ SRC_FILES=(
     "${SRC_DIR}/kernel32_io.c"
     "${SRC_DIR}/kernel32_console.c"
     "${SRC_DIR}/kernel32_sync.c"
+    "${SRC_DIR}/kernel32_timer.c"
     "${SRC_DIR}/kernel32_fs.c"
+    "${SRC_DIR}/kernel32_path.c"
     "${SRC_DIR}/kernel32_psapi.c"
     "${SRC_DIR}/kernel32_seh.c"
     "${SRC_DIR}/kernel32_resource.c"
     "${SRC_DIR}/kernel32_fiber.c"
+    "${SRC_DIR}/kernel32_ansi.c"
     "${SRC_DIR}/seh_capture.S"
     "${SRC_DIR}/raise_exception.S"
 )
@@ -381,7 +384,7 @@ set +e
     /export:SetEvent \
     /export:ResetEvent \
     /export:CreateSemaphoreW \
-    /export:CreateSemaphoreA \
+    /export:CreateSemaphoreA /export:CreateSemaphoreExA \
     /export:ReleaseSemaphore \
     /export:WaitForSingleObject \
     /export:WaitForSingleObjectEx \
@@ -478,6 +481,7 @@ set +e
     /export:ApiSetQueryApiSetPresence /export:ApiSetQueryApiSetPresenceEx \
     /export:MoveFileExW /export:MoveFileExA /export:CreateDirectoryExW /export:PeekNamedPipe \
     /export:AreFileApisANSI /export:IsDBCSLeadByte /export:SetFileTime /export:CancelIo \
+    /export:CancelIoEx /export:CancelSynchronousIo \
     /export:DeviceIoControl /export:CreateFileMappingA /export:OpenFileMappingA \
     /export:GetComputerNameW /export:GetLocaleInfoA /export:EnumSystemLocalesW /export:AddDllDirectory \
     /export:SetThreadPriority /export:GetThreadPriority /export:SetInformationJobObject \
@@ -491,6 +495,12 @@ set +e
     /export:GetDynamicTimeZoneInformation /export:PowerCreateRequest /export:PowerSetRequest \
     /export:PowerClearRequest /export:GetConsoleWindow /export:Module32FirstW /export:Module32NextW \
     /export:ReadDirectoryChangesW \
+    `# kernel32_ansi.c + FlushViewOfFile: retired constant thunk rows.` \
+    /export:GetDiskFreeSpaceExA /export:GetCPInfoExA /export:GetCPInfoExW \
+    /export:SetSystemTime /export:VerifyVersionInfoA /export:GetComputerNameA \
+    /export:GetEnvironmentStrings /export:GetSystemWindowsDirectoryA \
+    /export:GetThreadErrorMode /export:SetThreadErrorMode /export:GetThreadIdealProcessorEx \
+    /export:FlushViewOfFile \
     /out:"${DLL}" \
     "${OBJS[@]}" \
     "${NTDLL_LIB}" 2>&1 | grep -v "align specified without /driver"

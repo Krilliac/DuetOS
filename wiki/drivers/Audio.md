@@ -158,6 +158,13 @@ the audible result is unverified (DuetOS audio is QEMU-smoke-only).
   newly entered ring slots are zeroed before mixing, while concurrent
   producers writing into overlapping live windows compose via
   `SatAddS16` (clamped to `[-32768, +32767]`) after `ApplyGainS16`.
+- **The end of a sound**: the task `audio-service` runs
+  `AudioServicePlayback` every 20 ms while the stream runs. It turns the
+  frames that were played into silence, so the ring never repeats them, and
+  stops the stream after one second (`kIdleStopFrames`) in which no producer
+  had anything queued. The next write starts it again; the lifecycle mutex
+  and `g_mixer_lock` order that start against the stop, so a sound that comes
+  in that moment is not lost. While nothing plays the task is parked.
 - **Legacy explicit-offset entrypoints**: `WritePcmS16Stereo` (additive
   at caller-supplied `frame_offset`) and `WritePcmS16StereoOverwrite`
   (replace at `frame_offset`, used by `WriteSine`) remain available and
@@ -236,9 +243,6 @@ the clock, so a program that waits for "buffer done" goes on.
   path.** `SYS_AUDIO_WRITE` takes S16LE / 48 kHz / stereo; the Win32
   audio DLLs convert and resample before they call it
   (`userland/libs/common/duet_audio_mix.h`).
-- **The ring repeats when nobody writes.** After the last producer stops,
-  the DMA keeps reading the 85 ms ring; only space a later write enters is
-  cleared.
 
 ## Wave 23 HDA Codec Quirks (`hda_codec_quirks.h`)
 

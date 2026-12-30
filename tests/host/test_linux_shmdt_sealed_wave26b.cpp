@@ -22,6 +22,7 @@
 #include "mm/kheap.h"
 #include "proc/process.h"
 #include "sched/sched.h"
+#include "subsystems/linux/linux_exit_work.h"
 #include "subsystems/linux/signal_deliver.h"
 #include "subsystems/linux/syscall_internal.h"
 #include "sync/spinlock.h"
@@ -78,14 +79,6 @@ u64 SchedNowTicks()
 {
     return 0;
 }
-WaitQueueBlockResult WaitQueueBlockIfSequenceUnchangedCancellable(WaitQueue*, const u64*, u64)
-{
-    return WaitQueueBlockResult::Woken;
-}
-WaitQueueBlockResult WaitQueueBlockIfSequenceUnchangedTimeoutCancellable(WaitQueue*, const u64*, u64, u64)
-{
-    return WaitQueueBlockResult::Woken;
-}
 u64 WaitQueueWakeAll(WaitQueue*)
 {
     return 0;
@@ -94,6 +87,10 @@ u64 WaitQueueWakeAll(WaitQueue*)
 
 namespace duetos::subsystems::linux::internal
 {
+LinuxWaitResult LinuxWaitOnObject(core::Process*, sched::WaitQueue*, u64*, u64, u64, u64)
+{
+    return LinuxWaitResult::Ready;
+}
 u64 NowNs()
 {
     return 5ULL * 1'000'000'000ULL;

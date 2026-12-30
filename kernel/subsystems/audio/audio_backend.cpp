@@ -445,6 +445,32 @@ void JackFollowTask(void*)
         drivers::video::CompositorUnlock();
     }
 }
+
+constinit bool g_service_started = false; // AudioLifecycleLock
+constinit sched::WaitQueue g_service_wait = {};
+constinit duetos::u64 g_service_starts = 0; // stream starts; moves before each wake
+
+// Runs AudioServicePlayback while the stream does, and is parked otherwise.
+[[noreturn]] void PlaybackServiceTask(void*)
+{
+    sched::SchedExemptCurrentFromHungTask(); // parked for as long as nothing plays
+    for (;;)
+    {
+        const duetos::u64 seen = __atomic_load_n(&g_service_starts, __ATOMIC_ACQUIRE);
+        if (AudioServicePlayback())
+            sched::SchedSleepTicks(2); // 20 ms; one turn of the ring takes 85
+        else
+            (void)sched::WaitQueueBlockIfSequenceUnchanged(&g_service_wait, &g_service_starts, seen);
+    }
+}
+
+void WakePlaybackService()
+{
+    __atomic_add_fetch(&g_service_starts, 1u, __ATOMIC_RELEASE);
+    (void)sched::WaitQueueWakeOne(&g_service_wait);
+}
+#else
+void WakePlaybackService() {}
 #endif
 
 } // namespace
@@ -521,6 +547,8 @@ void JackFollowTask(void*)
 #if !defined(DUETOS_HOST_TEST)
         if (st.watched_jacks != 0u && !g_jack_task_started)
             g_jack_task_started = sched::SchedCreate(&JackFollowTask, nullptr, "audio-jack") != nullptr;
+        if (!g_service_started)
+            g_service_started = sched::SchedCreate(&PlaybackServiceTask, nullptr, "audio-service") != nullptr;
 #endif
 
         // Best-effort bring-up of the HDA capture/input stream alongside playback.
@@ -680,11 +708,15 @@ duetos::u32 BufferFrames()
     // stream is already running.
     if (AtomicLoadBool(&g.running))
         return {};
+    AudioLifecycleLockGuard life_guard;
+    if (!PlaybackActiveSnapshot(nullptr, nullptr, &h) || h == drivers::audio::hda::kHdaPcmInvalidHandle)
+        return Err{ErrorCode::NotReady};
     auto r = drivers::audio::hda::HdaPcmStart(h);
     if (r.has_value())
     {
         if (!AtomicExchangeBool(&g.running, true))
             LogPhase("RUN=1");
+        WakePlaybackService();
     }
     return r;
 }
@@ -695,6 +727,7 @@ duetos::u32 BufferFrames()
     using ::duetos::core::ErrorCode;
     if (AudioGetOutputBackend() == AudioOutputBackend::UsbAudio && drivers::usb::UsbAudioHasActiveOutput())
         return {};
+    AudioLifecycleLockGuard life_guard;
     drivers::audio::hda::HdaPcmHandle h = drivers::audio::hda::kHdaPcmInvalidHandle;
     if (!PlaybackActiveSnapshot(nullptr, nullptr, &h) || h == drivers::audio::hda::kHdaPcmInvalidHandle)
         return Err{ErrorCode::NotReady};
@@ -707,6 +740,39 @@ duetos::u32 BufferFrames()
             LogPhase("RUN=0");
     }
     return r;
+}
+
+bool AudioServicePlayback()
+{
+    AudioLifecycleLockGuard life_guard; // no Start between the decision and the stop
+    drivers::audio::hda::HdaPcmHandle h = drivers::audio::hda::kHdaPcmInvalidHandle;
+    {
+        const auto flags = sync::SpinLockAcquire(g_mixer_lock);
+        bool idle = false;
+        const bool running = g.active && AtomicLoadBool(&g.running);
+        if (running)
+        {
+            const duetos::u32 lpib = StreamPosMixerLocked();
+            (void)WithPlaybackRingLocked(
+                /*sync_for_device=*/true, [&](duetos::i16* dst)
+                { idle = CursorTableRetirePlayed(&g_cursor_table, dst, lpib) >= kIdleStopFrames; });
+        }
+        // A producer writes under this lock and calls Start() after it, so it
+        // either was seen above or sees the flag and waits for the stop below.
+        if (idle)
+            AtomicStoreBool(&g.running, false);
+        h = g.pcm_handle;
+        sync::SpinLockRelease(g_mixer_lock, flags);
+        if (!idle)
+            return running;
+    }
+    if (!drivers::audio::hda::HdaPcmStop(h).has_value())
+    {
+        AtomicStoreBool(&g.running, true); // still on: try again in the next pass
+        return true;
+    }
+    LogPhase("RUN=0 (nothing to play)");
+    return false;
 }
 
 void WriteSilence()

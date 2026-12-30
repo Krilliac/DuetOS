@@ -5112,7 +5112,7 @@ static int user32_mui_view(DUET_RES_VIEW* out_view)
     /* Extract running EXE basename from proc-env argv[0] at 0x65000040. */
     const char* argv0 = (const char*)(0x65000000ULL + 0x40ULL);
     const char* base = argv0;
-    for (int i = 0; i < 200 && argv0[i] != '\0'; ++i)
+    for (int i = 0; i < 256 && argv0[i] != '\0'; ++i)
     {
         if (argv0[i] == '/' || argv0[i] == '\\' || argv0[i] == ':')
             base = argv0 + i + 1;

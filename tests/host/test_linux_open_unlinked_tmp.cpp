@@ -24,6 +24,7 @@
 #include "mm/kheap.h"
 #include "mm/page.h"
 #include "proc/linux_ofd_pool.h"
+#include "subsystems/linux/fs_modify_notify.h"
 #include "proc/process.h"
 #include "sync/spinlock.h"
 
@@ -126,6 +127,28 @@ void ReleaseFlockOwner(u64)
     ++g_flock_releases;
 }
 } // namespace duetos::fs::locks
+
+namespace duetos::fs
+{
+bool VfsMapPathForProcess(const core::Process*, const char*, u64, VfsBackendTarget*)
+{
+    return false;
+}
+void FsWatchPublishOnVolume(FsWatchVolume, const char*, u32) {}
+} // namespace duetos::fs
+
+namespace duetos::core
+{
+Process* CurrentProcess()
+{
+    return nullptr;
+}
+} // namespace duetos::core
+
+namespace duetos::subsystems::linux::internal
+{
+void EpollForgetDescription(u64) {}
+} // namespace duetos::subsystems::linux::internal
 
 namespace duetos::core
 {

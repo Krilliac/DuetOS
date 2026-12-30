@@ -7,6 +7,7 @@
  */
 
 #include "../common/duet32_syscall.h"
+#include "../common/duet_ms_clock.h"
 #include "../common/duet_waveout.h"
 
 typedef unsigned char BYTE;
@@ -36,9 +37,19 @@ typedef struct _MMTIME32
     DWORD pad[2];
 } MMTIME32;
 
+static unsigned winmm32_ticks(void)
+{
+    return (unsigned)duet_syscall0(13 /* SYS_PERF_COUNTER */);
+}
+static unsigned winmm32_now_ns(void)
+{
+    return (unsigned)duet_syscall0(18 /* SYS_NOW_NS, the low half */);
+}
+
 __declspec(dllexport) DWORD __stdcall timeGetTime(void)
 {
-    return (DWORD)((unsigned)duet_syscall0(13 /* SYS_PERF_COUNTER */) * 10u);
+    static unsigned long long point __attribute__((aligned(8)));
+    return duet_ms_clock_read(&point, winmm32_ticks, winmm32_now_ns);
 }
 
 __declspec(dllexport) MMRESULT __stdcall timeBeginPeriod(UINT uPeriod)

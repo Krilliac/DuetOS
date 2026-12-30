@@ -138,6 +138,8 @@ typedef void* FARPROC;
 
 __declspec(dllimport) FARPROC __stdcall GetProcAddress(HANDLE, const char*);
 __declspec(dllimport) HANDLE __stdcall GetModuleHandleA(const char*);
+__declspec(dllimport) DWORD __stdcall GetModuleFileNameA(HANDLE, char*, DWORD);
+__declspec(dllimport) DWORD __stdcall GetModuleFileNameW(HANDLE, unsigned short*, DWORD);
 __declspec(dllimport) DWORD __stdcall GetLastError(void);
 __declspec(dllimport) void __stdcall SetLastError(DWORD);
 __declspec(dllimport) BOOL __stdcall SetEnvironmentVariableA(const char*, const char*);
@@ -250,6 +252,37 @@ static FARPROC need_proc(const char* dll, const char* name)
     if (fn == (FARPROC)0)
         fail_step("WoW64", name);
     return fn;
+}
+
+/* ---- 0. Module paths ------------------------------------------- */
+
+/* GetModuleFileName answered every handle with the path of the EXE. */
+static void module_name_parity(void)
+{
+    const HANDLE k32 = GetModuleHandleA("kernel32.dll");
+    char exe[260];
+    char dll[260];
+    unsigned short wide[260];
+    if (GetModuleFileNameA((HANDLE)0, exe, sizeof(exe)) == 0)
+        fail_step("Module names", "exe");
+    if (GetModuleFileNameA(GetModuleHandleA((const char*)0), dll, sizeof(dll)) == 0 || !str_eq(exe, dll))
+        fail_step("Module names", "exe-by-handle");
+    const DWORD n = GetModuleFileNameA(k32, dll, sizeof(dll));
+    if (n != str_len(dll) || n < 13u || dll[n - 13u] != '\\' || str_eq(exe, dll))
+        fail_step("Module names", "dll");
+    for (DWORD i = 0; i < 12u; ++i)
+    {
+        if ((dll[n - 12u + i] | 0x20) != ("kernel32.dll"[i] | 0x20))
+            fail_step("Module names", "dll-leaf");
+    }
+    if (GetModuleFileNameW(k32, wide, 260u) != n || wide[n - 1u] != (unsigned short)dll[n - 1u] || wide[n] != 0)
+        fail_step("Module names", "wide");
+    if (GetModuleFileNameA(k32, dll, 4u) != 4u || dll[3] != '\0' || GetLastError() != 122u)
+        fail_step("Module names", "truncation");
+    SetLastError(0);
+    if (GetModuleFileNameA((HANDLE)0x12340000u, dll, sizeof(dll)) != 0 || GetLastError() != 126u)
+        fail_step("Module names", "bad-module");
+    say("[pe32] Module names PASS\r\n");
 }
 
 /* ---- 1. Mutable registry --------------------------------------- */
@@ -626,7 +659,7 @@ static void com_parity(void)
 
 static void file_mapping_parity(void)
 {
-    static const char kPath[] = "/tmp/pe32_smoke_map.tmp";
+    static const char kPath[] = "\\\\?\\GLOBALROOT\\tmp\\pe32_smoke_map.tmp";
     char got[4] = {0, 0, 0, 0};
     DWORD n = 0;
     HANDLE f = CreateFileA(kPath, 0xC0000000u /* GENERIC_READ | GENERIC_WRITE */, 0u, (void*)0, 2u /* CREATE_ALWAYS */,
@@ -654,6 +687,7 @@ static void file_mapping_parity(void)
 
 static void wow64_parity(void)
 {
+    module_name_parity();
     registry_parity();
     environment_parity();
     com_parity();

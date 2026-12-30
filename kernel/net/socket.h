@@ -41,9 +41,9 @@
  *
  * The lock is never held across a scheduling point (see spinlock.h's
  * scope limits). A recv that has to wait drops the lock, parks on
- * `read_wq` with a bounded timeout, then re-acquires and re-tests its
- * condition — so a wake that lands in the drop→park window costs one
- * extra tick instead of stalling until the next datagram.
+ * `read_wq` unless `read_seq` has moved since the check (a wake that
+ * lands in the drop→park window is then seen, not lost), and
+ * re-acquires and re-tests its condition.
  *
  * Potentially blocking operations pin their pool entry before reading
  * fields or calling another subsystem. A pin protects the entry's
@@ -223,13 +223,12 @@ struct Socket
     // SO_SNDTIMEO-style twin, honoured by SocketSendStream.
     u64 send_timeout_ticks;
 
-    // Blocking primitives — readers wait on this when the queue /
-    // TCP state isn't ready; writers / RX paths wake it.
+    // A blocking datagram receive sleeps on read_wq while read_seq is what it
+    // was when the queue was found empty. Whatever can end that wait moves
+    // read_seq first, under the pool lock. Never reset: the slot is pinned
+    // while anybody sleeps here.
     sched::WaitQueue read_wq;
-    // Listener-only — accept() blocks here when no pending
-    // connection is queued; SocketConnect's loopback path wakes
-    // it after wiring the pair.
-    sched::WaitQueue accept_wq;
+    u64 read_seq;
 };
 
 /// Allocate a fresh socket (refs = 1). Returns pool index or -1 on
@@ -504,11 +503,11 @@ bool SocketConnect(u32 idx, Ipv4Address peer_ip, u16 peer_port);
 /// loopback path can reach it.
 bool SocketListen(u32 idx, u32 backlog);
 
-/// Accept the next ready connection. Blocks on the listener's
-/// accept wait queue until one of:
+/// Accept the next ready connection. Blocks on SocketPollWaitQueue until one of:
 ///   - a loopback pair is waiting (T3-01)
 ///   - the TCB table delivers an ESTABLISHED child via tcp::AcceptNonblocking
-/// Returns the new socket pool index (refs=1), or -1 on bad listener.
+/// Returns the new socket pool index (refs=1), -1 on bad listener, or -4
+/// when the calling task is being killed.
 i32 SocketAccept(u32 listener_idx, Ipv4Address* out_peer_ip, u16* out_peer_port);
 
 /// Probe both the loopback and TCP accept queues without blocking. Returns

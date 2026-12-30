@@ -1626,7 +1626,19 @@ inline constexpr i64 LinuxMsealCopyProcess(LinuxMsealTable* table, u64 parent_pi
 //
 // Returns true if a delivery was injected (caller's rax has been
 // preserved into the saved frame for sigreturn to restore later).
-bool LinuxSignalCheckAndDeliver(arch::TrapFrame* frame);
+//
+// `restart` and `nr` are for the return from system call `nr` that a signal
+// ended before it did anything (signal(7), "Interruption of system calls").
+// Whether the call runs again is decided here, with the signal that this
+// thread really claimed: a signal for the process wakes every sleeping thread
+// and one of them runs the handler. The others find nothing to do and sleep on.
+enum class LinuxRestart : u8
+{
+    Never,         // -EINTR stands
+    IfNoHandler,   // again, unless this thread runs a handler
+    WithSaRestart, // again, unless this thread runs a handler without SA_RESTART
+};
+bool LinuxSignalCheckAndDeliver(arch::TrapFrame* frame, LinuxRestart restart = LinuxRestart::Never, u64 nr = 0);
 
 // Linux force_sig_fault() for the CURRENT task of a Linux-ABI process taking
 // a synchronous user fault (e.g. SIGBUS / BUS_ADRERR for a file mapping

@@ -16,19 +16,23 @@ EMBED="${REPO_ROOT}/tools/build/embed-blob.py"
 
 WORK_DIR="$(dirname "${OUT_HEADER}")/advapi32"
 mkdir -p "${WORK_DIR}"
-OBJ="${WORK_DIR}/advapi32.obj"
 DLL="${WORK_DIR}/advapi32.dll"
 
 CLANG="${CLANG:-clang}"
 LLD_LINK="${LLD_LINK:-lld-link}"
 
-"${CLANG}" \
-    --target=x86_64-pc-windows-msvc \
-    -c \
-    -ffreestanding -nostdlib -fno-stack-protector -fno-builtin \
-    -mno-red-zone -fno-asynchronous-unwind-tables \
-    -O2 -Wall -Wextra \
-    "${SRC_C}" -o "${OBJ}"
+OBJS=()
+for src in "${SRC_C}" "${SRC_DIR}/advapi32_answers.c"; do
+    obj="${WORK_DIR}/$(basename "${src}" .c).obj"
+    "${CLANG}" \
+        --target=x86_64-pc-windows-msvc \
+        -c \
+        -ffreestanding -nostdlib -fno-stack-protector -fno-builtin \
+        -mno-red-zone -fno-asynchronous-unwind-tables \
+        -O2 -Wall -Wextra \
+        "${src}" -o "${obj}"
+    OBJS+=("${obj}")
+done
 
 rm -f "${DLL}"
 set +e
@@ -93,6 +97,7 @@ set +e
     /export:EnableTraceEx2 \
     /export:EventEnabled \
     /export:EventRegister \
+    /export:EventActivityIdControl /export:GetSecurityInfo /export:SetSecurityInfo \
     /export:EventUnregister \
     /export:EventWrite \
     /export:EventWriteTransfer \
@@ -112,7 +117,7 @@ set +e
     /export:SetSecurityDescriptorOwner \
     /export:SetTokenInformation \
     /export:StartTraceW \
-    /out:"${DLL}" "${OBJ}" 2>&1 | grep -v "align specified without /driver"
+    /out:"${DLL}" "${OBJS[@]}" 2>&1 | grep -v "align specified without /driver"
 LINK_RC=${PIPESTATUS[0]}
 set -e
 if [[ ${LINK_RC} -ne 0 ]]; then

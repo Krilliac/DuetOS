@@ -8,7 +8,7 @@
  *
  * Syscall-free and libc-free so a host test can include it. Every function
  * must be called with the kernel32 waitable-timer lock held (see
- * kernel32_sync.c): arm/cancel on the SetWaitableTimer / CancelWaitableTimer
+ * kernel32_timer.c): arm/cancel on the SetWaitableTimer / CancelWaitableTimer
  * caller, fire on the timer service thread, take on the owner thread inside
  * the alertable APC drain. `gen` (bumped by arm and cancel) is the authority:
  * a queued APC carries the gen it was fired for and take() refuses a stale one.

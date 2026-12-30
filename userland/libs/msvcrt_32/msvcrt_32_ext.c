@@ -51,37 +51,6 @@ int* _errno(void);
 
 static unsigned g_m32_fds[32] = {0, 0, 0};
 
-static int m32_has_disk_prefix(const char* p)
-{
-    return p[0] == '/' && p[1] == 'd' && p[2] == 'i' && p[3] == 's' && p[4] == 'k' && p[5] == '/';
-}
-
-static size_t m32_build_disk0_fallback(const char* kpath, char* out, size_t cap)
-{
-    static const char kPfx[] = "/disk/0";
-    size_t j = 0u;
-    for (size_t k = 0u; kPfx[k] != '\0'; ++k)
-    {
-        if (j + 1u >= cap)
-            return 0u;
-        out[j++] = kPfx[k];
-    }
-    if (kpath[0] != '/')
-    {
-        if (j + 1u >= cap)
-            return 0u;
-        out[j++] = '/';
-    }
-    for (size_t i = 0u; kpath[i] != '\0'; ++i)
-    {
-        if (j + 1u >= cap)
-            return 0u;
-        out[j++] = kpath[i];
-    }
-    out[j] = '\0';
-    return j;
-}
-
 static long long m32_seek64_handle(unsigned handle, long long offset, int origin)
 {
     if (origin < 0 || origin > 2)
@@ -92,7 +61,7 @@ static long long m32_seek64_handle(unsigned handle, long long offset, int origin
     return rc == 0 ? io : -1LL;
 }
 
-/* Creates (when asked) or opens one spelling of a name. */
+/* Creates (when asked) or opens a file. */
 static int m32_open_at(const char* kpath, size_t len, int create, int* created)
 {
     int h = -1;
@@ -108,8 +77,8 @@ static int m32_open_at(const char* kpath, size_t len, int create, int* created)
 
 __declspec(dllexport) int _open(const char* path, int oflag, ...)
 {
-    char kpath[256];
-    const int klen = msvcrt32_normalize_path(path, kpath, (int)sizeof(kpath));
+    char kpath[DUET_KERNEL_PATH_CAP];
+    const int klen = msvcrt32_kernel_path(path, kpath, (int*)0);
     if (klen <= 0)
     {
         *_errno() = 2; /* ENOENT */
@@ -119,13 +88,6 @@ __declspec(dllexport) int _open(const char* path, int oflag, ...)
     const int create = (oflag & 0x0100) != 0; /* _O_CREAT */
     int created = 0;
     int h = m32_open_at(kpath, (size_t)klen, create, &created);
-    if (h < 0 && !m32_has_disk_prefix(kpath))
-    {
-        char full[264];
-        const size_t flen = m32_build_disk0_fallback(kpath, full, sizeof(full));
-        if (flen > 0u)
-            h = m32_open_at(full, flen, create, &created);
-    }
     if (h < 0)
     {
         *_errno() = 2;
@@ -302,26 +264,16 @@ __declspec(dllexport) int _fstat(int fd, void* st)
     return 0;
 }
 
-/* FILE_NETWORK_OPEN_INFORMATION for `path`, retried under /disk/0 when the
- * name carries no volume. 0 on success. */
+/* FILE_NETWORK_OPEN_INFORMATION for `path`. 0 on success. */
 static int m32_query_path(const char* path, unsigned char info[56])
 {
-    char kpath[256];
-    const int klen = msvcrt32_normalize_path(path, kpath, (int)sizeof(kpath));
-    if (klen <= 0)
+    char kpath[DUET_KERNEL_PATH_CAP];
+    int ends_in_sep = 0;
+    const int klen = msvcrt32_kernel_path(path, kpath, &ends_in_sep);
+    if (klen <= 0 || duet_syscall4(151 /* SYS_FILE_QUERY_ATTRIBUTES */, (m32_uarg_t)(unsigned long)kpath, (ULONG)klen,
+                                   (m32_uarg_t)(unsigned long)info, 56u) != 0)
         return -1;
-    if (duet_syscall4(151 /* SYS_FILE_QUERY_ATTRIBUTES */, (m32_uarg_t)(unsigned long)kpath, (ULONG)klen,
-                      (m32_uarg_t)(unsigned long)info, 56u) == 0)
-        return 0;
-    if (!m32_has_disk_prefix(kpath))
-    {
-        char full[264];
-        const size_t flen = m32_build_disk0_fallback(kpath, full, sizeof(full));
-        if (flen > 0u && duet_syscall4(151 /* SYS_FILE_QUERY_ATTRIBUTES */, (m32_uarg_t)(unsigned long)full,
-                                       (ULONG)flen, (m32_uarg_t)(unsigned long)info, 56u) == 0)
-            return 0;
-    }
-    return -1;
+    return ends_in_sep && (info[48] & 0x10u) == 0u ? -1 : 0; /* "file.txt\\" */
 }
 
 /* struct _stat32 (36 bytes): st_mode@6, st_nlink@8, 32-bit st_size@20. */

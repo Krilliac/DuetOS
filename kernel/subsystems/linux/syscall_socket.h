@@ -40,6 +40,9 @@ i64 DoSocketpair(u64 domain, u64 type, u64 protocol, u64 user_sv);
 // DoWrite when state == 6. Honors OFD O_NONBLOCK when `nonblocking` is true.
 i64 SocketFdRead(u32 idx, u64 user_dst, u64 len, bool nonblocking = false);
 i64 SocketFdWrite(u32 idx, u64 user_src, u64 len, bool nonblocking = false);
+// The same from a kernel buffer (sendfile). A blocking stream send returns
+// only once all is sent, or with the count so far if it fails later.
+i64 SocketFdSendKernel(u32 idx, const u8* data, u64 len, bool nonblocking);
 
 // True when `fd` is a socket with SO_RCVTIMEO set. A receive on such a socket
 // is never restarted after a signal (signal(7)).

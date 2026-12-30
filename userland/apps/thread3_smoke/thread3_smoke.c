@@ -12,6 +12,9 @@
  */
 #include "smoke_common.h"
 
+#define THREAD_TAG "[thread3_smoke] "
+#include "../thread3_smoke/thread_create_tests.h"
+
 typedef struct QuiescenceCanary
 {
     volatile DWORD before;
@@ -461,8 +464,8 @@ void __cdecl mainCRTStartup(void)
         {
             DWORD prev = ResumeThread(t);
             SmokeOut("[thread3_smoke] ResumeThread          = ");
-            SmokeExpect(prev != (DWORD)-1, "PASS\r\n", "FAIL\r\n");
-            if (prev == (DWORD)-1)
+            SmokeExpect(prev == 1, "PASS\r\n", "FAIL\r\n");
+            if (prev != 1)
                 regression_ok = FALSE;
 
             DWORD r = WaitForSingleObject(t, 5000);
@@ -478,6 +481,8 @@ void __cdecl mainCRTStartup(void)
             regression_ok = FALSE;
         }
     }
+
+    RunThreadCreateTests();
 
     /* GetThreadIOPendingFlag. */
     {

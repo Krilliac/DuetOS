@@ -355,10 +355,10 @@ class LinuxSchedSyncSecurityContract(unittest.TestCase):
         self.assertIn("return -17;", mq_alloc)
 
         efd_read = function_body(self.syscall_pipe, r"i64\s+EventfdRead")
-        self.assertIn("kEfdNonblock", efd_read)
+        self.assertIn("if (nonblocking)", efd_read)
         self.assertIn("return kEAGAIN;", efd_read)
         efd_write = function_body(self.syscall_pipe, r"i64\s+EventfdWrite")
-        require_order(efd_write, "SpinLockRelease(g_eventfd_lock", "WaitQueueWakeOne(&e.read_wq);", "LinuxPollEventWake();")
+        require_order(efd_write, "SpinLockRelease(g_eventfd_lock", "WaitQueueWakeAll(&e.read_wq);", "LinuxPollEventWake();")
         efd_rel = function_body(self.syscall_pipe, r"void\s+EventfdRelease")
         require_order(efd_rel, "SpinLockRelease(g_eventfd_lock", "WaitQueueWakeAll(&e.read_wq);", "LinuxPollEventWake();")
 

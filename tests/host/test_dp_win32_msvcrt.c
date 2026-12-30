@@ -2,13 +2,15 @@
  *  - dual:s61:0+3: msvcrt!fopen("w") on an existing file must truncate in place
  *    via SYS_FILE_TRUNCATE without unlinking or recreating the file; on truncate
  *    failure it must return NULL with the original file intact and 0 unlinks.
- *  - db:s61:01: relative fopen("rel.txt", "w") when "rel.txt" exists must
- *    truncate "rel.txt" and must NOT create/unlink "/disk/0/rel.txt".
+ *  - a relative name means the current directory and nothing else: a file of
+ *    that name in the RAM file system is neither opened nor removed.
  *  - db:s61:02: over-long paths (>260 bytes) must fail closed with 0 syscalls. */
 #define _GNU_SOURCE 1
 #include "dp_win32_int80_trap.h"
 
 #include "w2a_c_check.h"
+
+#include "k32_name_runtimes.h"
 
 #define CRTP_EXPECT(cond, format)                                                                                      \
     do                                                                                                                 \
@@ -25,6 +27,7 @@ extern int dp_msvcrt_format(char* out, int cap, const char* fmt, ...);
 extern int dp_msvcrt_wformat(unsigned short* out, int cap, const unsigned short* fmt, ...);
 
 #include <stdlib.h>
+#include <time.h>
 
 extern void* dp_msvcrt_fopen(const char* path, const char* mode);
 extern int dp_msvcrt_fclose(void* f);
@@ -37,6 +40,8 @@ extern int dp_msvcrt_write(int fd, const void* buf, unsigned cnt);
 extern int dp_msvcrt_puts(const char* s);
 extern int dp_msvcrt_cputs(const char* s);
 extern unsigned long long dp_msvcrt_fwrite_stdout(const void* p, unsigned long long n);
+extern void dp_msvcrt_localtime(long long t, int out[8]);
+extern long long dp_msvcrt_mktime(int sec, int min, int hour, int mday, int mon, int year);
 
 typedef struct
 {
@@ -129,6 +134,7 @@ static int handle_to_slot(long long h)
 
 long long dp_msvcrt_mock_open(const char* p, long long len)
 {
+    name_seen(p, (unsigned long long)len);
     ++g_open_calls;
     int idx = find_file(p, len);
     if (idx < 0)
@@ -155,6 +161,7 @@ long long dp_msvcrt_mock_seek(long long h, long long off, long long whence)
 
 long long dp_msvcrt_mock_unlink(const char* p, long long len)
 {
+    name_seen(p, (unsigned long long)len);
     ++g_unlink_calls;
     int idx = find_file(p, len);
     if (idx < 0)
@@ -167,6 +174,7 @@ long long dp_msvcrt_mock_unlink(const char* p, long long len)
 
 long long dp_msvcrt_mock_create(const char* p, long long len)
 {
+    name_seen(p, (unsigned long long)len);
     ++g_create_calls;
     if (g_fail_create)
         return -1;
@@ -242,32 +250,25 @@ static void test_in_place_truncate_no_unlink(void)
     W2A_EXPECT(idx >= 0 && strcmp(g_files[idx].data, "precious") == 0);
 }
 
-static void test_relative_path_consistency(void)
+static void test_relative_name_is_one_file(void)
 {
     reset_vfs();
-    seed_file("rel.txt", "local-copy");
+    seed_file("rel.txt", "ram-copy");
     seed_file("/disk/0/rel.txt", "disk0-copy");
-
     void* f = dp_msvcrt_fopen("rel.txt", "wb");
     W2A_EXPECT(f != (void*)0);
-    W2A_EXPECT(g_unlink_calls == 0);
-    W2A_EXPECT(g_create_calls == 0);
+    W2A_EXPECT(g_unlink_calls == 0 && g_create_calls == 0);
     if (f)
         dp_msvcrt_fclose(f);
+    W2A_EXPECT(strcmp(g_files[find_file("rel.txt", 7)].data, "ram-copy") == 0);
+    W2A_EXPECT(g_files[find_file("/disk/0/rel.txt", 15)].len == 0u);
 
-    int rel_i = find_file("rel.txt", 7);
-    int d0_i = find_file("/disk/0/rel.txt", 15);
-    W2A_EXPECT(rel_i >= 0 && g_files[rel_i].len == 0u);
-    W2A_EXPECT(d0_i >= 0 && strcmp(g_files[d0_i].data, "disk0-copy") == 0);
-
-    /* Brand-new relative file tries norm first; falls back to /disk/0/ only if norm create fails. */
     reset_vfs();
     f = dp_msvcrt_fopen("fresh.txt", "wb");
     W2A_EXPECT(f != (void*)0);
     if (f)
         dp_msvcrt_fclose(f);
-    W2A_EXPECT(find_file("fresh.txt", 9) >= 0);
-    W2A_EXPECT(find_file("/disk/0/fresh.txt", 17) < 0);
+    W2A_EXPECT(find_file("/disk/0/fresh.txt", 17) >= 0 && find_file("fresh.txt", 9) < 0);
 }
 
 static void test_overlong_path_rejected(void)
@@ -288,30 +289,28 @@ static void test_overlong_path_rejected(void)
 
 static void test_remove_relative_and_errors(void)
 {
-    /* 1. Relative file exists: deletes relative file, preserves /disk/0/ copy. */
+    /* 1. The file in the current directory goes, the one in the RAM file system stays. */
     reset_vfs();
-    seed_file("rm.txt", "local");
+    seed_file("rm.txt", "ram");
     seed_file("/disk/0/rm.txt", "disk0");
     W2A_EXPECT(dp_msvcrt_remove("rm.txt") == 0);
-    W2A_EXPECT(find_file("rm.txt", 6) < 0);
-    W2A_EXPECT(find_file("/disk/0/rm.txt", 14) >= 0);
+    W2A_EXPECT(find_file("rm.txt", 6) >= 0);
+    W2A_EXPECT(find_file("/disk/0/rm.txt", 14) < 0);
 
-    /* 2. Relative file locked (STATUS_SHARING_VIOLATION): must fail and NOT delete /disk/0/ copy! */
+    /* 2. Locked (STATUS_SHARING_VIOLATION): one attempt, no other file. */
     reset_vfs();
-    seed_file("locked.txt", "held");
-    g_files[find_file("locked.txt", 10)].locked = 1;
-    seed_file("/disk/0/locked.txt", "precious-disk0");
+    seed_file("locked.txt", "ram");
+    seed_file("/disk/0/locked.txt", "held");
+    g_files[find_file("/disk/0/locked.txt", 18)].locked = 1;
     W2A_EXPECT(dp_msvcrt_remove("locked.txt") == -1);
     W2A_EXPECT(g_unlink_calls == 1);
-    W2A_EXPECT(find_file("locked.txt", 10) >= 0);
-    W2A_EXPECT(find_file("/disk/0/locked.txt", 18) >= 0);
+    W2A_EXPECT(find_file("locked.txt", 10) >= 0 && find_file("/disk/0/locked.txt", 18) >= 0);
 
-    /* 3. Relative file missing (STATUS_OBJECT_NAME_NOT_FOUND): falls back to /disk/0/ copy. */
+    /* 3. Missing: one attempt too. */
     reset_vfs();
-    seed_file("/disk/0/onlydisk.txt", "disk0");
-    W2A_EXPECT(dp_msvcrt_remove("onlydisk.txt") == 0);
-    W2A_EXPECT(g_unlink_calls == 2);
-    W2A_EXPECT(find_file("/disk/0/onlydisk.txt", 20) < 0);
+    seed_file("onlyram.txt", "ram");
+    W2A_EXPECT(dp_msvcrt_remove("onlyram.txt") == -1);
+    W2A_EXPECT(g_unlink_calls == 1 && find_file("onlyram.txt", 11) >= 0);
 
     /* 4. Over-long path: fails closed with 0 syscalls. */
     reset_vfs();
@@ -430,11 +429,62 @@ static void test_string_precision(void)
     W2A_EXPECT(dp_msvcrt_wformat(out, 16, fmt, 1, face) == 1 && out[0] == 0xFFFD && out[1] == 0);
 }
 
+/* g-win-answers: _localtime64 answered 1 January 2024 for every date and
+ * _mktime64 a constant. */
+static void test_calendar_against_the_host(void)
+{
+    int bad = 0;
+    for (long long t = 0; t < 8000000000LL; t += 86400LL * 13 + 12345)
+    {
+        const time_t ht = (time_t)t;
+        int d[8];
+        const struct tm h = *gmtime(&ht);
+        dp_msvcrt_localtime(t, d);
+        bad += d[0] != h.tm_sec || d[1] != h.tm_min || d[2] != h.tm_hour || d[3] != h.tm_mday || d[4] != h.tm_mon ||
+               d[5] != h.tm_year || d[6] != h.tm_wday || d[7] != h.tm_yday;
+        bad += dp_msvcrt_mktime(h.tm_sec, h.tm_min, h.tm_hour, h.tm_mday, h.tm_mon, h.tm_year) != t;
+    }
+    W2A_EXPECT(bad == 0);
+    /* Month 13 and day 0 carry over: 2024-12-31. */
+    W2A_EXPECT(dp_msvcrt_mktime(0, 0, 0, 0, 12, 124) == 1735603200LL);
+    W2A_EXPECT(dp_msvcrt_mktime(0, 0, 0, 1, 0, 60) == -1);
+}
+
+/* Every name means the file kernel32 takes it for. */
+extern char* dp_msvcrt_directory_slot(void);
+static void name_fopen_r(const char* name)
+{
+    (void)dp_msvcrt_fopen(name, "rb");
+}
+static void name_fopen_w(const char* name)
+{
+    void* const f = dp_msvcrt_fopen(name, "wb");
+    if (f)
+        dp_msvcrt_fclose(f);
+}
+static void name_open(const char* name)
+{
+    (void)dp_msvcrt_open(name, 0);
+}
+static void name_remove(const char* name)
+{
+    (void)dp_msvcrt_remove(name);
+}
+static void test_names(void)
+{
+    static const RuntimeCall kCalls[] = {{"fopen_r", name_fopen_r, 0, 0, 0},
+                                         {"fopen_w", name_fopen_w, 0, 0, 0},
+                                         {"open", name_open, 0, 0, 0},
+                                         {"remove", name_remove, 0, 0, 0}};
+    check_runtime_names(kCalls, (int)(sizeof(kCalls) / sizeof(kCalls[0])), dp_msvcrt_directory_slot(), reset_vfs);
+}
+
 int main(void)
 {
     setvbuf(stdout, (char*)0, _IONBF, 0);
+    test_calendar_against_the_host();
     test_in_place_truncate_no_unlink();
-    test_relative_path_consistency();
+    test_relative_name_is_one_file();
     test_overlong_path_rejected();
     test_remove_relative_and_errors();
     test_wide_names_are_not_substituted();
@@ -442,5 +492,6 @@ int main(void)
     test_open_flags();
     test_console_write_is_chunked();
     test_string_precision();
+    test_names();
     return w2a_finish("dp_win32_msvcrt");
 }

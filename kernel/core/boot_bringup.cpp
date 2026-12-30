@@ -3554,6 +3554,7 @@ void BootBringupDevices(bool force_net_smoke)
     DUETOS_BOOT_SELFTEST(duetos::subsystems::win32::registry::RegistryHiveSelfTest());
     DUETOS_BOOT_SELFTEST(duetos::subsystems::win32::registry::RegistryWatchSelfTest());
     duetos::subsystems::win32::registry::RegistryHiveLoad();
+    duetos::subsystems::win32::registry::RegistryHiveStartLazyWriter();
     SerialWrite("[bringup-tail] registry-hive done\n");
 
     // /APPS shortcut enumeration. Creates the directory + a

@@ -39,13 +39,6 @@ void ExpectA(const char* application, const char* command_line, const char* expe
     EXPECT_STREQ(path, expected);
 }
 
-void ExpectW(const unsigned short* application, const unsigned short* command_line, const char* expected)
-{
-    char path[128] = {};
-    EXPECT_TRUE(Win32ExtractCreateProcessExecutableW(application, command_line, path, sizeof(path)));
-    EXPECT_STREQ(path, expected);
-}
-
 using namespace duetos;
 using namespace duetos::win32;
 
@@ -162,14 +155,6 @@ int main()
     ExpectA(nullptr, "\"C:\\Program Files\\app.exe\" /x", "C:\\Program Files\\app.exe");
     ExpectA(nullptr, "/disk/0/app.exe arg-one arg-two", "/disk/0/app.exe");
 
-    static const unsigned short kWideExplicit[] = {'C', ':', '\\', 'a', 'p', 'p', '.', 'e', 'x', 'e', 0};
-    static const unsigned short kWideOther[] = {'o', 't', 'h', 'e', 'r', '.', 'e', 'x', 'e', ' ', 'x', 0};
-    static const unsigned short kWideQuoted[] = {' ', '\"', 'C', ':', '\\', 'P', 'r', 'o',  'g', 'r', 'a',
-                                                 'm', ' ',  'F', 'i', 'l',  'e', 's', '\\', 'a', 'p', 'p',
-                                                 '.', 'e',  'x', 'e', '\"', ' ', '/', 'x',  0};
-    ExpectW(kWideExplicit, kWideOther, "C:\\app.exe");
-    ExpectW(nullptr, kWideQuoted, "C:\\Program Files\\app.exe");
-
     char path[128] = {'X', 0};
     EXPECT_FALSE(Win32ExtractCreateProcessExecutableA(nullptr, nullptr, path, sizeof(path)));
     EXPECT_STREQ(path, "");
@@ -186,22 +171,6 @@ int main()
     std::string oversized(128, 'b');
     EXPECT_FALSE(Win32ExtractCreateProcessExecutableA(oversized.c_str(), nullptr, path, sizeof(path)));
     EXPECT_FALSE(Win32ExtractCreateProcessExecutableA(nullptr, (oversized + " arg").c_str(), path, sizeof(path)));
-
-    unsigned short wide_max[128] = {};
-    for (unsigned i = 0; i < 127; ++i)
-        wide_max[i] = 'w';
-    EXPECT_TRUE(Win32ExtractCreateProcessExecutableW(wide_max, nullptr, path, sizeof(path)));
-    EXPECT_EQ(std::strlen(path), static_cast<size_t>(127));
-
-    unsigned short wide_oversized[129] = {};
-    for (unsigned i = 0; i < 128; ++i)
-        wide_oversized[i] = 'z';
-    EXPECT_FALSE(Win32ExtractCreateProcessExecutableW(wide_oversized, nullptr, path, sizeof(path)));
-
-    static const unsigned short kWideNonAscii[] = {'C', ':', '\\', 0x00E9, '.', 'e', 'x', 'e', 0};
-    static const unsigned short kWideSurrogate[] = {'C', ':', '\\', 0xD800, 0};
-    EXPECT_FALSE(Win32ExtractCreateProcessExecutableW(kWideNonAscii, nullptr, path, sizeof(path)));
-    EXPECT_FALSE(Win32ExtractCreateProcessExecutableW(kWideSurrogate, nullptr, path, sizeof(path)));
 
     TestProcessEnv();
     return finish_main("test_createprocess_cmdline");

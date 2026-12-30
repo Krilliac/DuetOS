@@ -83,19 +83,6 @@ bool EnsureDataFolder(const fs::fat32::Volume* vol, const char* data)
     return true;
 }
 
-// "/DIR/APP.EXE" -> "X:\DIR\APP.EXE". Empty `out` when it does not fit.
-void Win32Path(const char* path, char* out, u32 cap)
-{
-    const u32 len = path_grant_detail::Length(path);
-    out[0] = '\0';
-    if (len + 3 > cap)
-        return;
-    out[0] = 'X';
-    out[1] = ':';
-    for (u32 i = 0; i <= len; ++i)
-        out[2 + i] = (path[i] == '/') ? '\\' : path[i];
-}
-
 } // namespace
 
 void UserLaunchContextInit(UserLaunchContext* context, UserLaunchImage image, const char* user, u32 volume,
@@ -143,9 +130,9 @@ void UserLaunchContextInit(UserLaunchContext* context, UserLaunchImage image, co
     {
         if (image == UserLaunchImage::Pe)
         {
-            Win32Path(app, context->module_path, sizeof(context->module_path));
+            (void)::duetos::win32::ProcEnvWin32Path(volume, app, context->module_path, sizeof(context->module_path));
             if (folder)
-                Win32Path(dir, context->cwd, sizeof(context->cwd));
+                (void)::duetos::win32::ProcEnvWin32Path(volume, dir, context->cwd, sizeof(context->cwd));
         }
         if (user != nullptr && user[0] != '\0')
         {

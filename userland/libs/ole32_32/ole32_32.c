@@ -366,8 +366,8 @@ static void classes_unlock(void)
 }
 
 /* Read HKCR\<subpath>'s value `name` ("" = the default value) as an
- * ASCII string. The kernel stores REG_SZ payloads as narrow bytes (see
- * advapi32_32_reg.c), so no transcode is needed here. Returns the
+ * UTF-8 string, which is how text is stored (../common/duet_reg_text.h);
+ * a CLSID and a DLL's base name are ASCII. Returns the
  * string length, 0 on any miss. */
 #define OLE32_HKEY_CLASSES_ROOT 0x80000000u
 __declspec(noinline) static unsigned ole32_reg_string_value(const char* subpath, const char* name, char* out,

@@ -49,6 +49,7 @@ SYSCALL_CPP = read("kernel/syscall/syscall.cpp")
 FILE_ROUTE = read("kernel/fs/file_route.cpp")
 K32_32_FS = read("userland/libs/kernel32_32/kernel32_32_fs.c")
 K32_32 = read("userland/libs/kernel32_32/kernel32_32.c")
+K32_32_XFER = read("userland/libs/kernel32_32/kernel32_32_xfer.h")
 K32_IO = read("userland/libs/kernel32/kernel32_io.c")
 
 
@@ -87,10 +88,13 @@ class PositionalFileIoContract(unittest.TestCase):
         read_file = function_body(K32_32_FS, "ReadFile(HANDLE hFile")
         overlapped = read_file[read_file.find("if (lpOverlapped != (void*)0)") :]
         overlapped = overlapped[: overlapped.find("else")]
-        self.assertIn("242 /* SYS_FILE_READ_AT */", overlapped)
+        # Both directions go through Duet32FileTransfer with positional = 1.
+        self.assertRegex(overlapped, r"Duet32FileTransfer\(0, [^;]*nNumberOfBytesToRead, 1,")
         self.assertNotIn("Duet32FileIoLock", overlapped)
         write_file = function_body(K32_32, "WriteFile(HANDLE h,")
-        self.assertIn("243 /* SYS_FILE_WRITE_AT */", write_file)
+        self.assertRegex(write_file, r"Duet32FileTransfer\(1, h_low, buf, n, 1,")
+        transfer = function_body(K32_32_XFER, "Duet32FileTransfer(int is_write")
+        self.assertIn("positional ? duet_syscall5(is_write ? 243 : 242,", transfer)
         # The OVERLAPPED is copied before any lock is taken.
         self.assertLess(write_file.find("Duet32OverlappedBegin("), write_file.find("Duet32FileIoLock("))
 

@@ -159,7 +159,7 @@ static int ServiceClient(NetdClient* client, uint64_t now)
 
     if (NetdIdleExpired(now, client->last_progress_ns))
     {
-        puts_str("[netd] idle client timed out\n");
+        puts_str("[netd] idle client dropped\n");
         CloseClient(client);
     }
     return 0;

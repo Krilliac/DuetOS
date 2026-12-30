@@ -2062,16 +2062,18 @@ static HANDLE user32_32_load_image_res(HINSTANCE inst, const DUET_RES_KEY* key, 
  * missing / unreadable / empty / oversized file. */
 static unsigned char* user32_32_read_file(const char* path, unsigned* out_size)
 {
-    char kpath[260];
+    char kpath[DUET_KERNEL_PATH_CAP];
     unsigned long long size64 = 0ull;
     unsigned char* buf;
     unsigned total = 0u;
+    unsigned len = 0u;
     int fd;
-    const int len = Duet32NormalizePathA(path, kpath, (int)sizeof(kpath));
 
-    if (len == 0)
+    if (duet_resolve_process_path(path, kpath, (int*)0) != 0u)
         return (unsigned char*)0;
-    fd = duet_syscall2(SYS_FILE_OPEN, (unsigned)(unsigned long)kpath, (unsigned)len);
+    while (kpath[len])
+        ++len;
+    fd = duet_syscall2(SYS_FILE_OPEN, (unsigned)(unsigned long)kpath, len);
     if (fd == -1)
         return (unsigned char*)0;
     if (duet_syscall2(SYS_FILE_FSTAT, (unsigned)fd, (unsigned)(unsigned long)&size64) != 0 || size64 == 0ull ||

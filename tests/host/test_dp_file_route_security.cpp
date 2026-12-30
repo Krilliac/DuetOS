@@ -762,6 +762,16 @@ Fat32CheckedStatus Fat32TruncateChecked(const Volume*, const char*, u64, u64, u6
 
 extern "C"
 {
+    // A path ending in ".txt" names a regular file, everything else a directory.
+    u32 duetfs_lookup(const duetos::fs::duetfs::Device*, const u8* path, usize, duetos::fs::duetfs::LookupResult* out)
+    {
+        const char* p = reinterpret_cast<const char*>(path);
+        const usize n = std::strlen(p);
+        *out = {};
+        out->kind = (n > 4 && std::strcmp(p + n - 4, ".txt") == 0) ? duetos::fs::duetfs::kKindFile
+                                                                   : duetos::fs::duetfs::kKindDir;
+        return duetos::fs::duetfs::kStatusOk;
+    }
     u32 duetfs_create_path(const duetos::fs::duetfs::Device*, const u8*, usize, u32, u32* out_id)
     {
         ++g_mock.backend_mutations;
@@ -1387,7 +1397,21 @@ void ExpectChanges(const char* what, u64 overwritten, u64 fresh, u64 files)
 }
 
 // ---------------------------------------------------------------------------
-// 6. The mass-overwrite guard is told new data from destroyed files
+// 6. RemoveDirectory must never delete a regular file
+// ---------------------------------------------------------------------------
+void TestRmdirRefusesRegularFile()
+{
+    ResetMock();
+    core::Process proc{};
+    g_mock.backend_mutations = 0;
+    EXPECT_FALSE(RmdirForProcess(&proc, "/rw-duet/notes.txt"));
+    EXPECT_EQ(g_mock.backend_mutations, 0);
+    EXPECT_TRUE(RmdirForProcess(&proc, "/rw-duet/emptydir"));
+    EXPECT_EQ(g_mock.backend_mutations, 1);
+}
+
+// ---------------------------------------------------------------------------
+// 7. The mass-overwrite guard is told new data from destroyed files
 // ---------------------------------------------------------------------------
 void TestGuardSeesNewDataAndDestroyedFiles()
 {
@@ -1526,7 +1550,7 @@ void TestGuardCountsAFileOncePerHandle()
 }
 
 // ---------------------------------------------------------------------------
-// 7. The NTFS record behind a handle is given to another file after the route
+// 8. The NTFS record behind a handle is given to another file after the route
 //    looked at it and before the driver runs. The route names the incarnation
 //    in the driver call, so nothing reaches the other file.
 // ---------------------------------------------------------------------------
@@ -1590,6 +1614,8 @@ int main(int argc, char** argv)
         TestGuardCountsAFileOncePerHandle();
     if (want("routes_apply_quota"))
         TestRoutesApplyQuota();
+    if (want("rmdir_refuses_file"))
+        TestRmdirRefusesRegularFile();
     if (want("ntfs_route_names_incarnation"))
         TestNtfsRouteNamesTheIncarnation();
 

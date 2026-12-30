@@ -853,6 +853,18 @@ static unsigned int msvcp_thrd_trampoline(void* raw)
     return (unsigned int)rc;
 }
 
+/* The identifier that _Thrd_id returns inside the thread behind `handle`. */
+static unsigned int msvcp_thread_id(long long handle)
+{
+    long long rv;
+    __asm__ volatile("int $0x80"
+                     : "=a"(rv)
+                     : "a"((long long)240) /* SYS_WIN32_EXT_OP */, "D"((long long)22 /* kWin32ExtThreadIdOfHandle */),
+                       "S"(handle)
+                     : "memory");
+    return (unsigned int)rv;
+}
+
 __declspec(dllexport) int _Thrd_start(DuetThrdT* thr, DuetThrdStart_t func, void* arg)
 {
     if (!thr || !func)
@@ -883,7 +895,7 @@ __declspec(dllexport) int _Thrd_start(DuetThrdT* thr, DuetThrdStart_t func, void
         return THRD_ERROR;
     }
     thr->hnd = (void*)st;
-    thr->id = (unsigned int)(h & 0xFFFFFFFFu);
+    thr->id = msvcp_thread_id(h);
     return THRD_SUCCESS;
 }
 

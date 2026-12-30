@@ -198,6 +198,34 @@ static void test_string_precision(void)
     free(name);
 }
 
+/* Every name means the file kernel32 takes it for. */
+extern char* dp_m32_directory_slot(void);
+static void name_open(const char* name)
+{
+    (void)dp_m32_open(name, 0);
+}
+static void name_create(const char* name)
+{
+    (void)dp_m32_close(dp_m32_open(name, 0x0102));
+}
+static void name_stat(const char* name)
+{
+    unsigned char st[36];
+    (void)dp_m32_stat(name, st);
+}
+static void name_access(const char* name)
+{
+    (void)dp_m32_access(name, 0);
+}
+static void test_names(void)
+{
+    static const RuntimeCall kCalls[] = {{"open", name_open, 0, 0, 0},
+                                         {"create", name_create, 0, 0, 0},
+                                         {"stat", name_stat, 1, 0, 0},
+                                         {"access", name_access, 1, 0, 0}};
+    check_runtime_names(kCalls, (int)(sizeof(kCalls) / sizeof(kCalls[0])), dp_m32_directory_slot(), fk_reset);
+}
+
 int main(void)
 {
     test_paths_and_seek();
@@ -206,5 +234,6 @@ int main(void)
     test_open_flags();
     test_printf_width_of_arguments();
     test_string_precision();
+    test_names();
     return w2a_finish("dp_win32_msvcrt_32");
 }

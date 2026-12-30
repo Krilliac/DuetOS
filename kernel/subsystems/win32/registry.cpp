@@ -224,7 +224,7 @@ constexpr i64 kNtStatusRegistryIoFailed = static_cast<i64>(static_cast<u32>(0xC0
 // quota exhaustion, global cap exhaustion, and KMalloc OOM fail the
 // write or shadowing delete with STATUS_INSUFFICIENT_RESOURCES (no
 // silent drop, no partial state).
-// GAP: sidecar payloads stay capped at 256 bytes; revisit larger payloads
+// GAP: sidecar payloads stay capped at 768 bytes; revisit larger payloads
 // in a future binary hive format version. Cross-boot quota ownership is
 // persisted in the trailing `|<owner>` field of `k|`, `v|`, and `t|` records.
 constexpr u32 kSidecarChunkSize = detail::kSidecarChunkSize;
@@ -232,7 +232,7 @@ constexpr u32 kSidecarMaxChunks = 16;
 constexpr u32 kSidecarValueCap = kSidecarChunkSize * kSidecarMaxChunks;
 constexpr u32 kSidecarValuesPerProcess = kSidecarValueCap / 4;
 constexpr u32 kSidecarNameMax = 64;
-constexpr u32 kSidecarDataMax = 256;
+constexpr u32 kSidecarDataMax = detail::kSidecarDataMax;
 constexpr u32 kDynKeyCap = 64;
 constexpr u32 kDynPathMax = 128;
 constexpr u32 kDurableOwnerMax = detail::kDurableOwnerMax;
@@ -1678,7 +1678,7 @@ i64 DoSetValue(arch::TrapFrame* frame)
         return kNtStatusInsufficientResources;
     }
     TouchKeyLastWrite(key);
-    (void)RegistryHiveSave();
+    RegistryHiveChanged();
     if (have_event_key)
         NotifyWatches(event_root, event_path, kRegNotifyChangeLastSet);
     return kNtStatusSuccess;
@@ -1810,7 +1810,7 @@ i64 DoDeleteValue(arch::TrapFrame* frame)
     if (mutated)
     {
         TouchKeyLastWrite(key);
-        (void)RegistryHiveSave();
+        RegistryHiveChanged();
         if (have_event_key)
             NotifyWatches(event_root, event_path, kRegNotifyChangeLastSet);
         return kNtStatusSuccess;
@@ -1819,9 +1819,9 @@ i64 DoDeleteValue(arch::TrapFrame* frame)
 }
 
 // NtFlushKey / RegFlushKey: rsi = open registry handle or predefined
-// HKEY. Every mutation already saves the hive, so a flush re-runs the
-// (throttled) save and reports whether the disk copy now matches the live
-// registry; a save that failed earlier is retried here. The save writes
+// HKEY. Changes are saved some seconds later, so a flush runs the (throttled)
+// save now and reports whether the disk copy matches the live registry; a save
+// that failed earlier is retried here. The save writes
 // REGISTRY.HIV / REGISTRY.TMP on the root volume, so it carries the same
 // kCapFsWrite gate as every other path into RegistryHiveSave (subsystem
 // isolation rule 1); the handle is validated first so a bad handle reports
@@ -2597,7 +2597,7 @@ i64 DoCreateKey(arch::TrapFrame* frame)
         // delete in the window) may already have persisted them, so the
         // hive cannot be assumed unchanged and is rewritten from the pool
         // as it now stands.
-        (void)RegistryHiveSave();
+        RegistryHiveChanged();
         if (kept)
         {
             // Another thread built on a key this call created; it stays,
@@ -2618,7 +2618,7 @@ i64 DoCreateKey(arch::TrapFrame* frame)
         // persisted too.
         TouchKeyLastWrite(key);
         TouchParentLastWrite(root_sentinel, full_path);
-        (void)RegistryHiveSave();
+        RegistryHiveChanged();
         NotifyWatchesForKeyTreeMutation(root_sentinel, full_path);
     }
     return kNtStatusSuccess;
@@ -2737,7 +2737,7 @@ i64 DoDeleteKey(arch::TrapFrame* frame)
     if (!deleted)
         return kNtStatusObjectNameNotFound;
     TouchParentLastWrite(del_root, del_path);
-    (void)RegistryHiveSave();
+    RegistryHiveChanged();
     NotifyWatchesForKeyTreeMutation(del_root, del_path);
     return kNtStatusSuccess;
 }

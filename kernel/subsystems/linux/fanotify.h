@@ -21,6 +21,9 @@ void FanotifyPublishFromInotify(fs::FsWatchVolume volume, const char* path, u32 
 
 // Per-LinuxFd surface (state 15).
 i64 FanotifyRead(u32 idx, u64 user_dst, u64 len, bool nonblocking);
+// True while events are queued. `*token` differs from an earlier sample iff
+// events were queued or read in between.
+bool FanotifyPollState(u32 idx, u64* token);
 void FanotifyRetain(u32 idx);
 void FanotifyRelease(u32 idx);
 

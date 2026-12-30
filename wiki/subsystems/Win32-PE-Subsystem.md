@@ -326,8 +326,9 @@ stack frame, a per-thread RX `CS=0x3B` exit trampoline
 primitives map to kernel objects: `mutex_syscall.cpp`,
 `event_syscall.cpp`, `semaphore_syscall.cpp`, and the
 `waitaddr_syscall.cpp` futex shape back `WaitForSingleObject` /
-`SetEvent` / `WaitOnAddress`. User-mode critical sections /
-SRW / InitOnce spin-CAS in the DLL and fall back to `SYS_YIELD`.
+`SetEvent` / `WaitOnAddress`. User-mode critical sections and
+SRW locks spin-CAS in the DLL and fall back to `SYS_YIELD`;
+InitOnce waiters park through `WaitOnAddress`.
 The NT syscall handlers run in kernel/process context behind the
 `int 0x80` trap; they take the same kernel locks as the native
 ABI (one VFS lock, one registry lock, one window-manager lock) —

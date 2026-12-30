@@ -24,6 +24,8 @@
 typedef unsigned int UINT;
 typedef unsigned long long size_t;
 
+#include "../common/duet_thread_create.h"
+#include "../common/duet_win32_path.h"
 #include "../kernel32/kernel32_wpath.h"
 
 #define UCRT_NORETURN __attribute__((noreturn))
@@ -234,15 +236,26 @@ __declspec(dllexport) int _configthreadlocale(int per_thread)
 
 typedef unsigned long long uintptr_t;
 
-static inline long long ucrt_thread_create(void* start, void* arg, unsigned stack_size)
+static inline long long ucrt_thread_create(void* start, void* arg, unsigned size_arg)
 {
     long long rv;
     __asm__ volatile("int $0x80"
                      : "=a"(rv)
                      : "a"((long long)45) /* SYS_THREAD_CREATE */, "D"((long long)(unsigned long long)start),
-                       "S"((long long)(unsigned long long)arg), "d"((long long)(unsigned long long)stack_size)
+                       "S"((long long)(unsigned long long)arg), "d"((long long)(unsigned long long)size_arg)
                      : "memory");
     return rv;
+}
+
+static unsigned int ucrt_thread_id(long long handle)
+{
+    long long rv;
+    __asm__ volatile("int $0x80"
+                     : "=a"(rv)
+                     : "a"((long long)240) /* SYS_WIN32_EXT_OP */, "D"((long long)22 /* kWin32ExtThreadIdOfHandle */),
+                       "S"(handle)
+                     : "memory");
+    return (unsigned int)rv;
 }
 
 __declspec(dllexport) uintptr_t _beginthread(void (*start)(void*), unsigned stack_size, void* arg)
@@ -251,7 +264,7 @@ __declspec(dllexport) uintptr_t _beginthread(void (*start)(void*), unsigned stac
     {
         return (uintptr_t)-1L;
     }
-    const long long handle = ucrt_thread_create((void*)start, arg, stack_size);
+    const long long handle = ucrt_thread_create((void*)start, arg, DuetThreadSizeArg(stack_size, 0));
     return handle < 0 ? (uintptr_t)-1L : (uintptr_t)handle;
 }
 
@@ -259,12 +272,12 @@ __declspec(dllexport) uintptr_t _beginthreadex(void* security, unsigned stack_si
                                                unsigned initflag, unsigned* thrdaddr)
 {
     (void)security;
-    (void)initflag;
     if (start == 0)
     {
         return 0;
     }
-    const long long handle = ucrt_thread_create((void*)start, arg, stack_size);
+    const long long handle =
+        ucrt_thread_create((void*)start, arg, DuetThreadSizeArg(stack_size, (initflag & DUET_CREATE_SUSPENDED) != 0));
     if (handle < 0)
     {
         if (thrdaddr != 0)
@@ -275,9 +288,7 @@ __declspec(dllexport) uintptr_t _beginthreadex(void* security, unsigned stack_si
     }
     if (thrdaddr != 0)
     {
-        // Use the low bits of the handle as the thread-id surrogate.
-        // Win32 thread IDs are u32; the handle base 0x400 fits.
-        *thrdaddr = (unsigned)((uintptr_t)handle & 0xFFFFFFFFu);
+        *thrdaddr = ucrt_thread_id(handle);
     }
     return (uintptr_t)handle;
 }
@@ -1438,18 +1449,6 @@ static long long ucrt_sys_truncate_raw(long long h, long long sz)
     __asm__ volatile("int $0x80" : "=a"(rv) : "a"((long long)232) /* SYS_FILE_TRUNCATE */, "D"(h), "S"(sz) : "memory");
     return rv;
 }
-
-static long long ucrt_sys_query_attrs_raw(const char* p, long long len, void* info, long long cap)
-{
-    long long rv;
-    register long long r10_cap __asm__("r10") = cap;
-    __asm__ volatile("int $0x80"
-                     : "=a"(rv)
-                     : "a"((long long)151) /* SYS_FILE_QUERY_ATTRIBUTES */, "D"((long long)p), "S"(len),
-                       "d"((long long)info), "r"(r10_cap)
-                     : "memory");
-    return rv;
-}
 #endif /* !DUETOS_UCRTBASE_HOST_TEST */
 
 static FILE* alloc_FILE_wrapping(long long handle)
@@ -1479,58 +1478,16 @@ static FILE* alloc_FILE_wrapping(long long handle)
     return f;
 }
 
-static long long ucrt_norm_path(const char* in, char* out, int cap, int* is_rel_out)
+/* The kernel path of a file name, by the rules of kernel32. Returns its length,
+ * or 0 for a name that is none of a file DuetOS has. */
+static long long ucrt_kernel_path(const char* path, char kpath[DUET_KERNEL_PATH_CAP], int* ends_in_sep)
 {
-    if (!in || !out || cap < 16)
+    long long n = 0;
+    if (duet_resolve_process_path(path, kpath, ends_in_sep) != 0u)
         return 0;
-    int i = 0;
-    while ((in[i] == '\\' || in[i] == '/') && (in[i + 1] == '\\' || in[i + 1] == '/') && in[i + 2] == '?' &&
-           (in[i + 3] == '\\' || in[i + 3] == '/'))
-        i += 4;
-    int o = 0;
-    int rel = 1;
-    if (((in[i] >= 'A' && in[i] <= 'Z') || (in[i] >= 'a' && in[i] <= 'z')) && in[i + 1] == ':')
-    {
-        char up = (in[i] >= 'a' && in[i] <= 'z') ? (char)(in[i] - 'a' + 'A') : in[i];
-        int idx = (up < 'C') ? 0 : (up == 'X' ? 0 : (up - 'C'));
-        const char* pfx = "/disk/";
-        const int need_pfx = 6 + (idx >= 10 ? 2 : 1) + ((in[i + 2] != '\\' && in[i + 2] != '/') ? 1 : 0);
-        if (o + need_pfx >= cap)
-        {
-            out[0] = 0;
-            return 0;
-        }
-        for (int k = 0; pfx[k]; ++k)
-            out[o++] = pfx[k];
-        if (idx >= 10)
-            out[o++] = (char)('0' + (idx / 10));
-        out[o++] = (char)('0' + (idx % 10));
-        i += 2;
-        if (in[i] != '\\' && in[i] != '/')
-            out[o++] = '/';
-        rel = 0;
-    }
-    else if (in[i] == '/' || in[i] == '\\')
-    {
-        rel = 0;
-    }
-    while (rel && in[i] == '.' && (in[i + 1] == '/' || in[i + 1] == '\\'))
-        i += 2;
-    while (in[i] && o < cap - 1)
-    {
-        char c = (in[i] == '\\') ? '/' : in[i];
-        out[o++] = c;
-        ++i;
-    }
-    if (in[i] != 0)
-    {
-        out[0] = 0;
-        return 0;
-    }
-    out[o] = 0;
-    if (is_rel_out)
-        *is_rel_out = rel;
-    return (long long)o;
+    while (kpath[n] != '\0')
+        ++n;
+    return n;
 }
 
 #define UCRT_OPEN_EXISTS (-2LL)
@@ -1540,26 +1497,11 @@ static long long ucrt_norm_path(const char* in, char* out, int cap, int* is_rel_
 static long long ucrt_open_or_create_path(const char* path, int want_create, int want_trunc, int want_append,
                                           int want_excl)
 {
-    char norm[256];
-    int rel = 0;
-    long long n = ucrt_norm_path(path, norm, (int)sizeof(norm), &rel);
+    char kpath[DUET_KERNEL_PATH_CAP];
+    const long long n = ucrt_kernel_path(path, kpath, (int*)0);
     if (n <= 0)
         return -1;
-    char disk_path[272];
-    int has_disk_path = 0;
-    if (rel && n + 8 < (long long)sizeof(disk_path))
-    {
-        const char* d0 = "/disk/0/";
-        int k = 0;
-        for (; d0[k]; ++k)
-            disk_path[k] = d0[k];
-        for (int j = 0; j <= n; ++j)
-            disk_path[k + j] = norm[j];
-        has_disk_path = 1;
-    }
-    long long h = ucrt_sys_open_raw(norm, n);
-    if (h < 0 && has_disk_path)
-        h = ucrt_sys_open_raw(disk_path, n + 8);
+    long long h = ucrt_sys_open_raw(kpath, n);
     if (h >= 0)
     {
         if (want_excl)
@@ -1584,9 +1526,7 @@ static long long ucrt_open_or_create_path(const char* path, int want_create, int
     }
     if (!want_create)
         return -1;
-    long long created = ucrt_sys_create_raw(norm, n);
-    if (!duetos_is_file_handle(created) && has_disk_path)
-        created = ucrt_sys_create_raw(disk_path, n + 8);
+    const long long created = ucrt_sys_create_raw(kpath, n);
     return duetos_is_file_handle(created) ? created : -1;
 }
 
@@ -3851,27 +3791,18 @@ static int ucrt_fill_stat64(const char* path, struct ucrt_stat64* st)
         ucrt_set_errno(22 /* EINVAL */, 87u);
         return -1;
     }
-    char norm[256];
-    int rel = 0;
-    long long n = ucrt_norm_path(path, norm, (int)sizeof(norm), &rel);
+    char kpath[DUET_KERNEL_PATH_CAP];
+    int ends_in_sep = 0;
+    const long long n = ucrt_kernel_path(path, kpath, &ends_in_sep);
     if (n <= 0)
     {
         ucrt_set_errno(2 /* ENOENT */, 2u /* ERROR_FILE_NOT_FOUND */);
         return -1;
     }
     unsigned char fni[56];
-    long long status = ucrt_query_attrs_syscall(norm, n, fni);
-    if (status != 0 && rel && n + 8 < 264)
-    {
-        char dp[272];
-        const char* d0 = "/disk/0/";
-        int k = 0;
-        for (; d0[k]; ++k)
-            dp[k] = d0[k];
-        for (int j = 0; j <= n; ++j)
-            dp[k + j] = norm[j];
-        status = ucrt_query_attrs_syscall(dp, n + 8, fni);
-    }
+    long long status = ucrt_query_attrs_syscall(kpath, n, fni);
+    if (status == 0 && ends_in_sep && (fni[48] & 0x10u) == 0u) /* "file.txt\\" */
+        status = -1;
     if (status != 0)
     {
         ucrt_set_errno(2 /* ENOENT */, 2u /* ERROR_FILE_NOT_FOUND */);
@@ -3972,41 +3903,9 @@ __declspec(dllexport) int remove(const char* path)
         ucrt_set_errno(22 /* EINVAL */, 87u);
         return -1;
     }
-    char norm[256];
-    int rel = 0;
-    long long n = ucrt_norm_path(path, norm, (int)sizeof(norm), &rel);
-    if (n <= 0)
-    {
-        ucrt_set_errno(2 /* ENOENT */, 2u);
-        return -1;
-    }
-    long long rv = -1;
-    if (rel && n + 8 < 264)
-    {
-        /* Probe the relative target first (matching ucrt_open_or_create_path's
-         * resolution order) so remove("foo") deletes "foo" instead of silently
-         * deleting "/disk/0/foo" when a local relative entry exists. */
-        unsigned char info[56];
-        if (ucrt_sys_query_attrs_raw(norm, n, info, (long long)sizeof(info)) == 0)
-        {
-            rv = ucrt_sys_unlink_raw(norm, n);
-        }
-        else
-        {
-            char dp[272];
-            const char* d0 = "/disk/0/";
-            int k = 0;
-            for (; d0[k]; ++k)
-                dp[k] = d0[k];
-            for (int j = 0; j <= n; ++j)
-                dp[k + j] = norm[j];
-            rv = ucrt_sys_unlink_raw(dp, n + 8);
-        }
-    }
-    else
-    {
-        rv = ucrt_sys_unlink_raw(norm, n);
-    }
+    char kpath[DUET_KERNEL_PATH_CAP];
+    const long long n = ucrt_kernel_path(path, kpath, (int*)0);
+    const long long rv = n > 0 ? ucrt_sys_unlink_raw(kpath, n) : -1;
     if (rv != 0)
     {
         ucrt_set_errno(2 /* ENOENT */, 2u);
@@ -4288,6 +4187,7 @@ __declspec(dllexport) char* _ctime64(const long long* timer)
     return buf;
 }
 
+#include "../common/crt_fpcontrol.h"
 #include "../common/crt_strftime.h"
 #include "../common/duet_strtod.h"
 
@@ -4640,22 +4540,31 @@ __declspec(dllexport) int _wsystem(const _ucrt_wchar_t* command)
 /* Environment / filesystem / heap / stdio / time */
 __declspec(dllexport) _ucrt_wchar_t* _wgetcwd(_ucrt_wchar_t* buf, int maxlen)
 {
-    static const _ucrt_wchar_t kCwd[] = {'X', ':', '\\', 0};
+    char directory[DUET_FULL_PATH_CAP];
+    int need = 1;
+    duet_process_directory(directory);
+    while (directory[need - 1])
+        ++need;
+    if (duet_directory_is_elsewhere(directory))
+    {
+        g_errno = 34; /* ERANGE */
+        return (_ucrt_wchar_t*)0;
+    }
     if (!buf)
     {
-        int alloc_len = (maxlen > 4) ? maxlen : 4;
+        const int alloc_len = maxlen > need ? maxlen : need;
         buf = (_ucrt_wchar_t*)malloc((size_t)alloc_len * sizeof(_ucrt_wchar_t));
         if (!buf)
             return (_ucrt_wchar_t*)0;
         maxlen = alloc_len;
     }
-    if (maxlen < 4)
+    if (maxlen < need)
     {
         g_errno = 34; /* ERANGE */
         return (_ucrt_wchar_t*)0;
     }
-    for (int i = 0; i < 4; ++i)
-        buf[i] = kCwd[i];
+    for (int i = 0; i < need; ++i)
+        buf[i] = (_ucrt_wchar_t)(unsigned char)directory[i];
     return buf;
 }
 
@@ -6126,4 +6035,68 @@ __declspec(dllexport) int _wmakepath_s(_ucrt_wchar_t* out, size_t out_n, const _
     }
     out[pos] = 0;
     return 0;
+}
+
+/* ------------------------------------------------------------------
+ * Floating-point control / classification and block size. These were
+ * constant thunk rows: _controlfp_s reported success and left the
+ * caller's control word unwritten. msvcrt.dll forwards here.
+ * ------------------------------------------------------------------ */
+
+__declspec(dllexport) unsigned int _controlfp(unsigned int value, unsigned int mask)
+{
+    return crt_fp_control_set(value, mask);
+}
+
+__declspec(dllexport) int _controlfp_s(unsigned int* current, unsigned int value, unsigned int mask)
+{
+    /* Bits outside the exception, rounding, precision, infinity and denormal fields. */
+    if ((value & mask & ~0x030F031Fu) != 0u)
+    {
+        if (current != (unsigned int*)0)
+            *current = crt_fp_control();
+        return 22; /* EINVAL */
+    }
+    const unsigned int now = crt_fp_control_set(value, mask);
+    if (current != (unsigned int*)0)
+        *current = now;
+    return 0;
+}
+
+__declspec(dllexport) unsigned int _statusfp(void)
+{
+    return crt_fp_status();
+}
+
+__declspec(dllexport) unsigned int _clearfp(void)
+{
+    return crt_fp_status_clear();
+}
+
+/* Read the bits, so a NaN argument raises nothing. */
+static unsigned long long ucrt_abs_bits(double x)
+{
+    unsigned long long bits;
+    __builtin_memcpy(&bits, &x, sizeof(bits));
+    return bits & 0x7FFFFFFFFFFFFFFFULL;
+}
+
+__declspec(dllexport) int _isnan(double x)
+{
+    return ucrt_abs_bits(x) > 0x7FF0000000000000ULL;
+}
+
+__declspec(dllexport) int _finite(double x)
+{
+    return ucrt_abs_bits(x) < 0x7FF0000000000000ULL;
+}
+
+/* Capacity of a malloc block (the rounded size, which is >= the request). */
+__declspec(dllexport) size_t _msize(void* ptr)
+{
+    if (ptr == (void*)0)
+        return (size_t)-1;
+    long long rv;
+    __asm__ volatile("int $0x80" : "=a"(rv) : "a"((long long)14) /* SYS_HEAP_SIZE */, "D"((long long)ptr) : "memory");
+    return (size_t)rv;
 }

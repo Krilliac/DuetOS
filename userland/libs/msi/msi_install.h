@@ -43,7 +43,6 @@ typedef struct MsiHost
     void* ctx;
     const char* profile;                 /* e.g. X:\Users\name, no trailing separator */
     u32 (*make_dir)(void*, const char*); /* 0 also when it already exists */
-    void (*remove_dir)(void*, const char*);
     int (*file_exists)(void*, const char*);
     u32 (*write_file)(void*, const char*, const u8*, u32);    /* MSI_NOT_CREATED: nothing of ours is there */
     u32 (*read_file)(void*, const char*, u8** out, u32* len); /* MSI_ALLOC'd */
@@ -146,9 +145,10 @@ static inline u32 MsiDeleteKeys(const MsiHost* h, const char* key, u32 keep)
     return failed;
 }
 
-// GAP: an uninstall does not know which empty keys and directories were there
-// before the install, so those it names go too - when the cache records what the
-// install created; at the latest when RemoveDirectory does something.
+// GAP: an uninstall does not know which empty keys were there before the install,
+// so those it names go too; directories stay, also after a rollback, because an
+// empty one may have been there before - when the cache records what the install
+// created.
 /* What an uninstall leaves of `key`: none of the parents in the first two
  * levels ("Software\Vendor") is pruned. */
 static inline u32 MsiUninstallKeeps(const char* key)
@@ -182,11 +182,6 @@ static inline u32 MsiRemove(const MsiPlan* p, const MsiHost* h, u32 nfiles, u32 
             MsiKeepFirst(&failed, h->reg_delete_value(h->ctx, r->key, r->name));
         MsiKeepFirst(&failed, MsiDeleteKeys(h, r->key, rollback ? r->had : MsiUninstallKeeps(r->key)));
     }
-    /* Longest first, so children go before their parents. */
-    for (u32 len = MSI_PATH; len > 0; --len)
-        for (u32 i = 0; i < p->ndirs; ++i)
-            if (MsiLen(p->made_dirs[i]) == len)
-                h->remove_dir(h->ctx, p->made_dirs[i]);
     return failed;
 }
 
@@ -436,8 +431,9 @@ static inline u32 MsiApply(MsiPlan* p, const MsiHost* h, const u8* pkg, u32 len)
             (void)h->delete_file(h->ctx, cache);
         (void)MsiReport(h, rc,
                         left ? "installation failed and could not be undone completely; uninstall the product"
-                        : rc == MSI_ERR_ACCESS_DENIED ? "access denied: this user may not write there"
-                                                      : "installation failed and was rolled back");
+                        : rc == MSI_ERR_ACCESS_DENIED
+                            ? "access denied: this user may not write there"
+                            : "installation failed; what it wrote was removed again, but new folders stay");
     }
     return rc;
 }

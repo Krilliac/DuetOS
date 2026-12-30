@@ -11,6 +11,8 @@
 #ifndef DUETOS_MSVCRT_32_STDIO_H
 #define DUETOS_MSVCRT_32_STDIO_H
 
+#include "../common/duet_win32_path.h"
+
 #ifdef __cplusplus
 #define DUET32_MSVCRT_STATIC_ASSERT(cond, msg) static_assert(cond, msg)
 #else
@@ -44,71 +46,17 @@ static inline int msvcrt32_is_file_handle(unsigned h)
     return h <= 0x7FFFFFFFu && gen != 0u && tag >= 0x100u && tag < 0x110u;
 }
 
-/* Normalize Windows drive letters identically to kernel32_32
- * (A:/B:/C:/X: -> /disk/0, D:..Z: -> /disk/<letter-'C'>), convert '\' -> '/',
- * leave drive-less paths unchanged, and fail closed on buffer overflow. */
-static inline int msvcrt32_normalize_path(const char* src, char* dst, int dst_cap)
+/* The kernel path of a file name, by the rules of kernel32. Returns its length,
+ * or 0 for a name that is none of a file DuetOS has. With `ends_in_sep` NULL a
+ * name that ends in a separator is refused too: it is a directory's. */
+static inline int msvcrt32_kernel_path(const char* path, char kpath[DUET_KERNEL_PATH_CAP], int* ends_in_sep)
 {
-    int i = 0;
-    int j = 0;
-    if (!src || !dst || dst_cap < 1)
+    int n = 0;
+    if (duet_resolve_process_path(path, kpath, ends_in_sep) != 0u)
         return 0;
-    if (src[0] != '\0' && src[1] == ':' && ((src[0] >= 'A' && src[0] <= 'Z') || (src[0] >= 'a' && src[0] <= 'z')))
-    {
-        const char up = (src[0] >= 'a' && src[0] <= 'z') ? (char)(src[0] - 32) : src[0];
-        const int vol = (up == 'A' || up == 'B' || up == 'C' || up == 'X') ? 0 : (int)(up - 'C');
-        static const char kDisk[] = "/disk/";
-        for (int k = 0; kDisk[k] != '\0'; ++k)
-        {
-            if (j >= dst_cap - 1)
-            {
-                dst[0] = '\0';
-                return 0;
-            }
-            dst[j++] = kDisk[k];
-        }
-        if (vol >= 10)
-        {
-            if (j + 2 > dst_cap - 1)
-            {
-                dst[0] = '\0';
-                return 0;
-            }
-            dst[j++] = (char)('0' + (vol / 10));
-            dst[j++] = (char)('0' + (vol % 10));
-        }
-        else
-        {
-            if (j >= dst_cap - 1)
-            {
-                dst[0] = '\0';
-                return 0;
-            }
-            dst[j++] = (char)('0' + vol);
-        }
-        if (src[2] != '\0' && src[2] != '/' && src[2] != '\\')
-        {
-            if (j >= dst_cap - 1)
-            {
-                dst[0] = '\0';
-                return 0;
-            }
-            dst[j++] = '/';
-        }
-        i = 2;
-    }
-    while (src[i] != '\0')
-    {
-        if (j >= dst_cap - 1)
-        {
-            dst[0] = '\0';
-            return 0;
-        }
-        const char c = src[i++];
-        dst[j++] = (c == '\\') ? '/' : c;
-    }
-    dst[j] = '\0';
-    return j;
+    while (kpath[n] != '\0')
+        ++n;
+    return n;
 }
 
 #define MSVCRT32_MODE_INVALID 0

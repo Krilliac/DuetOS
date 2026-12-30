@@ -21440,6 +21440,38 @@ Rejected:
 - **Decision:** `FormatUptime` spells its units ("3 h 12 min").
 - **Rules out:** a card with a fixed height; it follows its rows.
 
+### One write-back for mapped views, bytes not pages (2026-12-23, win-answers)
+
+- Both kernel32 DLLs send a view's changes through `duet_view_write_back` (`userland/libs/common/duet_view_sync.h`): the bytes that differ from a kept copy of what the file last had. PE32+ keeps that copy per mapping (its views share one buffer), PE32 per view (each view has its own buffer). Flush, unmap and `ExitProcess` use it.
+- **Why:** a `WriteFile` to a page that a view also changed was undone by the write-back, and no call reported it.
+- A pipe or terminal is told from a file with `SYS_WIN32_EXT_OP` op 15 (`PipeState`). Op 20 (`FileStreamKind`) of the two paused lanes was never published.
+- PE32 file transfers keep the hashed lock stripes. A transfer on a pipe or terminal takes no lock (`Duet32HandleIsStream`, which remembers disk handles, so a file costs one extra call per handle, not per transfer), so a reader parked in the kernel holds up no other handle. The one-lock-per-handle-slot form of lane d-kernel32 was not taken.
+
+- `ExitProcess` takes the mapping lock with `kernel32_critsec_take_at_exit`: a terminated owner loses it at once (the kernel says whether the thread lives), a live one that does not move on after about five seconds. Then the views are written back all the same. The five seconds start again when the lock changes hands and with every entry and every 2 KiB transfer of its owner (a count in the lock itself), so a slow flush is waited for. While an exit waits, no other thread takes the lock anew. A thread that lost it writes nothing more, and its Leave does nothing; `LeaveCriticalSection` itself keeps the Windows behaviour and does not check the owner.
+
+Rejected:
+- Leaving out the write-back at exit when the lock is taken: every view's changes would be lost although the tables are usable, whatever the owner was doing.
+- Writing whole pages whose hash changed (main until this change): it needs less memory, but the other bytes of such a page go back as old as the view is.
+- Two helpers, one per lane (`duet_view_writeback.h` beside `duet_view_sync.h`): the same job twice. The one that reads the file only where unchanged bytes lie between changes stays.
+- One shared buffer for all mappings of a file: userland has no file identity, and a later, longer mapping cannot grow a buffer that already has views. Coherence waits for kernel section objects.
+
+### A Windows call without an implementation fails; it never answers a constant success (2026-12-21, g-win-answers)
+
+- A row of `thunks_table.inc` is live when the DLL does not export the name. Every live row with a constant answer is listed, with what the constant tells the caller, in `tools/test/test-win32-thunk-answers-contract.py`; a new one fails that contract until someone exports a real function or reviews it. No live row that reports success has an output buffer.
+- File mappings stay private copies. `FlushViewOfFile` and `UnmapViewOfFile` write the bytes back through a kernel handle of the mapping's own (`SYS_WIN32_EXT_OP` op 21, `FileDuplicate`), because programs close theirs first, and a C runtime or `NtClose` does it without kernel32. They write only what the program changed: the first writable view keeps a second copy of the bytes as the file last had them (`userland/libs/common/duet_view_sync.h`, also used by PE32, whose mappings have a handle of their own too).
+- A `FILE_MAP_COPY` view gets a buffer of its own, because all other views of a mapping share one that is written back. A new mapping reserves its slot before it reads the file; the lock is not held during that read.
+- `SYS_NOW_NS` includes S3 sleep, so both performance counters read one clock.
+
+Rejected:
+- Removing the rows only: the loader's miss stub returns 0 too, which is `ERROR_SUCCESS`, `S_OK` and `WAIT_OBJECT_0` for the calls that return a status.
+- Counting the mapping's use of the file in kernel32 only: the C runtimes, `msvcp140` and `NtClose` close with the system call, so the file was gone at the write-back and its table entry stayed taken. Sending each of them through a counted close holds only until the next caller that does not know of it.
+- Writing a whole view back: it puts old bytes over everything that reached the file since, and of two mappings of one file only the last one unmapped survives.
+- Comparing a view with the file as it is now instead of with a kept copy: that cannot tell a change by the program from a change by somebody else.
+- One write per changed run, however short: scattered small changes would cost a disk write each. Changes less than 512 bytes apart share one.
+- `GetSecurityInfo` answering success with an empty descriptor: a NULL DACL means "everyone", which a caller would act on.
+- A separate syscall for the time with sleep: every caller of `SYS_NOW_NS` wants elapsed time, and a 32-bit one would still get only the low word.
+- Naming a DLL after the string passed to `LoadLibrary`: the export name is what `GetModuleHandle` finds it by, and it needs no table. Only the subdirectory is recorded.
+
 ### Review findings of joined lanes (2026-12-24, tidy-1)
 
 - **A data folder ends with its account's turn at the desktop.** Every launch grant records an epoch, and
@@ -21583,6 +21615,44 @@ Ruled out:
   purpose (they release kernel objects).
 - Promoting an `any` denial to an `any` rule: it would open TCP and UDP from
   that host on the strength of one unrelated packet.
+
+## 2026-12-24: a Win32 file name has one meaning, and it is GetFullPathName's
+
+Three reviews in a row found calls that answered TRUE and had changed another
+file than the one named. Each had its own cause (a wildcard cut off, `C:name`, a
+54-character buffer, a second attempt under `/disk/0`), and one behind them all:
+five normalisers in `kernel32` alone, more in each C runtime, and a rule that
+tried a name in the RAM file system first and on the disk second.
+
+- **`userland/libs/common/duet_win32_path.h` is the only place that turns a name
+  into a path.** A call gets the kernel path of `GetFullPathName`'s answer or a
+  Win32 error. A new DLL export that takes a name uses it.
+- **A name without a drive is on the current drive, a `/` at its start included.**
+  `/etc/version` and `C:\etc\version` were the RAM file system's file before.
+  Programs that want the kernel's own tree say `\\?\GLOBALROOT\etc\version`,
+  the name Windows has for the root of its objects.
+- **The current directory lives in the proc-env page**, not in a variable of
+  `kernel32`: `fopen("x")` after `SetCurrentDirectory` has to be the same file as
+  `CreateFile("x")`.
+  It has two copies there and a turn that says which one to read, so a reader never
+  waits for a writer. One copy with a sequence counter was ruled out: a thread
+  that is terminated while it writes would stop every other one.
+- **`LoadLibrary` with a path loads that DLL or none.** The kernel call takes only
+  names relative to the EXE, so a DLL elsewhere is not found; before, the DLL of
+  the same last part was loaded.
+  `/lib/<name>` in `SYS_DLL_BASE_BY_NAME` and `SYS_DLL_LOAD_FROM_PATH` means the
+  built-in DLL; the kernel tells it by where the image lies, not by its name.
+
+Ruled out:
+
+- Fixing the reported forms in each normaliser: that was done twice, and each
+  time the next form of name was open.
+- Keeping `/name` as the kernel's tree: `GetFullPathName` said `C:\name` for it,
+  and a Windows program that writes `/` for `\` means its own drive.
+- Falling back to a second path when the first finds nothing: for a call that
+  deletes or creates, "not found" is the right answer.
+- Letting names that DuetOS cannot reach (`\\server\share`, devices) become
+  local paths of similar spelling.
 
 ## 2026-12-24: a Vulkan pipeline hands its fixed state to the kernel in one block (w-gl-vk)
 
@@ -21913,3 +21983,103 @@ Ruled out:
   than the privilege means.
 - Letting the flags bypass access checks as on Windows: nothing here checks
   files by ACL, so there is nothing to bypass.
+
+## 2026-12-25: registry text is UTF-8 in the store (w-win-misc)
+
+- **The DLLs convert, the kernel stores bytes.** All four registry DLLs
+  (advapi32 and ntdll, 32 and 64 bit) use `duet_reg_text.h`. A new user-mode
+  reader of `SYS_REGISTRY` has to use it too, or treat text as UTF-8.
+- **The hive is version 2.** A version 1 hive is converted at load, per value,
+  by the likelier of the two readings, and kept as `REGISTRY.V1`.
+  An older kernel does not read version 2 and keeps the file.
+- **A value holds 768 bytes** instead of 256, so that every string that fitted
+  still fits, whatever its encoding was.
+
+Ruled out:
+
+- ASCII in the store (the old 32-bit rule): 64-bit programs could already keep
+  any text, and it would have become `?` or an error.
+- UTF-16 in the store: every built-in value, every 32-bit value and the
+  direct readers (ole32) would have had to change, and ASCII would take twice
+  the room.
+- Wide variants of the syscall ops: a new ABI for something that a DLL can do.
+
+## 2026-12-25: winmm's clock and timer thread (w-win-misc)
+
+- **`timeGetTime` moves in 1 ms steps**: it starts at the tick count and moves
+  with `SYS_NOW_NS` (`duet_ms_clock.h`), without a lock, so it stays within a tick of
+  `GetTickCount`, includes time asleep and never goes back.
+- **The `timeSetEvent` thread sleeps until the next timer is due**, for good
+  while none is armed (this replaces the 10 ms poll of the 2026-05-10 entry
+  for winmm). Periodic timers keep their beat and skip what they missed.
+
+Ruled out: `SYS_NOW_NS` / 1000000 alone. It leaves sleep out, has another
+origin than `GetTickCount`, and a 32-bit program sees only its low half.
+
+## 2026-12-25: registry changes are saved by a lazy writer (w-win-misc)
+
+- **A change is saved within seconds, not before the call returns** (2 s after
+  the first unsaved one, at most every 5 s). This replaces the synchronous save
+  of every change. `RegFlushKey`, shutdown, restart and sleep save at once, as
+  Windows documents it.
+- **The price is a window**: a power cut or a kernel panic can lose the last
+  seconds of changes. The replace of the hive file stays crash-safe.
+
+Ruled out:
+
+- Saving when the program ends or closes its key: a program that sets 100
+  values with an open and a close each would still save 100 times.
+- A journal of single changes beside the hive: another file format to recover,
+  for a loss that Windows programs already have to expect.
+
+### An epoll watch does not keep a description open (2026-12-25, w-linux-io)
+
+- **The description counts its watch references apart** (`OpenFileDescription::watch_refs`).
+  When only those are left, the release funnel takes the description out of every
+  epoll set, with no lock held. The lock order elsewhere is `g_async_lock`, then `g_ofd_lock`.
+- **`EPOLL_CTL_ADD` keeps an ordinary receipt until the watch is in the list.** A close
+  that runs in between takes effect when that receipt is released.
+
+Ruled out:
+
+- A look at the epoll sets in `close`: dup2, exec, exit, `close_range`, a dropped
+  `SCM_RIGHTS` message and an I/O call that outlives the close end a description too.
+- A watch without references: a poll in progress would read an object that is freed.
+
+## 2026-12-25: one service thread for kernel32's timers and registered waits (w-win-sync)
+
+- **`kernel32_timer.c` replaces the 10 ms poll of the waitable timers** (T11-04
+  above; winmm keeps its own) with one kernel wait until the earliest due time,
+  which also holds the objects of the registered waits.
+- **A row's lock word is the owner's thread id.** A waiter takes the lock from
+  an owner that has ended (`kWin32ExtThreadAlive`; ids are never reused). The
+  service thread only tries locks, so a thread suspended inside one holds up
+  calls on that one timer and nothing else.
+- **A callback runs on a thread of its own**, not on pooled workers. Flags that
+  ask for a timer, wait or persistent thread lead to one shared callback thread,
+  never to the service thread: a callback there would stop every timer.
+
+Ruled out:
+
+- One lock over the table: a thread killed or suspended inside it stops every
+  timer of the process.
+- A pool of workers for the callbacks: its count of idle workers is wrong for
+  good once one of them is killed.
+- Returning from `UnregisterWait` while the service thread may still wait for
+  the object: it could take the next signal of an auto-reset event.
+- A real `SuspendThread` in kernel32 now: other locks of the DLL, the table
+  lock of the thread-pool timers for one, would hang the whole process.
+
+### A signal wakes the queue its thread sleeps on (2026-12-25, w-linux-wait)
+
+- **The sleeper names its queue** (`ProcessLinuxSignalWaitRegister`), and publishing a
+  signal moves that queue's event sequence and wakes it. The scheduler keeps one queue
+  and one sequence per sleep. Others on a shared queue look again and sleep on.
+- **`accept()` sleeps on the socket poll queue**, because a listener has up to three
+  sources of connections. The accept queues of the socket and the TCB are gone.
+
+Ruled out:
+
+- Short sleeps that look for a signal each time: a shell waits for minutes, and the
+  handler would still run late.
+- A sleep on two queues at once: a change to the core of the scheduler for one ABI.

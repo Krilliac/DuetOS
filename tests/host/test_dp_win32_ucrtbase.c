@@ -9,6 +9,8 @@
 
 #include "w2a_c_check.h"
 
+#include "k32_name_runtimes.h"
+
 #define CRTP_EXPECT(cond, format)                                                                                      \
     do                                                                                                                 \
     {                                                                                                                  \
@@ -132,6 +134,7 @@ void dp_ucrt_mock_heap_free(void* p)
 
 long long dp_ucrt_mock_open(const char* p, long long len)
 {
+    name_seen(p, (unsigned long long)len);
     ++g_open_calls;
     int idx = find_file(p, len);
     if (idx < 0)
@@ -158,6 +161,7 @@ long long dp_ucrt_mock_seek(long long h, long long off, long long whence)
 
 long long dp_ucrt_mock_unlink(const char* p, long long len)
 {
+    name_seen(p, (unsigned long long)len);
     ++g_unlink_calls;
     int idx = find_file(p, len);
     if (idx < 0)
@@ -168,6 +172,7 @@ long long dp_ucrt_mock_unlink(const char* p, long long len)
 
 long long dp_ucrt_mock_create(const char* p, long long len)
 {
+    name_seen(p, (unsigned long long)len);
     ++g_create_calls;
     if (find_file(p, len) >= 0)
         return -1;
@@ -231,9 +236,10 @@ static void test_ucrt_in_place_truncate_and_relative_paths(void)
     int idx = find_file("/disk/0/data.bin", 16);
     W2A_EXPECT(idx >= 0 && strcmp(g_files[idx].data, "keepme") == 0);
 
-    /* 3. Relative fopen("w") modifies "local.cfg", not "/disk/0/local.cfg". */
+    /* 3. A relative name is the file in the current directory, never one of that
+     *    name in the RAM file system. */
     reset_vfs();
-    seed_file("local.cfg", "local-v1");
+    seed_file("local.cfg", "ram-v1");
     seed_file("/disk/0/local.cfg", "disk0-v1");
     f = dp_ucrt_fopen("local.cfg", "wb");
     W2A_EXPECT(f != (void*)0);
@@ -242,21 +248,19 @@ static void test_ucrt_in_place_truncate_and_relative_paths(void)
         dp_ucrt_fclose(f);
     int li = find_file("local.cfg", 9);
     int di = find_file("/disk/0/local.cfg", 17);
-    W2A_EXPECT(li >= 0 && g_files[li].len == 0u);
-    W2A_EXPECT(di >= 0 && strcmp(g_files[di].data, "disk0-v1") == 0);
+    W2A_EXPECT(li >= 0 && strcmp(g_files[li].data, "ram-v1") == 0);
+    W2A_EXPECT(di >= 0 && g_files[di].len == 0u);
 
-    /* 4. remove("local.cfg") deletes "local.cfg" first, leaving "/disk/0/local.cfg" intact;
-     *    remove("only_d0.cfg") falls back to "/disk/0/only_d0.cfg". */
+    /* 4. The same for remove, and a miss tries no second name. */
     reset_vfs();
-    seed_file("local.cfg", "local");
+    seed_file("local.cfg", "ram");
     seed_file("/disk/0/local.cfg", "disk0");
-    seed_file("/disk/0/only_d0.cfg", "disk0-only");
+    seed_file("only_ram.cfg", "ram-only");
     W2A_EXPECT(dp_ucrt_remove("local.cfg") == 0);
-    W2A_EXPECT(find_file("local.cfg", 9) < 0);
-    W2A_EXPECT(find_file("/disk/0/local.cfg", 17) >= 0);
-
-    W2A_EXPECT(dp_ucrt_remove("only_d0.cfg") == 0);
-    W2A_EXPECT(find_file("/disk/0/only_d0.cfg", 19) < 0);
+    W2A_EXPECT(find_file("local.cfg", 9) >= 0);
+    W2A_EXPECT(find_file("/disk/0/local.cfg", 17) < 0);
+    W2A_EXPECT(dp_ucrt_remove("only_ram.cfg") == -1);
+    W2A_EXPECT(find_file("only_ram.cfg", 12) >= 0);
 
     /* 5. Over-long path (>260 bytes) fails closed for both fopen and remove. */
     reset_vfs();
@@ -400,6 +404,35 @@ static void test_string_precision(void)
     crtp_wide_cases(dp_ucrt_wformat, CRTP_STAR | CRTP_NUL_TEXT);
 }
 
+/* Every name means the file kernel32 takes it for. */
+extern char* dp_ucrt_directory_slot(void);
+static void name_fopen_r(const char* name)
+{
+    (void)dp_ucrt_fopen(name, "rb");
+}
+static void name_fopen_w(const char* name)
+{
+    void* const f = dp_ucrt_fopen(name, "wb");
+    if (f)
+        dp_ucrt_fclose(f);
+}
+static void name_open(const char* name)
+{
+    (void)dp_ucrt_open(name, 0);
+}
+static void name_remove(const char* name)
+{
+    (void)dp_ucrt_remove(name);
+}
+static void test_names(void)
+{
+    static const RuntimeCall kCalls[] = {{"fopen_r", name_fopen_r, 0, 0, 0},
+                                         {"fopen_w", name_fopen_w, 0, 0, 0},
+                                         {"open", name_open, 0, 0, 0},
+                                         {"remove", name_remove, 0, 0, 0}};
+    check_runtime_names(kCalls, (int)(sizeof(kCalls) / sizeof(kCalls[0])), dp_ucrt_directory_slot(), reset_vfs);
+}
+
 int main(void)
 {
     test_ucrt_in_place_truncate_and_relative_paths();
@@ -409,5 +442,6 @@ int main(void)
     test_crt_invalid_parameter_ends_the_process();
     test_console_write_is_chunked();
     test_string_precision();
+    test_names();
     return w2a_finish("dp_win32_ucrtbase");
 }

@@ -119,6 +119,11 @@ EXPORTS
     GetUserDefaultLCID              = kernel32.GetUserDefaultLCID
     GetUserDefaultLocaleName        = kernel32.GetUserDefaultLocaleName
     GetVersionExW                   = kernel32.GetVersionExW
+    VerifyVersionInfoW              = kernel32.VerifyVersionInfoW
+    VerSetConditionMask             = kernel32.VerSetConditionMask
+    FlushViewOfFile                 = kernel32.FlushViewOfFile
+    CancelIoEx                      = kernel32.CancelIoEx
+    CancelSynchronousIo             = kernel32.CancelSynchronousIo
     GetVolumeInformationA           = kernel32.GetVolumeInformationA
     GetVolumeInformationW           = kernel32.GetVolumeInformationW
     GetVolumePathNamesForVolumeNameW = kernel32.GetVolumePathNamesForVolumeNameW

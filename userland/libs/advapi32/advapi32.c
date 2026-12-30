@@ -45,6 +45,7 @@
 
 #include "../common/duet_security_acl.h"
 #include "../common/duet_capi_hash.h"
+#include "../common/duet_reg_text.h"
 
 #if defined(__clang__)
 #pragma clang attribute push(__attribute__((minsize)), apply_to = function)
@@ -405,32 +406,37 @@ __declspec(dllexport) LSTATUS RegFlushKey(HANDLE hKey)
     return adv_ntstatus_to_win32(st, ERROR_INVALID_HANDLE);
 }
 
-static LSTATUS reg_query_value_sys(HANDLE hKey, const char* name, DWORD* type, unsigned char* data, DWORD* cb)
+/* Query one value; text and its size come back in the caller's encoding (`wide`:
+ * UTF-16, else Windows-1252, see duet_reg_text.h). `data` is written only when all
+ * of the value fits. Out of line, to keep RegGetValueW's frame below a page. */
+static __attribute__((noinline)) LSTATUS reg_query_value_sys(HANDLE hKey, const char* name, DWORD* type,
+                                                             unsigned char* data, DWORD* cb, int wide)
 {
     if (hKey == (HANDLE)0)
         return ERROR_FILE_NOT_FOUND;
     const unsigned long long norm = adv_norm_hkey(hKey);
     unsigned long long packed = 0;
-    unsigned long long cap = (data != (unsigned char*)0 && cb != (DWORD*)0) ? (unsigned long long)(*cb) : 0ULL;
-    long long st = adv_sys_reg5(3 /* kOpQueryValue */, (long long)norm, (long long)(name ? name : ""), (long long)data,
-                                (long long)cap, (long long)&packed);
-    if (st == 0 || (unsigned int)st == 0xC0000023u)
-    {
-        DWORD val_type = (DWORD)(packed & 0xFFFFFFFFULL);
-        DWORD val_size = (DWORD)((packed >> 32) & 0xFFFFFFFFULL);
-        if (type)
-            *type = val_type;
-        if (cb)
-            *cb = val_size;
-    }
-    return adv_ntstatus_to_win32(st, ERROR_FILE_NOT_FOUND);
+    const DWORD cap = (data != (unsigned char*)0 && cb != (DWORD*)0) ? *cb : 0;
+    unsigned char stored[DUET_REG_STORE_MAX];
+    long long st = adv_sys_reg5(3 /* kOpQueryValue */, (long long)norm, (long long)(name ? name : ""),
+                                (long long)stored, (long long)sizeof(stored), (long long)&packed);
+    if (st != 0)
+        return adv_ntstatus_to_win32(st, ERROR_FILE_NOT_FOUND);
+    const DWORD val_type = (DWORD)(packed & 0xFFFFFFFFULL);
+    const DWORD val_size = (DWORD)((packed >> 32) & 0xFFFFFFFFULL);
+    const DWORD need = duet_reg_from_store(val_type, stored, val_size, wide, data, cap);
+    if (type)
+        *type = val_type;
+    if (cb)
+        *cb = need;
+    return (data != (unsigned char*)0 && need > cap) ? ERROR_MORE_DATA : ERROR_SUCCESS;
 }
 
 __declspec(dllexport) LSTATUS RegQueryValueExA(HANDLE hKey, const char* name, DWORD* reserved, DWORD* type,
                                                unsigned char* data, DWORD* cb)
 {
     (void)reserved;
-    return reg_query_value_sys(hKey, name ? name : "", type, data, cb);
+    return reg_query_value_sys(hKey, name ? name : "", type, data, cb, 0);
 }
 
 __declspec(dllexport) LSTATUS RegQueryValueExW(HANDLE hKey, const wchar_t16* name, DWORD* reserved, DWORD* type,
@@ -440,7 +446,7 @@ __declspec(dllexport) LSTATUS RegQueryValueExW(HANDLE hKey, const wchar_t16* nam
     char abuf[128];
     if (!reg_w_to_a(name, abuf, sizeof(abuf)))
         return ERROR_FILE_NOT_FOUND;
-    return reg_query_value_sys(hKey, abuf, type, data, cb);
+    return reg_query_value_sys(hKey, abuf, type, data, cb, 1);
 }
 
 __declspec(dllexport) LSTATUS RegQueryValueA(HANDLE hKey, const char* subkey, char* value, LONG* cb)
@@ -490,7 +496,7 @@ __declspec(dllexport) LSTATUS RegQueryValueW(HANDLE hKey, const wchar_t16* subke
         target = opened;
     }
     DWORD dcb = (cb && *cb > 0) ? (DWORD)(*cb) : 0;
-    LSTATUS q = RegQueryValueExA(target, "", (DWORD*)0, (DWORD*)0, (unsigned char*)value, &dcb);
+    LSTATUS q = reg_query_value_sys(target, "", (DWORD*)0, (unsigned char*)value, &dcb, 1);
     if (opened)
         RegCloseKey(opened);
     if (cb)
@@ -689,8 +695,9 @@ __declspec(dllexport) LSTATUS RegEnumValueW(HANDLE hKey, DWORD idx, wchar_t16* n
     }
     if (type)
         *type = vtype;
-    if (data != (unsigned char*)0)
-        return reg_query_value_sys(hKey, vname, type, data, data_cb);
+    /* The stored size is not the caller's for text. */
+    if (data != (unsigned char*)0 || (data_cb && duet_reg_is_text(vtype)))
+        return reg_query_value_sys(hKey, vname, type, data, data_cb, 1);
     if (data_cb)
         *data_cb = vsize;
     return ERROR_SUCCESS;
@@ -724,8 +731,9 @@ __declspec(dllexport) LSTATUS RegEnumValueA(HANDLE hKey, DWORD idx, char* name, 
     }
     if (type)
         *type = vtype;
-    if (data != (unsigned char*)0)
-        return reg_query_value_sys(hKey, vname, type, data, data_cb);
+    /* The stored size is not the caller's for text. */
+    if (data != (unsigned char*)0 || (data_cb && duet_reg_is_text(vtype)))
+        return reg_query_value_sys(hKey, vname, type, data, data_cb, 0);
     if (data_cb)
         *data_cb = vsize;
     return ERROR_SUCCESS;
@@ -769,7 +777,11 @@ __declspec(dllexport) LSTATUS RegQueryInfoKeyW(HANDLE hKey, wchar_t16* cls, DWOR
         *max_class = 0;
     if (sec_descr)
         *sec_descr = 0;
-    return reg_query_info_common(hKey, subkeys, max_subkey, values, max_value_name, max_value);
+    const LSTATUS st = reg_query_info_common(hKey, subkeys, max_subkey, values, max_value_name, max_value);
+    /* The kernel reports the stored size. In UTF-16 text takes at most twice that. */
+    if (st == ERROR_SUCCESS && max_value)
+        *max_value *= 2u;
+    return st;
 }
 
 __declspec(dllexport) LSTATUS RegQueryInfoKeyA(HANDLE hKey, char* cls, DWORD* cls_cb, DWORD* reserved, DWORD* subkeys,
@@ -790,10 +802,19 @@ __declspec(dllexport) LSTATUS RegQueryInfoKeyA(HANDLE hKey, char* cls, DWORD* cl
     return reg_query_info_common(hKey, subkeys, max_subkey, values, max_value_name, max_value);
 }
 
-static LSTATUS reg_set_value_core(HANDLE hKey, const char* name, DWORD type, const unsigned char* data, DWORD cb)
+static LSTATUS reg_set_value_core(HANDLE hKey, const char* name, DWORD type, const unsigned char* data, DWORD cb,
+                                  int wide)
 {
     if (hKey == (HANDLE)0)
         return ERROR_INVALID_HANDLE;
+    unsigned char stored[DUET_REG_STORE_MAX];
+    if (data && duet_reg_is_text(type))
+    {
+        cb = duet_reg_to_store(type, data, cb, wide, stored, (DWORD)sizeof(stored));
+        if (cb > (DWORD)sizeof(stored))
+            return ERROR_NOT_ENOUGH_MEMORY; /* as the kernel answers for other types */
+        data = stored;
+    }
     long long st = adv_sys_reg5(4 /* kOpSetValue */, (long long)adv_norm_hkey(hKey), (long long)(name ? name : ""),
                                 (long long)data, (long long)cb, (long long)type);
     return adv_ntstatus_to_win32(st, ERROR_INVALID_HANDLE);
@@ -811,7 +832,7 @@ __declspec(dllexport) LSTATUS RegSetValueW(HANDLE hKey, const wchar_t16* subkey,
             return rc;
         target = created;
     }
-    LSTATUS st = reg_set_value_core(target, "", type, (const unsigned char*)data, cb);
+    LSTATUS st = reg_set_value_core(target, "", type, (const unsigned char*)data, cb, 1);
     if (created)
         RegCloseKey(created);
     return st;
@@ -821,7 +842,7 @@ __declspec(dllexport) LSTATUS RegSetValueExA(HANDLE hKey, const char* name, DWOR
                                              const unsigned char* data, DWORD cb)
 {
     (void)reserved;
-    return reg_set_value_core(hKey, name ? name : "", type, data, cb);
+    return reg_set_value_core(hKey, name ? name : "", type, data, cb, 0);
 }
 
 __declspec(dllexport) LSTATUS RegSetValueExW(HANDLE hKey, const wchar_t16* name, DWORD reserved, DWORD type,
@@ -831,7 +852,7 @@ __declspec(dllexport) LSTATUS RegSetValueExW(HANDLE hKey, const wchar_t16* name,
     char abuf[64];
     if (!reg_w_to_a(name, abuf, sizeof(abuf)))
         return ERROR_INVALID_PARAMETER;
-    return reg_set_value_core(hKey, abuf, type, data, cb);
+    return reg_set_value_core(hKey, abuf, type, data, cb, 1);
 }
 
 /* ------------------------------------------------------------------
@@ -1028,7 +1049,7 @@ __declspec(dllexport) LSTATUS RegGetValueW(HANDLE hkey, const wchar_t16* lpSubKe
         key = opened;
     }
 
-    unsigned char scratch[512];
+    unsigned char scratch[DUET_REG_WIDE_MAX + 2u]; /* and a terminator */
     DWORD scratch_cb = (DWORD)sizeof(scratch);
     DWORD type = REG_NONE;
     LSTATUS st = RegQueryValueExW(key, lpValue, (DWORD*)0, &type, scratch, &scratch_cb);
@@ -1042,7 +1063,7 @@ __declspec(dllexport) LSTATUS RegGetValueW(HANDLE hkey, const wchar_t16* lpSubKe
         return st;
     }
 
-    unsigned char expanded[512];
+    unsigned char expanded[2048];
     unsigned char* active_buf = scratch;
     DWORD active_cap = (DWORD)sizeof(scratch);
     DWORD out_cb = scratch_cb;

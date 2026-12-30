@@ -203,6 +203,7 @@
 #include "generated_network2_smoke_pe.h"
 #include "generated_uxtheme_smoke_pe.h"
 #include "generated_accel_smoke_pe.h"
+#include "generated_answers_smoke_pe.h"
 #include "generated_nt_smoke_pe.h"
 #include "generated_perf_smoke_pe.h"
 #include "generated_security_smoke_pe.h"
@@ -2452,6 +2453,10 @@ constexpr PeCompatEntry kPeCompatBattery[] = {
     PE_COMPAT("ring3-heap-smoke", kBinHeapSmokeBytes, BareMetal, true),
     PE_COMPAT("ring3-thread2-smoke", kBinThread2SmokeBytes, BareMetal, true),
     PE_COMPAT("ring3-ipc-smoke", kBinIpcSmokeBytes, BareMetal, true),
+    // answers_smoke - calls that used to say success and leave the caller's
+    //                buffer unwritten (constant thunk rows). Always: no other
+    //                boot runs these calls, and the image is one console PE.
+    PE_COMPAT("ring3-answers-smoke", kBinAnswersSmokeBytes, Always, true),
     PE_COMPAT("ring3-jobobj-smoke", kBinJobobjSmokeBytes, BareMetal, true),
     PE_COMPAT("ring3-console2-smoke", kBinConsole2SmokeBytes, BareMetal, true),
     PE_COMPAT("ring3-dns-smoke", kBinDnsSmokeBytes, BareMetal, true),
@@ -3487,11 +3492,21 @@ void StartRing3SmokeTask()
             SpawnPeFile("ring3-thread3-smoke", fs::generated::kBinThread3SmokeBytes,
                         fs::generated::kBinThread3SmokeBytes_len, CapSetTrusted(), fs::RamfsTrustedRoot(),
                         mm::kFrameBudgetTrusted, kTickBudgetTrusted);
+            // Timers and registered waits, whose callbacks run on threads
+            // that kernel32 starts.
+            SpawnPeFile("ring3-asyn-smoke", fs::generated::kBinAsynSmokeBytes, fs::generated::kBinAsynSmokeBytes_len,
+                        CapSetTrusted(), fs::RamfsTrustedRoot(), mm::kFrameBudgetTrusted, kTickBudgetTrusted);
             // WaitForMultipleObjects contract, 64-bit and 32-bit builds of
             // the same checks.
             SpawnPeFile("ring3-wait-smoke", fs::generated::kBinWaitSmokeBytes, fs::generated::kBinWaitSmokeBytes_len,
                         CapSetTrusted(), fs::RamfsTrustedRoot(), mm::kFrameBudgetTrusted, kTickBudgetTrusted);
             SpawnPeFile("ring3-pe32-wait", fs::generated::kBinPe32WaitBytes, fs::generated::kBinPe32WaitBytes_len,
+                        CapSetTrusted(), fs::RamfsTrustedRoot(), mm::kFrameBudgetTrusted, kTickBudgetTrusted);
+            // Short pipe reads, RemoveDirectory, CopyFile and mapped-view
+            // write-back against the real kernel.
+            SpawnPeFile("ring3-pipe-smoke", fs::generated::kBinPipeSmokeBytes, fs::generated::kBinPipeSmokeBytes_len,
+                        CapSetTrusted(), fs::RamfsTrustedRoot(), mm::kFrameBudgetTrusted, kTickBudgetTrusted);
+            SpawnPeFile("ring3-fs-smoke", fs::generated::kBinFsSmokeBytes, fs::generated::kBinFsSmokeBytes_len,
                         CapSetTrusted(), fs::RamfsTrustedRoot(), mm::kFrameBudgetTrusted, kTickBudgetTrusted);
         }
         // Syscall-stress PE: coverage — OutputDebugStringA,

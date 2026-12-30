@@ -15,8 +15,8 @@ static int ReadsAFile(void)
 {
     char buf[4];
     DWORD got = 0;
-    HANDLE f =
-        CreateFileW(L"/etc/version", GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    HANDLE f = CreateFileW(L"\\\\?\\GLOBALROOT\\etc\\version", GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING,
+                           FILE_ATTRIBUTE_NORMAL, NULL);
     if (f == INVALID_HANDLE_VALUE)
         return 0;
     const BOOL ok = ReadFile(f, buf, sizeof(buf), &got, NULL);

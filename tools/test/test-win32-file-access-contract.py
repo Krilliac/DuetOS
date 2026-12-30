@@ -79,10 +79,8 @@ class Win32FileAccessContract(unittest.TestCase):
         self.assertIn(
             "#define WIN32_FILE_OPEN_FLAGS (WIN32_FILE_OPEN_ACCESS_PRESENT | WIN32_FILE_OPEN_SHARE_MODE_PRESENT)", K32_IO
         )
-        self.assertIn("WIN32_FILE_OPEN_FLAGS", function_body(K32_IO, "static HANDLE win32_create_file_normalized("))
-        self.assertIn(
-            "win32_create_file_normalized(ascii, j, dwCreationDisposition, had_c_drive, dwDesiredAccess, dwShareMode)", K32_IO
-        )
+        self.assertIn("WIN32_FILE_OPEN_FLAGS", function_body(K32_IO, "static HANDLE win32_create_file_at("))
+        self.assertIn("win32_create_file_at(kpath, len, dwCreationDisposition, dwDesiredAccess, dwShareMode)", K32_IO)
         opener = function_body(K32_32_FS, "static HANDLE Duet32FileOpen(")
         self.assertIn("DUET32_FILE_OPEN_ACCESS_PRESENT | DUET32_FILE_OPEN_SHARE_MODE_PRESENT, access, share_mode", opener)
         create = function_body(K32_32_FS, "HANDLE __stdcall CreateFileA(")

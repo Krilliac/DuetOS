@@ -2295,22 +2295,45 @@ i64 DoCopyFileRange(u64 fd_in, u64 user_off_in, u64 fd_out, u64 user_off_out, u6
 
 i64 DoCloseRange(u64 first, u64 last, u64 flags)
 {
-    (void)flags; // CLOSE_RANGE_UNSHARE / CLOEXEC ignored in v0
+    constexpr u32 kCloseRangeUnshare = 2;
+    constexpr u32 kCloseRangeCloexec = 4;
+    constexpr u32 kFdCap = 16;
     core::Process* p = core::CurrentProcess();
     if (p == nullptr)
         return kEPERM;
-    if (last < first)
+    // All three are unsigned int in the ABI.
+    const u32 low = static_cast<u32>(first);
+    u32 high = static_cast<u32>(last);
+    const u32 mode = static_cast<u32>(flags);
+    if ((mode & ~(kCloseRangeUnshare | kCloseRangeCloexec)) != 0 || high < low)
         return kEINVAL;
-    if (last >= 16)
-        last = 15;
-    for (u32 fd = static_cast<u32>(first); fd <= static_cast<u32>(last); ++fd)
+    // GAP: CLOSE_RANGE_UNSHARE acts on the table all threads share -- revisit when each thread can have its own.
+    if (high >= kFdCap)
+        high = kFdCap - 1;
+    bool closed = false;
+    for (u32 fd = low; fd <= high; ++fd)
     {
-        if (fd < 3)
-            continue; // never close stdin/out/err
+        core::LinuxFdAcquired acquired{};
+        if (!core::LinuxFdAcquire(p, fd, 0, &acquired))
+            continue;
         core::LinuxFdDetached detached{};
-        if (core::LinuxFdUnbind(p, fd, &detached))
+        bool unbound = false;
+        if ((mode & kCloseRangeCloexec) != 0)
+            (void)core::LinuxFdSetCloexecAcquired(p, fd, &acquired, true);
+        else if (fd >= 3 || acquired.snapshot.state != 1) // the boot tty stays, see DoClose
+        {
+            LinuxFileLocksOnClose(p, acquired);
+            unbound = core::LinuxFdUnbindAcquired(p, fd, &acquired, &detached);
+        }
+        core::LinuxFdAcquiredRelease(&acquired);
+        if (unbound)
+        {
             core::LinuxFdDetachedRelease(&detached);
+            closed = true;
+        }
     }
+    if (closed)
+        LinuxPollEventWake();
     return 0;
 }
 

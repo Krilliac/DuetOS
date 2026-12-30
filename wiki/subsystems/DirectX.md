@@ -126,9 +126,11 @@ D3D12 run the bytecode in the software VM
 
 - A second compile of identical source produces a byte-exact
   blob (deterministic hash).
-- STUB: `D3DReflect` ignores the requested interface ID and returns
-  an `ID3DBlob` copy of the input with `S_OK`, so a caller that asked
-  for `ID3D11ShaderReflection` calls through the wrong vtable.
+- STUB: `D3DReflect` checks the container and returns
+  `E_NOINTERFACE` with a NULL object. There is no
+  `ID3D11ShaderReflection` / `ID3D12ShaderReflection`, and it used
+  to hand out an `ID3DBlob` in its place, whose vtable has other
+  methods in the slots the caller uses.
 - `DuetOS_D3DCompiler_PeekBlobMagic(blob)` returns the `DXBC`
   magic for smoke tests.
 

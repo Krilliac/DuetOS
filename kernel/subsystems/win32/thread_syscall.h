@@ -8,7 +8,8 @@
  * Process + AddressSpace + cap set (both PE32+ x64 and PE32 i386).
  *
  *   SYS_THREAD_CREATE (45) — cap-gated on kCapSpawnThread.
- *     rdi = start_va, rsi = param, rdx = requested_stack_bytes (0 = default).
+ *     rdi = start_va, rsi = param, rdx = requested_stack_bytes (0 = default),
+ *     with kThreadCreateSuspended in bit 31.
  */
 
 namespace duetos::arch
@@ -18,6 +19,11 @@ struct TrapFrame;
 
 namespace duetos::subsystems::win32
 {
+
+/// Bit 31 of the stack size, when the bits above it are clear: the thread
+/// starts with a suspend count of 1 and runs after SYS_THREAD_RESUME. A size of
+/// 4 GiB or more is only a size.
+inline constexpr u64 kThreadCreateSuspended = 1ULL << 31;
 
 void DoThreadCreate(arch::TrapFrame* frame, u64 requested_stack_bytes = 0);
 

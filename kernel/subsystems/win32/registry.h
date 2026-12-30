@@ -135,11 +135,32 @@ enum class HiveSaveResult : u8
 };
 
 /// Serialize the dynamic keys and the sidecar values to REGISTRY.HIV.
-/// Called from the success leg of every key / value mutation so each
-/// one lands on disk before the syscall returns, and from FlushKey,
-/// which reports the result. Throttled internally — a payload identical
+/// Called by the lazy writer for the changes it was told about, by
+/// FlushKey, which reports the result, and before shutdown and sleep.
+/// Throttled internally — a payload identical
 /// to the last successful write is skipped (`Unchanged`).
 HiveSaveResult RegistryHiveSave();
+
+/// The live registry changed. With a lazy writer (below) the change is saved
+/// later; without one, at once. Task context, no registry lock held.
+void RegistryHiveChanged();
+
+/// From here on `wake` is called after each change, and somebody runs
+/// RegistryHiveLazyStep after it (registry_hive_writer.cpp). Null ends that.
+void RegistryHiveSetLazyWriter(void (*wake)());
+
+inline constexpr u64 kHiveLazyDelayMs = 2000;    // from the first unsaved change to its save
+inline constexpr u64 kHiveLazyIntervalMs = 5000; // between two saves
+inline constexpr u64 kHiveLazyRetryMs = 30000;   // after a save that failed
+inline constexpr u64 kHiveLazyIdle = ~0ULL;
+
+/// Save the hive if that is due at `now_ms` (any monotonic clock). Returns the
+/// milliseconds until the next call has something to do, kHiveLazyIdle for
+/// "not before the next change". One caller at a time.
+u64 RegistryHiveLazyStep(u64 now_ms);
+
+/// Start the task that calls it (kernel only). Once, after RegistryHiveLoad.
+void RegistryHiveStartLazyWriter();
 
 /// Boot self-test: round-trips a synthetic value through
 /// snapshot/restore (no FAT32 write) so the encode + decode
@@ -240,6 +261,11 @@ inline bool IsValidDurableOwnerTag(const char* s, u64 len)
     return false;
 }
 
+/// Largest value payload. Text is stored as UTF-8 (registry_hive_text.h): 768
+/// holds every string that fitted in the 256 bytes of before, in any encoding. The DLLs stage values
+/// in buffers of this size (DUET_REG_STORE_MAX in duet_reg_text.h).
+inline constexpr u32 kSidecarDataMax = 768;
+
 /// Public POD for the boundary between registry.cpp (which owns
 /// the sidecar internals) and registry_hive.cpp (which owns the
 /// FAT32 file format). One HiveSnapshot is small enough for stack
@@ -255,7 +281,7 @@ struct HiveSnapshot
     char path[128]; // matches a kRegKeys[] entry; NUL-terminated
     char name[64];  // sidecar value name; NUL-terminated
     char durable_owner[kDurableOwnerMax];
-    u8 data[256]; // value payload
+    u8 data[kSidecarDataMax]; // value payload
 };
 
 /// Chunk size and maximum sidecar pool capacity (== kSidecarValueCap

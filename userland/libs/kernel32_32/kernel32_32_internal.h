@@ -63,6 +63,7 @@ __declspec(dllexport) HANDLE __stdcall LoadLibraryW(const wchar_t16* lpLibFileNa
 __declspec(dllexport) void __stdcall OutputDebugStringA(const char* lpOutputString);
 __declspec(dllexport) void __stdcall SetLastError(DWORD dwErrCode);
 void k32_32_close_mapping(unsigned raw);
+void k32_32_flush_views(void);
 /* kernel32_32_fs.c: what the kernel says about a file handle. */
 int Duet32PipeState(unsigned h, void* buf, unsigned cap, unsigned out[4]);
 int Duet32HandleIsStream(unsigned h);

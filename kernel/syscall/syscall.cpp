@@ -317,6 +317,12 @@ u64 LookupThreadHandleTid(Process* caller, u64 handle)
     return 0;
 }
 
+// A handle from the caller's own SYS_THREAD_CREATE, never a foreign one.
+bool IsLocalThreadHandle(u64 handle)
+{
+    return handle >= Process::kWin32ThreadBase && handle < Process::kWin32ThreadBase + Process::kWin32ThreadCap;
+}
+
 // TID behind a foreign-thread handle that the spawn syscall minted for the
 // caller's own child; 0 for any other handle. Reads the row and its flag under
 // one lock hold so a concurrent close/reopen cannot mix the two.
@@ -683,6 +689,26 @@ bool ThreadCreateCfgDenied(const Process* proc, const arch::TrapFrame* frame)
 {
     return ::duetos::security::ThreadCreateCfgDenied(frame->rdi, frame->r10, frame->r8,
                                                      [proc](u64 va) { return ThreadStartCfgDenied(proc, va); });
+}
+
+// SYS_DLL_BASE_BY_NAME and SYS_DLL_LOAD_FROM_PATH: "/lib/<name>" asks for a
+// built-in DLL only, so that a program that names a DLL of the system directory
+// does not get the one beside itself. Cuts the prefix off `name` when it is there.
+constexpr char kBuiltinDllPrefix[] = "/lib/";
+constexpr u64 kBuiltinDllPrefixLen = sizeof(kBuiltinDllPrefix) - 1;
+bool TakeBuiltinDllPrefix(char* name)
+{
+    for (u64 i = 0; i < kBuiltinDllPrefixLen; ++i)
+    {
+        if (name[i] != kBuiltinDllPrefix[i])
+            return false;
+    }
+    u64 i = 0;
+    do
+    {
+        name[i] = name[i + kBuiltinDllPrefixLen];
+    } while (name[i++] != '\0');
+    return true;
 }
 
 // SYS_DLL_LOAD_FROM_PATH: map one built-in DLL into `proc` at a free base and
@@ -3449,7 +3475,7 @@ void SyscallDispatch(arch::TrapFrame* frame)
                                        : ::duetos::net::SocketAccept(listen_idx, &peer.ip4, &peer.port);
             if (accepted < 0)
             {
-                rv = -22;
+                rv = (accepted == -4) ? -4 : -22; // -4: the caller is being killed
                 break;
             }
             // The accepted child's creation reference becomes the accepting
@@ -3486,7 +3512,7 @@ void SyscallDispatch(arch::TrapFrame* frame)
                                      : ::duetos::net::SocketAccept(listen_idx, &peer.ip4, &peer.port));
             if (accepted < 0)
             {
-                rv = (nonblocking && accepted == -11) ? -11 : -22;
+                rv = (accepted == -4 || (nonblocking && accepted == -11)) ? accepted : -22;
                 break;
             }
             ::duetos::net::SocketSetOwner(static_cast<u32>(accepted), caller_pid);
@@ -4444,14 +4470,15 @@ void SyscallDispatch(arch::TrapFrame* frame)
         // threads via a NtOpenThread-style foreign handle and deny
         // service to the rest of the system. The handle lookup below
         // accepts both local-thread and foreign-thread handles; the
-        // foreign-thread path is the dangerous one, but gating on
-        // the local-only path is harmless (a process can already
-        // self-DoS by other means).
-        // Exception: resuming the primary thread of a child the caller spawned
-        // (CreateProcess CREATE_SUSPENDED + ResumeThread) needs no kCapDebug.
+        // foreign-thread path is the dangerous one.
+        // Exceptions, both for RESUME only: a thread of the caller itself
+        // (CreateThread CREATE_SUSPENDED + ResumeThread), and the primary
+        // thread of a child the caller spawned (CreateProcess CREATE_SUSPENDED).
+        // Suspending stays gated for local handles as well.
         Process* caller = CurrentProcess();
         const u64 child_tid = num == SYS_THREAD_RESUME ? SpawnedChildThreadTid(caller, frame->rdi) : 0;
-        if (caller == nullptr || (child_tid == 0 && !ProcessHasCap(caller, kCapDebug)))
+        const bool own_resume = num == SYS_THREAD_RESUME && IsLocalThreadHandle(frame->rdi);
+        if (caller == nullptr || (child_tid == 0 && !own_resume && !ProcessHasCap(caller, kCapDebug)))
         {
             if (caller != nullptr)
             {
@@ -5510,7 +5537,8 @@ void SyscallDispatch(arch::TrapFrame* frame)
         }
         const u64 user_name = frame->rdi;
         const u64 name_len = frame->rsi;
-        if (name_len >= 64)
+        constexpr u64 kMaxName = 64; // with the NUL
+        if (name_len >= kMaxName + kBuiltinDllPrefixLen)
         {
             frame->rax = 0;
             return;
@@ -5521,8 +5549,14 @@ void SyscallDispatch(arch::TrapFrame* frame)
             frame->rax = ProcessFindDllBaseByName(proc, "");
             return;
         }
-        char kname[64];
+        char kname[kMaxName + kBuiltinDllPrefixLen];
         if (!mm::CopyUserCString(kname, name_len + 1, reinterpret_cast<const void*>(user_name)).ok())
+        {
+            frame->rax = 0;
+            return;
+        }
+        const bool builtin_only = TakeBuiltinDllPrefix(kname);
+        if (builtin_only ? kname[0] == '\0' : name_len >= kMaxName)
         {
             frame->rax = 0;
             return;
@@ -5534,7 +5568,8 @@ void SyscallDispatch(arch::TrapFrame* frame)
             return;
         }
         sched::MutexLock(&proc->dll_load_lock);
-        const u64 base = ProcessFindDllBaseByName(proc, kname);
+        const u64 base =
+            builtin_only ? ProcessFindBuiltinDllBaseByName(proc, kname) : ProcessFindDllBaseByName(proc, kname);
         sched::MutexUnlock(&proc->dll_load_lock);
         frame->rax = base;
         return;
@@ -5639,6 +5674,7 @@ void SyscallDispatch(arch::TrapFrame* frame)
             frame->rax = 0;
             return;
         }
+        const bool builtin_only = TakeBuiltinDllPrefix(raw_path);
         // Accept either a bare DLL filename ("customdll.dll") or a
         // normalized relative subpath ("MonoBleedingEdge/EmbedRuntime/mono-2.0-bdwgc.dll")
         // for side-by-side resolution on the process's origin volume.
@@ -5678,7 +5714,7 @@ void SyscallDispatch(arch::TrapFrame* frame)
         }
         const bool leaf_is_dot = (seg_len == 1 && raw_path[seg_start] == '.');
         const bool leaf_is_dotdot = (seg_len == 2 && raw_path[seg_start] == '.' && raw_path[seg_start + 1] == '.');
-        if (seg_len == 0 || leaf_is_dot || leaf_is_dotdot || seg_len >= 64)
+        if (seg_len == 0 || leaf_is_dot || leaf_is_dotdot || seg_len >= 64 || (builtin_only && has_subdir))
         {
             frame->rax = 0;
             return;
@@ -5708,6 +5744,11 @@ void SyscallDispatch(arch::TrapFrame* frame)
         // the existing base. Mirrors Windows: a second
         // LoadLibrary("foo.dll") returns the same HMODULE.
         const u64 existing = ProcessFindDllBaseByName(proc, kname);
+        if (existing != 0 && builtin_only && ProcessFindBuiltinDllBaseByName(proc, kname) != existing)
+        {
+            frame->rax = 0; // another DLL has the name in this process
+            return;
+        }
         if (existing != 0)
         {
             if (active_batch_id == 0)
@@ -5813,7 +5854,7 @@ void SyscallDispatch(arch::TrapFrame* frame)
                 return;
             }
         }
-        if (base == 0 && proc->sxs_dir[0] != '\0')
+        if (base == 0 && !builtin_only && proc->sxs_dir[0] != '\0')
         {
             // Side-by-side: a DLL shipped beside the process's own
             // .exe (or in a safe normalized subdirectory beneath it).

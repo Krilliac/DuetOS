@@ -231,7 +231,7 @@ class LinuxFdTransactionContractTests(unittest.TestCase):
             "LinuxFdPublishLocked",
             "LinuxFdConsumeTransfer",
             "KObjectRelease(displaced_object)",
-            "LinuxFdReleaseOfd(displaced_ofd)",
+            "LinuxFdReleaseOfd(displaced_ofd, ",
         )
 
     def test_pair_bind_and_table_import_have_explicit_rollback(self) -> None:

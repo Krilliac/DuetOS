@@ -1,13 +1,20 @@
 #pragma once
 
 /*
- * DuetOS - Linux regular-file content-change notification (IN_MODIFY).
+ * DuetOS - Linux regular-file content-change and close notification
+ * (IN_MODIFY, IN_CLOSE_WRITE).
  *
  * `PublishLinuxFdModify` turns "bytes of the file behind this fd changed"
  * into one `FsWatchMask::kModify` event on the file's own volume, keyed by
  * the backend path inotify watches are keyed on. Callers run it AFTER the
  * fd's I/O guard and the fd-table reference are released: sinks run
  * synchronously and take their own locks.
+ *
+ * `PublishLinuxFileClosed` is called by the descriptor release funnel
+ * (proc/process.cpp) when the last reference to a description is gone.
+ *
+ * GAP: only Linux descriptors publish a close; one by a Win32 or native handle, and IN_CLOSE_NOWRITE, are not sent
+ * -- revisit when those handles pass one release funnel.
  *
  * Path source per backing:
  *   - RamVol fds store the backend path in `snap.path` already. FAT32 fds store
@@ -43,18 +50,19 @@ inline void PublishFat32FileEvent(u32 volume, const char* path, u32 mask)
     fs::FsWatchPublishOnVolume(fs::FsWatchVolume{static_cast<u32>(fs::VfsBackend::Fat32), volume}, key, mask);
 }
 
-inline void PublishLinuxFdModify(const core::Process* process, const core::Process::LinuxFd& snap)
+/// Publish `mask` for the file behind `snap`. Nothing for a backing that is not
+/// a writable volume. `process` may be null: then DuetFS files stay silent.
+inline void PublishLinuxFdEvent(const core::Process* process, const core::Process::LinuxFd& snap, u32 mask)
 {
     if (snap.path[0] == '\0')
         return;
     if (snap.vfs_backing == core::Process::kLinuxFdBackingRamVol)
     {
-        fs::FsWatchPublishOnVolume(fs::FsWatchVolume{static_cast<u32>(fs::VfsBackend::RamVol), 0}, snap.path,
-                                   fs::FsWatchMask::kModify);
+        fs::FsWatchPublishOnVolume(fs::FsWatchVolume{static_cast<u32>(fs::VfsBackend::RamVol), 0}, snap.path, mask);
     }
     else if (snap.vfs_backing == core::Process::kLinuxFdBackingFat32)
     {
-        PublishFat32FileEvent(snap.vfs_volume, snap.path, fs::FsWatchMask::kModify);
+        PublishFat32FileEvent(snap.vfs_volume, snap.path, mask);
     }
     else if (snap.vfs_backing == core::Process::kLinuxFdBackingDuetFs)
     {
@@ -66,8 +74,23 @@ inline void PublishLinuxFdModify(const core::Process* process, const core::Proce
             mapped.expected_block_generation != snap.vfs_block_gen)
             return;
         fs::FsWatchPublishOnVolume(fs::FsWatchVolume{static_cast<u32>(fs::VfsBackend::DuetFs), mapped.handle},
-                                   mapped.backend_path, fs::FsWatchMask::kModify);
+                                   mapped.backend_path, mask);
     }
+}
+
+inline void PublishLinuxFdModify(const core::Process* process, const core::Process::LinuxFd& snap)
+{
+    PublishLinuxFdEvent(process, snap, fs::FsWatchMask::kModify);
+}
+
+/// `status_flags`: the O_* flags of the description that ended.
+inline void PublishLinuxFileClosed(const core::Process* process, const core::Process::LinuxFd& snap, u32 status_flags)
+{
+    constexpr u32 kAccessMode = 3;
+    constexpr u32 kReadOnly = 0;
+    constexpr u32 kPathOnly = 0x200000; // O_PATH
+    if (snap.state == 2 && (status_flags & kAccessMode) != kReadOnly && (status_flags & kPathOnly) == 0)
+        PublishLinuxFdEvent(process, snap, fs::FsWatchMask::kCloseWrite);
 }
 
 } // namespace duetos::subsystems::linux::internal

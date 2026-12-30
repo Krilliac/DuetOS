@@ -251,4 +251,16 @@ void LinuxFdAcquiredRelease(LinuxFdAcquired* acquired)
     *acquired = LinuxFdAcquired{};
     ipc::KObjectRelease(file);
 }
+bool LinuxFdWatchAcquire(const LinuxFdAcquired* source, LinuxFdAcquired* watch, u64* description_out)
+{
+    if (source->kfile_ref != nullptr && !ipc::KObjectAcquire(source->kfile_ref))
+        return false;
+    *watch = *source;
+    *description_out = 0;
+    return true;
+}
+void LinuxFdWatchRelease(LinuxFdAcquired* watch)
+{
+    LinuxFdAcquiredRelease(watch);
+}
 } // namespace duetos::core

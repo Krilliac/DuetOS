@@ -192,10 +192,6 @@ TcbId Listen(u32 iface_index, Ipv4Address local_ip, u16 local_port, u32 backlog)
 /// reset and dropped, never leaked.
 TcbId AcceptNonblocking(TcbId listener, Ipv4Address* out_peer_ip, u16* out_peer_port);
 
-/// Wait queue the listener wakes when a SYN+ACK completes into
-/// ESTABLISHED and pushes the child onto the backlog.
-sched::WaitQueue* AcceptWaitQueue(TcbId listener);
-
 /// Callback invoked after `g_tcb_lock` is released whenever a listener
 /// queues a newly-established child onto its accept backlog. Used by the
 /// socket layer (`SocketNotifyActivity`) so dual-stack `accept()` and

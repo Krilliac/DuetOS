@@ -3,6 +3,8 @@
 //   - an event that lands between the non-blocking attempt and the park is never slept through,
 //   - a silent peer costs one park up to the socket's timeout, not one wakeup per tick,
 //   - peer FIN, peer reset, local shutdown, task kill and reuse of the TCB slot all end the wait.
+// Blocking accept and datagram receive (linux-socket-wait-unkillable, socket-accept-recv-unkillable) keep the same
+// rules: a kill ends the first park with -4, and whatever ends the wait may land between the check and the park.
 //
 // The scheduler is replaced by a model: `g_on_wait` runs at the exact point where the old code went to sleep and the
 // new code asks the scheduler to park, i.e. inside the check-to-block window. Time only moves when the code under test
@@ -14,6 +16,8 @@
 #include "tcp_wire_harness.h"
 #include "time/tick.h" // w2i_tick_shim: controllable TickCount()
 
+#include <cstdio>
+#include <cstdlib>
 #include <functional>
 
 namespace
@@ -56,6 +60,11 @@ TaskCreateResult SchedCreate(TaskEntry, void*, const char*, TaskPriority)
 void SchedSleepTicks(u64 ticks)
 {
     ++g_waits;
+    if (g_waits > 5000)
+    {
+        std::fprintf(stderr, "tcp_stream_wait: FAIL the wait does not end\n");
+        std::_Exit(1);
+    }
     FireOnWait();
     g_ticks_slept += ticks;
     duetos::time::g_w2i_test_ticks += ticks;
@@ -307,6 +316,142 @@ int TestSendParksUntilAckMakesRoom()
     return 0;
 }
 
+// ---- accept() and datagram receive ----
+
+const Ipv4Address kLoop{{127, 0, 0, 1}};
+
+i32 Listener(Ipv4Address ip, u16 port)
+{
+    const i32 sock = SocketAlloc(kSocketDomainInet, kSocketTypeStream);
+    if (sock >= 0 && SocketBind(static_cast<u32>(sock), ip, port) && SocketListen(static_cast<u32>(sock), 4))
+        return sock;
+    return -1;
+}
+
+i32 DgramSocket(u16 family, u16 port)
+{
+    const i32 sock = SocketAlloc(family, kSocketTypeDgram);
+    if (sock < 0)
+        return -1;
+    const bool bound = family == kSocketDomainInet6 ? SocketBindV6(static_cast<u32>(sock), Ipv6Address{}, port)
+                                                    : SocketBind(static_cast<u32>(sock), kLoop, port);
+    return bound ? sock : -1;
+}
+
+i64 RecvFrom(u16 family, i32 sock, u8* out, u32 cap)
+{
+    u32 len = 0;
+    u16 port = 0;
+    Ipv4Address ip4{};
+    Ipv6Address ip6{};
+    return family == kSocketDomainInet6
+               ? SocketRecvDgramExV6(static_cast<u32>(sock), out, cap, &len, &ip6, &port, false)
+               : SocketRecvDgram(static_cast<u32>(sock), out, cap, &len, &ip4, &port);
+}
+
+int TestKillEndsAcceptAndDgramReceive()
+{
+    for (const Ipv4Address ip : {kLoop, Ipv4Address{}})
+    {
+        Prepare();
+        const i32 sock = Listener(ip, 8100);
+        ASSERT_TRUE(sock >= 0);
+        ResetWaitModel();
+        g_killed = true;
+        EXPECT_EQ(SocketAccept(static_cast<u32>(sock), nullptr, nullptr), -4);
+        EXPECT_EQ(g_waits, 1u);
+        SocketRelease(static_cast<u32>(sock));
+    }
+    for (const u16 family : {kSocketDomainInet, kSocketDomainInet6})
+    {
+        Prepare();
+        const i32 sock = DgramSocket(family, 8101);
+        ASSERT_TRUE(sock >= 0);
+        ResetWaitModel();
+        g_killed = true;
+        u8 buf[8];
+        EXPECT_EQ(RecvFrom(family, sock, buf, sizeof(buf)), -4);
+        EXPECT_EQ(g_waits, 1u);
+        SocketRelease(static_cast<u32>(sock));
+    }
+    return 0;
+}
+
+int TestConnectionInTheAcceptWindow()
+{
+    // Client on the wire (a loopback client needs the pipe pool: test_linux_recv_flags).
+    Prepare();
+    const i32 sock = Listener(Ipv4Address{}, 8103);
+    ASSERT_TRUE(sock >= 0);
+    Peer p;
+    p.port = 8104;
+    p.local_port = 8103;
+    ResetWaitModel();
+    g_on_wait = [&] { EXPECT_TRUE(Handshake(p, 0x5000)); };
+    const i32 got = SocketAccept(static_cast<u32>(sock), nullptr, nullptr);
+    EXPECT_TRUE(got >= 0);
+    EXPECT_EQ(g_ticks_slept, 0u);
+    if (got >= 0)
+        SocketRelease(static_cast<u32>(got));
+
+    // The listener is closed by another task in the window.
+    ResetWaitModel();
+    g_on_wait = [&] { SocketRelease(static_cast<u32>(sock)); };
+    EXPECT_EQ(SocketAccept(static_cast<u32>(sock), nullptr, nullptr), -1);
+    EXPECT_EQ(g_ticks_slept, 0u);
+
+    // The listener's interface goes away.
+    Prepare();
+    const i32 lost = Listener(Ipv4Address{}, 8107);
+    ASSERT_TRUE(lost >= 0);
+    ResetWaitModel();
+    g_on_wait = [&] { EXPECT_EQ(tcp::RetireInterface(g_binding), 1u); };
+    EXPECT_EQ(SocketAccept(static_cast<u32>(lost), nullptr, nullptr), -1);
+    EXPECT_EQ(g_ticks_slept, 0u);
+    SocketRelease(static_cast<u32>(lost));
+    return 0;
+}
+
+int TestEventsInTheDgramWindow()
+{
+    for (const u16 family : {kSocketDomainInet, kSocketDomainInet6})
+    {
+        Prepare();
+        const i32 sock = DgramSocket(family, 8105);
+        const i32 sender = SocketAlloc(kSocketDomainInet, kSocketTypeDgram);
+        ASSERT_TRUE(sock >= 0 && sender >= 0);
+        const u8 data[3] = {'a', 'b', 'c'};
+        u8 buf[8] = {};
+        ResetWaitModel();
+        g_on_wait = [&] { EXPECT_EQ(SocketSendDgram(static_cast<u32>(sender), kLoop, 8105, data, 3), 3); };
+        EXPECT_EQ(RecvFrom(family, sock, buf, sizeof(buf)), 3);
+        EXPECT_EQ(g_ticks_slept, 0u);
+
+        // SO_RCVTIMEO is one park, not one wakeup every few ticks.
+        SocketSetRecvTimeout(static_cast<u32>(sock), 50);
+        ResetWaitModel();
+        EXPECT_EQ(RecvFrom(family, sock, buf, sizeof(buf)), -110);
+        EXPECT_EQ(g_ticks_slept, 50u);
+        EXPECT_TRUE(g_waits <= 2u);
+        SocketSetRecvTimeout(static_cast<u32>(sock), 0);
+
+        ResetWaitModel();
+        g_on_wait = [&] { SocketShutdown(static_cast<u32>(sock), 0); };
+        EXPECT_EQ(RecvFrom(family, sock, buf, sizeof(buf)), 0);
+        EXPECT_EQ(g_ticks_slept, 0u);
+        SocketRelease(static_cast<u32>(sock));
+
+        const i32 closed = DgramSocket(family, 8106);
+        ASSERT_TRUE(closed >= 0);
+        ResetWaitModel();
+        g_on_wait = [&] { SocketRelease(static_cast<u32>(closed)); };
+        EXPECT_EQ(RecvFrom(family, closed, buf, sizeof(buf)), -9);
+        EXPECT_EQ(g_ticks_slept, 0u);
+        SocketRelease(static_cast<u32>(sender));
+    }
+    return 0;
+}
+
 } // namespace
 
 int main()
@@ -322,6 +467,12 @@ int main()
     if (TestResetShutdownAndKillEndTheWait() != 0)
         return 1;
     if (TestSendParksUntilAckMakesRoom() != 0)
+        return 1;
+    if (TestConnectionInTheAcceptWindow() != 0)
+        return 1;
+    if (TestEventsInTheDgramWindow() != 0)
+        return 1;
+    if (TestKillEndsAcceptAndDgramReceive() != 0)
         return 1;
     return ::duetos_host_test::finish_main("tcp_stream_wait");
 }

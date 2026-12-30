@@ -2880,12 +2880,10 @@ __attribute__((dllexport)) D3DC_COLD HRESULT D3DReflect(const void* src_data, SI
     const BYTE* p = (const BYTE*)src_data;
     if (p[0] != 'D' || p[1] != 'X' || p[2] != 'B' || p[3] != 'C')
         return DX_E_INVALIDARG;
-    ID3DBlobImpl* b = blob_alloc(src_size);
-    if (!b)
-        return D3DC_ERR_OOM;
-    dx_memcpy(b->data, src_data, src_size);
-    *out_reflector = b;
-    return DX_S_OK;
+    /* STUB: there is no ID3D11ShaderReflection / ID3D12ShaderReflection. An
+     * ID3DBlob in its place would send the caller's first GetDesc through a
+     * vtable with other methods. */
+    return DX_E_NOINTERFACE;
 }
 
 __attribute__((dllexport)) D3DC_COLD HRESULT D3DDisassemble(const void* src_data, SIZE_T src_size, UINT flags,

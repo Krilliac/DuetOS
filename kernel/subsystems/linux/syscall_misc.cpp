@@ -511,30 +511,13 @@ i64 DoFutex(u64 uaddr, u64 op, u64 val, u64 timeout, u64 uaddr2, u64 val3)
             return kEAGAIN;
         }
 
-        // Block until explicitly woken, timed out, or cancelled.
+        // Block until explicitly woken, timed out, interrupted by a signal, or cancelled.
         FutexWaiter& slot = g_futex_waiters[slot_idx];
         for (;;)
         {
-            u64 step_ticks = 20; // 200 ms chunk for unbounded waits
-            if (has_timeout)
-            {
-                const u64 now_tick = sched::SchedNowTicks();
-                if (now_tick >= deadline_tick)
-                {
-                    bool was_woken = false;
-                    const sync::IrqFlags flags = sync::SpinLockAcquire(g_futex_lock);
-                    was_woken = slot.woken;
-                    slot.active = false;
-                    slot.in_use = false;
-                    sync::SpinLockRelease(g_futex_lock, flags);
-                    return was_woken ? 0 : kFutexEtimedout;
-                }
-                const u64 remaining = deadline_tick - now_tick;
-                step_ticks = remaining < 20 ? remaining : 20;
-            }
-
-            const sched::WaitQueueBlockResult wr = sched::WaitQueueBlockIfSequenceUnchangedTimeoutCancellable(
-                &slot.wq, &slot.wake_seq, observed, step_ticks);
+            // At most 200 ms per step: FutexWaiterKeyHolds below has to run now and then.
+            const LinuxWaitResult wr =
+                LinuxWaitOnObject(p, &slot.wq, &slot.wake_seq, observed, has_timeout ? deadline_tick : ~u64{0}, 20);
 
             const sync::IrqFlags flags = sync::SpinLockAcquire(g_futex_lock);
             if (slot.woken)
@@ -544,12 +527,12 @@ i64 DoFutex(u64 uaddr, u64 op, u64 val, u64 timeout, u64 uaddr2, u64 val3)
                 sync::SpinLockRelease(g_futex_lock, flags);
                 return 0;
             }
-            if (wr == sched::WaitQueueBlockResult::Cancelled)
+            if (wr != LinuxWaitResult::Ready)
             {
                 slot.active = false;
                 slot.in_use = false;
                 sync::SpinLockRelease(g_futex_lock, flags);
-                return kEINTR;
+                return wr == LinuxWaitResult::Deadline ? kFutexEtimedout : kEINTR;
             }
             if (!FutexWaiterKeyHolds(slot))
             {

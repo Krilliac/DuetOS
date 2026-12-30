@@ -3,7 +3,7 @@
  *
  *   _clearfp  reports the sticky status it clears (1/3 raises INEXACT)
  *   _statusfp reports a clean status afterwards
- *   (_controlfp_s and _fpieee_flt are not exercised.)
+ *   (_controlfp_s is in answers_smoke; _fpieee_flt is not exercised.)
  */
 #include "smoke_common.h"
 #include <float.h>
@@ -30,13 +30,7 @@ void __cdecl mainCRTStartup(void)
 {
     SmokeOut("[fpcontrol_smoke] starting\r\n");
 
-    /* STUB (Win32-Surface-Status.md, msvcrt "FPU status" row):
-     * msvcrt / ucrtbase _clearfp, _statusfp are pinned to return 0
-     * (kOffPinReturn0 in kernel/subsystems/win32/thunks_table.inc), so the
-     * sticky INEXACT flag raised by 1/3 is never reported. The asserted stub
-     * contract is "_clearfp returns 0"; when the export reports real status
-     * this check flips and must be upgraded to
-     * (prev & _SW_INEXACT) != 0. */
+    /* 1/3 raises the sticky INEXACT flag, which _clearfp reports and clears. */
     {
         volatile double one = 1.0;
         volatile double three = 3.0;
@@ -44,7 +38,7 @@ void __cdecl mainCRTStartup(void)
         (void)q;
         unsigned int prev = _clearfp();
         SmokeOut("[fpcontrol_smoke] _clearfp          = ");
-        SmokeExpect(prev == 0, "PASS (stub-contract)\r\n", "FAIL\r\n");
+        SmokeExpect((prev & _SW_INEXACT) != 0, "PASS\r\n", "FAIL\r\n");
     }
 
     /* _statusfp now shows no sticky exception bits. */

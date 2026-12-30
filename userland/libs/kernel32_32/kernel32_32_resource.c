@@ -223,11 +223,12 @@ static int k32_mui_view(DUET_RES_VIEW* out_view)
     g_k32_mui_state = -1;
 
     const char* argv0 = (const char*)(K32_PROCENV_VA + 0x40u);
-    if (argv0[0] == '\0')
+    const int command_line = argv0[0] == '\0';
+    if (command_line)
         argv0 = (const char*)(K32_PROCENV_VA + 0x380u);
 
     char cands[DUET32_MUI_MAX_CANDIDATES][DUET32_MUI_PATH_CAP];
-    const unsigned n = Duet32BuildMuiCandidatePaths(argv0, cands);
+    const unsigned n = Duet32BuildMuiCandidatePaths(argv0, command_line, cands);
     for (unsigned i = 0u; i < n; ++i)
     {
         if (k32_try_open_mui_path(cands[i]))

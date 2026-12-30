@@ -105,6 +105,9 @@ constexpr duetos::u32 LpibBytesToFrame(duetos::u32 lpib_bytes, duetos::u32 buffe
     return (lpib_bytes / bytes_per_frame) % buffer_frames;
 }
 
+/// The stream stops after this many frames (one second) without queued sound.
+inline constexpr duetos::u32 kIdleStopFrames = kSampleRateHz;
+
 struct AudioProducerCursorInfo
 {
     bool active;
@@ -139,6 +142,7 @@ struct AudioCursorTable
     duetos::u32 last_lpib_frame;
     duetos::u64 play_abs_frame;
     duetos::u64 clear_abs_frame;
+    duetos::u64 busy_abs_frame; // position when a producer last had something queued
     duetos::u64 activity_clock;
     AudioProducerSlot slots[kMaxAudioProducers];
 };
@@ -155,6 +159,7 @@ constexpr void CursorTableInit(AudioCursorTable* table, duetos::u32 buffer_frame
     table->last_lpib_frame = 0;
     table->play_abs_frame = 0;
     table->clear_abs_frame = bf;
+    table->busy_abs_frame = 0;
     table->activity_clock = 0;
     for (duetos::u32 i = 0; i < kMaxAudioProducers; ++i)
         table->slots[i] = {};
@@ -423,6 +428,36 @@ constexpr duetos::u32 CursorTableWritePcm(AudioCursorTable* table, duetos::i16* 
     slot.frames_written += to_write;
     slot.last_activity_seq = ++table->activity_clock;
     return to_write;
+}
+
+/// One pass of the playback service: move `table` to the DMA position and take the
+/// frames that were played out of the ring. Returns the frames played since a
+/// producer last had something queued.
+constexpr duetos::u32 CursorTableRetirePlayed(AudioCursorTable* table, duetos::i16* ring_samples,
+                                              duetos::u32 lpib_bytes, duetos::u32 bytes_per_frame = kBytesPerFrame)
+{
+    if (table == nullptr || ring_samples == nullptr || table->buffer_frames == 0)
+        return 0;
+    CursorTableSyncLpib(table, lpib_bytes, bytes_per_frame);
+    // The ring holds [play, play + buffer). Of that, [play, clear) is silence or
+    // queued sound; the rest is what was played and would be heard again.
+    const duetos::u64 end = table->play_abs_frame + table->buffer_frames;
+    for (duetos::u64 f = table->clear_abs_frame; f < end; ++f)
+    {
+        const duetos::u32 ring_idx = static_cast<duetos::u32>(f % table->buffer_frames) * kChannels;
+        ring_samples[ring_idx + 0] = 0;
+        ring_samples[ring_idx + 1] = 0;
+    }
+    if (table->clear_abs_frame < end)
+        table->clear_abs_frame = end;
+
+    for (const AudioProducerSlot& s : table->slots)
+    {
+        if (s.active && s.anchored && s.write_abs_frame > table->play_abs_frame)
+            table->busy_abs_frame = table->play_abs_frame;
+    }
+    const duetos::u64 idle = table->play_abs_frame - table->busy_abs_frame;
+    return idle > 0xFFFFFFFFULL ? 0xFFFFFFFFu : static_cast<duetos::u32>(idle);
 }
 
 /// Frames `owner_pid` has written to `stream` that the DMA engine has not read
@@ -915,5 +950,11 @@ const duetos::i16* AudioHostTestMixerRing();
 ///   - BufferFrames is consistent with kBufferFrames.
 /// Emits `[audio-selftest] PASS` on success.
 void SelfTest();
+
+/// One pass of the playback service, at least every kBufferFrames / 2 frames
+/// while the stream runs: played frames become silence, and the stream stops
+/// after kIdleStopFrames without queued sound. Returns whether it still runs.
+/// Task context.
+bool AudioServicePlayback();
 
 } // namespace duetos::subsystems::audio

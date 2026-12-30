@@ -334,6 +334,15 @@ std::vector<uint16_t> ToUtf16(const char* s)
     return out;
 }
 
+// What a program calls the file `path` of the kernel's own tree.
+static auto StorageName(const char* path)
+{
+    std::string name = "\\\\?\\GLOBALROOT";
+    for (; *path != '\0'; ++path)
+        name += *path == '/' ? '\\' : *path;
+    return ToUtf16(name.c_str());
+}
+
 std::string FromUtf16(const uint16_t* ws)
 {
     std::string out;
@@ -1103,7 +1112,7 @@ void TestOle32MallocCfbAndMonikers()
     static_cast<OleLockBytesObj*>(lkb_raw)->lpVtbl->Release(static_cast<OleLockBytesObj*>(lkb_raw));
 
     // File-backed StgCreateDocfile -> StgOpenStorage round-trip via mock VFS.
-    auto fpath = ToUtf16("/tmp/doc1.ole");
+    auto fpath = StorageName("/tmp/doc1.ole");
     void* fst_raw = nullptr;
     EXPECT_EQ(StgCreateStorageEx(fpath.data(), 0x1012u, 0, 0, nullptr, nullptr, &kIID_IStorage, &fst_raw), S_OK);
     auto* fst = static_cast<OleStorageObj*>(fst_raw);
@@ -1300,7 +1309,7 @@ void TestOle32DocfileModes()
     const uint32_t kExists = 0x80030050u;
     const uint32_t kBadName = 0x800300FCu;
 
-    auto path = ToUtf16("/tmp/Abc.ole");
+    auto path = StorageName("/tmp/Abc.ole");
     auto a = ToUtf16("A");
     auto b = ToUtf16("B");
     ULONG n = 0;
@@ -1385,7 +1394,7 @@ void TestOle32DocfileModes()
     g_mock_vfs["/tmp/Abc.ole"] = original;
 
     // U+0141 masked to 7 bits is 'A': it must not reach that file. Nor may a cut name.
-    auto alias = ToUtf16("/tmp/?bc.ole");
+    auto alias = StorageName("/tmp/?bc.ole");
     alias[5] = 0x0141;
     raw = nullptr;
     EXPECT_EQ(StgCreateDocfile(alias.data(), 0x1012u, 0, &raw), kBadName);
@@ -1438,7 +1447,7 @@ void Close(OleStorageObj* stg)
 
 OleStorageObj* Create(const char* path, DWORD mode)
 {
-    auto wpath = ToUtf16(path);
+    auto wpath = StorageName(path);
     void* raw = nullptr;
     EXPECT_EQ(StgCreateDocfile(wpath.data(), mode, 0, &raw), S_OK);
     return static_cast<OleStorageObj*>(raw);
@@ -1446,7 +1455,7 @@ OleStorageObj* Create(const char* path, DWORD mode)
 
 OleStorageObj* Open(const char* path, DWORD mode)
 {
-    auto wpath = ToUtf16(path);
+    auto wpath = StorageName(path);
     void* raw = nullptr;
     EXPECT_EQ(StgOpenStorage(wpath.data(), nullptr, mode, nullptr, 0, &raw), S_OK);
     return static_cast<OleStorageObj*>(raw);
@@ -1475,7 +1484,7 @@ void TestOle32TransactedCreateDefersTheOverwrite()
     g_mock_vfs[path] = original;
 
     // StgCreateStorageEx follows the same rule.
-    auto wpath = ToUtf16(path);
+    auto wpath = StorageName(path);
     void* raw = nullptr;
     EXPECT_EQ(StgCreateStorageEx(wpath.data(), kTransactedCreate, 0, 0, nullptr, nullptr, nullptr, &raw), S_OK);
     docfile::Close(static_cast<OleStorageObj*>(raw));

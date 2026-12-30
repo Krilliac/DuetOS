@@ -57,6 +57,11 @@ namespace duetos::arch
 struct TrapFrame;
 }
 
+namespace duetos::sched
+{
+struct WaitQueue;
+}
+
 namespace duetos::subsystems::linux::internal
 {
 
@@ -246,18 +251,11 @@ void LinuxExitToUserMode(::duetos::arch::TrapFrame* frame);
 /// -EINTR. Process context.
 bool LinuxWaitInterrupted(::duetos::core::Process* p);
 
-/// True when the next signal the return path delivers runs a handler installed
-/// with SA_RESTART. The dispatcher then runs an interrupted read or receive
-/// again after the handler instead of returning -EINTR. Another thread may take
-/// the signal first; the call is then restarted without a handler run, which
-/// the program cannot tell from a longer wait. Process context.
-bool LinuxPendingSignalRestarts(::duetos::core::Process* p);
-
 /// Outcome of LinuxInterruptibleWait.
 enum class LinuxWaitResult : u8
 {
     Interrupted, // a handled signal is pending: the syscall returns -EINTR
-    Ready,       // LinuxInterruptibleWaitUntil only: the caller's `ready` check passed
+    Ready,       // `ready` passed (LinuxInterruptibleWaitUntil); look again (LinuxWaitOnObject)
     Deadline,    // `deadline_tick` reached
     Cancelled,   // task cancellation (kill): unwind with -EINTR
 };
@@ -276,6 +274,17 @@ LinuxWaitResult LinuxInterruptibleWait(::duetos::core::Process* p, u64 deadline_
 /// it runs in process context with no spinlock held. nullptr = no check.
 LinuxWaitResult LinuxInterruptibleWaitUntil(::duetos::core::Process* p, u64 deadline_tick, bool (*ready)(void*),
                                             void* ctx);
+
+/// One sleep of a wait4, futex or IPC loop that a signal may end. The caller
+/// reads `observed` from `*sequence`, finds its object not ready, drops its lock
+/// and calls this with the queue that the object's producers wake after they
+/// moved `*sequence`. Ready: look at the object again. Interrupted is returned
+/// only when the object has not changed since `observed` was read, so an event
+/// published before its signal (a child's exit before SIGCHLD) wins. A step ends
+/// after `max_step` ticks at the latest. `wq` and `sequence` must stay valid for
+/// the call. Process context, no spinlock held.
+LinuxWaitResult LinuxWaitOnObject(::duetos::core::Process* p, ::duetos::sched::WaitQueue* wq, u64* sequence,
+                                  u64 observed, u64 deadline_tick, u64 max_step = 100);
 
 /// Clamp a wait step to the next real-time deadline of `p` (see
 /// LinuxWaitChunkTicks). `deadline_tick` is the wait's own absolute tick

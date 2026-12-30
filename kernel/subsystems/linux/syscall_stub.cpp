@@ -37,6 +37,8 @@
 
 #include "subsystems/linux/syscall_internal.h"
 
+#include "subsystems/linux/linux_exit_work.h"
+
 #include "arch/x86_64/serial.h"
 #include "fs/duetfs.h"
 #include "fs/fat32.h"
@@ -78,6 +80,14 @@ i32 EncodeWStatus(const core::Process::LinuxChildExit& exit)
     return static_cast<i32>((exit.exit_code & 0xFF) << 8); // WIFEXITED + WEXITSTATUS
 }
 
+// Sleep until a child's row may have changed. False: a signal or a kill ends
+// the call.
+bool WaitForChildEvent(core::Process* p, u64 observed_sequence)
+{
+    return LinuxWaitOnObject(p, &p->linux_wait_wq, &p->linux_child_event_sequence, observed_sequence, ~u64{0}) ==
+           LinuxWaitResult::Ready;
+}
+
 } // namespace
 
 i64 DoWait4(u64 pid, u64 user_status, u64 options, u64 user_rusage)
@@ -114,11 +124,9 @@ i64 DoWait4(u64 pid, u64 user_status, u64 options, u64 user_rusage)
             if (nonblocking)
                 return 0;
 
-            // The sequence recheck and scheduler enqueue share one
-            // g_sched_lock hold. Whether this call blocks or observes a raced
-            // producer, the loop must rescan the relation table.
-            const sched::WaitQueueBlockResult block_result = core::ProcessWaitForLinuxChildEvent(p, observed_sequence);
-            if (block_result == sched::WaitQueueBlockResult::Cancelled)
+            // Whether this call blocks or observes a raced producer, the
+            // loop must rescan the relation table.
+            if (!WaitForChildEvent(p, observed_sequence))
                 return kEINTR;
             continue;
         }
@@ -211,8 +219,7 @@ i64 DoWaitid(u64 idtype, u64 id, u64 user_info, u64 options, u64 user_rusage)
                 }
                 return 0;
             }
-            const sched::WaitQueueBlockResult block_result = core::ProcessWaitForLinuxChildEvent(p, observed_sequence);
-            if (block_result == sched::WaitQueueBlockResult::Cancelled)
+            if (!WaitForChildEvent(p, observed_sequence))
                 return kEINTR;
             continue;
         }

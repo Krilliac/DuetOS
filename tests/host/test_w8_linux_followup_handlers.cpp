@@ -117,7 +117,7 @@ bool LinuxFdUnbindAcquired(Process*, u32 fd, const LinuxFdAcquired* acquired, Li
     return true;
 }
 
-void LinuxFdDetachedRelease(LinuxFdDetached*)
+void LinuxFdDetachedRelease(LinuxFdDetached*, const Process*)
 {
     ++g_close_env.detached_release_calls;
 }

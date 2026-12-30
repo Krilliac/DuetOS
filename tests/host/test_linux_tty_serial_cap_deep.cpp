@@ -58,6 +58,9 @@ bool g_competitor = false;  // a competing writer fills the ring on the next pro
 u32 g_blocking_parks = 0;   // blocking PipeWrite* calls that hit a full ring
 // w3s-b4 (triage B-S8): socket fd writes need kCapNet.
 u32 g_socket_writes = 0; // SocketFdWrite calls that reached the socket layer
+u64 g_socket_room = 0;   // bytes sendfile may still give to the socket
+bool g_socket_nonblock = false;
+duetos::i64 g_socket_error = 0; // the answer once the room is used up
 // d-linux-files: an input that never ends (/dev/zero). The reader gives up
 // after g_endless_cap chunks so that a loop without a bound fails, not hangs.
 bool g_endless = false;
@@ -237,9 +240,19 @@ bool PipeWriteReady(u32)
 namespace duetos::subsystems::linux::internal
 {
 void LinuxPollEventWake() {}
-i64 EventfdWrite(u32, u64, u64 len)
+i64 EventfdWrite(u32, u64, u64, bool nonblocking)
 {
-    return static_cast<i64>(len);
+    return nonblocking ? -11 : 8;
+}
+i64 SocketFdSendKernel(u32, const u8*, u64 len, bool nonblocking)
+{
+    ++g_socket_writes;
+    g_socket_nonblock = nonblocking;
+    if (g_socket_room == 0 && g_socket_error != 0)
+        return g_socket_error;
+    const u64 taken = len < g_socket_room ? len : g_socket_room;
+    g_socket_room -= taken;
+    return static_cast<i64>(taken);
 }
 i64 SocketFdWrite(u32, u64, u64 len, bool)
 {
@@ -264,7 +277,7 @@ bool SnapshotAcquiredNonblocking(const core::LinuxFdAcquired&, bool* nonblocking
     *nonblocking_out = g_fd_nonblock;
     return true;
 }
-i64 WriteMemfdAcquired(core::LinuxFdAcquired* acquired, u64, u64 len, bool, u64)
+i64 WriteMemfdAcquired(core::LinuxFdAcquired* acquired, u64, u64 len, bool, u64, bool = false, const void* = nullptr)
 {
     core::LinuxFdAcquiredRelease(acquired);
     return static_cast<i64>(len);
@@ -382,6 +395,13 @@ void TestDoWriteTtyAllowedAndRedirect()
     EXPECT_EQ(DoWrite(1, Addr(big), sizeof(big)), 4096);
     EXPECT_EQ(g_serial.size(), static_cast<std::size_t>(4096));
     EXPECT_EQ(DoWrite(1, 0, 4), kEFAULT);
+
+    // An eventfd write gets O_NONBLOCK from the description.
+    u64 one = 1;
+    g_fd_state[7] = 5;
+    EXPECT_EQ(DoWrite(7, Addr(reinterpret_cast<const char*>(&one)), 8), 8);
+    g_fd_nonblock = true;
+    EXPECT_EQ(DoWrite(7, Addr(reinterpret_cast<const char*>(&one)), 8), -11);
 
     // A capless process whose stdout is a pipe writes to the pipe, ungated.
     Reset(core::CapSetEmpty());
@@ -558,6 +578,52 @@ void TestSocketFdWriteNeedsNetCap()
     EXPECT_EQ(g_denials, 0ull);
 }
 
+// Sending a file to a connection is what sendfile is for.
+void TestSendfileToSocket()
+{
+    core::CapSet net = core::CapSetEmpty();
+    core::CapSetAdd(net, core::kCapNet);
+    const auto start = [&](core::CapSet caps, u64 room, i64 error)
+    {
+        Reset(caps);
+        g_fd_state[6] = 6;
+        g_endless = true;
+        g_endless_cap = 1000;
+        g_socket_writes = 0;
+        g_socket_room = room;
+        g_socket_error = error;
+    };
+    // The socket takes 7000 of 9000 bytes: the count and the offset say so.
+    start(net, 7000, 0);
+    i64 offset = 100;
+    EXPECT_EQ(DoSendfile(6, 5, reinterpret_cast<u64>(&offset), 9000), 7000);
+    EXPECT_EQ(offset, 7100);
+    EXPECT_EQ(g_socket_writes, 2u);
+    EXPECT_FALSE(g_socket_nonblock);
+    // Full or closed: the error only if nothing went before it.
+    start(net, 0, kEAGAIN);
+    g_fd_nonblock = true;
+    EXPECT_EQ(DoSendfile(6, 5, reinterpret_cast<u64>(&offset), 9000), kEAGAIN);
+    EXPECT_EQ(offset, 7100);
+    EXPECT_TRUE(g_socket_nonblock);
+    start(net, 4096, -32);
+    EXPECT_EQ(DoSendfile(6, 5, reinterpret_cast<u64>(&offset), 9000), 4096);
+    EXPECT_EQ(DoSendfile(6, 5, reinterpret_cast<u64>(&offset), 9000), -32);
+    // Without kCapNet nothing reaches the socket layer.
+    start(core::CapSetEmpty(), 7000, 0);
+    EXPECT_EQ(DoSendfile(6, 5, 0, 9000), kEACCES);
+    EXPECT_EQ(g_socket_writes, 0u);
+    EXPECT_TRUE(g_last_denied == core::kCapNet);
+}
+
+// A memfd is as good an output as a file.
+void TestSendfileToMemfd()
+{
+    Reset(core::CapSetEmpty());
+    g_fd_state[6] = 14;
+    EXPECT_EQ(DoSendfile(6, 5, 0, 3), 3);
+}
+
 // sendfile(/dev/null, /dev/zero, NULL, 2^63 - 1) by a program without any cap
 // used to hold the CPU for ever: no bound, no look at a kill, no yield.
 void TestSendfileIsBoundedAndInterruptible()
@@ -611,6 +677,8 @@ int main()
     TestNullProcessDenied();
     TestNonblockingPipeWriteNeverParks();
     TestSocketFdWriteNeedsNetCap();
+    TestSendfileToSocket();
+    TestSendfileToMemfd();
     EXPECT_EQ(g_serial_without_window, 0u);
     TestSendfileIsBoundedAndInterruptible();
     return duetos_host_test::finish_main("linux_tty_serial_cap_deep");

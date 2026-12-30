@@ -401,7 +401,7 @@ class LinuxChildRelationContractTests(unittest.TestCase):
                     "ProcessCommitLinuxChildClaim",
                 )
                 self.assertIn("LinuxChildWaitResult::NoMatchingChild", body)
-                self.assertIn("ProcessWaitForLinuxChildEvent", body)
+                self.assertIn("WaitForChildEvent", body)
                 self.assertNotIn("SchedCountChildrenOfPid", body)
                 self.assertNotIn("WaitQueueBlock(", body)
                 self.assertNotIn("arch::Cli", body)

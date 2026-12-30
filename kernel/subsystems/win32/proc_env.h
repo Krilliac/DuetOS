@@ -24,7 +24,10 @@
  *   0x380 char  cmdlineA[...]            ; ASCII GetCommandLineA
  *   0x400 wchar_t envBlockW[...]         ; empty env block (\0\0)
  *   0x500 u64   moduleBase               ; HMODULE for the running PE
+ *   0x580 char  cwdA[128]                ; current directory
  *   0x600 u64   unhandledFilter          ; SetUnhandledExceptionFilter slot
+ *   0x670 u32   cwdTurn, cwdWriter       ; which copy to read, writers' lock
+ *   0x680 char  cwdA2[128]               ; its second copy
  *   0x700 wchar_t** __wargv              ; -> wargv[] @ 0x720
  *   0x710 wchar_t** _wenviron            ; -> wenviron[] @ 0x740
  *   0x720 wchar_t*  wargv[2]             ; { &cmdlineW, NULL }
@@ -56,6 +59,26 @@ inline constexpr u64 kProcEnvArgvPtrOff = 0x08;
 inline constexpr u64 kProcEnvArgvArrayOff = 0x20;
 inline constexpr u64 kProcEnvStringOff = 0x40;
 inline constexpr u64 kProcEnvStringBudget = 256;
+
+/// What a Windows program calls the file `path` ("/DIR/APP.EXE") of disk
+/// `volume`: "X:\DIR\APP.EXE" on disk 0, "D:\..." on disk 1 and so on, as
+/// userland/libs/common/duet_win32_path.h reads it. False with an empty `out`
+/// when the disk has no letter or the name does not fit.
+constexpr bool ProcEnvWin32Path(u32 volume, const char* path, char* out, u64 cap)
+{
+    const char letter = volume == 0 ? 'X' : static_cast<char>('C' + (volume < 24 ? volume : 21));
+    out[0] = '\0';
+    u64 len = 0;
+    while (path[len] != '\0')
+        ++len;
+    if ((letter == 'X' && volume != 0) || len + 3 > cap)
+        return false;
+    out[0] = letter;
+    out[1] = ':';
+    for (u64 i = 0; i <= len; ++i)
+        out[2 + i] = path[i] == '/' ? '\\' : path[i];
+    return true;
+}
 // _commode global — 4-byte int, value 0 for "default text mode".
 // UCRT's __p__commode returns a pointer to this location.
 inline constexpr u64 kProcEnvCommodeOff = 0x200;
@@ -115,6 +138,15 @@ static_assert(kProcEnvCwdAOff + kProcEnvCwdCap <= 0x600, "cwd slot must fit befo
 // stub then returns EXCEPTION_EXECUTE_HANDLER (1) as Windows's
 // documented default.
 inline constexpr u64 kProcEnvUnhandledFilterOff = 0x600;
+
+// What the DLLs of a process need to change its current directory while other
+// threads read it (userland/libs/common/duet_win32_path.h): a turn that tells
+// which copy to read, a lock for writers, and the second copy. Zero at the
+// start: the copy at kProcEnvCwdAOff counts, and only that one is the parent's.
+inline constexpr u64 kProcEnvCwdTurnOff = 0x670;
+inline constexpr u64 kProcEnvCwdWriterOff = 0x674;
+inline constexpr u64 kProcEnvCwdCopyOff = 0x680;
+static_assert(kProcEnvCwdCopyOff + kProcEnvCwdCap <= 0x700, "second cwd copy must fit before __wargv");
 
 // === wide-CRT (wmainCRTStartup) startup data =================
 //

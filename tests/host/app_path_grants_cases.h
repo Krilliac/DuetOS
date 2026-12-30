@@ -291,6 +291,55 @@ void TestDeleteFileGate()
     EXPECT_TRUE(model::Find("/SECRET/KEYS.TXT") != nullptr);
 }
 
+// RemoveDirectory has the same gate as DeleteFile: kCapFsWrite or a write
+// grant, and with the grant alone nothing outside the data folder goes.
+void TestRemoveDirectoryGate()
+{
+    constexpr u64 kAccessDenied = 0xC0000022ULL;
+    Disk disk;
+    App app("/GAMES/Quake/quake.exe");
+    (void)model::Add("/GAMES/Quake/empty", true);
+    (void)model::Add("/SECRET/empty", true);
+    EXPECT_TRUE(app.Mkdir(app.data + "/cache"));
+    EXPECT_TRUE(app.Mkdir(app.data + "/full"));
+    EXPECT_TRUE(app.Creates(app.data + "/full/inner.txt"));
+    EXPECT_EQ(app.RemoveDirectory(app.data + "/cache"), 0u);
+    EXPECT_FALSE(app.Stats(app.data + "/cache"));
+    EXPECT_EQ(model::g_denials, 0u); // 100 of them end the process
+
+    EXPECT_EQ(app.RemoveDirectory(app.data + "/full"), kBad);
+    EXPECT_EQ(app.RemoveDirectory(app.data + "/full/inner.txt"), kBad); // a file
+    EXPECT_EQ(app.DeleteFile(app.data + "/full/inner.txt"), 0u);
+    EXPECT_EQ(app.RemoveDirectory(app.data + "/full"), 0u);
+    EXPECT_EQ(app.RemoveDirectory(app.data), kBad); // empty now, but the folder itself is not the app's
+    EXPECT_EQ(app.RemoveDirectory(app.data + "/../../SECRET/empty"), kBad);
+    EXPECT_EQ(app.RemoveDirectory("/disk/0/GAMES/Quake/empty"), kBad);
+    EXPECT_EQ(app.RemoveDirectory("/disk/0/SECRET/empty"), kBad);
+    EXPECT_EQ(app.RemoveDirectory("/disk/0"), kBad);
+    EXPECT_EQ(app.RemoveDirectory(""), kBad);
+    EXPECT_EQ(app.RemoveDirectory(std::string(255, 'a')), kBad);
+    EXPECT_EQ(app.RemoveDirectory(std::string(256, 'a')), kBad);
+    model::g_tmp_graft = true;
+    EXPECT_EQ(app.RemoveDirectory("/tmp/dir"), kBad);
+    model::g_tmp_graft = false;
+    EXPECT_TRUE(model::Find(app.data.c_str() + 7) != nullptr); // without "/disk/0"
+    EXPECT_TRUE(model::Find("/GAMES/Quake/empty") != nullptr);
+    EXPECT_TRUE(model::Find("/SECRET/empty") != nullptr);
+
+    model::g_denials = 0;
+    App none("/GAMES/Quake/quake.exe", ""); // no data folder, so no write grant
+    EXPECT_EQ(none.RemoveDirectory("/disk/0/GAMES/Quake/empty"), kAccessDenied);
+    core::Process trusted{};
+    trusted.root = RamfsTrustedRoot();
+    const char* const victim = "/disk/0/SECRET/empty";
+    EXPECT_EQ(subsystems::win32::OpRemoveDirectory(&trusted, reinterpret_cast<u64>(victim), std::strlen(victim)),
+              kAccessDenied);
+    EXPECT_EQ(model::g_denials, 2u);
+    core::CapSetAdd(model::g_caps, core::kCapFsWrite);
+    EXPECT_EQ(subsystems::win32::OpRemoveDirectory(&trusted, reinterpret_cast<u64>(victim), std::strlen(victim)), 0u);
+    EXPECT_TRUE(model::Find("/SECRET/empty") == nullptr);
+}
+
 // The gate lets a write grant past kCapFsWrite, so a mount the process's own
 // root shows writable must still be read-only to it.
 void TestVisibleMountStaysReadOnly()
@@ -464,6 +513,7 @@ void RunGrantCases()
     TestChildrenAndTheSetter();
     TestDeleteFileRefusesFolders();
     TestDeleteFileGate();
+    TestRemoveDirectoryGate();
     TestVisibleMountStaysReadOnly();
     TestSpawnedChildrenInheritGrants();
     TestQuotaCoversTheDataFolder();

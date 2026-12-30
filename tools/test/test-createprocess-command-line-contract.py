@@ -40,22 +40,24 @@ class CreateProcessCommandLineContractTests(unittest.TestCase):
     def test_ansi_path_is_extracted_then_normalized_before_spawn(self) -> None:
         body = function_body(self.source, r"BOOL\s+CreateProcessA\s*\(")
         self.assertIn("Win32ExtractCreateProcessExecutableA", body)
-        self.assertIn("NormalizePathA(executable, path", body)
-        self.assertLess(body.index("Win32ExtractCreateProcessExecutableA"), body.index("NormalizePathA(executable, path"))
-        self.assertLess(body.index("NormalizePathA(executable, path"), body.index("SYS_PROCESS_SPAWN"))
+        # k32_child_names puts the program and the directory through the resolver.
+        resolve = "k32_child_names(executable, lpCurrentDirectory, path"
+        self.assertIn(resolve, body)
+        self.assertLess(body.index("Win32ExtractCreateProcessExecutableA"), body.index(resolve))
+        self.assertLess(body.index(resolve), body.index("SYS_PROCESS_SPAWN"))
+        helper = function_body(self.source, r"static\s+DWORD\s+k32_child_names\s*\(")
+        self.assertIn("kernel32_resolve_name(program, path, (int*)0)", helper)
         self.assertNotIn("path = lpCommandLine", body)
         self.assertIn('#include "createprocess_cmdline.h"', self.source)
 
     def test_wide_path_uses_bounded_shared_contract_without_lossy_low_byte_loop(self) -> None:
         body = function_body(self.source, r"BOOL\s+CreateProcessW\s*\(")
-        self.assertIn("Win32ExtractCreateProcessExecutableW", body)
-        self.assertIn("return CreateProcessA(path", body)
+        # Each string becomes bytes or fails the call; CreateProcessA does the rest.
+        self.assertEqual(body.count("!kernel32_narrow_name("), 3)
+        self.assertIn("return CreateProcessA(", body)
         self.assertNotIn("src[i] & 0xFF", body)
 
-    def test_normalization_reports_truncation_and_header_rebuilds_kernel32(self) -> None:
-        normalize = function_body(self.source, r"int\s+NormalizePathA\s*\(")
-        self.assertIn("const int complete = (in[0] == '\\0')", normalize)
-        self.assertIn("return complete", normalize)
+    def test_header_rebuilds_kernel32(self) -> None:
         self.assertIn('userland/libs/kernel32/createprocess_cmdline.h', self.cmake)
 
 

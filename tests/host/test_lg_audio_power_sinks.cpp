@@ -881,6 +881,104 @@ void TestAudioBackendConcurrency()
     hda::HdaSetVerbTransport(nullptr, nullptr);
 }
 
+// ===========================================================================
+// 9b. The end of a sound: silence, then a stopped stream (w-win-misc)
+// ===========================================================================
+bool RingSilent()
+{
+    bool silent = false;
+    (void)hda::HdaPcmWithRingLocked(
+        0u, false, false,
+        [](void* ctx, u8* ring, u32 bytes)
+        {
+            bool all = ring != nullptr;
+            for (u32 i = 0; all && i < bytes; ++i)
+                all = ring[i] == 0u;
+            *static_cast<bool*>(ctx) = all;
+        },
+        &silent);
+    return silent;
+}
+
+void TestSoundEndsAndStreamStops()
+{
+    hda::HdaPcmHostTestReset();
+    hda::HdaHostTestReset();
+    audio::AudioHostTestReset(false, false);
+
+    u8 mmio[4096] = {};
+    const auto ctrl = MakeMockHdaCtrl(mmio, sizeof(mmio), /*iss=*/1u, /*oss=*/1u);
+    hda::HdaHostTestEnableMockDma(true);
+    hda::HdaSetVerbTransport(&OkVerbTransport, nullptr);
+    EXPECT_TRUE(hda::BringUp(ctrl).has_value());
+    EXPECT_TRUE(audio::Init().has_value());
+    const auto stats = hda::HdaPcmGetStats(0u);
+    EXPECT_TRUE(stats.has_value());
+    const u64 sd = 0x80u + 0x20u * stats.value().sd_idx;
+    u32 frame = 0;
+    const auto play = [&](u32 frames)
+    {
+        frame = (frame + frames) % audio::kBufferFrames;
+        WriteLe32(mmio + sd + 4u, frame * audio::kBytesPerFrame);
+    };
+    const auto runs = [&]() { return (mmio[sd] & 2u) != 0u; };
+
+    static i16 click[480 * audio::kChannels];
+    for (i16& s : click)
+        s = 1000;
+    EXPECT_FALSE(audio::AudioServicePlayback()); // nothing runs yet
+    EXPECT_EQ(audio::WritePcmForOwner(77u, click, 480u, 0u), 480u);
+    EXPECT_TRUE(audio::Start().has_value());
+    EXPECT_TRUE(runs());
+    EXPECT_FALSE(RingSilent());
+    EXPECT_EQ(audio::ReleaseProducersForOwner(77u), 1u); // the program exits at once
+
+    constexpr u32 kPass = 1024u;
+    for (u32 done = 0; done < audio::kBufferFrames; done += kPass)
+    {
+        play(kPass);
+        EXPECT_TRUE(audio::AudioServicePlayback());
+    }
+    EXPECT_TRUE(RingSilent());
+    u32 passes = 0;
+    for (; passes < 200u && runs(); ++passes)
+    {
+        play(kPass);
+        (void)audio::AudioServicePlayback();
+    }
+    EXPECT_FALSE(runs());
+    EXPECT_TRUE(passes * kPass >= audio::kIdleStopFrames / 2u);
+
+    // Sound that comes in the very moment of the stop is played: whichever goes
+    // first, the stream runs afterwards.
+    for (u32 round = 0; round < 40u; ++round)
+    {
+        EXPECT_EQ(audio::WritePcmForOwner(78u, click, 480u, 0u), 480u);
+        EXPECT_TRUE(audio::Start().has_value());
+        EXPECT_TRUE(runs());
+        for (u32 done = 0; done < 480u + audio::kDefaultLeadFrames + audio::kIdleStopFrames - kPass; done += kPass)
+        {
+            play(kPass);
+            (void)audio::AudioServicePlayback();
+        }
+        for (u32 i = 0; i < 3u; ++i)
+            play(kPass / 2u);
+        std::thread service([]() { (void)audio::AudioServicePlayback(); });
+        EXPECT_EQ(audio::WritePcmForOwner(78u, click, 480u, 0u), 480u);
+        EXPECT_TRUE(audio::Start().has_value());
+        service.join();
+        EXPECT_TRUE(runs());
+        EXPECT_FALSE(RingSilent());
+        EXPECT_TRUE(audio::Stop().has_value());
+        audio::WriteSilence();
+    }
+
+    EXPECT_TRUE(audio::Shutdown().has_value());
+    hda::Teardown();
+    EXPECT_EQ(hda::HdaHostTestLiveDmaAllocs(), 0u);
+    hda::HdaSetVerbTransport(nullptr, nullptr);
+}
+
 } // namespace
 
 int main(int argc, char** argv)
@@ -907,6 +1005,8 @@ int main(int argc, char** argv)
         TestHdaTeardownConcurrency();
     if (want("audio_backend_conc"))
         TestAudioBackendConcurrency();
+    if (want("sound_end"))
+        TestSoundEndsAndStreamStops();
 
     return duetos_host_test::finish_main("lg_audio_power_sinks");
 }

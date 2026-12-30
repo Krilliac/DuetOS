@@ -120,7 +120,7 @@ u64 ProfileSleepTicks(SmokeProfile profile)
     case SmokeProfile::Bringup:
         return kTicksPerSecond * 1; // nothing spawned, just settle
     case SmokeProfile::Ring3:
-        return kTicksPerSecond * 5; // 3 short ring3 tasks, ~1s each
+        return kTicksPerSecond * 8; // the ring3 trio + the compat battery's short PEs
     case SmokeProfile::PeHello:
         return kTicksPerSecond * 5; // tiny freestanding PE
     case SmokeProfile::PeWinapi:

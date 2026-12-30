@@ -1819,6 +1819,18 @@ struct Process
     // every reader after pushing a pending bit so a blocked
     // signalfd read (post-engine) immediately returns.
     sched::WaitQueue linux_signal_wq;
+    // Threads asleep on another object's queue (a child event, a futex, an IPC
+    // queue) in a wait that a caught signal ends. Publishing a signal moves the
+    // sequence of each such wait and wakes its queue; see
+    // ProcessLinuxSignalWaitRegister. The nodes live on the sleepers' stacks.
+    struct LinuxSignalWait
+    {
+        sched::WaitQueue* wq;
+        u64* sequence;
+        LinuxSignalWait* next;
+    };
+    sync::SpinLock linux_signal_waits_lock;
+    LinuxSignalWait* linux_signal_waits;
 
     // ITIMER_REAL state — backs alarm(2), setitimer(2),
     // getitimer(2). `linux_alarm_deadline_ns` is the absolute
@@ -2570,15 +2582,6 @@ bool ProcessCommitLinuxChildClaim(Process* parent, u64 claim_token);
 /// Release a claimed Reaping child row back to Exited (for EFAULT recovery or
 /// WNOWAIT non-consuming peek) and wake blocked waiters.
 bool ProcessAbortLinuxChildClaim(Process* parent, u64 claim_token);
-
-/// Block only if the parent's atomic child-event sequence still equals the
-/// value returned with `Pending`. The result distinguishes cancellation from
-/// an ordinary wake/sequence race so Linux wait4/waitid can unwind with
-/// -EINTR. At the saturating terminal sequence value this degrades to a
-/// one-tick cancellable wait, guaranteeing a rescan without wrapping or an
-/// indefinite lost wake.
-sched::WaitQueueBlockResult ProcessWaitForLinuxChildEvent(Process* parent, u64 observed_sequence);
-
 // Pointer-sized Win32 ingress/egress word. PE32 callers own four-byte cells;
 // native/PE32+ callers own eight-byte cells. Keeping this decision at the
 // Process boundary prevents individual syscall handlers from accidentally
@@ -2872,6 +2875,15 @@ u64 ProcessLinuxSignalEventSequenceSnapshot(const Process* process);
 /// and wake readers. The sequence saturates instead of wrapping.
 void ProcessLinuxSignalNotifyWaiters(Process* process);
 
+/// Announce that the calling thread is about to sleep on `wait->wq`, checked
+/// against `*wait->sequence`, and that a signal to `process` must end the sleep.
+/// Order for the caller: register, look for a pending signal, sleep, unregister.
+/// A signal published before the registration is seen by that look; one published
+/// after it finds the node, moves the sequence and wakes the queue. `*wait` and
+/// the queue stay valid until the unregister, which must follow on every path.
+void ProcessLinuxSignalWaitRegister(Process* process, Process::LinuxSignalWait* wait);
+void ProcessLinuxSignalWaitUnregister(Process* process, Process::LinuxSignalWait* wait);
+
 /// Block only while the stable signal publication sequence is unchanged.
 /// Cancellation remains distinguishable so signalfd read can return -EINTR.
 sched::WaitQueueBlockResult ProcessWaitForLinuxSignalEvent(Process* process, u64 observed_sequence);
@@ -3094,6 +3106,10 @@ u64 ProcessResolveDllExportByBase(const Process* proc, u64 base_va, const char* 
 /// (export-table dll_name and caller-supplied lookup don't have
 /// to match in form). Returns 0 on miss.
 u64 ProcessFindDllBaseByName(const Process* proc, const char* dll_name);
+
+/// The same for a DLL that is linked into the kernel: 0 when the module of that
+/// name was loaded from a file.
+u64 ProcessFindBuiltinDllBaseByName(const Process* proc, const char* dll_name);
 
 /// TID-aware variant of `ProcessFindDllBaseByName`: returns `PendingAttach`
 /// modules only to `caller_tid`, and hides `Unloading` modules from all callers.
@@ -3417,6 +3433,14 @@ bool LinuxFdBindPairLowest(Process* p, u32 lo, LinuxFdPrepared* first, LinuxFdPr
 bool LinuxFdAcquire(Process* p, u32 fd, u8 expected_state, LinuxFdAcquired* acquired);
 bool LinuxFdAcquiredClone(const LinuxFdAcquired* source, LinuxFdAcquired* clone_out);
 void LinuxFdAcquiredRelease(LinuxFdAcquired* acquired);
+/// The receipt an epoll interest list keeps. It pins the object like any
+/// other, but does not keep the description open: once every other reference
+/// is gone, EpollForgetDescription(*description_out) is called to drop it.
+/// `source` is an ordinary receipt that the caller releases AFTER the watch is
+/// in the list; a close that ran in between takes effect at that release.
+/// `*description_out` is 0 for a tty, which has no description.
+bool LinuxFdWatchAcquire(const LinuxFdAcquired* source, LinuxFdAcquired* watch, u64* description_out);
+void LinuxFdWatchRelease(LinuxFdAcquired* watch);
 /// Return the monotonic non-zero OFD incarnation id (used as flock owner key)
 /// for a retained receipt, or 0 for boot-time tty descriptors / invalid receipts.
 u64 LinuxFdOfdLockKey(const LinuxFdAcquired* acquired);
@@ -3454,7 +3478,8 @@ bool LinuxFdUnbind(Process* p, u32 fd, LinuxFdDetached* detached);
 bool LinuxFdUnbindAcquired(Process* p, u32 fd, const LinuxFdAcquired* acquired, LinuxFdDetached* detached);
 u32 LinuxFdDetachAll(Process* p, LinuxFdDetached* detached, u32 capacity);
 u32 LinuxFdDetachCloexec(Process* p, LinuxFdDetached* detached, u32 capacity);
-void LinuxFdDetachedRelease(LinuxFdDetached* detached);
+/// `owner` is the process the descriptor was in, for a caller that does not run in it (process teardown).
+void LinuxFdDetachedRelease(LinuxFdDetached* detached, const Process* owner = nullptr);
 
 /// CLOEXEC requires the exact descriptor generation. Regular metadata commits
 /// use the retained guarded OFD as authority after VFS mutation and touch the

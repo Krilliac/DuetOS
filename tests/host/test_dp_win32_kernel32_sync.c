@@ -10,6 +10,10 @@
  *    closed instead of masking with `& 0xFF` or truncating. */
 #include "w2a_c_check.h"
 
+#include <pthread.h>
+#include <sched.h>
+#include <stdlib.h>
+
 #define DUETOS_K32_SYNC_HOST_TEST 1
 
 static int g_named_calls = 0;
@@ -82,6 +86,22 @@ __attribute__((unused)) static long long k32_sync_sys_thread_resume(unsigned lon
     return g_resume_result;
 }
 
+static unsigned long long g_thread_stack_arg = 0;
+static unsigned long long g_thread_id_handle = 0;
+static long long g_thread_create_result = 0x403;
+static long long g_thread_id_result = 77;
+
+__attribute__((unused)) static long long k32_sync_sys_thread_create(void* entry, void* param, unsigned long long stack,
+                                                                    long long real_start, long long real_start_magic)
+{
+    (void)entry;
+    (void)param;
+    (void)real_start;
+    (void)real_start_magic;
+    g_thread_stack_arg = stack;
+    return g_thread_create_result;
+}
+
 #define __declspec(x)
 #define __stdcall
 #define asm __asm__
@@ -95,19 +115,73 @@ void SetLastError(DWORD err)
 {
     g_w2a_last_error = err;
 }
+static int g_threads_run = 0;
+static int g_naps = 0;
+static long long g_exit_cs[5];        /* a CRITICAL_SECTION: owner, recursion */
+static int g_owner_leaves_at_nap = 0; /* the other thread leaves then; 0: never */
+static int g_owner_dies_at_nap = 0;   /* ... or is terminated then */
+static long long g_dead_tid = 0;      /* the kernel no longer knows this thread */
+static int g_steps_until_nap = 0;     /* the lock's step counter rises at each nap before this one */
+static int g_step_every = 1;          /* ... at every so-many-th of them */
+static int g_owner_changes_every = 0; /* another live thread has the lock after so many naps */
 void Sleep(DWORD ms)
 {
     (void)ms;
+    ++g_naps;
+    if (g_naps == g_owner_leaves_at_nap)
+        g_exit_cs[0] = 0;
+    if (g_naps == g_owner_dies_at_nap)
+        g_dead_tid = g_exit_cs[0];
+    if (g_naps < g_steps_until_nap && g_naps % g_step_every == 0)
+        ++g_exit_cs[2];
+    if (g_owner_changes_every != 0 && g_naps < 2000 && g_naps % g_owner_changes_every == 0)
+        g_exit_cs[0] = g_exit_cs[0] == 7 ? 8 : 7;
+    if (g_threads_run)
+        sched_yield();
+}
+long long kernel32_pipe_ext_op(unsigned long long op, unsigned long long a, unsigned long long b)
+{
+    (void)b;
+    if (op == 22u /* kWin32ExtThreadIdOfHandle */)
+    {
+        g_thread_id_handle = a;
+        return g_thread_id_result;
+    }
+    W2A_EXPECT(op == 9u); /* kWin32ExtThreadAlive */
+    return (long long)a != g_dead_tid;
 }
 ULONGLONG GetTickCount64(void)
 {
     return 1000ULL;
 }
+static _Thread_local long long g_tid = 1;
 long long syscall_get_tid(void)
 {
-    return 1LL;
+    return g_tid;
 }
-void syscall_yield(void) {}
+static int g_yields = 0;
+void syscall_yield(void)
+{
+    /* A waiter that never sees its block finish would spin for ever. */
+    if (++g_yields > 100000)
+    {
+        printf("FAIL: InitOnce waiter still spinning\n");
+        exit(1);
+    }
+}
+BOOL WaitOnAddress(volatile void* addr, void* compare, SIZE_T size, DWORD ms)
+{
+    (void)addr;
+    (void)compare;
+    (void)size;
+    (void)ms;
+    syscall_yield();
+    return 1;
+}
+void WakeByAddressAll(void* addr)
+{
+    (void)addr;
+}
 NTSTATUS NtQueryInformationProcess(HANDLE p, ULONG cls, void* info, ULONG len, ULONG* ret)
 {
     (void)p;
@@ -337,14 +411,244 @@ static void test_resume_spawned_thread(void)
     W2A_EXPECT(g_w2a_last_error == 5u /* ERROR_ACCESS_DENIED */);
 }
 
+static DWORD thread_body(void* arg)
+{
+    (void)arg;
+    return 0u;
+}
+
+/* lpThreadId is the identifier that the thread itself sees, not the handle, and
+ * CREATE_SUSPENDED reaches the kernel as bit 31 of the stack size. */
+static void test_create_thread_id_and_suspended(void)
+{
+    DWORD tid = 1u;
+    W2A_EXPECT(CreateThread((void*)0, 0u, thread_body, (void*)0, 0u, &tid) == (HANDLE)0x403);
+    W2A_EXPECT(tid == 77u && g_thread_id_handle == 0x403u && g_thread_stack_arg == 0u);
+
+    W2A_EXPECT(CreateThread((void*)0, 0x20000u, thread_body, (void*)0, 4u /* CREATE_SUSPENDED */, &tid) != (HANDLE)0);
+    W2A_EXPECT(g_thread_stack_arg == 0x80020000u);
+
+    /* A huge stack size is only a size, on either side of 32 bits. */
+    W2A_EXPECT(CreateThread((void*)0, 0x80000000u, thread_body, (void*)0, 0u, (DWORD*)0) != (HANDLE)0);
+    W2A_EXPECT(g_thread_stack_arg == 0x400000u);
+    W2A_EXPECT(CreateThread((void*)0, 0x100000000ULL, thread_body, (void*)0, 4u, (DWORD*)0) != (HANDLE)0);
+    W2A_EXPECT(g_thread_stack_arg == 0x80400000u);
+
+    g_thread_create_result = -1;
+    W2A_EXPECT(CreateThread((void*)0, 0u, thread_body, (void*)0, 0u, &tid) == (HANDLE)0 && tid == 0u);
+    g_thread_create_result = 0x403;
+
+    /* A suspended thread of this process is resumed by the kernel too. */
+    g_resume_calls = 0;
+    g_resume_result = 1;
+    W2A_EXPECT(ResumeThread((HANDLE)0x403ULL) == 1u);
+    W2A_EXPECT(g_resume_calls == 1 && g_resume_handle == 0x403ULL);
+    g_resume_result = -1;
+    g_thread_id_result = 0;
+    W2A_EXPECT(ResumeThread((HANDLE)0x55ULL) == 0xFFFFFFFFu && g_w2a_last_error == 6u /* ERROR_INVALID_HANDLE */);
+    g_thread_id_result = 77;
+}
+
+static int g_init_calls = 0;
+static int g_init_result = 0;
+static char g_init_value;
+
+static BOOL init_once_callback(void* once, void* parameter, void** context)
+{
+    (void)once;
+    (void)parameter;
+    ++g_init_calls;
+    if (g_init_result)
+        *context = &g_init_value;
+    return g_init_result;
+}
+
+static void test_init_once_execute_once_contract(void)
+{
+    static unsigned long long once;
+    void* ctx = (void*)0;
+    g_init_calls = 0;
+
+    /* A failed initialiser fails the call and runs again next time. */
+    g_init_result = 0;
+    W2A_EXPECT(InitOnceExecuteOnce(&once, init_once_callback, (void*)0, &ctx) == 0);
+    g_init_result = 1;
+    W2A_EXPECT(InitOnceExecuteOnce(&once, init_once_callback, (void*)0, &ctx) == 1);
+    W2A_EXPECT(g_init_calls == 2);
+
+    /* Every later caller receives the stored context. */
+    W2A_EXPECT(ctx == (void*)&g_init_value);
+    ctx = (void*)0xDEADBEEFULL;
+    W2A_EXPECT(InitOnceExecuteOnce(&once, init_once_callback, (void*)0, &ctx) == 1);
+    W2A_EXPECT(ctx == (void*)&g_init_value);
+
+    /* A block finished through InitOnceComplete with a context is done. */
+    static unsigned long long begun;
+    BOOL pending = 0;
+    W2A_EXPECT(InitOnceBeginInitialize(&begun, 0u, &pending, (void**)0) == 1 && pending == 1);
+    W2A_EXPECT(InitOnceComplete(&begun, 0u, &g_init_value) == 1);
+    ctx = (void*)0;
+    W2A_EXPECT(InitOnceExecuteOnce(&begun, init_once_callback, (void*)0, &ctx) == 1);
+    W2A_EXPECT(ctx == (void*)&g_init_value);
+}
+
+/* What kernel32_io.c leaves the mapping lock with. */
+#define exit_lock_leave kernel32_critsec_leave_owned
+
+/* ExitProcess gets a lock whatever became of the thread that held it. */
+static void test_take_a_lock_at_exit(void)
+{
+    static const struct
+    {
+        long long owner, recursion, dead;
+        int leaves_at, dies_at, naps;
+        long long recursion_after;
+    } kCases[] = {
+        {0, 0, 0, 0, 0, 0, 1},     /* free */
+        {1, 1, 0, 0, 0, 0, 2},     /* ours already */
+        {7, 3, 7, 0, 0, 0, 1},     /* its owner was terminated */
+        {7, 1, 0, 3, 0, 3, 1},     /* its owner finishes */
+        {7, 1, 0, 0, 4, 4, 1},     /* its owner is terminated while we wait */
+        {7, 1, 0, 0, 0, 500, 1},   /* its owner is suspended */
+        {7, 1, 0, 500, 0, 500, 1}, /* the last nap */
+    };
+    for (unsigned i = 0; i < sizeof(kCases) / sizeof(kCases[0]); ++i)
+    {
+        g_exit_cs[0] = kCases[i].owner;
+        g_exit_cs[1] = kCases[i].recursion;
+        g_dead_tid = kCases[i].dead;
+        g_owner_leaves_at_nap = kCases[i].leaves_at;
+        g_owner_dies_at_nap = kCases[i].dies_at;
+        g_naps = 0;
+        kernel32_critsec_take_at_exit(g_exit_cs);
+        W2A_EXPECT(g_exit_cs[0] == 1 && g_exit_cs[1] == kCases[i].recursion_after);
+        W2A_EXPECT(g_naps == kCases[i].naps);
+    }
+    g_exit_cs[1] = 1;
+    LeaveCriticalSection(g_exit_cs);
+    W2A_EXPECT(g_exit_cs[0] == 0 && TryEnterCriticalSection(g_exit_cs));
+}
+
+/* The five seconds count only while one holder makes no progress. */
+static void test_a_working_owner_keeps_its_lock(void)
+{
+    static const struct
+    {
+        int steps_until, step_every, changes_every, naps;
+    } kCases[] = {
+        {1201, 1, 0, 1700},   /* works for 1200 naps, then stands still */
+        {1498, 499, 0, 1997}, /* one step just in time, three times */
+        {0, 1, 100, 2400},    /* handed on between live threads, the last time at nap 1900 */
+    };
+    for (unsigned i = 0; i < sizeof(kCases) / sizeof(kCases[0]); ++i)
+    {
+        g_exit_cs[0] = 7;
+        g_exit_cs[1] = 1;
+        g_exit_cs[2] = 0;
+        g_dead_tid = 0;
+        g_owner_leaves_at_nap = g_owner_dies_at_nap = 0;
+        g_steps_until_nap = kCases[i].steps_until;
+        g_step_every = kCases[i].step_every;
+        g_owner_changes_every = kCases[i].changes_every;
+        g_naps = 0;
+        kernel32_critsec_take_at_exit(g_exit_cs);
+        W2A_EXPECT(g_naps == kCases[i].naps && g_exit_cs[0] == 1);
+        if (g_naps != kCases[i].naps)
+            printf("  case %u: %d naps\n", i, g_naps);
+    }
+    g_steps_until_nap = 0;
+    g_owner_changes_every = 0;
+}
+
+/* After ExitProcess took the lock, its old owner comes back and leaves. That
+ * must not let a third thread in. */
+static void test_leave_by_an_owner_of_the_past(void)
+{
+    g_exit_cs[0] = 7;
+    g_exit_cs[1] = 1;
+    g_naps = 0;
+    kernel32_critsec_take_at_exit(g_exit_cs);
+    W2A_EXPECT(g_naps == 500 && g_exit_cs[0] == 1);
+    g_tid = 7;
+    exit_lock_leave(g_exit_cs);
+    exit_lock_leave(g_exit_cs);
+    W2A_EXPECT(g_exit_cs[0] == 1 && g_exit_cs[1] == 1);
+    g_tid = 8;
+    W2A_EXPECT(!TryEnterCriticalSection(g_exit_cs));
+    g_tid = 1;
+    W2A_EXPECT(TryEnterCriticalSection(g_exit_cs)); /* nested */
+    exit_lock_leave(g_exit_cs);
+    W2A_EXPECT(g_exit_cs[0] == 1);
+    exit_lock_leave(g_exit_cs);
+    W2A_EXPECT(g_exit_cs[0] == 0);
+    exit_lock_leave(g_exit_cs); /* free: nothing to leave */
+    g_tid = 8;
+    W2A_EXPECT(TryEnterCriticalSection(g_exit_cs) && g_exit_cs[0] == 8 && g_exit_cs[1] == 1);
+    exit_lock_leave(g_exit_cs);
+    W2A_EXPECT(g_exit_cs[0] == 0);
+    g_tid = 1;
+}
+
+/* Real threads: three work under the lock while a fourth takes it at exit. */
+static int g_inside = 0;     /* not atomic: the lock has to order it */
+static long long g_work = 0; /* the same */
+static void* lock_worker(void* arg)
+{
+    g_tid = (long long)(size_t)arg;
+    for (int i = 0; i < 2000; ++i)
+    {
+        while (!TryEnterCriticalSection(g_exit_cs))
+            sched_yield();
+        W2A_EXPECT(++g_inside == 1);
+        ++g_work;
+        --g_inside;
+        exit_lock_leave(g_exit_cs);
+        sched_yield();
+    }
+    return (void*)0;
+}
+static void* lock_exiter(void* arg)
+{
+    g_tid = (long long)(size_t)arg;
+    for (int i = 0; i < 200; ++i)
+    {
+        kernel32_critsec_take_at_exit(g_exit_cs);
+        W2A_EXPECT(++g_inside == 1);
+        ++g_work;
+        --g_inside;
+        exit_lock_leave(g_exit_cs);
+    }
+    return (void*)0;
+}
+static void test_exit_lock_with_threads(void)
+{
+    pthread_t t[4];
+    g_threads_run = 1;
+    g_dead_tid = 0;
+    g_owner_leaves_at_nap = g_owner_dies_at_nap = 0;
+    for (long i = 0; i < 4; ++i)
+        W2A_EXPECT(pthread_create(&t[i], (pthread_attr_t*)0, i == 3 ? lock_exiter : lock_worker,
+                                  (void*)(size_t)(11 + i)) == 0);
+    for (int i = 0; i < 4; ++i)
+        pthread_join(t[i], (void**)0);
+    g_threads_run = 0;
+    W2A_EXPECT(g_work == 3 * 2000 + 200 && g_exit_cs[0] == 0);
+}
+
 int main(void)
 {
     setvbuf(stdout, (char*)0, _IONBF, 0);
     test_wait_on_process_handle();
     test_wait_multiple_failure_sets_last_error();
     test_resume_spawned_thread();
+    test_create_thread_id_and_suspended();
     test_named_denied_never_falls_back_to_unnamed();
     test_no_local_named_cache_and_strict_wide_names();
     test_create_reports_existing_object();
+    test_init_once_execute_once_contract();
+    test_take_a_lock_at_exit();
+    test_a_working_owner_keeps_its_lock();
+    test_leave_by_an_owner_of_the_past();
+    test_exit_lock_with_threads();
     return w2a_finish("dp_win32_kernel32_sync");
 }

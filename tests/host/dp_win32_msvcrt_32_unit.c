@@ -221,3 +221,14 @@ int dp_m32_format(char* out, int cap, const char* fmt, ...)
 
 /* The shipping sprintf, which has no idea of the buffer's size. */
 int (*dp_m32_sprintf_export)(char*, const char*, ...) = sprintf;
+
+/* The current directory the DLL reads; a buffer of no use when it reads none. */
+char* dp_m32_directory_slot(void)
+{
+#ifdef DUET_PROCESS_DIRECTORY_SLOT
+    return DUET_PROCESS_DIRECTORY_SLOT;
+#else
+    static char none[128];
+    return none;
+#endif
+}

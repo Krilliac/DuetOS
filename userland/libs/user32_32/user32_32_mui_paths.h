@@ -60,11 +60,13 @@ static inline int duet32_mui_has_dotdot(const char* s)
 
 /*
  * Build ordered `.mui` satellite lookup paths for an executable path
- * (`argv0`). Rejects null/empty strings and any `..` path traversal.
+ * (`argv0`). With `command_line` it is a raw command line: the name ends at the
+ * first blank unless it is in quotes. Otherwise a blank is part of the name, as
+ * in the program path the kernel gives the process. Rejects null/empty strings and any `..` path traversal.
  *
  * Output order (deduplicated against `/disk/0`):
- *   1. `<dir>/<leaf>.mui`       (only if argv0 sits in a subdir of `/disk/0/...`)
- *   2. `<dir>/en-US/<leaf>.mui` (only if argv0 sits in a subdir of `/disk/0/...`)
+ *   1. `<dir>/<leaf>.mui`       (not for the root of `/disk/0`)
+ *   2. `<dir>/en-US/<leaf>.mui` (not for the root of `/disk/0`)
  *   3. `/disk/0/<leaf>.mui`
  *   4. `/disk/0/en-US/<leaf>.mui`
  *   5. `/disk/0/<stem>.MUI`     (8.3 stem fallback, e.g. WINVER.MUI)
@@ -72,15 +74,13 @@ static inline int duet32_mui_has_dotdot(const char* s)
  *
  * Returns the number of populated candidates (0..DUET32_MUI_MAX_CANDIDATES).
  */
-static inline unsigned Duet32BuildMuiCandidatePaths(const char* argv0,
+static inline unsigned Duet32BuildMuiCandidatePaths(const char* argv0, int command_line,
                                                     char out[DUET32_MUI_MAX_CANDIDATES][DUET32_MUI_PATH_CAP])
 {
     if (!argv0 || !out || argv0[0] == '\0')
         return 0u;
 
-    /* Trim surrounding quotes / trailing command-line arguments if caller
-     * fell back to a raw command-line buffer. */
-    char clean[128];
+    char clean[256]; /* as long as the slot the kernel writes the path to */
     unsigned clen = 0u;
     unsigned src_i = 0u;
     int quoted = 0;
@@ -96,11 +96,13 @@ static inline unsigned Duet32BuildMuiCandidatePaths(const char* argv0,
         char ch = argv0[src_i++];
         if (quoted && ch == '"')
             break;
-        if (!quoted && (ch == ' ' || ch == '\t'))
+        if (command_line && !quoted && (ch == ' ' || ch == '\t'))
             break;
         clean[clen++] = (ch == '\\') ? '/' : ch;
     }
     clean[clen] = '\0';
+    if (clen + 1u == (unsigned)sizeof(clean) && !quoted && argv0[src_i] != '\0')
+        return 0u; /* a cut name is another file's */
     if (clen == 0u || duet32_mui_has_dotdot(clean))
         return 0u;
 
@@ -116,32 +118,32 @@ static inline unsigned Duet32BuildMuiCandidatePaths(const char* argv0,
     if (leaf_len == 0u || leaf_len > 60u)
         return 0u;
 
-    /* Optional subdirectory under /disk/0/... (or X:/...). */
-    char dir[80];
+    /* The program's folder: "/disk/0/...", or a drive as in
+     * common/duet_win32_path.h: C: and X: are disk 0, D: is disk 1 and so on. */
+    char dir[DUET32_MUI_PATH_CAP];
     unsigned dir_len = 0u;
-    dir[0] = '\0';
-    if (leaf_start > 1u)
+    int disk = -1;
+    unsigned rest = 0u;
+    if (clean[0] == '/' && clean[1] == 'd' && clean[2] == 'i' && clean[3] == 's' && clean[4] == 'k' &&
+        clean[5] == '/' && clean[6] == '0' && clean[7] == '/')
     {
-        unsigned raw_dir_len = leaf_start - 1u;
-        if (clean[0] == '/' && clean[1] == 'd' && clean[2] == 'i' && clean[3] == 's' && clean[4] == 'k' &&
-            clean[5] == '/' && clean[6] == '0' && clean[7] == '/' && raw_dir_len > 7u &&
-            raw_dir_len < (unsigned)sizeof(dir))
-        {
-            for (unsigned i = 0u; i < raw_dir_len; ++i)
-                dir[i] = clean[i];
-            dir[raw_dir_len] = '\0';
-            dir_len = raw_dir_len;
-        }
-        else if ((clean[0] == 'X' || clean[0] == 'x') && clean[1] == ':' && clean[2] == '/' && raw_dir_len > 2u &&
-                 raw_dir_len + 5u < (unsigned)sizeof(dir))
-        {
-            unsigned pos = 0u;
-            if (duet32_mui_append(dir, (unsigned)sizeof(dir), &pos, "/disk/0") &&
-                duet32_mui_append_n(dir, (unsigned)sizeof(dir), &pos, clean + 2u, raw_dir_len - 2u))
-            {
-                dir_len = pos;
-            }
-        }
+        disk = 0;
+        rest = 7u;
+    }
+    else if (clean[1] == ':' && clean[2] == '/')
+    {
+        const char letter = (clean[0] >= 'a' && clean[0] <= 'z') ? (char)(clean[0] - 'a' + 'A') : clean[0];
+        disk = letter == 'X' ? 0 : (letter >= 'C' && letter <= 'Z') ? letter - 'C' : -1;
+        rest = 2u;
+    }
+    if (disk >= 0 && (disk != 0 || leaf_start > rest + 1u))
+    {
+        const char number[3] = {(char)('0' + (disk >= 10 ? disk / 10 : disk)),
+                                (char)(disk >= 10 ? '0' + disk % 10 : '\0'), '\0'};
+        if (!duet32_mui_append(dir, (unsigned)sizeof(dir), &dir_len, "/disk/") ||
+            !duet32_mui_append(dir, (unsigned)sizeof(dir), &dir_len, number) ||
+            !duet32_mui_append_n(dir, (unsigned)sizeof(dir), &dir_len, clean + rest, leaf_start - 1u - rest))
+            dir_len = 0u; /* too long: only the places that need no folder */
     }
 
     unsigned stem_len = 0u;

@@ -110,8 +110,9 @@ The DLLs are not flat stubs. Real implementations land per slice:
 - **Atomics** (`kernel32`): full `Interlocked*` (32-bit and 64-bit)
   via `__atomic_*` intrinsics that compile to single `lock xadd` /
   `lock cmpxchg` / `xchg`.
-- **Critical sections + SRW + InitOnce**: real spin-CAS on the
-  caller's lock word with `SYS_YIELD` on contention.
+- **Critical sections + SRW**: real spin-CAS on the caller's lock
+  word with `SYS_YIELD` on contention. **InitOnce** (PE32+): a CAS
+  claims the block and waiters park through `WaitOnAddress`.
 - **LastError** (`kernel32`): `GetLastError` / `SetLastError` use a
   scheduler `Task` slot so Win32 threads in the same process keep
   independent error state until the full writable TEB lands.
@@ -134,10 +135,10 @@ The DLLs are not flat stubs. Real implementations land per slice:
 ## Threading & Locking Model
 
 Every Win32 DLL runs in the **target PE process's user-mode
-context** — there is no kernel context here. Critical sections,
-SRW locks, and `InitOnce` are real spin-CAS on the caller's lock
-word, yielding via `SYS_YIELD` on contention; they never enter an
-IRQ-disabled region. Per-thread state (`GetLastError`, COM
+context** — there is no kernel context here. Critical sections
+and SRW locks are real spin-CAS on the caller's lock word, yielding
+via `SYS_YIELD` on contention; `InitOnce` waiters park through
+`WaitOnAddress`. None of them enters an IRQ-disabled region. Per-thread state (`GetLastError`, COM
 apartment) is kept in a scheduler `Task` slot or a per-thread
 block, so concurrent Win32 threads in one process keep
 independent error/apartment state. Shared mutable state across
@@ -215,7 +216,7 @@ it before assuming a named export is real. Page-level limits:
 | DLL | Exports (approx) | Path |
 |-----|------------------|------|
 | `advapi32_32` | 99 | `userland/libs/advapi32_32/` |
-| `advapi32` | 154 | `userland/libs/advapi32/` |
+| `advapi32` | 158 | `userland/libs/advapi32/` |
 | `avrt` | 5 | `userland/libs/avrt/` |
 | `bcrypt_32` | 1 | `userland/libs/bcrypt_32/` |
 | `bcryptprimitives` | 1 | `userland/libs/bcryptprimitives/` |
@@ -252,8 +253,8 @@ it before assuming a named export is real. Page-level limits:
 | `imm32` | 31 | `userland/libs/imm32/` |
 | `iphlpapi_32` | 4 | `userland/libs/iphlpapi_32/` |
 | `iphlpapi` | 57 | `userland/libs/iphlpapi/` |
-| `kernel32_32` | 255 | `userland/libs/kernel32_32/` |
-| `kernel32` | 628 | `userland/libs/kernel32/` |
+| `kernel32_32` | 298 | `userland/libs/kernel32_32/` |
+| `kernel32` | 673 | `userland/libs/kernel32/` |
 | `kernelbase` | 0 | `userland/libs/kernelbase/` |
 | `mmdevapi` | 3 | `userland/libs/mmdevapi/` |
 | `mpr` | 17 | `userland/libs/mpr/` |
@@ -261,7 +262,7 @@ it before assuming a named export is real. Page-level limits:
 | `msi` | 1 | `userland/libs/msi/` |
 | `msvcp140` | 203 | `userland/libs/msvcp140/` |
 | `msvcrt_32` | 152 | `userland/libs/msvcrt_32/` |
-| `msvcrt` | 213 | `userland/libs/msvcrt/` |
+| `msvcrt` | 230 | `userland/libs/msvcrt/` |
 | `ntdll_32` | 83 | `userland/libs/ntdll_32/` |
 | `ntdll` | 621 | `userland/libs/ntdll/` |
 | `ole32_32` | 28 | `userland/libs/ole32_32/` |
@@ -286,7 +287,7 @@ it before assuming a named export is real. Page-level limits:
 | `sxslib` | 3 | `userland/libs/sxslib/` |
 | `sxsplug` | 5 | `userland/libs/sxsplug/` |
 | `ucrtbase_32` | 240 | `userland/libs/ucrtbase_32/` |
-| `ucrtbase` | 390 | `userland/libs/ucrtbase/` |
+| `ucrtbase` | 397 | `userland/libs/ucrtbase/` |
 | `uiautomationcore` | 12 | `userland/libs/uiautomationcore/` |
 | `user32_32` | 180 | `userland/libs/user32_32/` |
 | `user32` | 389 | `userland/libs/user32/` |

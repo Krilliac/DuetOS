@@ -17,6 +17,7 @@
 
 #include <pthread.h>
 #include <stdlib.h>
+#include <time.h>
 
 #include "duet_audio_fake_device.h"
 #include <unistd.h>
@@ -32,20 +33,61 @@ static _Thread_local unsigned int g_tid = 0;
 static unsigned int g_next_tid = 100;
 static pthread_mutex_t g_tid_mu = PTHREAD_MUTEX_INITIALIZER;
 
+static int g_now_calls = 0;
+static int g_run_service = 0; /* give the DLL a real service thread */
+static unsigned int (*g_service_fn)(void*);
+
 static unsigned long long winmm_now_ms(void)
 {
+    __atomic_add_fetch(&g_now_calls, 1, __ATOMIC_ACQ_REL);
     return __atomic_load_n(&g_now_ms, __ATOMIC_ACQUIRE);
+}
+static void* run_service(void* arg)
+{
+    g_service_fn(arg);
+    return NULL;
 }
 static long long winmm_thread_create(MOCK_THREAD_FN fn, void* arg)
 {
-    (void)fn; /* the service loop is driven by hand through the pass helper */
-    (void)arg;
+    /* Usually the service loop is driven by hand through the pass helper. */
     ++g_thread_create_calls;
+    if (g_run_service)
+    {
+        pthread_t t;
+        g_service_fn = fn;
+        pthread_create(&t, NULL, run_service, arg);
+        pthread_detach(t);
+    }
     return g_thread_create_fail ? -12 : 0x44;
 }
 static void winmm_sleep_ms(unsigned int ms)
 {
     usleep(ms * 1000u);
+}
+/* SYS_WAIT_ON_ADDRESS and SYS_WAKE_BY_ADDRESS, in real time. */
+static pthread_mutex_t g_wait_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_wait_cv = PTHREAD_COND_INITIALIZER;
+static void winmm_wait(unsigned int* addr, unsigned int expected, unsigned int ms)
+{
+    pthread_mutex_lock(&g_wait_mu);
+    if (__atomic_load_n(addr, __ATOMIC_ACQUIRE) == expected)
+    {
+        struct timespec until;
+        clock_gettime(CLOCK_REALTIME, &until);
+        if (ms > 1000000u)
+            ms = 1000000u;
+        until.tv_sec += ms / 1000u + (until.tv_nsec / 1000000 + ms % 1000u) / 1000;
+        until.tv_nsec = (until.tv_nsec / 1000000 + ms % 1000u) % 1000 * 1000000;
+        pthread_cond_timedwait(&g_wait_cv, &g_wait_mu, &until);
+    }
+    pthread_mutex_unlock(&g_wait_mu);
+}
+static void winmm_wake(unsigned int* addr)
+{
+    (void)addr;
+    pthread_mutex_lock(&g_wait_mu);
+    pthread_cond_broadcast(&g_wait_cv);
+    pthread_mutex_unlock(&g_wait_mu);
 }
 static void winmm_event_set(void* h)
 {
@@ -245,6 +287,80 @@ static void check_service_pass(void)
 }
 #endif
 
+static void check_time_and_period(void)
+{
+    g_now_ms = 1234;
+    W2A_EXPECT(timeGetTime() == 1234u);
+
+    /* A 16 ms timer that is looked at every 10 ms keeps its rate. */
+    g_now_ms = 0;
+    g_fired = 0;
+    UINT p = timeSetEvent(16, 1, (void*)count_cb, 0, TIME_PERIODIC);
+    for (unsigned now = 10; now <= 10000u; now += 10u)
+        winmm_mmtimer_service_pass(now);
+    W2A_EXPECT(g_fired >= 624 && g_fired <= 626);
+    /* What was missed is skipped, not fired in a burst, and the beat stays. */
+    g_fired = 0;
+    winmm_mmtimer_service_pass(20001);
+    W2A_EXPECT(g_fired == 1);
+    winmm_mmtimer_service_pass(20015);
+    W2A_EXPECT(g_fired == 1);
+    winmm_mmtimer_service_pass(20016);
+    W2A_EXPECT(g_fired == 2);
+    /* Late by exactly one period: once, and the next one a period on. */
+    winmm_mmtimer_service_pass(20048);
+    W2A_EXPECT(g_fired == 3);
+    winmm_mmtimer_service_pass(20063);
+    W2A_EXPECT(g_fired == 3);
+    winmm_mmtimer_service_pass(20064);
+    W2A_EXPECT(g_fired == 4);
+    W2A_EXPECT(timeKillEvent(p) == MMSYSERR_NOERROR);
+}
+
+static int g_live_fired = 0;
+static void __stdcall live_cb(UINT id, UINT msg, DWORD_PTR user, DWORD_PTR a, DWORD_PTR b)
+{
+    (void)id;
+    (void)msg;
+    (void)user;
+    (void)a;
+    (void)b;
+    __atomic_add_fetch(&g_live_fired, 1, __ATOMIC_ACQ_REL);
+}
+static int wait_for_fire(int count)
+{
+    for (int i = 0; i < 2000 && __atomic_load_n(&g_live_fired, __ATOMIC_ACQUIRE) < count; ++i)
+        usleep(1000);
+    return __atomic_load_n(&g_live_fired, __ATOMIC_ACQUIRE) == count;
+}
+
+/* The service thread sleeps while no timer is armed, and a timer wakes it. */
+static void check_idle_thread(void)
+{
+    __atomic_store_n(&g_mmtimer_thread_state, 0, __ATOMIC_RELEASE);
+    g_run_service = 1;
+    __atomic_store_n(&g_now_ms, 1000, __ATOMIC_RELEASE);
+    UINT far = timeSetEvent(500000, 1, (void*)live_cb, 0, 0);
+    usleep(100 * 1000);
+    W2A_EXPECT(timeKillEvent(far) == MMSYSERR_NOERROR);
+    __atomic_store_n(&g_now_calls, 0, __ATOMIC_RELEASE);
+    usleep(300 * 1000);
+    W2A_EXPECT(__atomic_load_n(&g_now_calls, __ATOMIC_ACQUIRE) <= 3);
+
+    /* Armed while the thread waits for the far one: it does not wait on. */
+    far = timeSetEvent(500000, 1, (void*)live_cb, 0, 0);
+    UINT near = timeSetEvent(5, 1, (void*)live_cb, 0, 0);
+    W2A_EXPECT(near != 0);
+    __atomic_store_n(&g_now_ms, 1005, __ATOMIC_RELEASE);
+    W2A_EXPECT(wait_for_fire(1));
+    /* And while nothing is armed. */
+    W2A_EXPECT(timeKillEvent(far) == MMSYSERR_NOERROR);
+    usleep(50 * 1000);
+    near = timeSetEvent(5, 1, (void*)live_cb, 0, 0);
+    __atomic_store_n(&g_now_ms, 1010, __ATOMIC_RELEASE);
+    W2A_EXPECT(wait_for_fire(2));
+}
+
 int main(void)
 {
     check_thread_start_failure();
@@ -252,5 +368,7 @@ int main(void)
 #ifndef W3EG4_WINMM_RED
     check_service_pass();
 #endif
+    check_time_and_period();
+    check_idle_thread();
     return w2a_finish("w3eg4_winmm");
 }

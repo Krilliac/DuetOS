@@ -141,6 +141,10 @@ void PageCacheNoteFileTruncate(const PageCacheFileIdentity&, u64) {}
 
 namespace duetos::core
 {
+Process* CurrentProcess()
+{
+    return nullptr;
+}
 [[noreturn]] void Panic(const char*, const char*)
 {
     std::abort();
@@ -280,6 +284,10 @@ void SpinLockAssertHeld(const SpinLock&) {}
 
 namespace duetos::subsystems::linux
 {
+namespace internal
+{
+void EpollForgetDescription(u64) {}
+} // namespace internal
 bool LinuxDevPtsIsFd(const core::Process::LinuxFd&)
 {
     return false;

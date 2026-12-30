@@ -23,31 +23,35 @@ EMBED="${REPO_ROOT}/tools/build/embed-blob.py"
 
 WORK_DIR="$(dirname "${OUT_HEADER}")/msvcrt"
 mkdir -p "${WORK_DIR}"
-OBJ="${WORK_DIR}/msvcrt.obj"
+OBJS=()
 DLL="${WORK_DIR}/msvcrt.dll"
 
 CLANG="${CLANG:-clang}"
 LLD_LINK="${LLD_LINK:-lld-link}"
 
-"${CLANG}" \
-    --target=x86_64-pc-windows-msvc \
-    -c \
-    -ffreestanding \
-    -nostdlib \
-    -fno-stack-protector \
-    -fno-builtin \
-    -fno-builtin-strlen \
-    -fno-builtin-strcmp \
-    -fno-builtin-strcpy \
-    -fno-builtin-strchr \
-    -fno-builtin-wcslen \
-    -fno-builtin-wcscmp \
-    -mno-red-zone \
-    -fno-asynchronous-unwind-tables \
-    -O2 \
-    -Wall -Wextra \
-    "${SRC_C}" \
-    -o "${OBJ}"
+for src in "${SRC_C}" "${SRC_DIR}/msvcrt_names.c"; do
+    obj="${WORK_DIR}/$(basename "${src}" .c).obj"
+    "${CLANG}" \
+        --target=x86_64-pc-windows-msvc \
+        -c \
+        -ffreestanding \
+        -nostdlib \
+        -fno-stack-protector \
+        -fno-builtin \
+        -fno-builtin-strlen \
+        -fno-builtin-strcmp \
+        -fno-builtin-strcpy \
+        -fno-builtin-strchr \
+        -fno-builtin-wcslen \
+        -fno-builtin-wcscmp \
+        -mno-red-zone \
+        -fno-asynchronous-unwind-tables \
+        -O2 \
+        -Wall -Wextra \
+        "${src}" \
+        -o "${obj}"
+    OBJS+=("${obj}")
+done
 
 rm -f "${DLL}"
 
@@ -269,8 +273,17 @@ set +e
     /export:_strtoi64=ucrtbase._strtoi64 /export:_strtoui64=ucrtbase._strtoui64 \
     /export:iswspace=ucrtbase.iswspace /export:towlower=ucrtbase.towlower /export:towupper=ucrtbase.towupper \
     /export:wcscpy_s=ucrtbase.wcscpy_s /export:strcat_s=ucrtbase.strcat_s \
+    /export:sin=ucrtbase.sin /export:cos=ucrtbase.cos /export:atan2=ucrtbase.atan2 \
+    /export:exp=ucrtbase.exp /export:log=ucrtbase.log /export:fabs=ucrtbase.fabs /export:floor=ucrtbase.floor \
+    /export:fmod=ucrtbase.fmod /export:modf=ucrtbase.modf /export:frexp=ucrtbase.frexp /export:ldexp=ucrtbase.ldexp \
+    /export:_initterm_e=ucrtbase._initterm_e /export:_exit=ucrtbase._exit /export:_set_app_type=ucrtbase._set_app_type \
+    /export:_controlfp=ucrtbase._controlfp /export:_controlfp_s=ucrtbase._controlfp_s \
+    /export:_statusfp=ucrtbase._statusfp /export:_clearfp=ucrtbase._clearfp \
+    /export:_isnan=ucrtbase._isnan /export:_finite=ucrtbase._finite /export:_msize=ucrtbase._msize \
+    /export:sprintf /export:_snprintf /export:swprintf /export:_itoa /export:_ltoa /export:_ultoa /export:_itow \
+    /export:_atoi64 /export:time /export:_strtime /export:_strdate /export:_get_errno \
     /out:"${DLL}" \
-    "${OBJ}" 2>&1 | grep -v "align specified without /driver"
+    "${OBJS[@]}" 2>&1 | grep -v "align specified without /driver"
 LINK_RC=${PIPESTATUS[0]}
 set -e
 if [[ ${LINK_RC} -ne 0 ]]; then

@@ -63,7 +63,10 @@ struct OpenFileDescription
     // FAT32 holder), 0 for every other backing. Fixed at allocation: a
     // description never changes backing or volume.
     u32 fat32_volume_tag;
-    u32 _fat32_pad;
+    // How many of the `refcount` references belong to epoll interest lists
+    // (LinuxFdWatchAcquire). They keep the object usable for a poll in
+    // progress but do not keep the description open: see OfdReleaseAndReap.
+    u32 watch_refs;
     // RamVol node this description keeps alive (one RamVolNodeAcquireById
     // reference, owned by the slot), 0 for every other backing. Set right
     // after allocation, dropped by the release funnel.
@@ -106,6 +109,7 @@ inline u16 OfdAllocLocked(OpenFileDescription* pool, u32 cap, u64 offset, u32 st
             pool[i].vfs_generation = vfs_generation;
             pool[i].lock_gen = lock_gen;
             pool[i].fat32_volume_tag = fat32_volume_tag;
+            pool[i].watch_refs = 0;
             pool[i].ram_node_ref = 0;
             return static_cast<u16>(i + 1);
         }
@@ -130,10 +134,14 @@ inline bool OfdRetainLocked(OpenFileDescription* pool, u32 cap, u16 ofd)
 /// FAT32 tag (0 when it was not the last reference or not a FAT32 file) and
 /// optionally outputs its `lock_gen` incarnation id for flock(2) release and
 /// the RamVol node reference it held, which the caller must now release (after
-/// dropping the pool lock). Caller holds the pool lock.
+/// dropping the pool lock). If references remain and all of them belong to
+/// epoll interest lists, `out_unwatch` gets the lock_gen: the description is
+/// closed as far as programs can tell. Caller holds the pool lock.
 inline u32 OfdReleaseLockedWithLockKey(OpenFileDescription* pool, u32 cap, u16 ofd, u64* out_lock_gen,
-                                       u64* out_ram_node)
+                                       u64* out_ram_node, u64* out_unwatch = nullptr)
 {
+    if (out_unwatch != nullptr)
+        *out_unwatch = 0;
     if (out_lock_gen != nullptr)
         *out_lock_gen = 0;
     if (out_ram_node != nullptr)
@@ -149,7 +157,11 @@ inline u32 OfdReleaseLockedWithLockKey(OpenFileDescription* pool, u32 cap, u16 o
         return 0;
     }
     if (--d.refcount != 0)
+    {
+        if (out_unwatch != nullptr && d.refcount == d.watch_refs)
+            *out_unwatch = d.lock_gen;
         return 0;
+    }
     const u32 tag = d.fat32_volume_tag;
     if (out_lock_gen != nullptr)
         *out_lock_gen = d.lock_gen;
@@ -163,6 +175,7 @@ inline u32 OfdReleaseLockedWithLockKey(OpenFileDescription* pool, u32 cap, u16 o
     d.vfs_generation = 0;
     d.lock_gen = 0;
     d.fat32_volume_tag = 0;
+    d.watch_refs = 0;
     d.ram_node_ref = 0;
     return tag;
 }
@@ -185,29 +198,47 @@ inline bool OfdReferencesFat32IdentityLocked(const OpenFileDescription* pool, u3
 }
 
 using OfdFinalReleaseFn = void (*)(u64 lock_key);
+using OfdUnwatchFn = void (*)(u64 lock_key);
 
 /// Release funnel: drop one reference under `lock`; if it was the last one,
 /// invoke `on_final_release(lock_gen)` (for advisory flock release), reap any
-/// FAT32 volume and release any RamVol node after dropping `lock`. Caller holds
-/// no spinlock.
-inline void OfdReleaseAndReap(OpenFileDescription* pool, u32 cap, sync::SpinLock& lock, u16 ofd,
-                              OfdFinalReleaseFn on_final_release = nullptr)
+/// FAT32 volume and release any RamVol node after dropping `lock`. If only
+/// epoll interest lists still hold the description, invoke `on_unwatch(lock_gen)`,
+/// which must take it out of them (epoll(7): closing the last descriptor does).
+/// A list never hands out a reference that a program can keep, so from then on
+/// the count only falls; a poll in progress may repeat the call, which then
+/// finds nothing. Returns true if the last reference went; `out_status_flags`
+/// then gets the O_* flags the description had. Caller holds no spinlock.
+inline bool OfdReleaseAndReap(OpenFileDescription* pool, u32 cap, sync::SpinLock& lock, u16 ofd,
+                              OfdFinalReleaseFn on_final_release = nullptr, OfdUnwatchFn on_unwatch = nullptr,
+                              u32* out_status_flags = nullptr)
 {
-    if (ofd == 0)
-        return;
+    if (ofd == 0 || ofd > cap)
+        return false;
+    bool last = false;
+    u32 status_flags = 0;
     u32 fat32_tag = 0;
     u64 lock_gen = 0;
     u64 ram_node = 0;
+    u64 unwatch = 0;
     {
         sync::SpinLockGuard guard(lock);
-        fat32_tag = OfdReleaseLockedWithLockKey(pool, cap, ofd, &lock_gen, &ram_node);
+        const bool live = pool[ofd - 1].refcount != 0;
+        status_flags = pool[ofd - 1].status_flags;
+        fat32_tag = OfdReleaseLockedWithLockKey(pool, cap, ofd, &lock_gen, &ram_node, &unwatch);
+        last = live && pool[ofd - 1].refcount == 0;
     }
+    if (unwatch != 0 && on_unwatch != nullptr)
+        on_unwatch(unwatch);
     if (lock_gen != 0 && on_final_release != nullptr)
         on_final_release(lock_gen);
     if (fat32_tag != 0)
         fs::fat32::Fat32ReapUnreferenced(fs::fat32::Fat32Volume(fat32_tag - 1U));
     if (ram_node != 0)
         fs::RamVolNodeRelease(ram_node);
+    if (last && out_status_flags != nullptr)
+        *out_status_flags = status_flags;
+    return last;
 }
 
 } // namespace duetos::core::linux_ofd

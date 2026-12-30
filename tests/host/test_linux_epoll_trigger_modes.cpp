@@ -227,10 +227,10 @@ void TestOtherKinds()
     u64 one = 1;
     EXPECT_EQ(Ctl(kAdd, efd, kIn | kEdge), 0);
     EXPECT_EQ(Poll(), 0);
-    EXPECT_EQ(li::EventfdWrite(efd_idx, User(&one), 8), 8);
+    EXPECT_EQ(li::EventfdWrite(efd_idx, User(&one), 8, true), 8);
     EXPECT_EQ(Poll(), 1);
     EXPECT_EQ(Poll(), 0);
-    EXPECT_EQ(li::EventfdWrite(efd_idx, User(&one), 8), 8);
+    EXPECT_EQ(li::EventfdWrite(efd_idx, User(&one), 8, true), 8);
     EXPECT_EQ(Poll(), 1);
     EXPECT_EQ(Poll(), 0);
     // timerfd: every expiry is an event.

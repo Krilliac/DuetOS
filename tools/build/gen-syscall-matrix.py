@@ -183,7 +183,10 @@ def parse_linux_dispatch_arms(dispatcher_cpp: Path):
         label_numbers.setdefault(int(m.group(2)), []).append(m.group(1))
 
     arm_exprs = {}
-    cases = list(re.finditer(r"\bcase\s+(kSys\w+)\s*:", text))
+    # Other switches over kSys labels (which calls restart after a signal) sit
+    # before the dispatcher and return no syscall result.
+    entry = text.index("void LinuxSyscallDispatch(")
+    cases = [m for m in re.finditer(r"\bcase\s+(kSys\w+)\s*:", text) if m.start() > entry]
     pending = []
     for idx, m in enumerate(cases):
         pending.append(m.group(1))

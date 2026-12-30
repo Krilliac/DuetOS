@@ -4,8 +4,8 @@
  * One place that wires the storage stack into the shutdown registry, so
  * a reviewer sees the whole pre-reset sequence at once:
  *
- *   Filesystem     session-restore (SESSION.CFG), quota-save (QUOTA.DAT),
- *                  klog-persist (KERNEL.LOG)
+ *   Filesystem     session-restore (SESSION.CFG), registry-save (REGISTRY.HIV),
+ *                  quota-save (QUOTA.DAT), klog-persist (KERNEL.LOG)
  *   BlockFlush     block-flush: BlockDeviceFlush on every live whole device
  *                  (virtio-blk, NVMe, AHCI, USB MSC, RAID, ...)
  *   ControllerOff  fat32-clean (mark FAT32 volumes clean and freeze them),
@@ -35,6 +35,7 @@
 #include "log/klog_persist.h"
 #include "power/suspend.h"
 #include "sched/sched.h"
+#include "subsystems/win32/registry.h"
 
 namespace duetos::power
 {
@@ -45,6 +46,13 @@ namespace
 void SessionRestoreHook(ShutdownKind /*kind*/)
 {
     core::SessionRestoreSave();
+}
+
+void RegistrySaveHook(ShutdownKind /*kind*/)
+{
+    // Changes are otherwise saved some seconds later by the lazy writer.
+    if (subsystems::win32::registry::RegistryHiveSave() == subsystems::win32::registry::HiveSaveResult::Failed)
+        KLOG_WARN("power/shutdown", "registry not saved");
 }
 
 void QuotaSaveHook(ShutdownKind /*kind*/)
@@ -171,6 +179,7 @@ void PowerShutdownInit()
     // Order within a phase is registration order: the session file is
     // written before the klog flush, so its log lines persist too.
     PowerShutdownRegister("session-restore", ShutdownPhase::Filesystem, &SessionRestoreHook);
+    PowerShutdownRegister("registry-save", ShutdownPhase::Filesystem, &RegistrySaveHook);
     PowerShutdownRegister("quota-save", ShutdownPhase::Filesystem, &QuotaSaveHook);
     PowerShutdownRegister("klog-persist", ShutdownPhase::Filesystem, &KlogPersistHook);
     PowerShutdownRegister("block-flush", ShutdownPhase::BlockFlush, &BlockFlushAllHook);

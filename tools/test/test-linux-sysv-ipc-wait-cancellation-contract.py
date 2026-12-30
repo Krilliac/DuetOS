@@ -154,32 +154,17 @@ class LinuxSysvIpcWaitCancellationContract(unittest.TestCase):
 
     def test_saturation_is_the_only_one_tick_polling_fallback(self) -> None:
         message_wait = function_body(MSG_SOURCE, r"bool\s+WaitForSequenceChangeCancellable")
-        self.assertIn("observed_sequence == ~u64{0}", message_wait)
-        self.assertIn("WaitQueueBlockIfSequenceUnchangedTimeoutCancellable", message_wait)
-        self.assertIn("observed_sequence, 1", message_wait)
-        self.assertIn("WaitQueueBlockIfSequenceUnchangedCancellable", message_wait)
+        self.assertIn("LinuxWaitOnObject", message_wait)
         reject_legacy_blocking(message_wait)
 
         deadline_wait = function_body(MSG_SOURCE, r"i64\s+WaitWithDeadline")
-        self.assertIn("observed_sequence == ~u64{0} && wait_ticks > 1", deadline_wait)
-        self.assertIn("wait_ticks = 1", deadline_wait)
-        self.assertIn("now >= deadline_ticks ? 0 : deadline_ticks - now", deadline_wait)
-        self.assertIn("WaitQueueBlockIfSequenceUnchangedTimeoutCancellable", deadline_wait)
-        self.assertLess(
-            deadline_wait.find("WaitQueueBlockIfSequenceUnchangedTimeoutCancellable"),
-            deadline_wait.find("return kETimedOut"),
-        )
+        self.assertIn("LinuxWaitOnObject", deadline_wait)
+        self.assertLess(deadline_wait.find("LinuxWaitResult::Deadline"), deadline_wait.find("return kETimedOut"))
         reject_legacy_blocking(deadline_wait)
 
         sem_wait = function_body(SEM_SOURCE, r"i64\s+SemWaitCancellable")
-        self.assertIn("observed_sequence == ~u64{0} && wait_ticks > 1", sem_wait)
-        self.assertIn("wait_ticks = 1", sem_wait)
-        self.assertIn("WaitQueueBlockIfSequenceUnchangedCancellable", sem_wait)
-        self.assertIn("WaitQueueBlockIfSequenceUnchangedTimeoutCancellable", sem_wait)
-        self.assertLess(
-            sem_wait.find("WaitQueueBlockIfSequenceUnchangedTimeoutCancellable"),
-            sem_wait.find("return kEAGAIN"),
-        )
+        self.assertIn("LinuxWaitOnObject", sem_wait)
+        self.assertLess(sem_wait.find("LinuxWaitResult::Deadline"), sem_wait.find("return kEAGAIN"))
         reject_legacy_blocking(sem_wait)
 
     def test_sysv_message_waiters_drop_lock_and_detect_removal_aba(self) -> None:
@@ -257,9 +242,7 @@ class LinuxSysvIpcWaitCancellationContract(unittest.TestCase):
             reject_legacy_blocking(body)
 
         deadline_wait = function_body(MSG_SOURCE, r"i64\s+WaitWithDeadline")
-        self.assertIn("WaitQueueBlockResult::Cancelled", deadline_wait)
         self.assertIn("return kEINTR", deadline_wait)
-        self.assertIn("WaitQueueBlockResult::TimedOut", deadline_wait)
         self.assertIn("return kETimedOut", deadline_wait)
 
     def test_posix_queue_retirement_publishes_before_waking(self) -> None:
@@ -289,9 +272,7 @@ class LinuxSysvIpcWaitCancellationContract(unittest.TestCase):
         reject_legacy_blocking(body)
 
         wait = function_body(SEM_SOURCE, r"i64\s+SemWaitCancellable")
-        self.assertIn("WaitQueueBlockResult::Cancelled", wait)
         self.assertIn("return kEINTR", wait)
-        self.assertIn("WaitQueueBlockResult::TimedOut", wait)
         self.assertIn("return kEAGAIN", wait)
 
         validation = function_body(SEM_SOURCE, r"i64\s+SemValidateIngress")

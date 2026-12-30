@@ -250,8 +250,84 @@ void TestStreamsOfOneOwner()
 
 } // namespace
 
+bool RingIsSilent(const i16* ring, u32 frames)
+{
+    for (u32 i = 0; i < frames * kChannels; ++i)
+        if (ring[i] != 0)
+            return false;
+    return true;
+}
+
+// A short sound is heard once: after one turn of the ring nothing of it is left.
+void TestPlayedFramesBecomeSilence()
+{
+    AudioCursorTable table{};
+    CursorTableInit(&table);
+    static i16 ring[kBufferFrames * kChannels] = {};
+    static i16 sound[480 * kChannels];
+    for (i16& s : sound)
+        s = 1000;
+    const u32 id = CursorTableAcquire(&table);
+    EXPECT_EQ(CursorTableWritePcm(&table, ring, id, sound, 480, 0), 480u);
+    EXPECT_EQ(CursorTableRetirePlayed(&table, ring, 0), 0u);
+    // Not one frame goes before it was played.
+    const u32 end = kDefaultLeadFrames + 480u;
+    EXPECT_EQ(CursorTableRetirePlayed(&table, ring, (end - 1u) * kBytesPerFrame), 0u);
+    EXPECT_EQ(ring[(end - 1u) * kChannels], 1000);
+    EXPECT_EQ(ring[(end - 2u) * kChannels], 0);
+    u32 idle = 0;
+    for (u32 pos = end; pos < kBufferFrames; pos += 512u)
+        idle = CursorTableRetirePlayed(&table, ring, pos * kBytesPerFrame);
+    EXPECT_TRUE(RingIsSilent(ring, kBufferFrames));
+    EXPECT_TRUE(idle > 0u);
+    // The idle count goes on over many turns, and a new sound ends it.
+    for (u32 turn = 0; turn < 40u * 8u; ++turn)
+        idle = CursorTableRetirePlayed(&table, ring, (turn % 8u) * (kBufferFrames / 8u) * kBytesPerFrame);
+    EXPECT_TRUE(idle >= kIdleStopFrames);
+    const u32 now = 7u * (kBufferFrames / 8u) * kBytesPerFrame;
+    EXPECT_EQ(CursorTableWritePcm(&table, ring, id, sound, 480, now), 480u);
+    EXPECT_EQ(CursorTableRetirePlayed(&table, ring, now), 0u);
+}
+
+// A producer that keeps the ring full loses nothing to the service: what the DMA
+// engine reads is what was written, across the end of the ring and with a second
+// producer that comes and goes.
+void TestServiceKeepsQueuedFrames()
+{
+    AudioCursorTable table{};
+    CursorTableInit(&table, kTestRingFrames, kTestLeadFrames);
+    i16 ring[kTestRingFrames * kChannels] = {};
+    const u32 a = CursorTableAcquire(&table);
+    i16 next = 1;
+    u64 pos = 0;
+    i16 heard = 0;
+    for (u32 round = 0; round < 200u; ++round)
+    {
+        const u32 lpib = static_cast<u32>(pos % kTestRingFrames) * kBytesPerFrame;
+        for (;;)
+        {
+            const i16 frame[kChannels] = {next, next};
+            if (CursorTableWritePcm(&table, ring, a, frame, 1, lpib) == 0u)
+                break;
+            ++next;
+        }
+        if (round % 3u != 0u)
+            (void)CursorTableRetirePlayed(&table, ring, lpib);
+        for (u32 f = 0; f < 5u + round % 30u; ++f, ++pos)
+        {
+            const i16 s = ring[(pos % kTestRingFrames) * kChannels];
+            if (pos < kTestLeadFrames)
+                EXPECT_EQ(s, 0);
+            else
+                EXPECT_EQ(s, ++heard);
+        }
+    }
+}
+
 int main()
 {
+    TestPlayedFramesBecomeSilence();
+    TestServiceKeepsQueuedFrames();
     TestMultiProducerConcurrentAndSequentialMix();
     TestMultiProducerWrapAroundAndStaleHorizonClear();
     TestLpibCatchUpAndUnderrunReset();

@@ -78,6 +78,15 @@ void __cdecl mainCRTStartup(void)
             SmokeOut("\r\n");
         }
 
+        /* The built-in value is "DuetOS": UTF-16 for W, one byte a letter for A. */
+        char abuf[32] = {0};
+        DWORD asz = sizeof(abuf);
+        const LONG qa = RegQueryValueExA(hk, "ProductName", NULL, NULL, (BYTE*)abuf, &asz);
+        SmokeExpect(q == ERROR_SUCCESS && vsz == 14 && vbuf[0] == L'D' && vbuf[5] == L'S' && vbuf[6] == 0 &&
+                        qa == ERROR_SUCCESS && asz == 7 && abuf[0] == 'D' && abuf[5] == 'S' && abuf[6] == 0,
+                    "[registry_smoke] ProductName as UTF-16 and as bytes = PASS\r\n",
+                    "[registry_smoke] ProductName as UTF-16 and as bytes = FAIL\r\n");
+
         /* RegQueryInfoKeyW. */
         DWORD num_subkeys = 0, max_subkey_len = 0, num_values = 0, max_value_name_len = 0;
         LONG i = RegQueryInfoKeyW(hk, NULL, NULL, NULL, &num_subkeys, &max_subkey_len, NULL, &num_values,

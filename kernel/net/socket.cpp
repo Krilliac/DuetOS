@@ -59,9 +59,9 @@ u64 g_socket_generation_seq = 0;
 // SocketRecvDgram on CPU 0 was still copying out of it.
 //
 // Never held across a scheduling point (see spinlock.h's scope
-// limits): a path that must wait drops the lock, blocks on the
-// socket's wait queue with a bounded timeout, then re-acquires and
-// re-tests its condition.
+// limits): a path that must wait drops the lock, blocks through a
+// sequence-checked cancellable wait, then re-acquires and re-tests its
+// condition.
 //
 // Tagged with `kLockClassNetSocket` for lockdep — never held across TCP,
 // pipe, or allocation calls. The only lock nested inside it is the
@@ -93,6 +93,33 @@ void NotifySocketPollWake()
         if (fn != nullptr)
             fn();
     }
+}
+
+// accept() sleeps here: a listener has up to three sources of connections
+// (loopback, IPv4 and IPv6 TCB) and a task can sleep on one queue only. Each
+// of them queues the connection first and calls NotifySocketPollWake after, so
+// with `observed` read before the check that found nothing, a connection that
+// came later has moved the sequence (no sleep) or finds the task on the queue.
+// A kill gives Cancelled, also for a task that was not asleep yet. `ticks` is a
+// second look for a listener that went away without a notification.
+sched::WaitQueueBlockResult ParkForSocketActivity(u64 observed, u64 ticks)
+{
+    return sched::WaitQueueBlockIfSequenceUnchangedTimeoutCancellable(&g_sock_poll_wq, &g_sock_poll_seq, observed,
+                                                                      ticks);
+}
+
+// Caller holds g_sock_lock. The sequence moves before the wake, so a datagram
+// receive that found nothing under the same lock never sleeps through it.
+void WakeSocketReadersLocked(Socket& s)
+{
+    __atomic_fetch_add(&s.read_seq, 1, __ATOMIC_RELEASE);
+    sched::WaitQueueWakeAll(&s.read_wq);
+}
+
+void WakeOneSocketReaderLocked(Socket& s)
+{
+    __atomic_fetch_add(&s.read_seq, 1, __ATOMIC_RELEASE);
+    sched::WaitQueueWakeOne(&s.read_wq);
 }
 
 void NotifySocketClose(u32 idx, u64 generation)
@@ -283,7 +310,7 @@ bool PushIpDgramLocked(Socket& target, Ipv4Address src_ip, const Ipv6Address& sr
     d.len = to_copy;
     for (u32 i = 0; i < to_copy; ++i)
         d.payload[i] = payload[i];
-    sched::WaitQueueWakeOne(&target.read_wq);
+    WakeOneSocketReaderLocked(target);
     return true;
 }
 
@@ -528,6 +555,9 @@ struct SocketSnapshot
     u32 udp_count = 0;
 };
 
+// Longest sleep of a socket wait before it looks again without a wake.
+constexpr u64 kSocketParkTicks = 100;
+
 // Deadline for one blocking socket wait, armed on its first would-block so a
 // call that completes at once never reads the clock. 0 ticks = wait forever.
 struct SocketDeadline
@@ -749,8 +779,7 @@ bool ReconcileRetiredStreamTcb(SocketOperationPin& pin)
         current.listening = false;
         if (was_connected)
             current.shutdown_flags |= 0x3;
-        sched::WaitQueueWakeAll(&current.read_wq);
-        sched::WaitQueueWakeAll(&current.accept_wq);
+        WakeSocketReadersLocked(current);
         reconciled = true;
     }
     sync::SpinLockRelease(g_sock_lock, flags);
@@ -771,8 +800,7 @@ bool TakeSocketTeardownLocked(Socket& s, SocketTeardown& out)
         return false;
     KASSERT(s.loopback_pipe_recv_ops == 0 && s.loopback_pipe_send_ops == 0, "net/socket",
             "tearing down socket with active loopback pipe ops");
-    sched::WaitQueueWakeAll(&s.read_wq);
-    sched::WaitQueueWakeAll(&s.accept_wq);
+    WakeSocketReadersLocked(s);
     out.idx = static_cast<u32>(&s - &g_pool[0]);
     out.generation = s.generation;
     out.tcb = s.tcb;
@@ -960,8 +988,6 @@ void PublishSocketLocked(Socket& s, u16 domain, u16 type, SocketDgram* rx)
     s.send_timeout_ticks = 0;
     s.read_wq.head = nullptr;
     s.read_wq.tail = nullptr;
-    s.accept_wq.head = nullptr;
-    s.accept_wq.tail = nullptr;
     // Publish last. The lock is the real synchronization boundary, but
     // keeping the liveness bit last also makes accidental lockless probes
     // fail closed instead of observing a partially initialized socket.
@@ -1213,8 +1239,7 @@ bool SocketReleaseOwned(u32 idx, u64 pid)
     {
         s.closing = true;
         became_closing = true;
-        sched::WaitQueueWakeAll(&s.read_wq);
-        sched::WaitQueueWakeAll(&s.accept_wq);
+        WakeSocketReadersLocked(s);
     }
     const u64 generation = s.generation;
     SocketTeardown td;
@@ -1265,8 +1290,7 @@ void SocketReleaseByOwner(u64 pid)
             {
                 s.closing = true;
                 became_closing = true;
-                sched::WaitQueueWakeAll(&s.read_wq);
-                sched::WaitQueueWakeAll(&s.accept_wq);
+                WakeSocketReadersLocked(s);
             }
         }
         const u64 generation = s.generation;
@@ -1308,8 +1332,7 @@ void SocketRelease(u32 idx)
     {
         s.closing = true;
         became_closing = true;
-        sched::WaitQueueWakeAll(&s.read_wq);
-        sched::WaitQueueWakeAll(&s.accept_wq);
+        WakeSocketReadersLocked(s);
     }
     const u64 generation = s.generation;
     SocketTeardown td;
@@ -1777,7 +1800,6 @@ bool SocketConnect(u32 idx, Ipv4Address peer_ip, u16 peer_port, u64 timeout_tick
         as.loopback_pipe_recv_idx = c2s_pipe;
         g_pool[listener_idx].loopback_pending_accept_idx = accepted_idx;
         ++g_pool[listener_idx].poll_arrivals;
-        sched::WaitQueueWakeAll(&g_pool[listener_idx].accept_wq);
         ++g_stats.connects;
         sync::SpinLockRelease(g_sock_lock, flags);
         NotifySocketPollWake();
@@ -1996,68 +2018,19 @@ i32 SocketAccept(u32 listener_idx, Ipv4Address* out_peer_ip, u16* out_peer_port)
         if (accepted != -11)
             return accepted;
 
-        // Nothing ready. Block on the TCB's accept wait queue (or on
-        // SocketPollWaitQueue for a dual-stack listener with both halves live,
-        // woken after g_tcb_lock release via tcp::SetAcceptWakeCallback) with
-        // a short timeout as a backstop for loopback wakers.
-        auto flags = sync::SpinLockAcquire(g_sock_lock);
-        Socket& l = g_pool[listener_idx];
-        if (!l.in_use || l.closing || l.type != kSocketTypeStream || !l.listening)
+        // Nothing ready.
         {
-            sync::SpinLockRelease(g_sock_lock, flags);
-            return -1;
-        }
-        const bool dual_wire = (l.tcb != tcp::kInvalidTcbId && l.tcb6 != tcp::kInvalidTcbId);
-        const tcp::TcbId listener_tcb = (l.tcb != tcp::kInvalidTcbId) ? l.tcb : l.tcb6;
-        const bool local_only =
-            (l.family == kSocketDomainUnix || l.family == kSocketDomainInet6 || l.local_ip.octets[0] == 127);
-        if (listener_tcb == tcp::kInvalidTcbId)
-        {
-            if (!local_only)
-            {
-                sync::SpinLockRelease(g_sock_lock, flags);
+            sync::SpinLockGuard guard(g_sock_lock);
+            const Socket& l = g_pool[listener_idx];
+            if (!l.in_use || l.closing || l.type != kSocketTypeStream || !l.listening)
                 return -1;
-            }
-            const bool park = (l.loopback_pending_accept_idx == -1);
-            sync::SpinLockRelease(g_sock_lock, flags);
-            if (park)
-                sched::WaitQueueBlockTimeout(&l.accept_wq, /*ticks=*/5);
-            continue;
+            const bool local_only =
+                (l.family == kSocketDomainUnix || l.family == kSocketDomainInet6 || l.local_ip.octets[0] == 127);
+            if (l.tcb == tcp::kInvalidTcbId && l.tcb6 == tcp::kInvalidTcbId && !local_only)
+                return -1;
         }
-        sync::SpinLockRelease(g_sock_lock, flags);
-        if (dual_wire)
-        {
-            flags = sync::SpinLockAcquire(g_sock_lock);
-            const bool park = g_pool[listener_idx].in_use && g_pool[listener_idx].loopback_pending_accept_idx == -1 &&
-                              SocketPollSequence() == poll_seq;
-            sync::SpinLockRelease(g_sock_lock, flags);
-            if (park)
-                sched::WaitQueueBlockTimeout(SocketPollWaitQueue(), /*ticks=*/5);
-            continue;
-        }
-        sched::WaitQueue* wq = tcp::AcceptWaitQueue(listener_tcb);
-        if (wq != nullptr)
-        {
-            // Re-check under the pool lock so we don't lose a wake that
-            // arrived between the AcceptNonblocking check and now. The
-            // park itself runs after the lock is dropped — a spinlock
-            // must not be held across a scheduling point — so the
-            // timeout, not the lock, is what bounds the residual race.
-            flags = sync::SpinLockAcquire(g_sock_lock);
-            const bool park = g_pool[listener_idx].in_use && g_pool[listener_idx].loopback_pending_accept_idx == -1;
-            sync::SpinLockRelease(g_sock_lock, flags);
-            if (park)
-            {
-                // WaitQueueBlockTimeout acquires g_sched_lock (IRQ-save) and
-                // restores this task's own saved RFLAGS on resume — no raw
-                // Cli/Sti that would clobber an int 0x80 caller's IF state.
-                sched::WaitQueueBlockTimeout(wq, /*ticks=*/5);
-            }
-        }
-        else
-        {
-            sched::SchedSleepTicks(5);
-        }
+        if (ParkForSocketActivity(poll_seq, kSocketParkTicks) == sched::WaitQueueBlockResult::Cancelled)
+            return -4; // -EINTR
     }
 }
 
@@ -2235,13 +2208,18 @@ i64 SocketRecvDgramEx(u32 idx, u8* out, u32 cap, u32* out_len, Ipv4Address* out_
             sync::SpinLockRelease(g_sock_lock, flags);
             return -11; // -EAGAIN
         }
-        if (wait.Expired())
+        u64 park = kSocketParkTicks;
+        if (wait.Expired(&park))
         {
             sync::SpinLockRelease(g_sock_lock, flags);
             return -110; // -ETIMEDOUT
         }
+        // Read under the lock of the check above: see WakeSocketReadersLocked.
+        const u64 observed = __atomic_load_n(&s.read_seq, __ATOMIC_RELAXED);
         sync::SpinLockRelease(g_sock_lock, flags);
-        sched::WaitQueueBlockTimeout(&s.read_wq, /*ticks=*/5);
+        if (sched::WaitQueueBlockIfSequenceUnchangedTimeoutCancellable(&s.read_wq, &s.read_seq, observed, park) ==
+            sched::WaitQueueBlockResult::Cancelled)
+            return -4; // -EINTR
         flags = sync::SpinLockAcquire(g_sock_lock);
     }
     if (!s.in_use || s.closing || s.type != kSocketTypeDgram || s.udp_rx == nullptr)
@@ -2336,7 +2314,11 @@ i64 SocketSendStream(u32 idx, const u8* data, u32 len)
                     wrote = -110;
                     break;
                 }
-                sched::SchedSleepTicks(1);
+                if (ParkForSocketActivity(SocketPollSequence(), 1) == sched::WaitQueueBlockResult::Cancelled)
+                {
+                    wrote = -4; // -EINTR
+                    break;
+                }
                 if (!SocketAlive(idx))
                 {
                     wrote = -32;
@@ -2449,7 +2431,11 @@ i64 SocketRecvStream(u32 idx, u8* out, u32 cap)
                     got = -110;
                     break;
                 }
-                sched::SchedSleepTicks(1);
+                if (ParkForSocketActivity(SocketPollSequence(), 1) == sched::WaitQueueBlockResult::Cancelled)
+                {
+                    got = -4; // -EINTR
+                    break;
+                }
                 if (!SocketAlive(idx) || SocketReadShutdown(idx))
                 {
                     got = 0;
@@ -2619,7 +2605,7 @@ bool SocketShutdown(u32 idx, u32 how)
                 }
             }
         }
-        sched::WaitQueueWakeAll(&s.read_wq);
+        WakeSocketReadersLocked(s);
     }
     if (drop_recv_pipe >= 0)
         ::duetos::ipc::PipeReleaseRead(static_cast<u32>(drop_recv_pipe));
@@ -3250,7 +3236,6 @@ bool SocketConnectUnix(u32 idx, const char* path, u32 path_len)
         as.unix_path[i] = ls.unix_path[i];
     ls.loopback_pending_accept_idx = accepted_idx;
     ++ls.poll_arrivals;
-    sched::WaitQueueWakeAll(&ls.accept_wq);
     ++g_stats.connects;
     sync::SpinLockRelease(g_sock_lock, flags);
     NotifySocketPollWake();
@@ -3331,7 +3316,7 @@ i64 SocketSendUnixDgram(u32 idx, const char* dst_path, u32 dst_path_len, const u
         for (u32 i = 0; i < to_copy; ++i)
             d.payload[i] = data[i];
         ++g_stats.dgram_tx;
-        sched::WaitQueueWakeOne(&target.read_wq);
+        WakeOneSocketReaderLocked(target);
         delivered = true;
     }
     if (delivered)
@@ -3835,7 +3820,6 @@ bool SocketConnectV6(u32 idx, const Ipv6Address& peer_ip6, u16 peer_port)
 
         g_pool[listener_idx].loopback_pending_accept_idx = accepted_idx;
         ++g_pool[listener_idx].poll_arrivals;
-        sched::WaitQueueWakeAll(&g_pool[listener_idx].accept_wq);
         ++g_stats.connects;
         sync::SpinLockRelease(g_sock_lock, flags);
         NotifySocketPollWake();
@@ -4094,13 +4078,18 @@ i64 SocketRecvDgramExV6(u32 idx, u8* out, u32 cap, u32* out_len, Ipv6Address* ou
             sync::SpinLockRelease(g_sock_lock, flags);
             return -11; // -EAGAIN
         }
-        if (wait.Expired())
+        u64 park = kSocketParkTicks;
+        if (wait.Expired(&park))
         {
             sync::SpinLockRelease(g_sock_lock, flags);
             return -110; // -ETIMEDOUT
         }
+        // Read under the lock of the check above: see WakeSocketReadersLocked.
+        const u64 observed = __atomic_load_n(&s.read_seq, __ATOMIC_RELAXED);
         sync::SpinLockRelease(g_sock_lock, flags);
-        sched::WaitQueueBlockTimeout(&s.read_wq, /*ticks=*/5);
+        if (sched::WaitQueueBlockIfSequenceUnchangedTimeoutCancellable(&s.read_wq, &s.read_seq, observed, park) ==
+            sched::WaitQueueBlockResult::Cancelled)
+            return -4; // -EINTR
         flags = sync::SpinLockAcquire(g_sock_lock);
     }
     if (!s.in_use || s.closing || s.type != kSocketTypeDgram || s.udp_rx == nullptr)

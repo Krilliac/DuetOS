@@ -96,7 +96,7 @@ struct HiveSnapshot {
     u32    size;             // payload bytes
     char   path[128];        // sub-key path
     char   name[64];         // value name
-    u8     data[256];        // payload
+    u8     data[768];        // payload
 };
 ```
 
@@ -193,7 +193,7 @@ store at all the registry is volatile: load logs one WARN and
 `RegFlushKey` fails.
 
 Each file is a 16-byte header
-(magic `DHIV`, u32 version 1, u32 payload length, u32 CRC-32 of the
+(magic `DHIV`, u32 version 2, u32 payload length, u32 CRC-32 of the
 payload, little-endian) followed by the payload, so a torn or corrupt
 file is detected instead of applied. Headerless files from earlier
 builds fail the check. The payload is **line-oriented ASCII**, still
@@ -234,17 +234,54 @@ save rewrites the file from the live registry, so those are dropped.
 Load replaces the whole mutable state: it clears the sidecar and the
 app-created keys (bumping slot generations) before applying the file.
 
+## Text Encoding
+
+`REG_SZ`, `REG_EXPAND_SZ` and `REG_MULTI_SZ` data is UTF-8 in the store; the
+kernel does not look at it. The DLLs convert at their edge
+(`userland/libs/common/duet_reg_text.h`, shared by advapi32 and ntdll, 32 and
+64 bit): A functions exchange Windows-1252 (`GetACP()` is 1252), W and `Nt*`
+functions UTF-16, and sizes are in the caller's encoding. A lone surrogate is
+stored as its three-byte form, so a W write reads back unchanged; an A reader
+gets `?` for a character that 1252 does not have. The largest-value size that
+`RegQueryInfoKeyW` and `NtQueryKey` report is twice the stored size, an upper
+bound.
+
+Version 1 hives hold text as it was given to the 64-bit DLLs, UTF-16 or single
+bytes, without saying which. The loader has to judge from the bytes, per
+value: it adds up how unlikely the value is as UTF-16 and as Windows-1252 text
+(`LegacyTextIsUtf16` in `registry_hive_text.h`), takes the likelier reading and
+converts it to UTF-8. **This is a judgement, not a proof, and no length is safe
+as such.** On samples in 15 languages most values came out right. Known to go
+wrong: a few Chinese and Japanese words of two characters whose bytes are all
+printable ASCII, and values of up to ten bytes without a terminator or with
+more than one.
+
+So the first save that writes version 2 keeps the version 1 file unchanged as
+`REGISTRY.V1` (or `.V1B` to `.V1D` when that name holds something else; an
+existing file is never overwritten). Without that copy the hive is not saved:
+the registry works from memory, `RegFlushKey` fails and the save is tried again.
+The copy is not read again; it is there to look a value up.
+
 ## Persistence and Crash Safety
 
-`RegistryHiveSave()` runs synchronously from the success leg of every
-value set / delete, key create and key delete, so each mutation reaches
-the disk before the syscall returns. It returns a `HiveSaveResult`
+A value set / delete, key create or key delete changes the live registry
+and calls `RegistryHiveChanged()`. The task `registry-writer`
+(`registry_hive_writer.cpp`) saves the hive two seconds after the first
+unsaved change, at most every five seconds, and tries a failed save again
+after 30 (`RegistryHiveLazyStep` holds these rules). So a program that saves
+100 settings costs one save, not 100. `RegFlushKey` and the shutdown hook
+`registry-save` (shutdown, restart, sleep) save at once. **A power cut or a
+kernel panic can lose the last changes, up to about five seconds of them; the
+hive on the disk stays whole.** A program that crashes or is ended loses
+nothing. Before the task runs (early boot) each change is saved at once.
+
+`RegistryHiveSave()` returns a `HiveSaveResult`
 (`Saved`, `Unchanged`, `NoVolume`, `Blocked`, `Failed`). Mutations
 ignore it (the in-RAM change stands, as on Windows); `NtFlushKey` /
 `RegFlushKey` (op 6, the real export in both advapi32.dll and
 advapi32_32.dll) validate the handle (open key or predefined root),
 then — only for a caller holding `kCapFsWrite`, like every other path
-into the save — re-run the save, which retries one that failed earlier,
+into the save — run the save now, which retries one that failed earlier,
 and return `STATUS_REGISTRY_IO_FAILED` for `NoVolume` (volatile
 registry: nothing durable to flush to), `Blocked` and `Failed`
 (`HiveFlushReportsSuccess` in `registry_hive_store.h`). Without
@@ -367,7 +404,8 @@ issue this syscall.
 - **Hive size cap** — 512 sidecar value slots (128 per spawn tree) and 64
   app-created keys (16 per spawn tree); refusal with
   `STATUS_INSUFFICIENT_RESOURCES` once full.
-- **Path length cap** — 128 chars. Names — 64. Payload — 256 bytes.
+- **Path length cap** — 128 chars. Names — 64. Payload — 768 bytes as
+  stored (text is stored as UTF-8).
 - **Cross-boot durable owner quotas (`cl-sec 6b`).** `k|`, `v|`, and `t|`
   hive records carry an optional trailing durable owner tag (`uh:<hex>` for
   authenticated users, `p:<proc>` / `anon` for unauthenticated callers, or

@@ -286,7 +286,7 @@ void TestPe32MuiCandidatePaths()
     char out[DUET32_MUI_MAX_CANDIDATES][DUET32_MUI_PATH_CAP]{};
 
     // 1. Bare executable name -> 4 root / en-US candidates.
-    unsigned n = Duet32BuildMuiCandidatePaths("winver.exe", out);
+    unsigned n = Duet32BuildMuiCandidatePaths("winver.exe", 0, out);
     EXPECT_EQ(n, 4u);
     EXPECT_EQ(std::string(out[0]), "/disk/0/winver.exe.mui");
     EXPECT_EQ(std::string(out[1]), "/disk/0/en-US/winver.exe.mui");
@@ -294,7 +294,7 @@ void TestPe32MuiCandidatePaths()
     EXPECT_EQ(std::string(out[3]), "/disk/0/en-US/winver.mui");
 
     // 2. Subdirectory under /disk/0 -> dir-local + dir/en-US first, then /disk/0 fallbacks.
-    n = Duet32BuildMuiCandidatePaths("/disk/0/apps/winver.exe", out);
+    n = Duet32BuildMuiCandidatePaths("/disk/0/apps/winver.exe", 0, out);
     EXPECT_EQ(n, 6u);
     EXPECT_EQ(std::string(out[0]), "/disk/0/apps/winver.exe.mui");
     EXPECT_EQ(std::string(out[1]), "/disk/0/apps/en-US/winver.exe.mui");
@@ -304,35 +304,63 @@ void TestPe32MuiCandidatePaths()
     EXPECT_EQ(std::string(out[5]), "/disk/0/en-US/winver.mui");
 
     // 3. Windows X:\ drive prefix with backslashes -> normalized to /disk/0/...
-    n = Duet32BuildMuiCandidatePaths("X:\\Sys32\\calc.exe", out);
+    n = Duet32BuildMuiCandidatePaths("X:\\Sys32\\calc.exe", 0, out);
     EXPECT_EQ(n, 6u);
     EXPECT_EQ(std::string(out[0]), "/disk/0/Sys32/calc.exe.mui");
     EXPECT_EQ(std::string(out[1]), "/disk/0/Sys32/en-US/calc.exe.mui");
     EXPECT_EQ(std::string(out[2]), "/disk/0/calc.exe.mui");
 
     // 4. Quoted full command line with trailing flags + leading whitespace.
-    n = Duet32BuildMuiCandidatePaths("  \"x:\\tools\\my app.exe\" /silent --foo", out);
+    n = Duet32BuildMuiCandidatePaths("  \"x:\\tools\\my app.exe\" /silent --foo", 1, out);
     EXPECT_EQ(n, 6u);
     EXPECT_EQ(std::string(out[0]), "/disk/0/tools/my app.exe.mui");
     EXPECT_EQ(std::string(out[1]), "/disk/0/tools/en-US/my app.exe.mui");
 
-    n = Duet32BuildMuiCandidatePaths("   winver.exe /arg1", out);
+    n = Duet32BuildMuiCandidatePaths("   winver.exe /arg1", 1, out);
     EXPECT_EQ(n, 4u);
     EXPECT_EQ(std::string(out[0]), "/disk/0/winver.exe.mui");
 
+    // R4-I1: the kernel's program path has no quotes; a blank in it is part of it.
+    n = Duet32BuildMuiCandidatePaths("X:\\Program Files\\app\\my run.exe", 0, out);
+    EXPECT_EQ(n, 6u);
+    EXPECT_EQ(std::string(out[0]), "/disk/0/Program Files/app/my run.exe.mui");
+    EXPECT_EQ(std::string(out[1]), "/disk/0/Program Files/app/en-US/my run.exe.mui");
+    EXPECT_EQ(std::string(out[2]), "/disk/0/my run.exe.mui");
+    n = Duet32BuildMuiCandidatePaths("  X:\\Program Files\\run.exe", 1, out); // a command line is cut there
+    EXPECT_EQ(std::string(n ? out[0] : ""), "/disk/0/Program.mui");
+    // R4-N4: a program on another disk, in a folder or in the root of the disk.
+    n = Duet32BuildMuiCandidatePaths("D:\\app\\run.exe", 0, out);
+    EXPECT_EQ(n, 6u);
+    EXPECT_EQ(std::string(out[0]), "/disk/1/app/run.exe.mui");
+    EXPECT_EQ(std::string(out[1]), "/disk/1/app/en-US/run.exe.mui");
+    n = Duet32BuildMuiCandidatePaths("d:\\run.exe", 0, out);
+    EXPECT_EQ(n, 6u);
+    EXPECT_EQ(std::string(out[0]), "/disk/1/run.exe.mui");
+    n = Duet32BuildMuiCandidatePaths("M:\\app\\run.exe", 0, out);
+    EXPECT_EQ(std::string(n ? out[0] : ""), "/disk/10/app/run.exe.mui");
+    n = Duet32BuildMuiCandidatePaths("C:\\app\\run.exe", 0, out);
+    EXPECT_EQ(std::string(n ? out[0] : ""), "/disk/0/app/run.exe.mui");
+    EXPECT_EQ(Duet32BuildMuiCandidatePaths("X:\\run.exe", 0, out), 4u);
+    EXPECT_EQ(Duet32BuildMuiCandidatePaths("A:\\app\\run.exe", 0, out), 4u); // no such disk
+    // The longest path the kernel hands out keeps its file name.
+    const std::string deep = "X:\\" + std::string(244, 'd') + "\\run.exe";
+    EXPECT_EQ(deep.size(), 255u);
+    n = Duet32BuildMuiCandidatePaths(deep.c_str(), 0, out);
+    EXPECT_EQ(std::string(n ? out[0] : ""), "/disk/0/run.exe.mui");
+
     // 5. Security / invalid input rejection.
-    EXPECT_EQ(Duet32BuildMuiCandidatePaths(nullptr, out), 0u);
-    EXPECT_EQ(Duet32BuildMuiCandidatePaths("winver.exe", nullptr), 0u);
-    EXPECT_EQ(Duet32BuildMuiCandidatePaths("", out), 0u);
-    EXPECT_EQ(Duet32BuildMuiCandidatePaths("   ", out), 0u);
-    EXPECT_EQ(Duet32BuildMuiCandidatePaths("../winver.exe", out), 0u);
-    EXPECT_EQ(Duet32BuildMuiCandidatePaths("/disk/0/../etc/winver.exe", out), 0u);
-    EXPECT_EQ(Duet32BuildMuiCandidatePaths("X:\\a\\..\\b.exe", out), 0u);
-    EXPECT_EQ(Duet32BuildMuiCandidatePaths("/disk/0/", out), 0u);
+    EXPECT_EQ(Duet32BuildMuiCandidatePaths(nullptr, 0, out), 0u);
+    EXPECT_EQ(Duet32BuildMuiCandidatePaths("winver.exe", 0, nullptr), 0u);
+    EXPECT_EQ(Duet32BuildMuiCandidatePaths("", 0, out), 0u);
+    EXPECT_EQ(Duet32BuildMuiCandidatePaths("   ", 1, out), 0u);
+    EXPECT_EQ(Duet32BuildMuiCandidatePaths("../winver.exe", 0, out), 0u);
+    EXPECT_EQ(Duet32BuildMuiCandidatePaths("/disk/0/../etc/winver.exe", 0, out), 0u);
+    EXPECT_EQ(Duet32BuildMuiCandidatePaths("X:\\a\\..\\b.exe", 0, out), 0u);
+    EXPECT_EQ(Duet32BuildMuiCandidatePaths("/disk/0/", 0, out), 0u);
 
     // Overlong leaf (> 60 bytes) is rejected cleanly.
     const std::string long_leaf(65, 'a');
-    EXPECT_EQ(Duet32BuildMuiCandidatePaths(long_leaf.c_str(), out), 0u);
+    EXPECT_EQ(Duet32BuildMuiCandidatePaths(long_leaf.c_str(), 0, out), 0u);
 }
 
 void TestSteamAppIdParserAndCloudSanitizer()
@@ -450,7 +478,7 @@ void TestConcurrentSanitizerSweep()
                         return;
                     }
 
-                    const unsigned mui_n = Duet32BuildMuiCandidatePaths("/disk/0/sub/winver.exe", mui_out);
+                    const unsigned mui_n = Duet32BuildMuiCandidatePaths("/disk/0/sub/winver.exe", 0, mui_out);
                     const unsigned int appid = DuetSteamParseAppIdText("311800\n", 7u);
                     const unsigned int clen = DuetSteamSanitizeCloudPath("slot/save.bin", cloud_out, sizeof(cloud_out));
                     if (mui_n != 6u || appid != 311800u || clen == 0u)
